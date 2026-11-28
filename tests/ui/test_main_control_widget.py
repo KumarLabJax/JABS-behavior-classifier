@@ -5,7 +5,7 @@ import pytest
 try:
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QLabel
 
     import jabs.ui.main_control_widget.main_control_widget as main_control_widget_module
     from jabs.ui.colors import BEHAVIOR_COLOR
@@ -170,3 +170,29 @@ def test_all_kfold_checkbox_reports_the_cross_validation_change() -> None:
     assert widget._kslider.isEnabled()
 
     assert emitted == [True, False]
+
+
+def test_controls_do_not_expand_horizontally() -> None:
+    """The control panel keeps its width so a wider window goes to the player and timeline.
+
+    A stretch factor on any nested layout item makes the whole panel expand horizontally.
+    """
+    widget = MainControlWidget()
+
+    assert not widget.layout().expandingDirections() & Qt.Orientation.Horizontal
+
+
+def test_behavior_and_subject_drop_downs_are_labeled_and_aligned() -> None:
+    """Each drop-down has a label naming it, and the two drop-downs start at the same x."""
+    widget = MainControlWidget()
+    widget.show()
+    QApplication.processEvents()
+
+    buddies = {
+        label.text(): label.buddy() for label in widget.findChildren(QLabel) if label.buddy()
+    }
+    assert buddies == {
+        "Behavior:": widget.behavior_selection,
+        "Subject:": widget.identity_selection,
+    }
+    assert widget.behavior_selection.x() == widget.identity_selection.x()
