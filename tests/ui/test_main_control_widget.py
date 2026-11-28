@@ -5,7 +5,7 @@ import pytest
 try:
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QLabel
 
     import jabs.ui.main_control_widget.main_control_widget as main_control_widget_module
     from jabs.ui.colors import BEHAVIOR_COLOR
@@ -180,3 +180,19 @@ def test_controls_do_not_expand_horizontally() -> None:
     widget = MainControlWidget()
 
     assert not widget.layout().expandingDirections() & Qt.Orientation.Horizontal
+
+
+def test_behavior_and_subject_drop_downs_are_labeled_and_aligned() -> None:
+    """Each drop-down has a label naming it, and the two drop-downs start at the same x."""
+    widget = MainControlWidget()
+    widget.show()
+    QApplication.processEvents()
+
+    buddies = {
+        label.text(): label.buddy() for label in widget.findChildren(QLabel) if label.buddy()
+    }
+    assert buddies == {
+        "Behavior:": widget.behavior_selection,
+        "Subject:": widget.identity_selection,
+    }
+    assert widget.behavior_selection.x() == widget.identity_selection.x()

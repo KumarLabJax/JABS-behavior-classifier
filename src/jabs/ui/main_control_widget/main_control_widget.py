@@ -108,26 +108,25 @@ class MainControlWidget(QtWidgets.QWidget):
         self._add_label_button.setEnabled(False)
         self._add_label_button.clicked.connect(self._new_label)
 
-        # behavior selection form layout
-        behavior_layout = QtWidgets.QHBoxLayout()
-        behavior_layout.addWidget(self.behavior_selection)
-        behavior_layout.addWidget(self._add_label_button)
-
-        # identity selection form layout
-        identity_layout = QtWidgets.QHBoxLayout()
-        # the label must not grow, so the drop-down takes the row's spare width; a
-        # stretch factor instead would make the whole panel expand horizontally
+        # behavior and subject rows share a grid so both drop-downs line up after their
+        # labels; each label is its drop-down's buddy, which names it for screen readers
+        behavior_label = QtWidgets.QLabel("Behavior:")
+        behavior_label.setBuddy(self.behavior_selection)
         subject_label = QtWidgets.QLabel("Subject:")
-        subject_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Preferred
-        )
-        identity_layout.addWidget(subject_label)
-        identity_layout.addWidget(self.identity_selection)
+        subject_label.setBuddy(self.identity_selection)
+        # the labels must not grow, so the drop-downs take the spare width; a stretch
+        # factor instead would make the whole panel expand horizontally
+        for label in (behavior_label, subject_label):
+            label.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Preferred
+            )
 
-        # combine behavior and identity layouts into a single layout
-        behavior_identity_layout = QtWidgets.QVBoxLayout()
-        behavior_identity_layout.addLayout(behavior_layout)
-        behavior_identity_layout.addLayout(identity_layout)
+        behavior_identity_layout = QtWidgets.QGridLayout()
+        behavior_identity_layout.addWidget(behavior_label, 0, 0)
+        behavior_identity_layout.addWidget(self.behavior_selection, 0, 1)
+        behavior_identity_layout.addWidget(self._add_label_button, 0, 2)
+        behavior_identity_layout.addWidget(subject_label, 1, 0)
+        behavior_identity_layout.addWidget(self.identity_selection, 1, 1, 1, 2)
         behavior_identity_layout.setSpacing(2)
         behavior_identity_layout.setContentsMargins(5, 5, 5, 5)
         behavior_identity_group = QtWidgets.QGroupBox("Behavior && Subject")
