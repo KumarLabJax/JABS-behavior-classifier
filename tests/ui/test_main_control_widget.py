@@ -201,6 +201,28 @@ def test_archiving_the_last_behavior_emits_behavior_changed_once(
     assert controls.behaviors == ["Walk"]
 
 
+def test_declined_quit_after_archiving_the_last_behavior_reconnects_the_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declined "Quit JABS" emits once (with no behavior) and leaves the drop-down working.
+
+    The empty-name emit is the current behavior; KLAUS-847 tracks changing it.
+    """
+    controls = MainControlWidget()
+    controls.update_project_settings({"window_sizes": [5], "behavior": {"Groom": {}}})
+    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", _RejectedDialog)
+    monkeypatch.setattr(controls, "window", lambda: SimpleNamespace(close=lambda: False))
+    emitted: list[str] = []
+    controls.behavior_changed.connect(emitted.append)
+
+    controls.remove_behavior("Groom")
+
+    assert emitted == [""]
+    controls.behavior_selection.addItems(["Rear", "Walk"])
+    controls.behavior_selection.setCurrentIndex(1)
+    assert emitted[1:] == ["Rear", "Walk"]
+
+
 def test_removing_one_of_several_behaviors_selects_the_next(qapp: "QApplication") -> None:
     """Removing a behavior that isn't the last still switches to the remaining one."""
     controls = MainControlWidget()
