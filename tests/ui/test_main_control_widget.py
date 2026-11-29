@@ -167,7 +167,7 @@ class _BlankThenNameDialog(_AcceptedDialog):
     """The user presses OK with a blank name (twice), then enters a behavior."""
 
     def __init__(self) -> None:
-        self._names = iter(["", "   ", "Walk"])
+        self._names = iter(["", "   ", " Walk "])
         self.label_texts: list[str] = []
 
     def textValue(self) -> str:
@@ -178,7 +178,10 @@ class _BlankThenNameDialog(_AcceptedDialog):
 
 
 def test_first_label_asks_again_for_a_blank_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A blank name isn't a behavior: the prompt says so and asks again."""
+    """A blank name isn't a behavior: the prompt says so and asks again.
+
+    The entered name is saved without surrounding whitespace.
+    """
     controls = MainControlWidget()
     dialogs: list[_BlankThenNameDialog] = []
 
@@ -195,6 +198,47 @@ def test_first_label_asks_again_for_a_blank_name(monkeypatch: pytest.MonkeyPatch
     assert controls.behaviors == ["Walk"]
     assert new_labels == [["Walk"]]
     assert sum("can't be blank" in text for text in dialogs[0].label_texts) == 2
+
+
+class _BlankQuitThenNameDialog(_AcceptedDialog):
+    """Blank name, then "Quit JABS" (declined), then a behavior name."""
+
+    def __init__(self) -> None:
+        self._results = iter([1, 0, 1])
+        self._names = iter(["", "Walk"])
+        self.label_texts: list[str] = []
+
+    def exec(self) -> int:
+        return next(self._results)
+
+    def textValue(self) -> str:
+        return next(self._names)
+
+    def setLabelText(self, text: str) -> None:
+        self.label_texts.append(text)
+
+
+def test_declined_quit_resets_the_blank_name_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a declined quit the prompt shows its normal text, not the blank-name message."""
+    controls = MainControlWidget()
+    dialogs: list[_BlankQuitThenNameDialog] = []
+
+    def make_dialog() -> _BlankQuitThenNameDialog:
+        dialogs.append(_BlankQuitThenNameDialog())
+        return dialogs[-1]
+
+    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", make_dialog)
+    monkeypatch.setattr(controls, "window", lambda: SimpleNamespace(close=lambda: False))
+
+    controls._get_first_label()
+
+    prompt = "Please enter a behavior name to continue:"
+    assert dialogs[0].label_texts == [
+        prompt,
+        f"The behavior name can't be blank. {prompt}",
+        prompt,
+    ]
+    assert controls.behaviors == ["Walk"]
 
 
 def _declining_window(

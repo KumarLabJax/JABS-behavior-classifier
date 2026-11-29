@@ -10,6 +10,7 @@ Todo:
     convert many of the getter/setter methods to properties
 """
 
+import logging
 import sys
 
 from PySide6 import QtCore, QtWidgets
@@ -33,6 +34,8 @@ from .k_fold_slider_widget import KFoldSliderWidget
 from .label_count_widget import FrameLabelCountWidget
 
 DEFAULT_CLASSIFIER = ClassifierType.RANDOM_FOREST
+
+logger = logging.getLogger(__name__)
 
 
 class MainControlWidget(QtWidgets.QWidget):
@@ -677,9 +680,10 @@ class MainControlWidget(QtWidgets.QWidget):
 
         Doesn't emit behavior_changed; the caller does, once its setup is done.
         """
+        prompt = "Please enter a behavior name to continue:"
         dialog = QtWidgets.QInputDialog()
         dialog.setWindowTitle("New Behavior")
-        dialog.setLabelText("Please enter a behavior name to continue:")
+        dialog.setLabelText(prompt)
         dialog.setOkButtonText("OK")
         dialog.setCancelButtonText("Quit JABS")
         dialog.setWindowFlags(
@@ -689,12 +693,10 @@ class MainControlWidget(QtWidgets.QWidget):
 
         while True:
             if dialog.exec():
-                text = dialog.textValue()
-                if text.strip():
+                text = dialog.textValue().strip()
+                if text:
                     break
-                dialog.setLabelText(
-                    "The behavior name can't be blank. Please enter a behavior name to continue:"
-                )
+                dialog.setLabelText(f"The behavior name can't be blank. {prompt}")
                 continue
             # Close the window holding this widget (the main window) first, so its
             # closeEvent runs -- stopping background threads and shutting down the
@@ -706,6 +708,8 @@ class MainControlWidget(QtWidgets.QWidget):
             window = self.window()
             if window is None or window.close():
                 sys.exit(0)
+            logger.debug("Quit declined at the first-behavior prompt; asking again")
+            dialog.setLabelText(prompt)
 
         self._behaviors = [text]
         self.behavior_selection.addItem(text)
