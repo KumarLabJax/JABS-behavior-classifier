@@ -667,10 +667,13 @@ class MainControlWidget(QtWidgets.QWidget):
     def _get_first_label(self) -> None:
         """Show the new label dialog.
 
-        Used when opening a new project for the fist time or if a user archives all behaviors in a project.
+        Used when opening a new project for the first time or if a user archives all behaviors in a project.
 
         dialog is customized to hide the window close button. The only way to close the dialog is to create a new
         label or to quit jabs (the Cancel button of the dialog has been renamed "Quit JABS").
+
+        If the name is blank, or the quit is declined (the main window refuses to close),
+        the prompt is shown again, so this only returns once a behavior has been entered.
 
         Doesn't emit behavior_changed; the caller does, once its setup is done.
         """
@@ -684,24 +687,30 @@ class MainControlWidget(QtWidgets.QWidget):
             | QtCore.Qt.WindowType.CustomizeWindowHint
         )
 
-        if dialog.exec():
-            text, ok = dialog.textValue(), dialog.result()
-            if ok:
-                self._behaviors = [text]
-                self.behavior_selection.addItem(text)
-                self.behavior_selection.setCurrentText(text)
-                self.new_behavior_label.emit(self._behaviors)
-        else:
+        while True:
+            if dialog.exec():
+                text = dialog.textValue()
+                if text.strip():
+                    break
+                dialog.setLabelText(
+                    "The behavior name can't be blank. Please enter a behavior name to continue:"
+                )
+                continue
             # Close the window holding this widget (the main window) first, so its
             # closeEvent runs -- stopping background threads and shutting down the
             # process pool -- before the interpreter exits. close() delivers the
             # event synchronously and reports whether it was accepted; a declined
             # close means the application is not quitting, so exiting anyway would
-            # skip that cleanup.
+            # skip that cleanup. JABS keeps running then, and still needs a behavior,
+            # so ask again.
             window = self.window()
-            if window is not None and not window.close():
-                return
-            sys.exit(0)
+            if window is None or window.close():
+                sys.exit(0)
+
+        self._behaviors = [text]
+        self.behavior_selection.addItem(text)
+        self.behavior_selection.setCurrentText(text)
+        self.new_behavior_label.emit(self._behaviors)
 
     def _new_window_size(self):
         """callback for the "new window size" button
