@@ -12,6 +12,7 @@ import pytest
 
 from jabs.video_reader import VideoReader
 from jabs.video_reader import video_reader as video_reader_module
+from jabs.video_reader.frame_time import format_frame_time
 
 _FPS = 30
 _FRAME_MS = 1000.0 / _FPS
@@ -405,3 +406,13 @@ def test_decode_error_in_first_frames_is_not_taken_for_the_end(
     reader = _open_fake(monkeypatch, tmp_path, FakeCapture(num_frames=1000, broken_frame=10))
 
     assert reader._frame_timing() is None
+
+
+def test_get_frame_time_matches_the_shared_formatter(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """VideoReader reports the same elapsed time BlankFrameReader would for a frame."""
+    reader = _open_fake(monkeypatch, tmp_path, FakeCapture(num_frames=100))
+
+    assert reader.get_frame_time(0) == "00:00:00"
+    assert reader.get_frame_time(_FPS * 61) == format_frame_time(_FPS * 61, 1 / _FPS)

@@ -1,10 +1,11 @@
 """Frame source that produces solid-color frames in place of a video file."""
 
-import time
 from typing import ClassVar
 
 import numpy as np
 import numpy.typing as npt
+
+from .frame_time import format_frame_time
 
 
 class BlankFrameReader:
@@ -96,7 +97,7 @@ class BlankFrameReader:
         Returns:
             Formatted time string (%H:%M:%S) of the given frame.
         """
-        return time.strftime("%H:%M:%S", time.gmtime(frame_number * self._duration))
+        return format_frame_time(frame_number, self._duration)
 
     def seek(self, index: int) -> None:
         """Seek to a specific frame.
