@@ -31,6 +31,8 @@ try:
             self.scaled_pix_width = 100
             self.scaled_pix_height = 100
             self.is_cropped = False
+            self.can_follow_active_animal = False
+            self.follow_active_animal = False
 
         def pixmap(self) -> QtGui.QPixmap:
             """Return the stub frame pixmap."""

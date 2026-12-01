@@ -12,6 +12,7 @@ from jabs.pose_estimation import PoseOpenError
 from jabs.version import version_str
 
 from ..constants import (
+    KEEP_CROP_ON_VIDEO_CHANGE_KEY,
     RECENT_PROJECTS_KEY,
     SESSION_TRACKING_ENABLED_KEY,
     WINDOW_SIZE_KEY,
@@ -87,6 +88,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.setWindowTitle(f"{app_name_long} {version_str()}")
         self._central_widget = CentralWidget(self)
+        self._central_widget.keep_crop_on_video_change = bool(
+            self._settings.value(KEEP_CROP_ON_VIDEO_CHANGE_KEY, True, type=bool)
+        )
         self._central_widget.status_message.connect(self.display_status_message)
         self._central_widget.search_hit_loaded.connect(self._search_hit_loaded)
         self.setCentralWidget(self._central_widget)
@@ -717,6 +721,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         Called when settings are saved, in case any UI updates are needed.
         """
+        self._central_widget.keep_crop_on_video_change = bool(
+            self._settings.value(KEEP_CROP_ON_VIDEO_CHANGE_KEY, True, type=bool)
+        )
         if self._project is not None:
             # check to see if the session tracking setting has changed
             session_tracking_enabled = bool(
