@@ -513,6 +513,44 @@ def test_follow_active_animal_tracks_frames_handles_missing_hull_and_disengages_
     assert follow_events == [True, False]
 
 
+def test_switching_active_identity_recenters_crop_without_auto_follow(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Switching animals while cropped re-centers the crop even when Auto-Follow is off."""
+    pose = _make_pose_mock(
+        [0, 1, 2],
+        {
+            0: [box(180, 180, 220, 220)],  # centroid (200, 200)
+            1: [box(580, 480, 620, 520)],  # centroid (600, 500)
+            2: [None],
+        },
+    )
+    frame_widget.set_pose(pose)
+    frame_widget.set_active_identity(0)
+    frame_widget.set_crop_rect(QtCore.QRect(100, 100, 200, 200))
+    assert frame_widget.follow_active_animal is False
+
+    # Switching to identity 1 re-centers the 200x200 crop on (600, 500) while keeping Follow off.
+    frame_widget.set_active_identity(1)
+    assert frame_widget.crop_rect == QtCore.QRect(500, 400, 200, 200)
+    assert frame_widget.follow_active_animal is False
+
+    # Switching to an identity with no hull on this frame keeps the existing crop unchanged.
+    frame_widget.set_active_identity(2)
+    assert frame_widget.crop_rect == QtCore.QRect(500, 400, 200, 200)
+
+    # Re-calling set_active_identity for the already-active identity while Follow is off must
+    # not clobber a manually panned crop (including after preserve_crop=True video changes).
+    frame_widget.set_crop_rect(QtCore.QRect(10, 20, 200, 200))
+    frame_widget.set_active_identity(2)
+    assert frame_widget.crop_rect == QtCore.QRect(10, 20, 200, 200)
+
+    # Disabling active-identity emphasis (e.g. jabs-viewer) suppresses crop recentering.
+    frame_widget.emphasize_active_identity = False
+    frame_widget.set_active_identity(0)
+    assert frame_widget.crop_rect == QtCore.QRect(10, 20, 200, 200)
+
+
 def test_follow_active_animal_gating_and_non_contiguous_identity_ids(
     frame_widget: FrameWithOverlaysWidget,
 ) -> None:
@@ -716,13 +754,24 @@ def test_player_widget_load_stream_honors_keep_crop_setting(
         player._frame_widget.set_crop_rect(QtCore.QRect(100, 150, 200, 200))
 
         player.keep_crop_on_video_change = True
+        pose_two = _make_pose_mock(
+            [0, 1],
+            {
+                0: [box(180, 180, 220, 220)],
+                1: [box(580, 480, 620, 520)],
+            },
+        )
         player._load_stream(
             BlankFrameReader(width=800, height=800, num_frames=10, fps=30),
             Path("b.mp4"),
-            None,
+            pose_two,
             None,
         )
         assert player._frame_widget.crop_rect == QtCore.QRect(100, 150, 200, 200)
+
+        player._display_image(_make_frame(800, 800), 0)
+        player.set_active_identity(1)
+        assert player._frame_widget.crop_rect == QtCore.QRect(500, 400, 200, 200)
 
         player.keep_crop_on_video_change = False
         player._load_stream(

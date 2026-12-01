@@ -537,11 +537,21 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         label, segmentation, track and closest-animal overlays all draw the active
         identity differently - before those moved out of the decoder, the repaint came
         from the frame being decoded again.
+
+        When the viewport is cropped and active-identity emphasis is enabled, switching
+        to a different animal also re-centers the crop rectangle on the newly selected
+        animal while preserving the current crop size (without changing the auto-follow
+        toggle state).
         """
-        if self._active_identity == identity and not self._follow_active_animal:
+        identity_changed = self._active_identity != identity
+        if not identity_changed and not self._follow_active_animal:
             return
         self._active_identity = identity
-        if self._follow_active_animal:
+        if (
+            self._crop_rect is not None
+            and self._emphasize_active_identity
+            and (identity_changed or self._follow_active_animal)
+        ):
             self._center_crop_on_active_animal()
         self.update()
 
@@ -609,7 +619,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self, img_w: int | None = None, img_h: int | None = None
     ) -> None:
         """Re-center the active crop rectangle on the active animal while preserving size."""
-        if not self._follow_active_animal or self._crop_rect is None:
+        if self._crop_rect is None:
             return
         if img_w is None or img_h is None:
             pix = self.pixmap()
