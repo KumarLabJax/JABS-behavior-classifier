@@ -1,13 +1,13 @@
 """Video file reading and frame extraction using OpenCV."""
 
 import logging
-import time
 import weakref
 from pathlib import Path
 from typing import ClassVar
 
 import cv2
 
+from .frame_time import format_frame_time
 from .utilities import get_fps_and_nframes
 
 logger = logging.getLogger(__name__)
@@ -163,7 +163,7 @@ class VideoReader:
         Returns:
             Formatted time string (%H:%M:%S) of the given frame.
         """
-        return time.strftime("%H:%M:%S", time.gmtime(frame_number * self._duration))
+        return format_frame_time(frame_number, self._duration)
 
     def seek(self, index: int) -> bool:
         """Seek to a specific frame.
