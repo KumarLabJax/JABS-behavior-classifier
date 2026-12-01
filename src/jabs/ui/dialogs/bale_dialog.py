@@ -15,7 +15,9 @@ import logging
 import math
 import re
 import threading
+import time
 import warnings
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -481,6 +483,367 @@ class _ElidedLabel(QtWidgets.QLabel):
             elided,
             self.foregroundRole(),
         )
+
+
+_FILTER_UNSET: Any = object()
+
+
+class _FilterPopup(QtWidgets.QFrame):
+    """Floating frameless popup container tracking dismiss time for toggle-button debouncing."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(
+            parent,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
+        )
+        self.setObjectName("baleFilterPopup")
+        self.setStyleSheet(
+            "QFrame#baleFilterPopup { background-color: #FFFFFF; "
+            "border: 1px solid #94A3B8; border-radius: 6px; }"
+        )
+        self.last_closed_monotonic: float = 0.0
+
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        """Record dismiss timestamp so clicking the anchor button toggles instead of reopening."""
+        self.last_closed_monotonic = time.monotonic()
+        super().hideEvent(event)
+
+
+class _CategoryFilterButton(QtWidgets.QToolButton):
+    """Stay-open multi-select category & state filter popup button shared by Map and Queue bars."""
+
+    def __init__(
+        self,
+        *,
+        get_spec_fn: Callable[[], dict[str, Any]],
+        on_toggle_fn: Callable[[str, str, bool], None],
+        on_solo_fn: Callable[[str, str], None],
+        on_section_all_fn: Callable[[str], None],
+        on_reset_all_fn: Callable[[], None],
+        max_width: int = 235,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._get_spec_fn = get_spec_fn
+        self._on_toggle_fn = on_toggle_fn
+        self._on_solo_fn = on_solo_fn
+        self._on_section_all_fn = on_section_all_fn
+        self._on_reset_all_fn = on_reset_all_fn
+        self._schema_sig: tuple[Any, ...] | None = None
+        self._checkboxes: dict[tuple[str, str], QtWidgets.QCheckBox] = {}
+        self._only_buttons: dict[tuple[str, str], QtWidgets.QPushButton] = {}
+        self._section_all_buttons: dict[str, QtWidgets.QPushButton] = {}
+        self._footer_summary_label: QtWidgets.QLabel | None = None
+        self._reset_btn: QtWidgets.QPushButton | None = None
+
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMaximumWidth(int(max_width))
+        self.setText("Filter: All ▾")
+        self.setToolTip("Combine behavior classes, review states, and selection cohorts")
+
+        self._popup = _FilterPopup(self)
+        popup_layout = QtWidgets.QVBoxLayout(self._popup)
+        popup_layout.setContentsMargins(1, 1, 1, 1)
+        popup_layout.setSpacing(0)
+
+        self._scroll = QtWidgets.QScrollArea(self._popup)
+        self._scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.viewport().setStyleSheet("background-color: #FFFFFF;")
+        popup_layout.addWidget(self._scroll)
+
+        self._panel = QtWidgets.QWidget()
+        self._panel.setStyleSheet("background-color: #FFFFFF;")
+        self._panel_layout = QtWidgets.QVBoxLayout(self._panel)
+        self._panel_layout.setContentsMargins(12, 10, 12, 10)
+        self._panel_layout.setSpacing(6)
+        self._scroll.setWidget(self._panel)
+
+        self.clicked.connect(self._on_button_clicked)
+        self.apply_button_appearance("Filter: All ▾", "", is_filtered=False)
+
+    def popup_widget(self) -> QtWidgets.QFrame:
+        """Return the floating popup container widget."""
+        return self._popup
+
+    def _on_button_clicked(self) -> None:
+        if self._popup.isVisible():
+            self._popup.hide()
+            return
+        if time.monotonic() - self._popup.last_closed_monotonic < 0.22:
+            return
+        self.open_popup()
+
+    def open_popup(self) -> None:
+        """Populate, size, position within screen bounds, and show the filter popup."""
+        self.sync_menu_contents()
+        self._resize_popup_to_contents()
+        pos = self.mapToGlobal(QtCore.QPoint(0, self.height() + 2))
+        screen = (
+            QtGui.QGuiApplication.screenAt(pos)
+            or self.screen()
+            or QtWidgets.QApplication.primaryScreen()
+        )
+        if screen is not None:
+            avail = screen.availableGeometry()
+            pop_w = self._popup.width()
+            pop_h = self._popup.height()
+            if pos.y() + pop_h > avail.bottom():
+                above_y = self.mapToGlobal(QtCore.QPoint(0, -pop_h - 2)).y()
+                if above_y >= avail.top():
+                    pos.setY(above_y)
+                else:
+                    pos.setY(max(avail.top(), avail.bottom() - pop_h))
+            if pos.x() + pop_w > avail.right():
+                pos.setX(max(avail.left(), avail.right() - pop_w))
+            if pos.x() < avail.left():
+                pos.setX(avail.left())
+        self._popup.move(pos)
+        self._popup.show()
+        self._popup.raise_()
+
+    def apply_button_appearance(self, text: str, tooltip: str, *, is_filtered: bool) -> None:
+        """Update button summary label, tooltip, and active-filter highlight styling."""
+        self.setText(text)
+        self.setToolTip(
+            tooltip or "Combine behavior classes, review states, and selection cohorts"
+        )
+        if is_filtered:
+            self.setStyleSheet(
+                "QToolButton { background-color: #DBEAFE; color: #1E40AF; "
+                "border: 1px solid #93C5FD; border-radius: 4px; font-weight: 700; "
+                "font-size: 11.5px; padding: 2px 8px; }"
+                "QToolButton:hover { background-color: #BFDBFE; }"
+                "QToolButton::menu-indicator { image: none; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QToolButton { background-color: #FFFFFF; color: #0F172A; "
+                "border: 1px solid #CBD5E1; border-radius: 4px; font-weight: 600; "
+                "font-size: 11.5px; padding: 2px 8px; }"
+                "QToolButton:hover { background-color: #F8FAFC; }"
+                "QToolButton::menu-indicator { image: none; }"
+            )
+
+    def sync_menu_contents(self) -> None:
+        """Build rows on schema change or refresh checkmarks and counts in-place."""
+        spec = self._get_spec_fn()
+        sections: list[dict[str, Any]] = spec["sections"]
+        sig = tuple((s["group"], tuple(r["key"] for r in s["rows"])) for s in sections)
+        if sig != self._schema_sig:
+            self._rebuild_panel_widgets(spec)
+            self._schema_sig = sig
+        else:
+            self._update_panel_widgets_in_place(spec)
+
+    def sync_open_panel_in_place(self, spec: dict[str, Any] | None = None) -> None:
+        """Refresh checkmarks and counts, or rebuild and resize if schema changed while open."""
+        active_spec = self._get_spec_fn() if spec is None else spec
+        sections: list[dict[str, Any]] = active_spec["sections"]
+        sig = tuple((s["group"], tuple(r["key"] for r in s["rows"])) for s in sections)
+        if sig != self._schema_sig:
+            if self._popup.isVisible():
+                self._rebuild_panel_widgets(active_spec)
+                self._schema_sig = sig
+            return
+        if self._checkboxes:
+            self._update_panel_widgets_in_place(active_spec)
+
+    def _on_section_all_clicked(self) -> None:
+        sender = self.sender()
+        if isinstance(sender, QtWidgets.QPushButton):
+            group = sender.property("filter_group")
+            if isinstance(group, str) and group:
+                self._on_section_all_fn(group)
+
+    def _on_checkbox_toggled(self, checked: bool) -> None:
+        sender = self.sender()
+        if isinstance(sender, QtWidgets.QCheckBox):
+            group = sender.property("filter_group")
+            key = sender.property("filter_key")
+            if isinstance(group, str) and isinstance(key, str):
+                self._on_toggle_fn(group, key, bool(checked))
+
+    def _on_only_clicked(self) -> None:
+        sender = self.sender()
+        if isinstance(sender, QtWidgets.QPushButton):
+            group = sender.property("filter_group")
+            key = sender.property("filter_key")
+            if isinstance(group, str) and isinstance(key, str):
+                self._on_solo_fn(group, key)
+
+    def _clear_layout_items(self, layout: QtWidgets.QLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            if item is None:
+                continue
+            child_widget = item.widget()
+            if child_widget is not None:
+                child_widget.hide()
+                child_widget.setParent(None)
+                child_widget.deleteLater()
+            child_layout = item.layout()
+            if child_layout is not None:
+                self._clear_layout_items(child_layout)
+
+    def _resize_popup_to_contents(self) -> None:
+        """Measure polished layout height and size popup cleanly within available screen height."""
+        self._panel.ensurePolished()
+        for child in self._panel.findChildren(QtWidgets.QWidget):
+            child.ensurePolished()
+        self._panel_layout.invalidate()
+        self._panel_layout.activate()
+        content_sz = (
+            self._panel_layout.sizeHint()
+            .expandedTo(self._panel.sizeHint())
+            .expandedTo(self._panel_layout.minimumSize())
+        )
+        screen = self.screen() or QtWidgets.QApplication.primaryScreen()
+        avail_h = screen.availableGeometry().height() if screen is not None else 720
+        max_h = max(240, min(580, avail_h - 48))
+        needs_scroll = (content_sz.height() + 10) > max_h
+        target_w = max(310, min(460, content_sz.width() + (24 if needs_scroll else 12)))
+        target_h = min(content_sz.height() + 10, max_h)
+        self._panel.setMinimumWidth(target_w - (22 if needs_scroll else 4))
+        self._popup.setFixedSize(target_w, target_h)
+
+    def _rebuild_panel_widgets(self, spec: dict[str, Any]) -> None:
+        self._checkboxes.clear()
+        self._only_buttons.clear()
+        self._section_all_buttons.clear()
+        self._footer_summary_label = None
+        self._reset_btn = None
+        self._clear_layout_items(self._panel_layout)
+
+        sections: list[dict[str, Any]] = spec["sections"]
+        for s_idx, sec in enumerate(sections):
+            group = str(sec["group"])
+            if s_idx > 0:
+                sep = QtWidgets.QFrame(self._panel)
+                sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+                sep.setStyleSheet("color: #E2E8F0;")
+                self._panel_layout.addWidget(sep)
+
+            hdr = QtWidgets.QHBoxLayout()
+            hdr.setContentsMargins(0, 0, 0, 0)
+            hdr.setSpacing(6)
+            title_lbl = QtWidgets.QLabel(str(sec["title"]), self._panel)
+            title_lbl.setStyleSheet(
+                "font-size: 10.5px; font-weight: 700; color: #64748B; letter-spacing: 0.4px;"
+            )
+            hdr.addWidget(title_lbl, 1)
+
+            all_btn = QtWidgets.QPushButton(str(sec.get("all_label", "All")), self._panel)
+            all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            all_btn.setStyleSheet(
+                "QPushButton { padding: 1px 6px; border: 1px solid #CBD5E1; border-radius: 3px; "
+                "background: #F8FAFC; color: #334155; font-size: 10.5px; font-weight: 600; }"
+                "QPushButton:hover { background: #E2E8F0; }"
+                "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
+            )
+            all_btn.setEnabled(not bool(sec["is_default"]))
+            all_btn.setProperty("filter_group", group)
+            all_btn.clicked.connect(self._on_section_all_clicked)
+            hdr.addWidget(all_btn, 0)
+            self._section_all_buttons[group] = all_btn
+            self._panel_layout.addLayout(hdr)
+
+            for row in sec["rows"]:
+                r_key = str(row["key"])
+                row_hl = QtWidgets.QHBoxLayout()
+                row_hl.setContentsMargins(0, 0, 0, 0)
+                row_hl.setSpacing(6)
+
+                chk = QtWidgets.QCheckBox(str(row["label"]), self._panel)
+                chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                chk.setChecked(bool(row["checked"]))
+                txt_hex = str(row.get("color") or "#0F172A")
+                chk.setStyleSheet(
+                    f"QCheckBox {{ color: {txt_hex}; font-size: 11.5px; font-weight: 600; "
+                    "spacing: 6px; padding: 2px 0px; }"
+                )
+                chk.setProperty("filter_group", group)
+                chk.setProperty("filter_key", r_key)
+                chk.toggled.connect(self._on_checkbox_toggled)
+                row_hl.addWidget(chk, 1)
+                self._checkboxes[(group, r_key)] = chk
+
+                only_btn = QtWidgets.QPushButton("Only", self._panel)
+                only_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                only_btn.setStyleSheet(
+                    "QPushButton { padding: 1px 6px; border: 1px solid #E2E8F0; border-radius: 3px; "
+                    "background: #FFFFFF; color: #475569; font-size: 10.0px; font-weight: 600; }"
+                    "QPushButton:hover { background: #DBEAFE; color: #1E40AF; border-color: #93C5FD; }"
+                )
+                only_btn.setProperty("filter_group", group)
+                only_btn.setProperty("filter_key", r_key)
+                only_btn.clicked.connect(self._on_only_clicked)
+                row_hl.addWidget(only_btn, 0)
+                self._only_buttons[(group, r_key)] = only_btn
+                self._panel_layout.addLayout(row_hl)
+
+        footer_sep = QtWidgets.QFrame(self._panel)
+        footer_sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
+        footer_sep.setStyleSheet("color: #CBD5E1;")
+        self._panel_layout.addWidget(footer_sep)
+
+        footer = QtWidgets.QHBoxLayout()
+        footer.setContentsMargins(0, 2, 0, 0)
+        footer.setSpacing(8)
+        summary_lbl = QtWidgets.QLabel(
+            f"Showing {spec['n_shown']} / {spec['n_eligible']} bouts",
+            self._panel,
+        )
+        summary_lbl.setStyleSheet("font-size: 11.0px; font-weight: 600; color: #475569;")
+        footer.addWidget(summary_lbl, 1)
+        self._footer_summary_label = summary_lbl
+
+        reset_btn = QtWidgets.QPushButton("Reset All", self._panel)
+        reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        reset_btn.setEnabled(bool(spec["is_filtered"]))
+        reset_btn.setStyleSheet(
+            "QPushButton { padding: 2px 8px; border: 1px solid #93C5FD; border-radius: 4px; "
+            "background: #EFF6FF; color: #1E40AF; font-size: 11.0px; font-weight: 700; }"
+            "QPushButton:hover { background: #DBEAFE; }"
+            "QPushButton:disabled { color: #94A3B8; background: #F8FAFC; border-color: #E2E8F0; }"
+        )
+        reset_btn.clicked.connect(self._on_reset_all_fn)
+        footer.addWidget(reset_btn, 0)
+        self._reset_btn = reset_btn
+        self._panel_layout.addLayout(footer)
+        for child in self._panel.findChildren(
+            QtWidgets.QWidget,
+            options=Qt.FindChildOption.FindDirectChildrenOnly,
+        ):
+            child.show()
+        self._panel_layout.activate()
+        self._resize_popup_to_contents()
+
+    def _update_panel_widgets_in_place(self, spec: dict[str, Any]) -> None:
+        sections: list[dict[str, Any]] = spec["sections"]
+        for sec in sections:
+            group = str(sec["group"])
+            all_btn = self._section_all_buttons.get(group)
+            if all_btn is not None:
+                all_btn.setEnabled(not bool(sec["is_default"]))
+            for row in sec["rows"]:
+                r_key = str(row["key"])
+                chk = self._checkboxes.get((group, r_key))
+                if chk is not None:
+                    chk.blockSignals(True)
+                    chk.setText(str(row["label"]))
+                    chk.setChecked(bool(row["checked"]))
+                    chk.blockSignals(False)
+        if self._footer_summary_label is not None:
+            self._footer_summary_label.setText(
+                f"Showing {spec['n_shown']} / {spec['n_eligible']} bouts"
+            )
+        if self._reset_btn is not None:
+            self._reset_btn.setEnabled(bool(spec["is_filtered"]))
+        if self._popup.isVisible():
+            self._resize_popup_to_contents()
 
 
 class _FlowLayout(QtWidgets.QLayout):
@@ -1316,7 +1679,9 @@ class BaleDialog(QtWidgets.QDialog):
         # Core workflow state
         self._mode: ExplorerWorkflowMode = "audit"
         self._queue_filter: QueueFilterMode = "needs_review"
-        self._class_filter: str = "all"
+        self._selected_class_filters: set[str] | None = None
+        self._selected_state_filters: set[str] | None = None
+        self._selected_cohort_filters: set[str] | None = None
         self._inspector_view: InspectorViewMode = "prob"
         self._subtypes_scope: SubtypeScope = "pos_only"
         self._subtypes_lens_ui: str = "intrinsic"
@@ -1826,19 +2191,16 @@ class BaleDialog(QtWidgets.QDialog):
         self.arena_map_btn.clicked.connect(self._toggle_arena_map)
         map_bar.addWidget(self.arena_map_btn)
 
-        self.map_class_combo = QtWidgets.QComboBox()
-        self.map_class_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.map_class_combo.setMinimumContentsLength(10)
-        self.map_class_combo.setMaximumWidth(185)
-        self.map_class_combo.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        self.map_filter_btn = _CategoryFilterButton(
+            get_spec_fn=self._build_category_filter_spec,
+            on_toggle_fn=self._on_filter_item_toggled,
+            on_solo_fn=self._on_filter_item_soloed,
+            on_section_all_fn=self._on_filter_section_all,
+            on_reset_all_fn=self._on_filter_reset_all,
+            max_width=235,
+            parent=self,
         )
-        self.map_class_combo.addItem("All Classes", "all")
-        self.map_class_combo.setToolTip(
-            "Filter 2D plot & bout table by Positive, Negative, or specific behavior class"
-        )
-        self.map_class_combo.currentIndexChanged.connect(self._on_class_filter_combo_changed)
-        map_bar.addWidget(self.map_class_combo)
+        map_bar.addWidget(self.map_filter_btn)
 
         self.drag_mode_group = QtWidgets.QButtonGroup(self)
         self.drag_mode_group.setExclusive(True)
@@ -2276,19 +2638,16 @@ class BaleDialog(QtWidgets.QDialog):
         qbar.addWidget(self.qf_all_btn)
         qbar.addWidget(self.qf_done_btn)
 
-        self.class_filter_combo = QtWidgets.QComboBox()
-        self.class_filter_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.class_filter_combo.setMinimumContentsLength(10)
-        self.class_filter_combo.setMaximumWidth(195)
-        self.class_filter_combo.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        self.table_filter_btn = _CategoryFilterButton(
+            get_spec_fn=self._build_category_filter_spec,
+            on_toggle_fn=self._on_filter_item_toggled,
+            on_solo_fn=self._on_filter_item_soloed,
+            on_section_all_fn=self._on_filter_section_all,
+            on_reset_all_fn=self._on_filter_reset_all,
+            max_width=250,
+            parent=self,
         )
-        self.class_filter_combo.addItem("All Classes", "all")
-        self.class_filter_combo.setToolTip(
-            "Filter bout table & 2D plot by Positive, Negative, or specific behavior class"
-        )
-        self.class_filter_combo.currentIndexChanged.connect(self._on_class_filter_combo_changed)
-        qbar.addWidget(self.class_filter_combo)
+        qbar.addWidget(self.table_filter_btn)
 
         self.quick_select_btn = QtWidgets.QToolButton()
         self.quick_select_btn.setText("⚡ Quick Select ▾")
@@ -2760,6 +3119,12 @@ class BaleDialog(QtWidgets.QDialog):
         self._scatter_redraw_timer.stop()
         self._bout_search_timer.stop()
         self._video_search_timer.stop()
+        for btn_attr in ("map_filter_btn", "table_filter_btn"):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                popup = btn.popup_widget()
+                if popup is not None:
+                    popup.hide()
         self.scatter_canvas.dispose()
         self.insp_canvas.dispose()
         for worker in (self._active_worker, self._spatial_worker, self._video_worker):
@@ -3193,8 +3558,13 @@ class BaleDialog(QtWidgets.QDialog):
         self._subtypes_lens_ui = str(self.subtypes_lens_combo.currentData() or "intrinsic")
         raw_k = self.subtypes_k_combo.currentData()
         self._subtypes_forced_k = int(raw_k) if raw_k is not None else None
-        if self._subtypes_scope == "pos_only" and self._class_filter == "neg":
-            self._class_filter = "all"
+        if (
+            self._subtypes_scope == "pos_only"
+            and self._selected_class_filters is not None
+            and "neg" in self._selected_class_filters
+        ):
+            self._selected_class_filters = None
+            self._refresh_category_filter_buttons()
         if self._report is None or self._mode != "subtypes":
             return
 
@@ -3241,8 +3611,10 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_behavior_combo_changed(self) -> None:
         self._video_report_key = None
-        self._class_filter = "all"
-        self._refresh_class_filter_combos()
+        self._selected_class_filters = None
+        self._selected_state_filters = None
+        self._selected_cohort_filters = None
+        self._refresh_category_filter_buttons()
         self._refresh_target_pos_combo()
         if self._mode == "videos":
             self._analysis_needed_on_bout_mode = True
@@ -3265,12 +3637,14 @@ class BaleDialog(QtWidgets.QDialog):
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
         self._clear_custom_selection_state()
+        self._selected_state_filters = None
         if (
             new_mode == "subtypes"
             and self._effective_subtype_scope() == "pos_only"
-            and self._class_filter == "neg"
+            and self._selected_class_filters is not None
+            and "neg" in self._selected_class_filters
         ):
-            self._class_filter = "all"
+            self._selected_class_filters = None
         self._scatter_view_limits = None
         self._scatter_default_limits = None
         self._sync_zoom_reset_button()
@@ -3292,7 +3666,9 @@ class BaleDialog(QtWidgets.QDialog):
         self.view_prob_btn.setVisible(not is_sub)
         self.qf_halos_btn.setVisible(new_mode == "predict")
         self.arena_map_btn.setVisible(not is_vid)
-        self.map_class_combo.setVisible(not is_vid)
+        self.map_filter_btn.setVisible(not is_vid)
+        if not is_vid:
+            self._refresh_category_filter_buttons()
 
         if is_vid:
             self.insp_canvas._interactive_x_scrub = True
@@ -3535,95 +3911,381 @@ class BaleDialog(QtWidgets.QDialog):
     def _is_bout_unlabeled(rec: BoutRecord, unlabeled_ids: set[int]) -> bool:
         return rec.bout_id in unlabeled_ids or rec.source == "unlabeled"
 
-    def _class_filter_choices(self) -> list[tuple[str, str]]:
-        """Build `(display_label, filter_key)` items for the synchronized Class Filter dropdowns."""
+    @property
+    def _class_filter(self) -> str:
+        """Backward-compatible single-key summary of `self._selected_class_filters`."""
+        if self._selected_class_filters is None:
+            return "all"
+        if len(self._selected_class_filters) == 1:
+            return next(iter(self._selected_class_filters))
+        return "multi"
+
+    @_class_filter.setter
+    def _class_filter(self, value: str) -> None:
+        key = str(value or "all")
+        self._selected_class_filters = None if key == "all" else {key}
+
+    def _is_all_multiclass_view(self) -> bool:
         if self._report is None:
-            return [("All Classes", "all")]
-        records = self._report.feature_matrix.records
-        base = self._mode_eligible_indices()
-        unlabeled_ids = self._unlabeled_bout_ids
-
-        n_pos = 0
-        n_neg = 0
-        n_unlbl = 0
-        pos_cls_counts: dict[str, int] = {}
-        for gi in base:
-            rec = records[gi]
-            if self._is_bout_unlabeled(rec, unlabeled_ids):
-                n_unlbl += 1
-            elif rec.is_positive:
-                n_pos += 1
-                if rec.class_name != MULTICLASS_NONE_BEHAVIOR:
-                    pos_cls_counts[rec.class_name] = pos_cls_counts.get(rec.class_name, 0) + 1
-            else:
-                n_neg += 1
-
-        include_all_mc = bool(
+            return False
+        return bool(
             getattr(self._report, "include_all_multiclass", False)
             or self.behavior_combo.currentData() == "__ALL_MC__"
         )
-        choices: list[tuple[str, str]] = [(f"All Classes ({len(base)})", "all")]
+
+    def _bout_class_key(self, b_idx: int) -> str:
+        """Return canonical class-filter key for bout `b_idx` (`pos`, `neg`, `unlabeled`, or `class:<Name>`)."""
+        assert self._report is not None
+        rec = self._report.feature_matrix.records[b_idx]
+        if self._is_bout_unlabeled(rec, self._unlabeled_bout_ids):
+            return "unlabeled"
+        if (
+            self._is_all_multiclass_view()
+            and rec.is_positive
+            and rec.class_name != MULTICLASS_NONE_BEHAVIOR
+        ):
+            return f"class:{rec.class_name}"
+        return "pos" if rec.is_positive else "neg"
+
+    def _bout_state_key(self, b_idx: int) -> str:
+        """Return disjoint status-filter key (`predicted`, `label_edge`, `flagged`, `reviewed`, `unreviewed`)."""
+        assert self._report is not None
+        rec = self._report.feature_matrix.records[b_idx]
+        is_rev = rec.bout_id in self._reviewed_bout_ids or (
+            self._mode == "predict" and rec.source == "labeled"
+        )
+        if is_rev:
+            return "reviewed"
+        if self._mode == "predict":
+            if bool(getattr(rec, "is_label_halo", False)):
+                return "label_edge"
+            if self._bout_is_flagged(b_idx):
+                return "flagged"
+            return "predicted"
+        if self._bout_is_flagged(b_idx):
+            return "flagged"
+        return "unreviewed"
+
+    def _available_class_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
+        """Build ordered Behavior Class rows with live counts for `eligible` bouts."""
+        if self._report is None:
+            return []
+        beh_cmap = self._behavior_color_hex_map()
+        counts: dict[str, int] = {}
+        for gi in eligible:
+            ck = self._bout_class_key(gi)
+            counts[ck] = counts.get(ck, 0) + 1
+
+        include_all_mc = self._is_all_multiclass_view()
+        selected_classes = self._selected_class_filters
+        rows: list[dict[str, Any]] = []
         if include_all_mc:
-            choices.append((f"+ All Positive ({n_pos})", "pos"))
-            choices.append((f"- None ({n_neg})", "neg"))
-            for cls_name in sorted(pos_cls_counts):
-                choices.append((f"● {cls_name} ({pos_cls_counts[cls_name]})", f"class:{cls_name}"))
+            cls_keys = sorted(k for k in counts if k.startswith("class:"))
+            for k in cls_keys:
+                cname = k.split(":", 1)[1]
+                n = counts.get(k, 0)
+                rows.append(
+                    {
+                        "key": k,
+                        "label": f"● {cname} ({n})",
+                        "short": cname,
+                        "count": n,
+                        "color": beh_cmap.get(cname, "#1E40AF"),
+                        "checked": selected_classes is None or k in selected_classes,
+                    }
+                )
+            n_neg = counts.get("neg", 0)
+            rows.append(
+                {
+                    "key": "neg",
+                    "label": f"- None ({n_neg})",
+                    "short": "None",
+                    "count": n_neg,
+                    "color": "#377EB8",
+                    "checked": selected_classes is None or "neg" in selected_classes,
+                }
+            )
         else:
             beh = self._selected_single_behavior() or self._report.behavior
             neg_lbl = "None" if self._report.is_multiclass else f"Not-{beh}"
-            choices.append((f"+ {beh} ({n_pos})", "pos"))
-            choices.append((f"- {neg_lbl} ({n_neg})", "neg"))
-        if n_unlbl > 0 or self._class_filter == "unlabeled":
-            choices.append((f"○ No Label ({n_unlbl})", "unlabeled"))
+            n_pos = counts.get("pos", 0)
+            n_neg = counts.get("neg", 0)
+            rows.append(
+                {
+                    "key": "pos",
+                    "label": f"+ {beh} ({n_pos})",
+                    "short": f"+ {beh}",
+                    "count": n_pos,
+                    "color": beh_cmap.get(beh, "#1E40AF"),
+                    "checked": selected_classes is None or "pos" in selected_classes,
+                }
+            )
+            rows.append(
+                {
+                    "key": "neg",
+                    "label": f"- {neg_lbl} ({n_neg})",
+                    "short": f"- {neg_lbl}",
+                    "count": n_neg,
+                    "color": "#475569",
+                    "checked": selected_classes is None or "neg" in selected_classes,
+                }
+            )
+
+        n_unlbl = counts.get("unlabeled", 0)
+        if n_unlbl > 0 or (selected_classes is not None and "unlabeled" in selected_classes):
+            rows.append(
+                {
+                    "key": "unlabeled",
+                    "label": f"○ No Label ({n_unlbl})",
+                    "short": "No Label",
+                    "count": n_unlbl,
+                    "color": "#64748B",
+                    "checked": selected_classes is None or "unlabeled" in selected_classes,
+                }
+            )
+        # Keep any class key explicitly active in `_selected_class_filters` even if 0 rows remain
+        if selected_classes is not None:
+            present = {str(r["key"]) for r in rows}
+            for extra_k in sorted(selected_classes):
+                if extra_k not in present:
+                    cname = extra_k.split(":", 1)[1] if extra_k.startswith("class:") else extra_k
+                    rows.append(
+                        {
+                            "key": extra_k,
+                            "label": f"● {cname} (0)",
+                            "short": cname,
+                            "count": 0,
+                            "color": "#475569",
+                            "checked": True,
+                        }
+                    )
+        return rows
+
+    def _available_state_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
+        """Build disjoint Status/Category rows matching legend categories with live counts."""
+        if self._report is None:
+            return []
+        counts: dict[str, int] = {}
+        for gi in eligible:
+            sk = self._bout_state_key(gi)
+            counts[sk] = counts.get(sk, 0) + 1
+
+        selected_states = self._selected_state_filters
+        if self._mode == "predict":
+            defs = [
+                ("predicted", "◆ Predicted", "Predicted", "#D97706"),
+                ("label_edge", "▲ Label Edge", "Label Edge", "#6D28D9"),
+                ("flagged", "◉ Flagged (Priority)", "Flagged", "#B91C1C"),
+                ("reviewed", "✓ Reviewed", "Reviewed", "#15803D"),
+            ]
+        elif self._mode == "audit":
+            defs = [
+                ("unreviewed", "○ Unreviewed", "Unreviewed", "#334155"),
+                ("flagged", "◉ Flagged (Priority)", "Flagged", "#B91C1C"),
+                ("reviewed", "✓ Reviewed", "Reviewed", "#15803D"),
+            ]
+        else:
+            defs = [
+                ("unreviewed", "○ Unreviewed", "Unreviewed", "#334155"),
+                ("reviewed", "✓ Reviewed", "Reviewed", "#15803D"),
+            ]
+        rows: list[dict[str, Any]] = []
+        for key, lbl, short, col in defs:
+            n = counts.get(key, 0)
+            rows.append(
+                {
+                    "key": key,
+                    "label": f"{lbl} ({n})",
+                    "short": short,
+                    "count": n,
+                    "color": col,
+                    "checked": selected_states is None or key in selected_states,
+                }
+            )
+        return rows
+
+    def _available_selection_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
+        """Build Selected vs Unselected rows when a Box/Lasso/Quick-Select cohort is active."""
+        if not self._lasso_selected_indices:
+            return []
+        cohort_set = set(self._lasso_selected_indices)
+        n_sel = sum(1 for gi in eligible if gi in cohort_set)
+        n_unsel = len(eligible) - n_sel
+        active = (
+            self._selected_cohort_filters
+            if self._selected_cohort_filters is not None
+            else {"selected"}
+        )
+        return [
+            {
+                "key": "selected",
+                "label": f"◎ Selected ({n_sel})",
+                "short": "Selected",
+                "count": n_sel,
+                "color": "#1D4ED8",
+                "checked": "selected" in active,
+            },
+            {
+                "key": "unselected",
+                "label": f"○ Unselected ({n_unsel})",
+                "short": "Unselected",
+                "count": n_unsel,
+                "color": "#475569",
+                "checked": "unselected" in active,
+            },
+        ]
+
+    def _has_active_category_filter(self) -> bool:
+        """Return whether any Class, Status, or Cohort Selection override filter is active."""
+        has_cohort_override = bool(
+            self._lasso_selected_indices
+            and self._selected_cohort_filters is not None
+            and self._selected_cohort_filters != {"selected"}
+        )
+        return bool(
+            self._selected_class_filters is not None
+            or self._selected_state_filters is not None
+            or has_cohort_override
+        )
+
+    def _build_category_filter_spec(self) -> dict[str, Any]:
+        """Build complete section spec, live counts, and button summary for `_CategoryFilterButton`."""
+        if self._report is None:
+            return {
+                "sections": [],
+                "n_shown": 0,
+                "n_eligible": 0,
+                "is_filtered": False,
+                "button_text": "Filter: All (0) ▾",
+                "tooltip": "",
+            }
+        eligible = self._mode_eligible_indices()
+        class_rows = self._available_class_rows(eligible)
+        state_rows = self._available_state_rows(eligible)
+        sel_rows = self._available_selection_rows(eligible)
+
+        sections: list[dict[str, Any]] = [
+            {
+                "group": "class",
+                "title": "BEHAVIOR CLASS",
+                "all_label": "All",
+                "is_default": self._selected_class_filters is None,
+                "rows": class_rows,
+            },
+            {
+                "group": "state",
+                "title": "STATUS / CATEGORY",
+                "all_label": "All",
+                "is_default": self._selected_state_filters is None,
+                "rows": state_rows,
+            },
+        ]
+        if sel_rows:
+            is_sel_default = (
+                self._selected_cohort_filters is None
+                or self._selected_cohort_filters == {"selected"}
+            )
+            sections.append(
+                {
+                    "group": "selection",
+                    "title": "SELECTION COHORT",
+                    "all_label": "Both",
+                    "is_default": is_sel_default,
+                    "rows": sel_rows,
+                }
+            )
+
+        cohort_set = set(self._lasso_selected_indices)
+        n_shown = sum(
+            1
+            for gi in eligible
+            if self._bout_matches_category_filters(gi)
+            and self._bout_matches_selection_filter(gi, cohort_set)
+        )
+        is_filtered = self._has_active_category_filter()
+
+        parts: list[str] = []
+        tip_lines: list[str] = []
+        if self._selected_class_filters is not None:
+            sel_names = [str(r["short"]) for r in class_rows if r["checked"]]
+            if not sel_names:
+                parts.append("No Class")
+                tip_lines.append("Classes: None checked")
+            else:
+                parts.append(
+                    " + ".join(sel_names) if len(sel_names) <= 2 else f"{len(sel_names)} Classes"
+                )
+                tip_lines.append("Classes: " + ", ".join(sel_names))
+        if self._selected_state_filters is not None:
+            sel_states = [str(r["short"]) for r in state_rows if r["checked"]]
+            if not sel_states:
+                parts.append("No Status")
+                tip_lines.append("Status: None checked")
+            else:
+                parts.append(
+                    " + ".join(sel_states) if len(sel_states) <= 2 else f"{len(sel_states)} States"
+                )
+                tip_lines.append("Status: " + ", ".join(sel_states))
+        if (
+            sel_rows
+            and self._selected_cohort_filters is not None
+            and self._selected_cohort_filters != {"selected"}
+        ):
+            sel_coh = [str(r["short"]) for r in sel_rows if r["checked"]]
+            if not sel_coh:
+                parts.append("No Cohort")
+                tip_lines.append("Cohort: None checked")
+            else:
+                parts.append(" + ".join(sel_coh))
+                tip_lines.append("Cohort: " + ", ".join(sel_coh))
+
+        if parts:
+            btn_text = f"Filter: {' / '.join(parts)} ({n_shown}) ▾"
+            tip = "\n".join(tip_lines) + f"\nShowing {n_shown} / {len(eligible)} bouts"
+        else:
+            btn_text = f"Filter: All ({n_shown}) ▾"
+            tip = "All behavior classes and categories shown"
+
+        return {
+            "sections": sections,
+            "n_shown": n_shown,
+            "n_eligible": len(eligible),
+            "is_filtered": is_filtered,
+            "button_text": btn_text,
+            "tooltip": tip,
+        }
+
+    def _class_filter_choices(self) -> list[tuple[str, str]]:
+        """Build `(display_label, filter_key)` items for the active Class Filter options."""
+        if self._report is None:
+            return [("All Classes", "all")]
+        eligible = self._mode_eligible_indices()
+        rows = self._available_class_rows(eligible)
+        choices: list[tuple[str, str]] = [(f"All Classes ({len(eligible)})", "all")]
+        for row in rows:
+            choices.append((str(row["label"]), str(row["key"])))
         return choices
 
+    def _refresh_category_filter_buttons(self) -> None:
+        """Synchronize Map and Table Filter button labels, styling, and open menu state."""
+        spec = self._build_category_filter_spec()
+        text = str(spec["button_text"])
+        tip = str(spec["tooltip"])
+        is_filtered = bool(spec["is_filtered"])
+        for btn in (self.map_filter_btn, self.table_filter_btn):
+            btn.apply_button_appearance(text, tip, is_filtered=is_filtered)
+            btn.sync_open_panel_in_place(spec)
+
     def _refresh_class_filter_combos(self) -> None:
-        """Populate both Class Filter combos with live counts and synchronize active styling."""
-        choices = self._class_filter_choices()
-        valid_keys = {k for _, k in choices}
-        if self._class_filter not in valid_keys:
-            self._class_filter = "all"
+        """Backward-compatible wrapper that refreshes the synchronized multi-filter buttons."""
+        self._refresh_category_filter_buttons()
 
-        is_filtered = self._class_filter != "all"
-        css = (
-            "QComboBox { background-color: #DBEAFE; color: #1E40AF; "
-            "border: 1px solid #93C5FD; border-radius: 4px; font-weight: 700; padding: 2px 6px; }"
-            if is_filtered
-            else ""
-        )
-        for combo in (self.map_class_combo, self.class_filter_combo):
-            combo.blockSignals(True)
-            combo.clear()
-            for lbl, key in choices:
-                combo.addItem(lbl, key)
-            idx = combo.findData(self._class_filter)
-            combo.setCurrentIndex(idx if idx >= 0 else 0)
-            combo.setStyleSheet(css)
-            combo.blockSignals(False)
-
-    def _set_class_filter(self, filt_key: str, *, redraw: bool = True) -> None:
-        """Set active class filter (`all`, `pos`, `neg`, `unlabeled`, or `class:<Name>`)."""
-        key = str(filt_key or "all")
-        if self._report is not None and key.startswith("class:"):
-            cls_name = key.split(":", 1)[1]
-            if cls_name == MULTICLASS_NONE_BEHAVIOR:
-                key = "neg"
-            else:
-                include_all_mc = bool(
-                    getattr(self._report, "include_all_multiclass", False)
-                    or self.behavior_combo.currentData() == "__ALL_MC__"
-                )
-                if not include_all_mc:
-                    beh = self._selected_single_behavior() or self._report.behavior
-                    if cls_name == beh:
-                        key = "pos"
-                    elif cls_name == f"Not-{beh}":
-                        key = "neg"
-
-        scope_changed = False
+    def _ensure_subtypes_scope_allows_negative(self, selected_classes: set[str] | None) -> bool:
+        """Expand Sub-Types `pos_only` scope to `all_labeled` if negative bouts are requested."""
         if (
             self._mode == "subtypes"
-            and key == "neg"
+            and selected_classes is not None
+            and "neg" in selected_classes
             and self._effective_subtype_scope() == "pos_only"
         ):
             self._subtypes_scope = "all_labeled"
@@ -3646,24 +4308,148 @@ class BaleDialog(QtWidgets.QDialog):
                 )
                 self._repr_matrix_cache = None
                 self._sync_subtypes_bar_from_report()
-                scope_changed = True
+                return True
+        return False
 
-        self._class_filter = key
-        self._refresh_class_filter_combos()
+    def _set_category_filters(
+        self,
+        *,
+        classes: set[str] | None = _FILTER_UNSET,
+        states: set[str] | None = _FILTER_UNSET,
+        selection: set[str] | None = _FILTER_UNSET,
+        redraw: bool = True,
+    ) -> None:
+        """Apply combinable class, status, and cohort selection filters across Map and Table."""
+        eligible = self._mode_eligible_indices() if self._report is not None else []
+        scope_changed = False
+
+        if classes is not _FILTER_UNSET:
+            if classes is None:
+                self._selected_class_filters = None
+            else:
+                norm_cls = set(classes)
+                if self._report is not None:
+                    all_cls_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
+                    if all_cls_keys and norm_cls >= all_cls_keys:
+                        self._selected_class_filters = None
+                    else:
+                        self._selected_class_filters = norm_cls
+                else:
+                    self._selected_class_filters = norm_cls
+                scope_changed = self._ensure_subtypes_scope_allows_negative(
+                    self._selected_class_filters
+                )
+
+        if states is not _FILTER_UNSET:
+            if states is None:
+                self._selected_state_filters = None
+            else:
+                norm_st = set(states)
+                if self._report is not None:
+                    all_st_keys = {str(r["key"]) for r in self._available_state_rows(eligible)}
+                    if all_st_keys and norm_st >= all_st_keys:
+                        self._selected_state_filters = None
+                    else:
+                        self._selected_state_filters = norm_st
+                else:
+                    self._selected_state_filters = norm_st
+
+        if selection is not _FILTER_UNSET:
+            if selection is None:
+                self._selected_cohort_filters = None
+            else:
+                norm_sel = set(selection)
+                self._selected_cohort_filters = None if norm_sel == {"selected"} else norm_sel
+
+        self._refresh_category_filter_buttons()
         if redraw:
             self._populate_table(redraw_scatter_on_change=False)
             self._draw_scatter()
             if scope_changed:
                 self._update_inspector_card()
 
-    def _on_class_filter_combo_changed(self, idx: int = -1) -> None:
-        sender = self.sender()
-        combo = sender if isinstance(sender, QtWidgets.QComboBox) else self.class_filter_combo
-        if idx < 0:
-            idx = combo.currentIndex()
-        key = str(combo.itemData(idx) or "all")
-        if key != self._class_filter:
-            self._set_class_filter(key, redraw=True)
+    def _normalize_class_key(self, raw_key: str) -> str:
+        key = str(raw_key or "all")
+        if self._report is not None and key.startswith("class:"):
+            cls_name = key.split(":", 1)[1]
+            if cls_name == MULTICLASS_NONE_BEHAVIOR:
+                return "neg"
+            if not self._is_all_multiclass_view():
+                beh = self._selected_single_behavior() or self._report.behavior
+                if cls_name == beh:
+                    return "pos"
+                if cls_name == f"Not-{beh}":
+                    return "neg"
+        return key
+
+    def _set_class_filter(self, filt_key: str, *, redraw: bool = True) -> None:
+        """Set active class filter (`all`, `pos`, `neg`, `unlabeled`, or `class:<Name>`)."""
+        key = self._normalize_class_key(filt_key)
+        self._set_category_filters(
+            classes=None if key == "all" else {key},
+            redraw=redraw,
+        )
+
+    def _on_filter_item_toggled(self, group: str, key: str, checked: bool) -> None:
+        eligible = self._mode_eligible_indices() if self._report is not None else []
+        if group == "class":
+            all_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
+            cur = (
+                set(all_keys)
+                if self._selected_class_filters is None
+                else set(self._selected_class_filters)
+            )
+            if checked:
+                cur.add(key)
+            else:
+                cur.discard(key)
+            self._set_category_filters(classes=cur, redraw=True)
+        elif group == "state":
+            all_keys = {str(r["key"]) for r in self._available_state_rows(eligible)}
+            cur = (
+                set(all_keys)
+                if self._selected_state_filters is None
+                else set(self._selected_state_filters)
+            )
+            if checked:
+                cur.add(key)
+            else:
+                cur.discard(key)
+            self._set_category_filters(states=cur, redraw=True)
+        elif group == "selection":
+            cur = (
+                {"selected"}
+                if self._selected_cohort_filters is None
+                else set(self._selected_cohort_filters)
+            )
+            if checked:
+                cur.add(key)
+            else:
+                cur.discard(key)
+            self._set_category_filters(selection=cur, redraw=True)
+
+    def _on_filter_item_soloed(self, group: str, key: str) -> None:
+        if group == "class":
+            self._set_category_filters(classes={key}, redraw=True)
+        elif group == "state":
+            self._set_category_filters(states={key}, redraw=True)
+        elif group == "selection":
+            self._set_category_filters(selection={key}, redraw=True)
+
+    def _on_filter_section_all(self, group: str) -> None:
+        if group == "class":
+            self._set_category_filters(classes=None, redraw=True)
+        elif group == "state":
+            self._set_category_filters(states=None, redraw=True)
+        elif group == "selection":
+            self._set_category_filters(selection={"selected", "unselected"}, redraw=True)
+
+    def _on_filter_reset_all(self) -> None:
+        self._reset_category_filters(redraw=True)
+
+    def _reset_category_filters(self, *, redraw: bool = True) -> None:
+        """Reset all Behavior Class, Status/Category, and Selection cohort filters."""
+        self._set_category_filters(classes=None, states=None, selection=None, redraw=redraw)
 
     def _set_inspector_view(self, view: InspectorViewMode, *, redraw: bool = True) -> None:
         self._inspector_view = view
@@ -4137,6 +4923,15 @@ class BaleDialog(QtWidgets.QDialog):
             and getattr(rec, "is_label_halo", False)
         )
 
+    def _bout_is_flagged(self, b_idx: int) -> bool:
+        """Return whether bout `b_idx` wears the high-priority crimson Flagged ring."""
+        if self._report is None or self._mode == "subtypes":
+            return False
+        return bool(
+            self._bout_needs_review(b_idx)
+            and float(self._report.diagnostics.confusion_scores[b_idx]) >= 0.65
+        )
+
     def _bout_needs_review(self, b_idx: int) -> bool:
         if self._report is None:
             return False
@@ -4457,30 +5252,48 @@ class BaleDialog(QtWidgets.QDialog):
         return out
 
     def _bout_matches_class_filter(self, b_idx: int) -> bool:
-        """Return whether bout index `b_idx` satisfies the active `self._class_filter`."""
-        if self._report is None or self._class_filter == "all":
+        """Return whether bout index `b_idx` satisfies `self._selected_class_filters`."""
+        if self._report is None or self._selected_class_filters is None:
             return True
-        rec = self._report.feature_matrix.records[b_idx]
-        is_unlbl = self._is_bout_unlabeled(rec, self._unlabeled_bout_ids)
-        if self._class_filter == "unlabeled":
-            return is_unlbl
-        if is_unlbl:
+        if not self._selected_class_filters:
             return False
-        if self._class_filter == "pos":
-            return bool(rec.is_positive)
-        if self._class_filter == "neg":
-            return not bool(rec.is_positive)
-        if self._class_filter.startswith("class:"):
-            target_cls = self._class_filter.split(":", 1)[1]
-            return rec.class_name == target_cls
-        return True
+        cls_key = self._bout_class_key(b_idx)
+        if cls_key in self._selected_class_filters:
+            return True
+        # Support `pos` alias when `_selected_class_filters` explicitly holds `"pos"` in all-MC view
+        return "pos" in self._selected_class_filters and cls_key.startswith("class:")
+
+    def _bout_matches_state_filter(self, b_idx: int) -> bool:
+        """Return whether bout index `b_idx` satisfies `self._selected_state_filters`."""
+        if self._report is None or self._selected_state_filters is None:
+            return True
+        if not self._selected_state_filters:
+            return False
+        return self._bout_state_key(b_idx) in self._selected_state_filters
+
+    def _bout_matches_category_filters(self, b_idx: int) -> bool:
+        """Return whether bout `b_idx` satisfies both Class and Status/Category filters."""
+        return self._bout_matches_class_filter(b_idx) and self._bout_matches_state_filter(b_idx)
+
+    def _bout_matches_selection_filter(self, b_idx: int, cohort_set: set[int]) -> bool:
+        """Return whether bout `b_idx` satisfies Selected vs Unselected cohort visibility."""
+        if not cohort_set:
+            return True
+        active = (
+            self._selected_cohort_filters
+            if self._selected_cohort_filters is not None
+            else {"selected"}
+        )
+        if not active:
+            return False
+        return ("selected" in active) if (b_idx in cohort_set) else ("unselected" in active)
 
     def _class_filtered_indices(self) -> list[int]:
-        """Return mode-eligible bout indices restricted by the active Class Filter."""
+        """Return mode-eligible bout indices restricted by active Class and Status filters."""
         eligible = self._mode_eligible_indices()
-        if self._class_filter == "all":
+        if self._selected_class_filters is None and self._selected_state_filters is None:
             return eligible
-        return [i for i in eligible if self._bout_matches_class_filter(i)]
+        return [i for i in eligible if self._bout_matches_category_filters(i)]
 
     def _bout_matches_search_query(self, b_idx: int, q: str) -> bool:
         """Return whether bout index `b_idx` matches lowercase search query `q` without `Not-X` false hits."""
@@ -4521,7 +5334,10 @@ class BaleDialog(QtWidgets.QDialog):
             or self._mode != "predict"
             or not self.show_pred_backdrop_action.isChecked()
             or self._lasso_selected_indices
-            or self._class_filter == "unlabeled"
+            or (
+                self._selected_class_filters is not None
+                and self._selected_class_filters == {"unlabeled"}
+            )
         ):
             return []
         records = self._report.feature_matrix.records
@@ -4539,14 +5355,7 @@ class BaleDialog(QtWidgets.QDialog):
                 and r.behavior not in (single_beh, MULTICLASS_NONE_BEHAVIOR)
             ):
                 continue
-            if self._class_filter == "pos" and not r.is_positive:
-                continue
-            if self._class_filter == "neg" and r.is_positive:
-                continue
-            if (
-                self._class_filter.startswith("class:")
-                and r.class_name != self._class_filter.split(":", 1)[1]
-            ):
+            if not self._bout_matches_class_filter(i):
                 continue
             if q and not self._bout_matches_search_query(i, q):
                 continue
@@ -4554,7 +5363,7 @@ class BaleDialog(QtWidgets.QDialog):
         return out
 
     def _scatter_plot_indices(self) -> list[int]:
-        """Indices plotted on the 2D scatter map synchronized with class, cohort, and search filters."""
+        """Indices plotted on the 2D scatter map synchronized with class, status, cohort, and search filters."""
         if self._report is None:
             return []
         if self.sync_plot_to_queue_tab_action.isChecked():
@@ -4562,7 +5371,7 @@ class BaleDialog(QtWidgets.QDialog):
         vis = self._class_filtered_indices()
         if self._lasso_selected_indices:
             cohort_set = set(self._lasso_selected_indices)
-            vis = [i for i in vis if i in cohort_set]
+            vis = [i for i in vis if self._bout_matches_selection_filter(i, cohort_set)]
         q = self.search_input.text().strip().lower()
         if q:
             vis = [i for i in vis if self._bout_matches_search_query(i, q)]
@@ -4583,8 +5392,17 @@ class BaleDialog(QtWidgets.QDialog):
             return []
 
         if self._lasso_selected_indices:
-            eligible_set = set(eligible)
-            pool = [i for i in self._lasso_selected_indices if i in eligible_set]
+            active_sel = (
+                self._selected_cohort_filters
+                if self._selected_cohort_filters is not None
+                else {"selected"}
+            )
+            if active_sel == {"selected"}:
+                eligible_set = set(eligible)
+                pool = [i for i in self._lasso_selected_indices if i in eligible_set]
+            else:
+                cohort_set = set(self._lasso_selected_indices)
+                pool = [i for i in eligible if self._bout_matches_selection_filter(i, cohort_set)]
         elif self._queue_filter == "needs_review":
             records = self._report.feature_matrix.records
             pool = [
@@ -5767,12 +6585,8 @@ class BaleDialog(QtWidgets.QDialog):
                 )
 
         # Highlight unreviewed high-priority bouts with crisp crimson rings
-        flagged_loc = [
-            k
-            for k, gi in enumerate(vis_indices)
-            if self._bout_needs_review(gi) and float(diag.confusion_scores[gi]) >= 0.65
-        ]
-        if flagged_loc and self._mode != "subtypes":
+        flagged_loc = [k for k, gi in enumerate(vis_indices) if self._bout_is_flagged(gi)]
+        if flagged_loc:
             ax.scatter(
                 coords[flagged_loc, 0],
                 coords[flagged_loc, 1],
@@ -5844,7 +6658,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         zoom_tag = " [Zoomed]" if self._scatter_view_limits else ""
         has_active_filter = bool(
-            self._class_filter != "all"
+            self._has_active_category_filter()
             or self._lasso_selected_indices
             or self.search_input.text().strip()
             or self.sync_plot_to_queue_tab_action.isChecked()
@@ -6466,9 +7280,11 @@ class BaleDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------
     def _clear_custom_selection_state(self) -> None:
         self._lasso_selected_indices.clear()
+        self._selected_cohort_filters = None
         self._custom_selection_label = ""
         self._custom_selection_preserve_order = False
         self.clear_box_btn.setVisible(False)
+        self._refresh_category_filter_buttons()
 
     def _on_drag_mode_pill_clicked(self, pill_id: int) -> None:
         mode: ScatterDragMode = "box" if pill_id == 0 else ("lasso" if pill_id == 1 else "zoom")
@@ -6669,12 +7485,14 @@ class BaleDialog(QtWidgets.QDialog):
             self.table.horizontalHeader().setSortIndicatorShown(False)
 
         self._lasso_selected_indices = valid
+        self._selected_cohort_filters = None
         self._custom_selection_label = label
         self._custom_selection_preserve_order = preserve_order
         self.clear_box_btn.setText(f"✕ {label} ({len(valid)})")
         self.clear_box_btn.setVisible(True)
         if preserve_order or self._selected_bout_idx not in valid:
             self._selected_bout_idx = valid[0]
+        self._refresh_category_filter_buttons()
         self._populate_table(redraw_scatter_on_change=False)
         self._draw_scatter()
         self.status_summary_label.setText(
@@ -7259,7 +8077,7 @@ class BaleDialog(QtWidgets.QDialog):
         if (
             self._scatter_view_limits is not None
             or self._lasso_selected_indices
-            or self._class_filter != "all"
+            or self._has_active_category_filter()
         ):
             menu.addSeparator()
         if self._scatter_view_limits is not None:
@@ -7268,9 +8086,9 @@ class BaleDialog(QtWidgets.QDialog):
         if self._lasso_selected_indices:
             act_clr = menu.addAction("✕ Clear Active Selection [Esc]")
             act_clr.triggered.connect(self._on_clear_box_filter)
-        if self._class_filter != "all":
-            act_all_cls = menu.addAction("✕ Show All Classes")
-            act_all_cls.triggered.connect(lambda: self._set_class_filter("all"))
+        if self._has_active_category_filter():
+            act_all_cls = menu.addAction("✕ Reset Category Filters [Esc]")
+            act_all_cls.triggered.connect(self._on_filter_reset_all)
 
         if menu.actions():
             menu.exec(global_pos)
@@ -7347,13 +8165,13 @@ class BaleDialog(QtWidgets.QDialog):
             else:
                 self._update_empty_card_state()
         else:
-            # In "Reviewed ✓" filter (or when a flipped bout leaves the active Class Filter),
+            # In "Reviewed ✓" filter (or when a flipped bout leaves the active category filters),
             # rebuild visible table rows so membership stays synchronized
             edited_row = self._find_table_row_for_bout(edited_b_idx)
             if (
                 edited_row is None
                 or self._queue_filter == "reviewed"
-                or not self._bout_matches_class_filter(edited_b_idx)
+                or not self._bout_matches_category_filters(edited_b_idx)
             ):
                 if auto_adv:
                     self._selected_bout_idx = next_b_idx
@@ -8467,8 +9285,8 @@ class BaleDialog(QtWidgets.QDialog):
                     self._reset_scatter_zoom()
                     event.accept()
                     return True
-                if self._class_filter != "all":
-                    self._set_class_filter("all")
+                if self._has_active_category_filter():
+                    self._reset_category_filters(redraw=True)
                     event.accept()
                     return True
                 return False
