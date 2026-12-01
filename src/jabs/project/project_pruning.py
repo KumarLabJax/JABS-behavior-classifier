@@ -3,7 +3,7 @@ from pathlib import Path
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.project import Project
+from jabs.project.project import Project, has_labels
 
 
 @dataclass(frozen=True)
@@ -22,15 +22,6 @@ def get_videos_to_prune(project: Project, behavior: str | None = None) -> list[V
         project (Project): The JABS project to check.
         behavior (str | None): The behavior to check for labels. If None, checks all behaviors.
     """
-
-    def check_label_counts(label_counts: dict[int, dict[str, tuple[int, int]]]) -> bool:
-        """Return True if any count in label_counts is greater than zero."""
-        for identity_counts in label_counts.values():
-            for counts in identity_counts.values():
-                if any(count > 0 for count in counts):
-                    return True
-        return False
-
     behaviors_to_check = list(project.settings_manager.behavior_names)
     if project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
         # the reserved None track is not a project behavior, but labels on it are training data
@@ -42,21 +33,16 @@ def get_videos_to_prune(project: Project, behavior: str | None = None) -> list[V
         pose_path = project.video_manager.get_cached_pose_path(video)
         annotation_path = project.annotation_store.document_path(video)
 
-        has_labels = False
         if behavior:
-            counts = project.load_counts(video, behavior)
-            has_labels = check_label_counts(counts)
+            video_is_labeled = has_labels(project.load_counts(video, behavior))
         else:
-            for b in behaviors_to_check:
-                counts = project.load_counts(video, b)
-                has_labels = check_label_counts(counts)
-
-                # found labels for at least one behavior, so we can stop checking
-                if has_labels:
-                    break
+            # labels for any one behavior are enough to keep the video
+            video_is_labeled = any(
+                has_labels(project.load_counts(video, b)) for b in behaviors_to_check
+            )
 
         # no labels for this video, so flag it for removal
-        if not has_labels:
+        if not video_is_labeled:
             videos_to_remove.append(VideoPaths(video_path, pose_path, annotation_path))
 
     return videos_to_remove

@@ -204,8 +204,26 @@ def _record_source_hashes(
         pose_attribute_cache.save(cache_path, entries)
 
 
-def _has_labels(counts: Mapping[object, Mapping[str, tuple[int, int]]]) -> bool:
-    """Return whether per-identity label counts (from ``load_counts``) hold any label."""
+def has_labels(counts: Mapping[int, Mapping[str, tuple[int, int]]]) -> bool:
+    """Return whether a video holds any label for the behavior its counts describe.
+
+    This is the one definition of "is this video labeled for this behavior", shared
+    by everything that asks it of a :meth:`Project.load_counts` result.
+
+    Only the unfragmented frame counts are inspected. Those are the labels the user
+    actually made: the fragmented counts are the same labels with the frames an
+    identity is absent from removed, and both bout counts are derived from the same
+    blocks. A video with no unfragmented labeled frames therefore has nothing in the
+    other three counts either, so this single check answers the question for all of
+    them.
+
+    Args:
+        counts: Per-identity label counts for one video and one behavior, keyed by
+            identity index, as returned by :meth:`Project.load_counts`.
+
+    Returns:
+        True when at least one identity has at least one labeled frame.
+    """
     return any(sum(identity["unfragmented_frame_counts"]) > 0 for identity in counts.values())
 
 
@@ -667,7 +685,7 @@ class Project:
             for video in self._video_manager.videos
             if not self.is_usable(video)
             and not self._settings_manager.is_video_excluded(video)
-            and any(_has_labels(self.load_counts(video, b)) for b in behaviors)
+            and any(has_labels(self.load_counts(video, b)) for b in behaviors)
         ]
         return skipped_training_notice(skipped, self._unusable_videos)
 

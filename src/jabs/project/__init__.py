@@ -7,7 +7,7 @@ from .feature_cache_status import (
     scan_project_video_feature_cache,
     scan_video_feature_cache,
 )
-from .project import Project
+from .project import Project, has_labels
 from .project_pruning import get_videos_to_prune
 from .read_training import load_multiclass_training_data, load_training_data
 from .timeline_annotations import TimelineAnnotations
@@ -23,6 +23,7 @@ __all__ = [
     "export_training_data",
     "export_training_data_multiclass",
     "get_videos_to_prune",
+    "has_labels",
     "load_multiclass_training_data",
     "load_training_data",
     "scan_project_feature_cache",
