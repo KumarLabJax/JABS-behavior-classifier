@@ -108,8 +108,8 @@ class _RejectedDialog:
         return 0  # rejected
 
 
-def _quit_prompt_stub(monkeypatch, close_accepted: bool) -> SimpleNamespace:
-    """Patch the dialog and return a stub self whose window closes as requested."""
+def _quit_prompt_stub(monkeypatch) -> SimpleNamespace:
+    """Patch the dialog and return a stub self whose window accepts the close."""
     monkeypatch.setattr(
         main_control_widget_module,
         "QtWidgets",
@@ -119,7 +119,7 @@ def _quit_prompt_stub(monkeypatch, close_accepted: bool) -> SimpleNamespace:
 
     def close() -> bool:
         closed.append(True)
-        return close_accepted
+        return True
 
     window = SimpleNamespace(close=close)
     return SimpleNamespace(window=lambda: window, closed=closed)
@@ -131,25 +131,12 @@ def test_first_label_quit_closes_the_main_window_before_exiting(monkeypatch) -> 
     Closing the main window delivers MainWindow.closeEvent (stopping background
     threads and shutting down the process pool) before the interpreter exits.
     """
-    stub = _quit_prompt_stub(monkeypatch, close_accepted=True)
+    stub = _quit_prompt_stub(monkeypatch)
 
     with pytest.raises(SystemExit) as exit_info:
         MainControlWidget._get_first_label(stub)
 
     assert exit_info.value.code == 0
-    assert stub.closed == [True]
-
-
-def test_first_label_quit_does_not_exit_when_the_close_is_declined(monkeypatch) -> None:
-    """A declined close means the application is not quitting, so it must not exit.
-
-    Exiting anyway would skip the cleanup that closing the window performs.
-    """
-    stub = _quit_prompt_stub(monkeypatch, close_accepted=False)
-
-    # returns normally instead of raising SystemExit
-    MainControlWidget._get_first_label(stub)
-
     assert stub.closed == [True]
 
 
@@ -164,6 +151,127 @@ class _AcceptedDialog(_RejectedDialog):
 
     def result(self) -> int:
         return 1
+
+
+class _QuitThenAcceptDialog(_AcceptedDialog):
+    """The user picks "Quit JABS" once, then enters a behavior when asked again."""
+
+    def __init__(self) -> None:
+        self._results = iter([0, 1])
+
+    def exec(self) -> int:
+        return next(self._results)
+
+
+class _BlankThenNameDialog(_AcceptedDialog):
+    """The user presses OK with a blank name (twice), then enters a behavior."""
+
+    def __init__(self) -> None:
+        self._names = iter(["", "   ", " Walk "])
+        self.label_texts: list[str] = []
+
+    def textValue(self) -> str:
+        return next(self._names)
+
+    def setLabelText(self, text: str) -> None:
+        self.label_texts.append(text)
+
+
+def test_first_label_asks_again_for_a_blank_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A blank name isn't a behavior: the prompt says so and asks again.
+
+    The entered name is saved without surrounding whitespace.
+    """
+    controls = MainControlWidget()
+    dialogs: list[_BlankThenNameDialog] = []
+
+    def make_dialog() -> _BlankThenNameDialog:
+        dialogs.append(_BlankThenNameDialog())
+        return dialogs[-1]
+
+    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", make_dialog)
+    new_labels: list[list[str]] = []
+    controls.new_behavior_label.connect(new_labels.append)
+
+    controls._get_first_label()
+
+    assert controls.behaviors == ["Walk"]
+    assert new_labels == [["Walk"]]
+    assert sum("can't be blank" in text for text in dialogs[0].label_texts) == 2
+
+
+class _BlankQuitThenNameDialog(_AcceptedDialog):
+    """Blank name, then "Quit JABS" (declined), then a behavior name."""
+
+    def __init__(self) -> None:
+        self._results = iter([1, 0, 1])
+        self._names = iter(["", "Walk"])
+        self.label_texts: list[str] = []
+
+    def exec(self) -> int:
+        return next(self._results)
+
+    def textValue(self) -> str:
+        return next(self._names)
+
+    def setLabelText(self, text: str) -> None:
+        self.label_texts.append(text)
+
+
+def test_declined_quit_resets_the_blank_name_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a declined quit the prompt shows its normal text, not the blank-name message."""
+    controls = MainControlWidget()
+    dialogs: list[_BlankQuitThenNameDialog] = []
+
+    def make_dialog() -> _BlankQuitThenNameDialog:
+        dialogs.append(_BlankQuitThenNameDialog())
+        return dialogs[-1]
+
+    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", make_dialog)
+    monkeypatch.setattr(controls, "window", lambda: SimpleNamespace(close=lambda: False))
+
+    controls._get_first_label()
+
+    prompt = "Please enter a behavior name to continue:"
+    assert dialogs[0].label_texts == [
+        prompt,
+        f"The behavior name can't be blank. {prompt}",
+        prompt,
+    ]
+    assert controls.behaviors == ["Walk"]
+
+
+def _declining_window(
+    monkeypatch: pytest.MonkeyPatch, controls: "MainControlWidget"
+) -> list[bool]:
+    """Patch the prompt to quit once then accept, and make the window refuse to close."""
+    monkeypatch.setattr(
+        main_control_widget_module.QtWidgets, "QInputDialog", _QuitThenAcceptDialog
+    )
+    closed: list[bool] = []
+
+    def close() -> bool:
+        closed.append(True)
+        return False
+
+    monkeypatch.setattr(controls, "window", lambda: SimpleNamespace(close=close))
+    return closed
+
+
+def test_first_label_asks_again_when_the_quit_is_declined(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A declined close means JABS keeps running, so it asks for a behavior again.
+
+    It must not exit (that would skip the cleanup closing the window performs), and it
+    must not return without a behavior.
+    """
+    controls = MainControlWidget()
+    closed = _declining_window(monkeypatch, controls)
+
+    # returns normally instead of raising SystemExit
+    controls._get_first_label()
+
+    assert closed == [True]
+    assert controls.behaviors == ["Walk"]
 
 
 def test_opening_a_project_without_behaviors_emits_behavior_changed_once(
@@ -201,26 +309,39 @@ def test_archiving_the_last_behavior_emits_behavior_changed_once(
     assert controls.behaviors == ["Walk"]
 
 
-def test_declined_quit_after_archiving_the_last_behavior_reconnects_the_handler(
+def test_declined_quit_after_archiving_the_last_behavior_asks_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A declined "Quit JABS" emits once (with no behavior) and leaves the drop-down working.
+    """A declined "Quit JABS" re-prompts; only the entered behavior is emitted, once.
 
-    The empty-name emit is the current behavior; KLAUS-847 tracks changing it.
+    The drop-down's change handler is reconnected afterwards.
     """
     controls = MainControlWidget()
     controls.update_project_settings({"window_sizes": [5], "behavior": {"Groom": {}}})
-    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", _RejectedDialog)
-    monkeypatch.setattr(controls, "window", lambda: SimpleNamespace(close=lambda: False))
+    _declining_window(monkeypatch, controls)
     emitted: list[str] = []
     controls.behavior_changed.connect(emitted.append)
 
     controls.remove_behavior("Groom")
 
-    assert emitted == [""]
-    controls.behavior_selection.addItems(["Rear", "Walk"])
+    assert emitted == ["Walk"]
+    assert controls.behaviors == ["Walk"]
+    controls.behavior_selection.addItem("Rear")
     controls.behavior_selection.setCurrentIndex(1)
-    assert emitted[1:] == ["Rear", "Walk"]
+    assert emitted[1:] == ["Rear"]
+
+
+def test_declined_quit_on_project_open_asks_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opening a project with no behaviors never emits an empty behavior name."""
+    controls = MainControlWidget()
+    _declining_window(monkeypatch, controls)
+    emitted: list[str] = []
+    controls.behavior_changed.connect(emitted.append)
+
+    controls.update_project_settings({"window_sizes": [5]})
+
+    assert emitted == ["Walk"]
+    assert controls.behaviors == ["Walk"]
 
 
 def test_removing_one_of_several_behaviors_selects_the_next(qapp: "QApplication") -> None:
