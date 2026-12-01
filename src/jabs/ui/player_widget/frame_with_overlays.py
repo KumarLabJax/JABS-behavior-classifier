@@ -995,7 +995,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             new_w = max(min_w, min(img_w, round(src.width() * scale)))
             new_h = max(min_h, min(img_h, round(src.height() * scale)))
             if new_w == src.width() and new_h == src.height():
-                if src.width() <= min_w and src.height() <= min_h:
+                if src.width() <= min_w or src.height() <= min_h:
                     return True
                 if not force_step:
                     return False

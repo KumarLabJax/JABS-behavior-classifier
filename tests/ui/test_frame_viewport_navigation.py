@@ -585,6 +585,41 @@ def test_pinch_zoom_ignores_invalid_events_and_cancels_crop_selection(
     assert frame_widget.is_cropped is True
 
 
+def test_non_square_zoom_in_stops_when_either_dimension_hits_min_crop(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Zoom-in must stop once either crop edge reaches MIN_CROP_SIZE to preserve aspect ratio."""
+    anchor = QtCore.QPoint(200, 200)
+    wide_min = QtCore.QRect(100, 100, MIN_CROP_SIZE * 2, MIN_CROP_SIZE)
+    tall_min = QtCore.QRect(100, 100, MIN_CROP_SIZE, MIN_CROP_SIZE * 2)
+
+    for rect in (wide_min, tall_min):
+        frame_widget.set_crop_rect(rect)
+        frame_widget.grab()
+
+        ev_wheel = _wheel_event(anchor, delta_y=120)
+        QApplication.sendEvent(frame_widget, ev_wheel)
+        frame_widget.grab()
+        assert ev_wheel.isAccepted()
+        assert frame_widget.crop_rect == rect
+        assert frame_widget._wheel_delta_accum == 0.0
+
+        ev_pinch = _pinch_event(anchor, 0.3)
+        QApplication.sendEvent(frame_widget, ev_pinch)
+        frame_widget.grab()
+        assert ev_pinch.isAccepted()
+        assert frame_widget.crop_rect == rect
+        assert frame_widget._pinch_delta_accum == 0.0
+
+    ev_out = _wheel_event(anchor, delta_y=-120)
+    QApplication.sendEvent(frame_widget, ev_out)
+    frame_widget.grab()
+    assert ev_out.isAccepted()
+    assert frame_widget.crop_rect is not None
+    assert frame_widget.crop_rect.width() > tall_min.width()
+    assert frame_widget.crop_rect.height() > tall_min.height()
+
+
 def test_follow_active_animal_tracks_frames_handles_missing_hull_and_disengages_on_drag(
     frame_widget: FrameWithOverlaysWidget,
 ) -> None:
