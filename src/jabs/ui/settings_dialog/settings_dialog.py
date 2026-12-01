@@ -37,6 +37,7 @@ from .postprocessing_group import (
     StitchingStageSettingsGroup,
 )
 from .session_tracking_group import SessionTrackingSettingsGroup
+from .video_player_group import VideoPlayerSettingsGroup
 
 
 class _OverlapCheckThread(QThread):
@@ -512,6 +513,8 @@ class JabsSettingsDialog(BaseSettingsDialog):
         """
         session_tracking_settings = SessionTrackingSettingsGroup(parent)
         self._settings_groups.append(session_tracking_settings)
+        video_player_settings = VideoPlayerSettingsGroup(parent)
+        self._settings_groups.append(video_player_settings)
 
     def _load_settings(self) -> None:
         """Load current settings from QSettings into all settings groups."""

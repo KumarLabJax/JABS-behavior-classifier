@@ -227,6 +227,16 @@ class PlayerWidget(QtWidgets.QWidget):
         """set the overlay annotations in the frame widget"""
         self._frame_widget.overlay_annotations_enabled = enabled
 
+    @property
+    def keep_crop_on_video_change(self) -> bool:
+        """Return whether zoomed/cropped viewports persist across video changes."""
+        return self._frame_widget.keep_crop_on_video_change
+
+    @keep_crop_on_video_change.setter
+    def keep_crop_on_video_change(self, enabled: bool) -> None:
+        """Set whether zoomed/cropped viewports persist across video changes."""
+        self._frame_widget.keep_crop_on_video_change = enabled
+
     def set_timeline_annotations(self, annotations: IntervalTree | None) -> None:
         """Update the timeline annotations overlay reference without reloading the video."""
         self._frame_widget.annotations = annotations
@@ -282,8 +292,13 @@ class PlayerWidget(QtWidgets.QWidget):
             # Process pending events to flush any queued signals
             QtWidgets.QApplication.processEvents()
 
-    def reset(self) -> None:
-        """stop playback, release the loaded video, and clear the player"""
+    def reset(self, *, preserve_crop: bool = False) -> None:
+        """stop playback, release the loaded video, and clear the player
+
+        Args:
+            preserve_crop: If True, keep the active zoomed/cropped viewport when
+                resetting the frame widget.
+        """
         self.stop()
         self._cleanup_player_thread()
         if self._video_stream is not None:
@@ -298,7 +313,7 @@ class PlayerWidget(QtWidgets.QWidget):
         self._disable_frame_buttons()
         self._frame_label.setText("")
         self._time_label.setText("")
-        self._frame_widget.reset()
+        self._frame_widget.reset(preserve_crop=preserve_crop)
 
     def load_video(
         self,
@@ -341,7 +356,7 @@ class PlayerWidget(QtWidgets.QWidget):
             pose_est: pose to draw over the frames, or None
             video_labels: annotations to draw over the frames, or None
         """
-        self.reset()
+        self.reset(preserve_crop=self.keep_crop_on_video_change)
 
         self._video_stream = stream
         self._video_path = path

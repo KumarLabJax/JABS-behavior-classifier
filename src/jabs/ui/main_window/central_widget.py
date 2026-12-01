@@ -314,6 +314,16 @@ class CentralWidget(QtWidgets.QWidget):
         self._player_widget.overlay_annotations_enabled = enabled
 
     @property
+    def keep_crop_on_video_change(self) -> bool:
+        """Return whether zoomed/cropped viewports persist across video changes."""
+        return self._player_widget.keep_crop_on_video_change
+
+    @keep_crop_on_video_change.setter
+    def keep_crop_on_video_change(self, enabled: bool) -> None:
+        """Set whether zoomed/cropped viewports persist across video changes."""
+        self._player_widget.keep_crop_on_video_change = enabled
+
+    @property
     def prediction_type(self) -> PredictionType:
         """get the current prediction type being shown"""
         return self._prediction_type

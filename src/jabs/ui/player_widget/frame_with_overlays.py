@@ -1,4 +1,5 @@
 import enum
+import math
 
 import numpy as np
 import numpy.typing as npt
@@ -6,6 +7,7 @@ from intervaltree import IntervalTree
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from jabs.core.pose_protocol import PoseLike
+from jabs.ui.constants import MIN_CROP_SIZE
 
 from .overlays.annotation_overlay import AnnotationOverlay
 from .overlays.bounding_box import BoundingBoxOverlay
@@ -40,6 +42,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         playback_speed_changed (float): Emitted when the playback speed is changed by the user.
         id_label_clicked (int): Emitted when an identity label is clicked, passing the identity index.
         pixmap_clicked (dict): Emitted when the user clicks on the pixmap, passing the x and y coordinates of the click.
+        follow_active_animal_changed (bool): Emitted when auto-following the active animal is toggled.
 
     Implements some additional properties and methods so that overlays can access
     information from the frame widget.
@@ -69,6 +72,12 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
     pixmap_clicked = QtCore.Signal(dict)
     playback_speed_changed = QtCore.Signal(float)
     id_label_clicked = QtCore.Signal(int)
+    follow_active_animal_changed = QtCore.Signal(bool)
+
+    _WHEEL_ZOOM_STEP = 1.2
+    _FULL_FRAME_RESET_RATIO = 0.98
+    _WHEEL_FORCED_STEP_THRESHOLD = 30.0
+    _PINCH_FORCED_STEP_THRESHOLD = 0.04
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -89,8 +98,14 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._annotations: IntervalTree | None = None
         self._manual_labels: list[np.ndarray] | None = None
         self._predicted_labels: list[np.ndarray] | None = None
-        self._crop_p1: QtCore.QPoint | None = None
-        self._crop_p2: QtCore.QPoint | None = None
+        self._crop_rect: QtCore.QRect | None = None
+        self._keep_crop_on_video_change: bool = True
+        self._follow_active_animal: bool = False
+        self._pan_press_pos: QtCore.QPoint | None = None
+        self._pan_start_rect: QtCore.QRect | None = None
+        self._is_panning: bool = False
+        self._wheel_delta_accum: float = 0.0
+        self._pinch_delta_accum: float = 0.0
         self._brightness = 1.0
         self._contrast = 1.0
 
@@ -105,6 +120,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._control_overlay = ControlOverlay(self)
         self._control_overlay.playback_speed_changed.connect(self.playback_speed_changed)
         self._control_overlay.cropping_changed.connect(self._on_cropping_changed)
+        self._control_overlay.follow_active_toggled.connect(self.toggle_follow_active_animal)
         self._control_overlay.brightness_changed.connect(self._on_brightness_changed)
         self._control_overlay.contrast_changed.connect(self._on_contrast_changed)
 
@@ -345,10 +361,118 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
     @property
     def is_cropped(self) -> bool:
         """Check if the frame is currently cropped."""
-        return self._crop_p1 is not None and self._crop_p2 is not None
+        return self._crop_rect is not None
 
-    def reset(self) -> None:
-        """reset state of frame widget"""
+    @property
+    def crop_rect(self) -> QtCore.QRect | None:
+        """Return a copy of the active crop rectangle in image coordinates, or None."""
+        return QtCore.QRect(self._crop_rect) if self._crop_rect is not None else None
+
+    @property
+    def is_panning(self) -> bool:
+        """Return whether the user is currently dragging to pan the cropped viewport."""
+        return self._is_panning
+
+    @property
+    def keep_crop_on_video_change(self) -> bool:
+        """Return whether the zoomed/cropped viewport is preserved when switching videos."""
+        return self._keep_crop_on_video_change
+
+    @keep_crop_on_video_change.setter
+    def keep_crop_on_video_change(self, enabled: bool) -> None:
+        """Set whether the zoomed/cropped viewport is preserved when switching videos."""
+        self._keep_crop_on_video_change = bool(enabled)
+
+    @property
+    def can_follow_active_animal(self) -> bool:
+        """Return whether auto-following the active animal is available in this view."""
+        return self.is_cropped and self._pose is not None and self._emphasize_active_identity
+
+    @property
+    def follow_active_animal(self) -> bool:
+        """Return whether the cropped viewport automatically follows the active animal."""
+        return self._follow_active_animal
+
+    @follow_active_animal.setter
+    def follow_active_animal(self, enabled: bool) -> None:
+        """Enable or disable automatically centering the crop on the active animal."""
+        new_state = bool(enabled) and self.can_follow_active_animal
+        if new_state == self._follow_active_animal:
+            return
+        self._follow_active_animal = new_state
+        if self._follow_active_animal:
+            self._center_crop_on_active_animal()
+        self.follow_active_animal_changed.emit(self._follow_active_animal)
+        self.update()
+
+    def toggle_follow_active_animal(self) -> None:
+        """Toggle auto-following the active animal while the viewport is cropped."""
+        if not self.can_follow_active_animal:
+            if self._follow_active_animal:
+                self.follow_active_animal = False
+            return
+        self.follow_active_animal = not self._follow_active_animal
+
+    @classmethod
+    def _clamp_crop_rect(cls, rect: QtCore.QRect, img_w: int, img_h: int) -> QtCore.QRect | None:
+        """Normalize and clamp ``rect`` within image bounds ``[0, img_w) x [0, img_h)``."""
+        if img_w <= 0 or img_h <= 0:
+            return None
+        normalized = rect.normalized()
+        min_w = min(MIN_CROP_SIZE, img_w)
+        min_h = min(MIN_CROP_SIZE, img_h)
+        w = max(min_w, min(normalized.width(), img_w))
+        h = max(min_h, min(normalized.height(), img_h))
+        if w >= img_w and h >= img_h:
+            return None
+        x = max(0, min(normalized.x(), img_w - w))
+        y = max(0, min(normalized.y(), img_h - h))
+        return QtCore.QRect(x, y, w, h)
+
+    def set_crop_rect(self, rect: QtCore.QRect | None) -> None:
+        """Set or clear the cropped viewport rectangle in image coordinates.
+
+        Args:
+            rect: Target crop region in image coordinates, or None to reset to full frame.
+        """
+        self._control_overlay.cancel_crop_selection()
+        if rect is None:
+            self._crop_rect = None
+            self._pan_press_pos = None
+            self._pan_start_rect = None
+            self._is_panning = False
+            self._wheel_delta_accum = 0.0
+            self._pinch_delta_accum = 0.0
+            if self._follow_active_animal:
+                self._follow_active_animal = False
+                self.follow_active_animal_changed.emit(False)
+            self.update()
+            return
+
+        normalized = rect.normalized()
+        pix = self.pixmap()
+        if pix is not None and not pix.isNull():
+            clamped = self._clamp_crop_rect(normalized, pix.width(), pix.height())
+            if clamped is None:
+                self.set_crop_rect(None)
+                return
+            self._crop_rect = clamped
+        else:
+            self._crop_rect = normalized
+        self.update()
+
+    def reset_crop(self) -> None:
+        """Reset the zoomed/cropped viewport back to the full video frame."""
+        self.set_crop_rect(None)
+
+    def reset(self, *, preserve_crop: bool = False) -> None:
+        """Reset state of frame widget.
+
+        Args:
+            preserve_crop: When True, retain the active crop rectangle and auto-follow
+                state across the reset (e.g. when switching videos).
+        """
+        self._control_overlay.cancel_crop_selection()
         self._scaled_pix_x = 0
         self._scaled_pix_y = 0
         self._scaled_pix_width = 0
@@ -356,6 +480,17 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._pose = None
         self._frame_number = 0
         self._active_identity = 0
+        self._pan_press_pos = None
+        self._pan_start_rect = None
+        self._is_panning = False
+        self._wheel_delta_accum = 0.0
+        self._pinch_delta_accum = 0.0
+        if not preserve_crop:
+            self._crop_rect = None
+            if self._follow_active_animal:
+                self._follow_active_animal = False
+                self.follow_active_animal_changed.emit(False)
+        self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
         self.clear()
 
     def convert_identity_to_external(self, identity: int) -> str:
@@ -375,6 +510,8 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         a new video is loaded.
         """
         self._pose = pose
+        if self._follow_active_animal and not self.can_follow_active_animal:
+            self.follow_active_animal = False
 
     @property
     def emphasize_active_identity(self) -> bool:
@@ -390,6 +527,8 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         """
         if self._emphasize_active_identity != enabled:
             self._emphasize_active_identity = enabled
+            if self._follow_active_animal and not self.can_follow_active_animal:
+                self.follow_active_animal = False
             self.update()
 
     def is_drawn_active(self, identity: int) -> bool:
@@ -403,10 +542,22 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         label, segmentation, track and closest-animal overlays all draw the active
         identity differently - before those moved out of the decoder, the repaint came
         from the frame being decoded again.
+
+        When the viewport is cropped and active-identity emphasis is enabled, switching
+        to a different animal also re-centers the crop rectangle on the newly selected
+        animal while preserving the current crop size (without changing the auto-follow
+        toggle state).
         """
-        if self._active_identity == identity:
+        identity_changed = self._active_identity != identity
+        if not identity_changed and not self._follow_active_animal:
             return
         self._active_identity = identity
+        if (
+            self._crop_rect is not None
+            and self._emphasize_active_identity
+            and (identity_changed or self._follow_active_animal)
+        ):
+            self._center_crop_on_active_animal()
         self.update()
 
     @property
@@ -452,33 +603,114 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._manual_labels = manual_labels
         self._predicted_labels = predicted_labels
 
+    def _get_active_animal_centroid(self) -> tuple[float, float] | None:
+        """Return the active animal's convex hull centroid for the current frame, or None."""
+        if self._pose is None or self._active_identity is None:
+            return None
+        if self._active_identity not in self._pose.identities:
+            return None
+        hulls = self._pose.get_identity_convex_hulls(self._active_identity)
+        if self._frame_number < 0 or self._frame_number >= len(hulls):
+            return None
+        hull = hulls[self._frame_number]
+        if hull is None:
+            return None
+        centroid = hull.centroid
+        if not (np.isfinite(centroid.x) and np.isfinite(centroid.y)):
+            return None
+        return float(centroid.x), float(centroid.y)
+
+    def _center_crop_on_active_animal(
+        self, img_w: int | None = None, img_h: int | None = None
+    ) -> None:
+        """Re-center the active crop rectangle on the active animal while preserving size."""
+        if self._crop_rect is None:
+            return
+        if img_w is None or img_h is None:
+            pix = self.pixmap()
+            if pix is None or pix.isNull():
+                return
+            img_w, img_h = pix.width(), pix.height()
+        if img_w <= 0 or img_h <= 0:
+            return
+        centroid = self._get_active_animal_centroid()
+        if centroid is None:
+            return
+        cx, cy = centroid
+        w, h = self._crop_rect.width(), self._crop_rect.height()
+        new_x = max(0, min(round(cx - w / 2.0), img_w - w))
+        new_y = max(0, min(round(cy - h / 2.0), img_h - h))
+        self._crop_rect = QtCore.QRect(new_x, new_y, w, h)
+
+    def setPixmap(self, pixmap: QtGui.QPixmap) -> None:
+        """Set the displayed pixmap, clamping any active crop to the new dimensions."""
+        if self._crop_rect is not None and not pixmap.isNull():
+            clamped = self._clamp_crop_rect(self._crop_rect, pixmap.width(), pixmap.height())
+            if clamped is None:
+                self._crop_rect = None
+                if self._follow_active_animal:
+                    self._follow_active_animal = False
+                    self.follow_active_animal_changed.emit(False)
+            else:
+                self._crop_rect = clamped
+        super().setPixmap(pixmap)
+
     def update_frame(self, frame: QtGui.QImage, frame_number: int) -> None:
         """Update the frame displayed in the widget."""
         self._frame_number = frame_number
+        if self._crop_rect is not None and not frame.isNull():
+            self._crop_rect = self._clamp_crop_rect(self._crop_rect, frame.width(), frame.height())
+            if self._crop_rect is None and self._follow_active_animal:
+                self._follow_active_animal = False
+                self.follow_active_animal_changed.emit(False)
+            elif self._follow_active_animal:
+                self._center_crop_on_active_animal(frame.width(), frame.height())
         self.setPixmap(QtGui.QPixmap.fromImage(frame))
 
-    def widget_to_image_coords(self, x: int, y: int) -> tuple[int, int]:
-        """Convert the given x, y coordinates from FrameWidget coordinates to correct image coordinates.
+    def _point_in_scaled_pixmap(self, point: QtCore.QPoint) -> bool:
+        """Return whether a widget-coordinate point lies inside the scaled video pixmap."""
+        return (
+            self._scaled_pix_x <= point.x() < self._scaled_pix_x + self._scaled_pix_width
+            and self._scaled_pix_y <= point.y() < self._scaled_pix_y + self._scaled_pix_height
+        )
 
-        Ie which pixel did the user click on? We account for image scaling and translation
+    def _update_cursor(self, pos: QtCore.QPoint | None) -> None:
+        """Synchronize the widget cursor shape with the active viewport/overlay state."""
+        if self._is_panning:
+            self.setCursor(QtCore.Qt.CursorShape.ClosedHandCursor)
+        elif (
+            self._control_overlay.is_selecting_crop
+            and pos is not None
+            and self._point_in_scaled_pixmap(pos)
+        ):
+            self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
+        elif pos is not None and self._control_overlay.is_over_control(pos):
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        elif self.is_cropped and pos is not None and self._point_in_scaled_pixmap(pos):
+            self.setCursor(QtCore.Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+
+    def widget_to_image_coords(self, x: int, y: int) -> tuple[int, int]:
+        """Convert widget x, y coordinates to original image coordinates.
+
+        Accounts for image scaling, widget letterboxing, and any active crop rectangle.
         """
         pixmap = self.pixmap()
         if (
             pixmap is not None
-            and (
-                self._scaled_pix_height != pixmap.height()
-                or self._scaled_pix_width != pixmap.width()
-                or self._scaled_pix_x != 0
-                or self._scaled_pix_y != 0
-            )
+            and not pixmap.isNull()
             and self._scaled_pix_width >= 1
             and self._scaled_pix_height >= 1
         ):
-            # we've done all the checks and it's safe to transform the x, y point
-            x -= self._scaled_pix_x
-            y -= self._scaled_pix_y
-            x *= pixmap.width() / self._scaled_pix_width
-            y *= pixmap.height() / self._scaled_pix_height
+            src = (
+                self._crop_rect
+                if self._crop_rect is not None
+                else QtCore.QRect(0, 0, pixmap.width(), pixmap.height())
+            )
+            img_x = src.left() + (x - self._scaled_pix_x) * (src.width() / self._scaled_pix_width)
+            img_y = src.top() + (y - self._scaled_pix_y) * (src.height() / self._scaled_pix_height)
+            return round(img_x), round(img_y)
 
         return x, y
 
@@ -557,16 +789,19 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         size = self.size()
         pix = self.pixmap()
 
-        pix = self._adjust_brightness_contrast(pix)
-
-        # Step 1: Crop if crop points are set
-        if self._crop_p1 and self._crop_p2:
-            x1, y1 = self._crop_p1.x(), self._crop_p1.y()
-            x2, y2 = self._crop_p2.x(), self._crop_p2.y()
-            crop_rect = QtCore.QRect(min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1))
+        # Step 1: Resolve and apply crop before brightness/contrast so zoomed pans only process
+        # the visible region rather than the full 4K frame.
+        crop_rect = (
+            self._clamp_crop_rect(self._crop_rect, pix.width(), pix.height())
+            if self._crop_rect is not None
+            else None
+        )
+        if crop_rect is not None:
             pix = pix.copy(crop_rect)
         else:
             crop_rect = QtCore.QRect(0, 0, pix.width(), pix.height())
+
+        pix = self._adjust_brightness_contrast(pix)
 
         # Step 2: Scale cropped pixmap to widget size
         scaled_pix = pix.scaled(
@@ -597,17 +832,58 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         painter.end()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Handles mouse move events and delegates them to all overlays.
+        """Handle mouse move events for viewport panning and overlay hover interaction.
 
         Args:
             event (QtGui.QMouseEvent): The mouse move event.
         """
+        pos = event.position().toPoint()
+        if self._pan_press_pos is not None:
+            if not (event.buttons() & QtCore.Qt.MouseButton.LeftButton):
+                self._pan_press_pos = None
+                self._pan_start_rect = None
+                self._is_panning = False
+            elif self._pan_start_rect is not None:
+                if (
+                    not self._is_panning
+                    and (pos - self._pan_press_pos).manhattanLength()
+                    >= QtWidgets.QApplication.startDragDistance()
+                ):
+                    self._is_panning = True
+                    if self._follow_active_animal:
+                        self.follow_active_animal = False
+
+                if self._is_panning:
+                    pix = self.pixmap()
+                    if (
+                        pix is not None
+                        and not pix.isNull()
+                        and self._scaled_pix_width >= 1
+                        and self._scaled_pix_height >= 1
+                    ):
+                        dx_w = pos.x() - self._pan_press_pos.x()
+                        dy_w = pos.y() - self._pan_press_pos.y()
+                        dx_img = round(
+                            dx_w * self._pan_start_rect.width() / self._scaled_pix_width
+                        )
+                        dy_img = round(
+                            dy_w * self._pan_start_rect.height() / self._scaled_pix_height
+                        )
+                        w, h = self._pan_start_rect.width(), self._pan_start_rect.height()
+                        new_x = max(0, min(self._pan_start_rect.x() - dx_img, pix.width() - w))
+                        new_y = max(0, min(self._pan_start_rect.y() - dy_img, pix.height() - h))
+                        self._crop_rect = QtCore.QRect(new_x, new_y, w, h)
+                        self.update()
+                    self._update_cursor(pos)
+                    return
+
         super().mouseMoveEvent(event)
         for overlay in self.overlays:
             overlay.handle_mouse_move(event)
+        self._update_cursor(pos)
 
     def leaveEvent(self, event: QtCore.QEvent) -> None:
-        """Handles leave events and delegates them to all overlays.
+        """Handle leave events and reset hover/cursor state across overlays.
 
         Args:
             event (QtCore.QEvent): The leave event.
@@ -615,36 +891,241 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         super().leaveEvent(event)
         for overlay in self.overlays:
             overlay.handle_leave(event)
+        if not self._is_panning:
+            self.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+            self.setToolTip("")
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Handles mouse press events and delegates them to overlays.
+        """Handle mouse press events for overlays, cropped panning, and click selection.
 
         Args:
             event (QtGui.QMouseEvent): The mouse press event.
 
         Note:
             Overlays are checked in reverse order (top-most first) to allow overlays drawn on top
-            to have priority in handling the event. If no overlay handles the event, emits the
-            `pixmap_clicked` signal with the image coordinates of the click.
+            to have priority in handling the event. When cropped and no overlay consumes a left
+            button press over the video, panning is armed and `pixmap_clicked` is deferred until
+            release so drags pan cleanly without triggering animal selection.
         """
+        pos = event.position().toPoint()
         handled = False
         for overlay in reversed(self.overlays):
             if overlay.handle_mouse_press(event):
                 handled = True
                 break
-        if not handled:
-            pix_x, pix_y = self.widget_to_image_coords(event.x(), event.y())
+        if handled:
+            self._update_cursor(pos)
+            return
+
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+
+        if self.is_cropped and self._point_in_scaled_pixmap(pos) and self._crop_rect is not None:
+            self._pan_press_pos = pos
+            self._pan_start_rect = QtCore.QRect(self._crop_rect)
+            self._is_panning = False
+            return
+
+        if self._point_in_scaled_pixmap(pos):
+            pix_x, pix_y = self.widget_to_image_coords(pos.x(), pos.y())
             self.pixmap_clicked.emit({"x": pix_x, "y": pix_y})
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
-        """Handles mouse release events and delegates them to overlays.
+        """Handle mouse release events for cropped panning and overlays.
 
         Args:
             event (QtGui.QMouseEvent): The mouse release event.
         """
+        pos = event.position().toPoint()
+        if self._pan_press_pos is not None and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            was_panning = self._is_panning
+            press_pos = self._pan_press_pos
+            self._pan_press_pos = None
+            self._pan_start_rect = None
+            self._is_panning = False
+            self._update_cursor(pos)
+            if not was_panning and self._point_in_scaled_pixmap(press_pos):
+                pix_x, pix_y = self.widget_to_image_coords(press_pos.x(), press_pos.y())
+                self.pixmap_clicked.emit({"x": pix_x, "y": pix_y})
+            return
+
         super().mouseReleaseEvent(event)
         for overlay in reversed(self.overlays):
             overlay.handle_mouse_release(event)
+        self._update_cursor(pos)
+
+    def _apply_zoom_step(
+        self, zoom_factor: float, pos: QtCore.QPointF, *, force_step: bool
+    ) -> bool:
+        """Apply one multiplicative zoom step around ``pos`` (or active animal centroid).
+
+        Returns:
+            True if the caller should clear its accumulated gesture/wheel delta, or
+            False when waiting for more sub-pixel delta to cross a 2 px step.
+        """
+        pix = self.pixmap()
+        if pix is None or pix.isNull():
+            return True
+
+        self._control_overlay.cancel_crop_selection()
+        self._pan_press_pos = None
+        self._pan_start_rect = None
+        self._is_panning = False
+
+        if zoom_factor < 1.0 and not self.is_cropped:
+            return True
+        if zoom_factor == 1.0:
+            return True
+
+        pos_pt = pos.toPoint()
+        img_w, img_h = pix.width(), pix.height()
+        src = self._crop_rect if self._crop_rect is not None else QtCore.QRect(0, 0, img_w, img_h)
+        rel_x = min(1.0, max(0.0, (pos.x() - self._scaled_pix_x) / self._scaled_pix_width))
+        rel_y = min(1.0, max(0.0, (pos.y() - self._scaled_pix_y) / self._scaled_pix_height))
+        anchor_x = src.left() + rel_x * src.width()
+        anchor_y = src.top() + rel_y * src.height()
+
+        min_w = min(MIN_CROP_SIZE, img_w)
+        min_h = min(MIN_CROP_SIZE, img_h)
+
+        if zoom_factor > 1.0:
+            min_scale = max(min_w / src.width(), min_h / src.height())
+            scale = max(1.0 / zoom_factor, min_scale)
+            new_w = max(min_w, min(img_w, round(src.width() * scale)))
+            new_h = max(min_h, min(img_h, round(src.height() * scale)))
+            if new_w == src.width() and new_h == src.height():
+                if src.width() <= min_w or src.height() <= min_h:
+                    return True
+                if not force_step:
+                    return False
+                new_w = max(min_w, src.width() - 2)
+                new_h = max(min_h, round(src.height() * (new_w / src.width())))
+        else:
+            scale = 1.0 / zoom_factor
+            new_w = min(img_w, max(min_w, round(src.width() * scale)))
+            new_h = min(img_h, max(min_h, round(src.height() * scale)))
+            if new_w == src.width() and new_h == src.height():
+                if not force_step:
+                    return False
+                new_w = min(img_w, src.width() + 2)
+                new_h = min(
+                    img_h,
+                    max(src.height() + 2, round(src.height() * (new_w / src.width()))),
+                )
+            if (
+                new_w >= img_w * self._FULL_FRAME_RESET_RATIO
+                and new_h >= img_h * self._FULL_FRAME_RESET_RATIO
+            ):
+                self.reset_crop()
+                self._update_cursor(pos_pt)
+                return True
+
+        if self._follow_active_animal:
+            centroid = self._get_active_animal_centroid()
+            if centroid is not None:
+                cx, cy = centroid
+            else:
+                cx = src.left() + src.width() / 2.0
+                cy = src.top() + src.height() / 2.0
+            new_x = max(0, min(round(cx - new_w / 2.0), img_w - new_w))
+            new_y = max(0, min(round(cy - new_h / 2.0), img_h - new_h))
+        else:
+            new_x = max(0, min(round(anchor_x - rel_x * new_w), img_w - new_w))
+            new_y = max(0, min(round(anchor_y - rel_y * new_h), img_h - new_h))
+        self.set_crop_rect(QtCore.QRect(new_x, new_y, new_w, new_h))
+        self._update_cursor(pos_pt)
+        return True
+
+    def _handle_pinch_zoom(self, event: QtGui.QNativeGestureEvent) -> bool:
+        """Zoom the cropped viewport from a native trackpad pinch gesture."""
+        pix = self.pixmap()
+        value = float(event.value())
+        pos = event.position()
+        pos_pt = pos.toPoint()
+        if (
+            pix is None
+            or pix.isNull()
+            or self._scaled_pix_width < 1
+            or self._scaled_pix_height < 1
+            or not math.isfinite(value)
+            or value == 0.0
+            or not self._point_in_scaled_pixmap(pos_pt)
+        ):
+            return False
+
+        self._wheel_delta_accum = 0.0
+        if self._pinch_delta_accum * value < 0.0:
+            self._pinch_delta_accum = 0.0
+        self._pinch_delta_accum += value
+
+        zoom_factor = math.exp(max(-10.0, min(10.0, self._pinch_delta_accum)))
+        consumed = self._apply_zoom_step(
+            zoom_factor,
+            pos,
+            force_step=abs(self._pinch_delta_accum) >= self._PINCH_FORCED_STEP_THRESHOLD,
+        )
+        if consumed:
+            self._pinch_delta_accum = 0.0
+        event.accept()
+        return True
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        """Handle native trackpad pinch-to-zoom gestures alongside standard widget events."""
+        if event.type() == QtCore.QEvent.Type.NativeGesture and isinstance(
+            event, QtGui.QNativeGestureEvent
+        ):
+            gesture_type = event.gestureType()
+            if gesture_type in (
+                QtCore.Qt.NativeGestureType.BeginNativeGesture,
+                QtCore.Qt.NativeGestureType.EndNativeGesture,
+            ):
+                self._pinch_delta_accum = 0.0
+            elif (
+                gesture_type == QtCore.Qt.NativeGestureType.ZoomNativeGesture
+                and self._handle_pinch_zoom(event)
+            ):
+                return True
+        return super().event(event)
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        """Zoom the viewport in or out around the cursor position using wheel or trackpad."""
+        pix = self.pixmap()
+        angle_y = event.angleDelta().y()
+        pixel_y = event.pixelDelta().y()
+        if angle_y != 0:
+            delta_y = float(angle_y)
+        elif pixel_y != 0:
+            delta_y = float(pixel_y) * 2.0
+        else:
+            delta_y = 0.0
+        pos = event.position()
+        pos_pt = pos.toPoint()
+        if (
+            pix is None
+            or pix.isNull()
+            or self._scaled_pix_width < 1
+            or self._scaled_pix_height < 1
+            or delta_y == 0.0
+            or not self._point_in_scaled_pixmap(pos_pt)
+        ):
+            super().wheelEvent(event)
+            return
+
+        self._pinch_delta_accum = 0.0
+        if self._wheel_delta_accum * delta_y < 0.0:
+            self._wheel_delta_accum = 0.0
+        self._wheel_delta_accum += delta_y
+
+        zoom_factor = self._WHEEL_ZOOM_STEP ** (self._wheel_delta_accum / 120.0)
+        consumed = self._apply_zoom_step(
+            zoom_factor,
+            pos,
+            force_step=abs(self._wheel_delta_accum) >= self._WHEEL_FORCED_STEP_THRESHOLD,
+        )
+        if consumed:
+            self._wheel_delta_accum = 0.0
+        event.accept()
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
         """Filters events before they reach the target object and delegates to overlays.
@@ -667,15 +1148,19 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
                 return True
         return super().eventFilter(obj, event)
 
-    def _on_cropping_changed(self, p1: QtCore.QPoint, p2: QtCore.QPoint) -> None:
-        """Handles cropping changes from the control overlay."""
-        if p1 == p2 or p1 is None or p2 is None:
-            self._crop_p1 = None
-            self._crop_p2 = None
+    def _on_cropping_changed(self, p1: QtCore.QPoint | None, p2: QtCore.QPoint | None) -> None:
+        """Handle cropping changes from the control overlay."""
+        if p1 is None or p2 is None or p1 == p2:
+            self.reset_crop()
         else:
-            self._crop_p1 = p1
-            self._crop_p2 = p2
-        self.update()
+            self.set_crop_rect(
+                QtCore.QRect(
+                    min(p1.x(), p2.x()),
+                    min(p1.y(), p2.y()),
+                    abs(p2.x() - p1.x()),
+                    abs(p2.y() - p1.y()),
+                )
+            )
 
     def _on_brightness_changed(self, brightness: float) -> None:
         """Handles brightness changes from the control overlay."""

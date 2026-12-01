@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Final
 from PySide6 import QtCore, QtGui, QtWidgets
 from qt_material_icons import MaterialIcon
 
+from jabs.ui.constants import MIN_CROP_SIZE
+
 from .overlay import Overlay
 
 if TYPE_CHECKING:
@@ -95,10 +97,15 @@ class ControlOverlay(Overlay):
     * contrast adjustment:
         The same control as the brightness badge, for contrast. Both are
         :class:`_ImageAdjustment` instances and share one implementation.
+
+    * follow active animal:
+        When cropped, this crosshair badge toggles automatically centering the zoomed
+        viewport on the active animal's pose centroid across frames.
     """
 
     playback_speed_changed = QtCore.Signal(float)
     cropping_changed = QtCore.Signal(object, object)
+    follow_active_toggled = QtCore.Signal()
     brightness_changed = QtCore.Signal(float)
     contrast_changed = QtCore.Signal(float)
 
@@ -115,6 +122,7 @@ class ControlOverlay(Overlay):
     _CROPPING_BADGE_X_OFFSET = 40
     _BRIGHTNESS_BADGE_X_OFFSET = _CROPPING_BADGE_X_OFFSET + _ICON_BADGE_WIDTH + 5
     _CONTRAST_BADGE_X_OFFSET = _BRIGHTNESS_BADGE_X_OFFSET + _ICON_BADGE_WIDTH + 5
+    _FOLLOW_BADGE_X_OFFSET = _CONTRAST_BADGE_X_OFFSET + _ICON_BADGE_WIDTH + 5
     _BADGE_Y_OFFSET = 10
 
     def __init__(self, parent: "FrameWithOverlaysWidget"):
@@ -154,11 +162,34 @@ class ControlOverlay(Overlay):
         self._select_end: QtCore.QPoint | None = None
         self._crop_icon = MaterialIcon("crop").pixmap(16, color=QtGui.QColor(0, 0, 0))
         self._restore_icon = MaterialIcon("zoom_out_map").pixmap(16, color=QtGui.QColor(0, 0, 0))
+        self._follow_badge = QtCore.QRect()
+        self._follow_icon = MaterialIcon("my_location").pixmap(16, color=QtGui.QColor(0, 0, 0))
 
     @property
     def playback_speed(self) -> float:
         """Returns the current playback speed."""
         return self._playback_speed
+
+    @property
+    def is_selecting_crop(self) -> bool:
+        """Return whether the user is currently drawing a rectangular crop selection."""
+        return self._select_mode
+
+    def cancel_crop_selection(self) -> None:
+        """Cancel any active crop-selection mode and clear its rubber-band preview."""
+        self._select_mode = False
+        self._select_start = None
+        self._select_end = None
+
+    def is_over_control(self, point: QtCore.QPoint) -> bool:
+        """Return whether ``point`` lies over any visible interactive overlay control badge."""
+        if not self._enabled or not self._over_pixmap:
+            return False
+        if self._playback_speed_badge.contains(point) or self._cropping_badge.contains(point):
+            return True
+        if self.parent.can_follow_active_animal and self._follow_badge.contains(point):
+            return True
+        return any(adjustment.badge.contains(point) for adjustment in self._adjustments)
 
     def paint(self, painter: QtGui.QPainter, crop_rect: QtCore.QRect) -> None:
         """Paints the control overlay on the parent widget.
@@ -204,6 +235,22 @@ class ControlOverlay(Overlay):
             y = self.parent.scaled_pix_y + self.parent.scaled_pix_height - self._BADGE_Y_OFFSET
             self._draw_adjustment_badge(painter, x, y, self._contrast)
 
+            if (
+                self.parent.can_follow_active_animal
+                and self.parent.scaled_pix_width >= self._FOLLOW_BADGE_X_OFFSET + 56
+            ):
+                x = (
+                    self.parent.scaled_pix_x
+                    + self.parent.scaled_pix_width
+                    - self._FOLLOW_BADGE_X_OFFSET
+                )
+                y = self.parent.scaled_pix_y + self.parent.scaled_pix_height - self._BADGE_Y_OFFSET
+                self._draw_follow_badge(painter, x, y)
+            else:
+                self._follow_badge = QtCore.QRect()
+        else:
+            self._follow_badge = QtCore.QRect()
+
         # if user is actively selecting a crop area, draw the selection rectangle
         if self._select_start is not None and self._select_end is not None:
             x1, y1 = self._select_start.x(), self._select_start.y()
@@ -216,13 +263,33 @@ class ControlOverlay(Overlay):
             painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
             painter.drawRect(rect)
 
+    def _update_tooltip(self, point: QtCore.QPoint) -> None:
+        """Update the parent tooltip when hovering over one of the control badges."""
+        if not self._enabled or not self._over_pixmap:
+            self.parent.setToolTip("")
+            return
+        if self._cropping_badge.contains(point):
+            tip = "Reset zoom/crop" if self.parent.is_cropped else "Crop / zoom into region"
+        elif self.parent.can_follow_active_animal and self._follow_badge.contains(point):
+            tip = "Follow active animal (auto-center while zoomed)"
+        elif self._brightness.badge.contains(point):
+            tip = "Adjust brightness"
+        elif self._contrast.badge.contains(point):
+            tip = "Adjust contrast"
+        elif self._playback_speed_badge.contains(point):
+            tip = "Playback speed"
+        else:
+            tip = ""
+        self.parent.setToolTip(tip)
+
     def handle_mouse_move(self, event: QtGui.QMouseEvent) -> None:
-        """Handles mouse move events to determine if the mouse is over the pixmap area and update overlay state accordingly.
+        """Handle mouse move events to update hover state and crop selection bounds.
 
         Args:
             event (QtGui.QMouseEvent): The mouse move event.
         """
-        x, y = event.x(), event.y()
+        point = event.position().toPoint()
+        x, y = point.x(), point.y()
 
         self._over_pixmap = (
             self.parent.scaled_pix_x <= x < self.parent.scaled_pix_x + self.parent.scaled_pix_width
@@ -231,13 +298,10 @@ class ControlOverlay(Overlay):
             < self.parent.scaled_pix_y + self.parent.scaled_pix_height
         )
 
-        if self._over_pixmap and self._select_mode:
-            self.parent.setCursor(QtCore.Qt.CursorShape.CrossCursor)
-        else:
-            self.parent.setCursor(QtCore.Qt.CursorShape.ArrowCursor)
+        self._update_tooltip(point)
 
         if self._over_pixmap and self._select_mode and self._select_start:
-            self._select_end = QtCore.QPoint(x, y)
+            self._select_end = point
 
         if self._playback_speed_menu_open and self._playback_speed_menu and not self._over_pixmap:
             self._playback_speed_menu.close()
@@ -255,6 +319,7 @@ class ControlOverlay(Overlay):
             event (QtCore.QEvent): The leave event.
         """
         self._over_pixmap = False
+        self.parent.setToolTip("")
         for adjustment in self._adjustments:
             self._hide_adjustment_slider(adjustment)
         self.parent.update()
@@ -272,11 +337,16 @@ class ControlOverlay(Overlay):
         Returns:
             bool: True if the event was handled, False otherwise.
         """
-        if self.parent.pixmap() is None or self.parent.pixmap().isNull():
+        if (
+            not self._enabled
+            or event.button() != QtCore.Qt.MouseButton.LeftButton
+            or self.parent.pixmap() is None
+            or self.parent.pixmap().isNull()
+        ):
             return False
 
-        x, y = event.x(), event.y()
         point = event.position().toPoint()
+        x, y = point.x(), point.y()
         self._over_pixmap = (
             self.parent.scaled_pix_x <= x < self.parent.scaled_pix_x + self.parent.scaled_pix_width
             and self.parent.scaled_pix_y
@@ -308,6 +378,11 @@ class ControlOverlay(Overlay):
             self.parent.update()
             return True
 
+        if self.parent.can_follow_active_animal and self._follow_badge.contains(point):
+            self.follow_active_toggled.emit()
+            self.parent.update()
+            return True
+
         if self._playback_speed_badge.contains(point) or self._playback_speed_menu_open:
             self._playback_speed_menu_open = False
             self._show_speed_menu()
@@ -326,17 +401,23 @@ class ControlOverlay(Overlay):
 
     def handle_mouse_release(self, event: QtGui.QMouseEvent) -> None:
         """Handles mouse release events on parent widget for this overlay."""
-        if self._select_mode and self._select_start:
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return
+        if self._select_mode and self._select_start is not None and self._select_end is not None:
             x1, y1 = self._select_start.x(), self._select_start.y()
             x2, y2 = self._select_end.x(), self._select_end.y()
 
             # Convert widget coordinates to image coordinates.
-            # also sort the points so img_p1 is always top-left and img_p2 is always bottom-right
+            # Sort points so img_p1 is top-left and img_p2 is bottom-right.
             img_p1 = self.parent.widget_to_image_coords(min(x1, x2), min(y1, y2))
             img_p2 = self.parent.widget_to_image_coords(max(x1, x2), max(y1, y2))
-            if img_p1 and img_p2:
+            if (
+                abs(img_p2[0] - img_p1[0]) >= MIN_CROP_SIZE
+                and abs(img_p2[1] - img_p1[1]) >= MIN_CROP_SIZE
+            ):
                 self.cropping_changed.emit(
-                    QtCore.QPoint(img_p1[0], img_p1[1]), QtCore.QPoint(img_p2[0], img_p2[1])
+                    QtCore.QPoint(img_p1[0], img_p1[1]),
+                    QtCore.QPoint(img_p2[0], img_p2[1]),
                 )
             self._select_mode = False
             self._select_start = None
@@ -434,6 +515,26 @@ class ControlOverlay(Overlay):
         icon_x = self._cropping_badge.left() + (w - icon_size) // 2
         icon_y = self._cropping_badge.top() + (h - icon_size) // 2
         painter.drawPixmap(icon_x, icon_y, icon_size, icon_size, icon)
+
+    def _draw_follow_badge(self, painter: QtGui.QPainter, x: int, y: int) -> None:
+        """Draw the Follow Active Animal toggle badge when the frame is cropped."""
+        w = self._ICON_BADGE_WIDTH
+        h = self._playback_speed_badge.height()
+        self._follow_badge = QtCore.QRect(x, y - h, w, h)
+
+        following = self.parent.follow_active_animal
+        painter.setBrush(
+            self._BADGE_BACKGROUND_COLOR_SELECTED if following else self._BADGE_BACKGROUND_COLOR
+        )
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(
+            self._follow_badge, self._BADGE_CORNER_RADIUS, self._BADGE_CORNER_RADIUS
+        )
+
+        icon_size = min(w, h) - self._BADGE_PADDING_VERTICAL
+        icon_x = self._follow_badge.left() + (w - icon_size) // 2
+        icon_y = self._follow_badge.top() + (h - icon_size) // 2
+        painter.drawPixmap(icon_x, icon_y, icon_size, icon_size, self._follow_icon)
 
     def _draw_adjustment_badge(
         self, painter: QtGui.QPainter, x: int, y: int, adjustment: _ImageAdjustment

@@ -110,7 +110,9 @@ file; it is unavailable for a video with no pose.
 
 The player has the same controls as the main JABS window: play/pause button,
 position slider, previous/next frame buttons, and the controls that appear when the
-mouse is over the video (playback speed, cropping, brightness and contrast).
+mouse is over the video (playback speed, cropping with drag-to-pan and scroll-wheel
+or trackpad pinch zoom, brightness, and contrast). Auto-Follow Active Animal is not shown in the
+standalone viewer because no project identity selection is loaded.
 
 ### Keyboard Shortcuts
 
