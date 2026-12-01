@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
@@ -94,6 +95,29 @@ def _wheel_event(
         QtCore.Qt.KeyboardModifier.NoModifier,
         QtCore.Qt.ScrollPhase.NoScrollPhase,
         False,
+    )
+
+
+def _pinch_event(
+    pos: QtCore.QPoint,
+    value: float,
+    gesture_type: QtCore.Qt.NativeGestureType | None = None,
+) -> QtGui.QNativeGestureEvent:
+    """Build a synthetic QNativeGestureEvent at widget coordinates ``pos``."""
+    resolved_type = (
+        QtCore.Qt.NativeGestureType.ZoomNativeGesture if gesture_type is None else gesture_type
+    )
+    pt = QtCore.QPointF(pos)
+    return QtGui.QNativeGestureEvent(
+        resolved_type,
+        QtGui.QPointingDevice.primaryPointingDevice(),
+        0,
+        pt,
+        pt,
+        pt,
+        value,
+        QtCore.QPointF(0.0, 0.0),
+        0,
     )
 
 
@@ -432,6 +456,133 @@ def test_select_mode_cancelled_cleanly_by_wheel_and_reset(
     overlay._select_mode = True
     frame_widget.reset()
     assert overlay._select_mode is False
+
+
+def test_pinch_zoom_anchors_cursor_and_resets_at_full_frame(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Trackpad pinch-to-zoom anchors under the cursor and auto-resets at full frame."""
+    anchor_widget = QtCore.QPoint(100, 300)  # rel=(0.25, 0.75) -> image (200, 600)
+    before = frame_widget.widget_to_image_coords(anchor_widget.x(), anchor_widget.y())
+    assert before == (200, 600)
+
+    ev_in = _pinch_event(anchor_widget, 0.4)
+    QApplication.sendEvent(frame_widget, ev_in)
+    frame_widget.grab()
+
+    assert ev_in.isAccepted()
+    assert frame_widget.is_cropped is True
+    assert frame_widget.crop_rect is not None
+    expected_w = round(800 * math.exp(-0.4))
+    assert abs(frame_widget.crop_rect.width() - expected_w) <= 1
+    assert abs(frame_widget.crop_rect.height() - expected_w) <= 1
+    after = frame_widget.widget_to_image_coords(anchor_widget.x(), anchor_widget.y())
+    assert abs(after[0] - before[0]) <= 2
+    assert abs(after[1] - before[1]) <= 2
+
+    ev_out = _pinch_event(anchor_widget, -0.6)
+    QApplication.sendEvent(frame_widget, ev_out)
+    frame_widget.grab()
+
+    assert ev_out.isAccepted()
+    assert frame_widget.is_cropped is False
+    assert frame_widget.crop_rect is None
+
+
+def test_pinch_zoom_accumulates_small_deltas_and_resets_on_gesture_boundary(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Small trackpad pinch deltas expand from MIN_CROP_SIZE and reset at gesture boundaries."""
+    anchor = QtCore.QPoint(200, 200)
+    frame_widget.set_crop_rect(QtCore.QRect(100, 100, MIN_CROP_SIZE, MIN_CROP_SIZE))
+    frame_widget.grab()
+
+    for _ in range(4):
+        ev = _pinch_event(anchor, -0.015)
+        QApplication.sendEvent(frame_widget, ev)
+        assert ev.isAccepted()
+        frame_widget.grab()
+
+    assert frame_widget.crop_rect is not None
+    assert frame_widget.crop_rect.width() > MIN_CROP_SIZE
+    assert frame_widget.crop_rect.height() > MIN_CROP_SIZE
+
+    frame_widget._pinch_delta_accum = 0.02
+    QApplication.sendEvent(
+        frame_widget,
+        _pinch_event(
+            anchor,
+            0.0,
+            gesture_type=QtCore.Qt.NativeGestureType.BeginNativeGesture,
+        ),
+    )
+    assert frame_widget._pinch_delta_accum == 0.0
+
+    frame_widget._pinch_delta_accum = -0.02
+    QApplication.sendEvent(
+        frame_widget,
+        _pinch_event(
+            anchor,
+            0.0,
+            gesture_type=QtCore.Qt.NativeGestureType.EndNativeGesture,
+        ),
+    )
+    assert frame_widget._pinch_delta_accum == 0.0
+
+
+def test_pinch_zoom_respects_auto_follow_active_animal(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Pinch-to-zoom keeps the active animal centered when Auto-Follow is enabled."""
+    pose = _make_pose_mock([0], {0: [box(180, 180, 220, 220)]})  # centroid (200, 200)
+    frame_widget.set_pose(pose)
+    frame_widget.set_crop_rect(QtCore.QRect(0, 0, 400, 400))
+    frame_widget.grab()
+    frame_widget.follow_active_animal = True
+    frame_widget.grab()
+
+    ev = _pinch_event(QtCore.QPoint(320, 320), 0.35)
+    QApplication.sendEvent(frame_widget, ev)
+    frame_widget.grab()
+
+    assert ev.isAccepted()
+    assert frame_widget.follow_active_animal is True
+    assert frame_widget.crop_rect is not None
+    assert frame_widget.crop_rect.width() < 400
+    assert abs(frame_widget.crop_rect.center().x() - 200) <= 2
+    assert abs(frame_widget.crop_rect.center().y() - 200) <= 2
+
+
+def test_pinch_zoom_ignores_invalid_events_and_cancels_crop_selection(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Invalid/out-of-bounds native gestures are ignored; valid pinch cancels crop selection."""
+    # Force vertical letterboxing so y=10 is outside the scaled pixmap.
+    frame_widget.update_frame(_make_frame(800, 400), 0)
+    frame_widget.grab()
+    assert frame_widget._scaled_pix_y > 10
+
+    for bad_ev in (
+        _pinch_event(QtCore.QPoint(200, 10), 0.4),
+        _pinch_event(QtCore.QPoint(200, 200), 0.0),
+        _pinch_event(QtCore.QPoint(200, 200), float("nan")),
+        _pinch_event(
+            QtCore.QPoint(200, 200),
+            0.4,
+            gesture_type=QtCore.Qt.NativeGestureType.RotateNativeGesture,
+        ),
+    ):
+        QApplication.sendEvent(frame_widget, bad_ev)
+        assert not bad_ev.isAccepted()
+        assert frame_widget.is_cropped is False
+
+    overlay: ControlOverlay = frame_widget._control_overlay
+    overlay._select_mode = True
+    ev_valid = _pinch_event(QtCore.QPoint(200, 200), 0.3)
+    QApplication.sendEvent(frame_widget, ev_valid)
+    assert ev_valid.isAccepted()
+    assert overlay._select_mode is False
+    assert frame_widget.is_cropped is True
 
 
 def test_follow_active_animal_tracks_frames_handles_missing_hull_and_disengages_on_drag(

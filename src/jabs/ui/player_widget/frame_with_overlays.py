@@ -1,4 +1,5 @@
 import enum
+import math
 
 import numpy as np
 import numpy.typing as npt
@@ -76,6 +77,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
     _WHEEL_ZOOM_STEP = 1.2
     _FULL_FRAME_RESET_RATIO = 0.98
     _WHEEL_FORCED_STEP_THRESHOLD = 30.0
+    _PINCH_FORCED_STEP_THRESHOLD = 0.04
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -103,6 +105,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._pan_start_rect: QtCore.QRect | None = None
         self._is_panning: bool = False
         self._wheel_delta_accum: float = 0.0
+        self._pinch_delta_accum: float = 0.0
         self._brightness = 1.0
         self._contrast = 1.0
 
@@ -439,6 +442,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             self._pan_start_rect = None
             self._is_panning = False
             self._wheel_delta_accum = 0.0
+            self._pinch_delta_accum = 0.0
             if self._follow_active_animal:
                 self._follow_active_animal = False
                 self.follow_active_animal_changed.emit(False)
@@ -480,6 +484,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._pan_start_rect = None
         self._is_panning = False
         self._wheel_delta_accum = 0.0
+        self._pinch_delta_accum = 0.0
         if not preserve_crop:
             self._crop_rect = None
             if self._follow_active_animal:
@@ -950,6 +955,139 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             overlay.handle_mouse_release(event)
         self._update_cursor(pos)
 
+    def _apply_zoom_step(
+        self, zoom_factor: float, pos: QtCore.QPointF, *, force_step: bool
+    ) -> bool:
+        """Apply one multiplicative zoom step around ``pos`` (or active animal centroid).
+
+        Returns:
+            True if the caller should clear its accumulated gesture/wheel delta, or
+            False when waiting for more sub-pixel delta to cross a 2 px step.
+        """
+        pix = self.pixmap()
+        if pix is None or pix.isNull():
+            return True
+
+        self._control_overlay.cancel_crop_selection()
+        self._pan_press_pos = None
+        self._pan_start_rect = None
+        self._is_panning = False
+
+        if zoom_factor < 1.0 and not self.is_cropped:
+            return True
+        if zoom_factor == 1.0:
+            return True
+
+        pos_pt = pos.toPoint()
+        img_w, img_h = pix.width(), pix.height()
+        src = self._crop_rect if self._crop_rect is not None else QtCore.QRect(0, 0, img_w, img_h)
+        rel_x = min(1.0, max(0.0, (pos.x() - self._scaled_pix_x) / self._scaled_pix_width))
+        rel_y = min(1.0, max(0.0, (pos.y() - self._scaled_pix_y) / self._scaled_pix_height))
+        anchor_x = src.left() + rel_x * src.width()
+        anchor_y = src.top() + rel_y * src.height()
+
+        min_w = min(MIN_CROP_SIZE, img_w)
+        min_h = min(MIN_CROP_SIZE, img_h)
+
+        if zoom_factor > 1.0:
+            min_scale = max(min_w / src.width(), min_h / src.height())
+            scale = max(1.0 / zoom_factor, min_scale)
+            new_w = max(min_w, min(img_w, round(src.width() * scale)))
+            new_h = max(min_h, min(img_h, round(src.height() * scale)))
+            if new_w == src.width() and new_h == src.height():
+                if src.width() <= min_w and src.height() <= min_h:
+                    return True
+                if not force_step:
+                    return False
+                new_w = max(min_w, src.width() - 2)
+                new_h = max(min_h, round(src.height() * (new_w / src.width())))
+        else:
+            scale = 1.0 / zoom_factor
+            new_w = min(img_w, max(min_w, round(src.width() * scale)))
+            new_h = min(img_h, max(min_h, round(src.height() * scale)))
+            if new_w == src.width() and new_h == src.height():
+                if not force_step:
+                    return False
+                new_w = min(img_w, src.width() + 2)
+                new_h = min(
+                    img_h,
+                    max(src.height() + 2, round(src.height() * (new_w / src.width()))),
+                )
+            if (
+                new_w >= img_w * self._FULL_FRAME_RESET_RATIO
+                and new_h >= img_h * self._FULL_FRAME_RESET_RATIO
+            ):
+                self.reset_crop()
+                self._update_cursor(pos_pt)
+                return True
+
+        if self._follow_active_animal:
+            centroid = self._get_active_animal_centroid()
+            if centroid is not None:
+                cx, cy = centroid
+            else:
+                cx = src.left() + src.width() / 2.0
+                cy = src.top() + src.height() / 2.0
+            new_x = max(0, min(round(cx - new_w / 2.0), img_w - new_w))
+            new_y = max(0, min(round(cy - new_h / 2.0), img_h - new_h))
+        else:
+            new_x = max(0, min(round(anchor_x - rel_x * new_w), img_w - new_w))
+            new_y = max(0, min(round(anchor_y - rel_y * new_h), img_h - new_h))
+        self.set_crop_rect(QtCore.QRect(new_x, new_y, new_w, new_h))
+        self._update_cursor(pos_pt)
+        return True
+
+    def _handle_pinch_zoom(self, event: QtGui.QNativeGestureEvent) -> bool:
+        """Zoom the cropped viewport from a native trackpad pinch gesture."""
+        pix = self.pixmap()
+        value = float(event.value())
+        pos = event.position()
+        pos_pt = pos.toPoint()
+        if (
+            pix is None
+            or pix.isNull()
+            or self._scaled_pix_width < 1
+            or self._scaled_pix_height < 1
+            or not math.isfinite(value)
+            or value == 0.0
+            or not self._point_in_scaled_pixmap(pos_pt)
+        ):
+            return False
+
+        self._wheel_delta_accum = 0.0
+        if self._pinch_delta_accum * value < 0.0:
+            self._pinch_delta_accum = 0.0
+        self._pinch_delta_accum += value
+
+        zoom_factor = math.exp(max(-10.0, min(10.0, self._pinch_delta_accum)))
+        consumed = self._apply_zoom_step(
+            zoom_factor,
+            pos,
+            force_step=abs(self._pinch_delta_accum) >= self._PINCH_FORCED_STEP_THRESHOLD,
+        )
+        if consumed:
+            self._pinch_delta_accum = 0.0
+        event.accept()
+        return True
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        """Handle native trackpad pinch-to-zoom gestures alongside standard widget events."""
+        if event.type() == QtCore.QEvent.Type.NativeGesture and isinstance(
+            event, QtGui.QNativeGestureEvent
+        ):
+            gesture_type = event.gestureType()
+            if gesture_type in (
+                QtCore.Qt.NativeGestureType.BeginNativeGesture,
+                QtCore.Qt.NativeGestureType.EndNativeGesture,
+            ):
+                self._pinch_delta_accum = 0.0
+            elif (
+                gesture_type == QtCore.Qt.NativeGestureType.ZoomNativeGesture
+                and self._handle_pinch_zoom(event)
+            ):
+                return True
+        return super().event(event)
+
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         """Zoom the viewport in or out around the cursor position using wheel or trackpad."""
         pix = self.pixmap()
@@ -974,84 +1112,19 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             super().wheelEvent(event)
             return
 
-        self._control_overlay.cancel_crop_selection()
-        self._pan_press_pos = None
-        self._pan_start_rect = None
-        self._is_panning = False
-
+        self._pinch_delta_accum = 0.0
         if self._wheel_delta_accum * delta_y < 0.0:
             self._wheel_delta_accum = 0.0
         self._wheel_delta_accum += delta_y
 
         zoom_factor = self._WHEEL_ZOOM_STEP ** (self._wheel_delta_accum / 120.0)
-        if zoom_factor < 1.0 and not self.is_cropped:
+        consumed = self._apply_zoom_step(
+            zoom_factor,
+            pos,
+            force_step=abs(self._wheel_delta_accum) >= self._WHEEL_FORCED_STEP_THRESHOLD,
+        )
+        if consumed:
             self._wheel_delta_accum = 0.0
-            event.accept()
-            return
-
-        img_w, img_h = pix.width(), pix.height()
-        src = self._crop_rect if self._crop_rect is not None else QtCore.QRect(0, 0, img_w, img_h)
-        rel_x = min(1.0, max(0.0, (pos.x() - self._scaled_pix_x) / self._scaled_pix_width))
-        rel_y = min(1.0, max(0.0, (pos.y() - self._scaled_pix_y) / self._scaled_pix_height))
-        anchor_x = src.left() + rel_x * src.width()
-        anchor_y = src.top() + rel_y * src.height()
-
-        min_w = min(MIN_CROP_SIZE, img_w)
-        min_h = min(MIN_CROP_SIZE, img_h)
-
-        if zoom_factor > 1.0:
-            min_scale = max(min_w / src.width(), min_h / src.height())
-            scale = max(1.0 / zoom_factor, min_scale)
-            new_w = max(min_w, min(img_w, round(src.width() * scale)))
-            new_h = max(min_h, min(img_h, round(src.height() * scale)))
-            if new_w == src.width() and new_h == src.height():
-                if src.width() <= min_w and src.height() <= min_h:
-                    self._wheel_delta_accum = 0.0
-                    event.accept()
-                    return
-                if abs(self._wheel_delta_accum) < self._WHEEL_FORCED_STEP_THRESHOLD:
-                    event.accept()
-                    return
-                new_w = max(min_w, src.width() - 2)
-                new_h = max(min_h, round(src.height() * (new_w / src.width())))
-        else:
-            scale = 1.0 / zoom_factor
-            new_w = min(img_w, max(min_w, round(src.width() * scale)))
-            new_h = min(img_h, max(min_h, round(src.height() * scale)))
-            if new_w == src.width() and new_h == src.height():
-                if abs(self._wheel_delta_accum) < self._WHEEL_FORCED_STEP_THRESHOLD:
-                    event.accept()
-                    return
-                new_w = min(img_w, src.width() + 2)
-                new_h = min(
-                    img_h,
-                    max(src.height() + 2, round(src.height() * (new_w / src.width()))),
-                )
-            if (
-                new_w >= img_w * self._FULL_FRAME_RESET_RATIO
-                and new_h >= img_h * self._FULL_FRAME_RESET_RATIO
-            ):
-                self._wheel_delta_accum = 0.0
-                self.reset_crop()
-                self._update_cursor(pos_pt)
-                event.accept()
-                return
-
-        self._wheel_delta_accum = 0.0
-        if self._follow_active_animal:
-            centroid = self._get_active_animal_centroid()
-            if centroid is not None:
-                cx, cy = centroid
-            else:
-                cx = src.left() + src.width() / 2.0
-                cy = src.top() + src.height() / 2.0
-            new_x = max(0, min(round(cx - new_w / 2.0), img_w - new_w))
-            new_y = max(0, min(round(cy - new_h / 2.0), img_h - new_h))
-        else:
-            new_x = max(0, min(round(anchor_x - rel_x * new_w), img_w - new_w))
-            new_y = max(0, min(round(anchor_y - rel_y * new_h), img_h - new_h))
-        self.set_crop_rect(QtCore.QRect(new_x, new_y, new_w, new_h))
-        self._update_cursor(pos_pt)
         event.accept()
 
     def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
