@@ -1,8 +1,13 @@
-from PySide6.QtCore import QPoint, QSize, Qt
-from PySide6.QtGui import QFont, QFontMetrics, QPainter
+from PySide6.QtCore import QPoint, QSize, Qt, Signal
+from PySide6.QtGui import QFont, QFontMetrics, QMouseEvent, QPainter
 from PySide6.QtWidgets import QApplication, QSizePolicy, QWidget
 
-from .track_widgets.timeline_util import DETAIL_WINDOW_SIZE, frame_edge_x, window_frame_count
+from .track_widgets.timeline_util import (
+    DETAIL_WINDOW_SIZE,
+    detail_x_to_frame,
+    frame_edge_x,
+    window_frame_count,
+)
 
 
 class FrameRulerWidget(QWidget):
@@ -15,6 +20,8 @@ class FrameRulerWidget(QWidget):
         *args: Additional positional arguments for QWidget.
         **kwargs: Additional keyword arguments for QWidget.
     """
+
+    frame_seek_requested = Signal(int)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -159,3 +166,20 @@ class FrameRulerWidget(QWidget):
         this is used to keep from drawing ticks past the end of the video
         """
         self._num_frames = num_frames
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Seek to the clicked frame when double-clicking with the left mouse button."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            x0, bar_width = self._bar_span()
+            frame = detail_x_to_frame(
+                event.position().x() - x0,
+                bar_width,
+                self._current_frame,
+                self._window_size,
+                self._num_frames,
+            )
+            if frame is not None:
+                self.frame_seek_requested.emit(frame)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)

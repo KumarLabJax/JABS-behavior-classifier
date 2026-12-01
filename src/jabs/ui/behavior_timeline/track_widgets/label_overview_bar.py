@@ -5,11 +5,12 @@ from typing import cast
 
 import numpy as np
 import numpy.typing as npt
-from PySide6.QtCore import QSize, Qt, Slot
+from PySide6.QtCore import QSize, Qt, Signal, Slot
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QImage,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 from jabs.behavior_search import SearchHit
 
 from ...colors import BINARY_LABEL_COLOR_LUT, POSITION_MARKER_COLOR
-from .timeline_util import DETAIL_WINDOW_SIZE, diamond_at, window_frame_count
+from .timeline_util import DETAIL_WINDOW_SIZE, diamond_at, overview_x_to_frame, window_frame_count
 
 
 def _srgb_to_linear(v: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -128,6 +129,9 @@ class LabelOverviewBar(QWidget):
         **kwargs: Additional keyword arguments for QWidget.
     """
 
+    #: Emitted with the target frame index when the user double-clicks the bar.
+    frame_seek_requested = Signal(int)
+
     #: Binary label palette; see :data:`jabs.ui.colors.BINARY_LABEL_COLOR_LUT`
     #: for the index layout.
     COLOR_LUT: np.ndarray = BINARY_LABEL_COLOR_LUT
@@ -195,6 +199,16 @@ class LabelOverviewBar(QWidget):
         self._update_scale()
         self._update_bar()
         self.update()
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Seek to the clicked frame when double-clicking with the left mouse button."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            frame = overview_x_to_frame(event.position().x(), self.width(), self._num_frames)
+            if frame is not None:
+                self.frame_seek_requested.emit(frame)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         """Render the timeline label bar and highlight the current frame.

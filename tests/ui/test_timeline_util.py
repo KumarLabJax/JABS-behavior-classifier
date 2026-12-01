@@ -1,5 +1,6 @@
 """Tests for the shared detail-bar geometry helpers in jabs.ui."""
 
+import math
 from unittest import mock
 
 import numpy as np
@@ -9,7 +10,10 @@ from jabs.behavior_search import SearchHit
 
 try:
     from jabs.ui.behavior_timeline.track_widgets.timeline_util import (
+        detail_x_to_frame,
+        frame_edge_x,
         frame_pixel_widths,
+        overview_x_to_frame,
         render_search_hits,
         window_frame_count,
         window_geometry,
@@ -183,3 +187,94 @@ def test_render_search_hits_draws_hits_overlapping_the_window(
 ) -> None:
     """A hit sharing even one frame with the window is drawn."""
     assert _drew_anything(_render(_hit(start_frame, end_frame)))
+
+
+@pytest.mark.parametrize(
+    ("x", "width", "num_frames", "expected"),
+    [
+        (0.0, 1000, 1800, 0),
+        (500.0, 1000, 1800, 900),
+        (999.9, 1000, 1800, 1799),
+        (-10.0, 1000, 1800, 0),
+        (1200.0, 1000, 1800, 1799),
+    ],
+)
+def test_overview_x_to_frame_maps_and_clamps(
+    x: float, width: int, num_frames: int, expected: int
+) -> None:
+    """Overview click positions map linearly across [0, num_frames - 1] with clamping."""
+    assert overview_x_to_frame(x, width, num_frames) == expected
+
+
+@pytest.mark.parametrize(
+    ("x", "width", "num_frames"),
+    [
+        (10.0, 0, 1800),
+        (10.0, -5, 1800),
+        (10.0, 500, 0),
+        (math.nan, 500, 1800),
+        (math.inf, 500, 1800),
+    ],
+)
+def test_overview_x_to_frame_returns_none_on_invalid_inputs(
+    x: float, width: int, num_frames: int
+) -> None:
+    """Non-positive geometry, empty video, or non-finite coordinates return None."""
+    assert overview_x_to_frame(x, width, num_frames) is None
+
+
+@pytest.mark.parametrize("width", [1005, 600, 180, 1213])
+@pytest.mark.parametrize("window_offset", [0, 50, 100, 150, 200])
+def test_detail_x_to_frame_inverts_slot_center(width: int, window_offset: int) -> None:
+    """Clicking the continuous center of any window slot recovers that exact frame."""
+    window_size = 100
+    current_frame = 500
+    num_frames = 1800
+    fw = width / window_frame_count(window_size)
+    slot_center_x = (window_offset + 0.5) * fw
+
+    expected_frame = (current_frame - window_size) + window_offset
+    assert detail_x_to_frame(slot_center_x, width, current_frame, window_size, num_frames) == (
+        expected_frame
+    )
+
+
+@pytest.mark.parametrize("width", [1005, 600, 1213])
+@pytest.mark.parametrize("window_offset", [0, 50, 100, 150, 200])
+def test_detail_x_to_frame_inverts_frame_edge_x(width: int, window_offset: int) -> None:
+    """Clicking inside the drawn span of a non-collapsed slot recovers that exact frame."""
+    window_size = 100
+    current_frame = 500
+    num_frames = 1800
+    fw = width / window_frame_count(window_size)
+    left = frame_edge_x(window_offset, fw)
+    right = frame_edge_x(window_offset + 1, fw)
+    midpoint_x = (left + right) / 2.0
+
+    expected_frame = (current_frame - window_size) + window_offset
+    assert detail_x_to_frame(midpoint_x, width, current_frame, window_size, num_frames) == (
+        expected_frame
+    )
+
+
+def test_detail_x_to_frame_clamps_out_of_bounds_padding() -> None:
+    """Clicks in hatched start/end padding clamp cleanly to [0, num_frames - 1]."""
+    assert detail_x_to_frame(0.0, 1005, 0, 100, 1800) == 0
+    assert detail_x_to_frame(1004.0, 1005, 1799, 100, 1800) == 1799
+    assert detail_x_to_frame(-50.0, 1005, 500, 100, 1800) == 400
+
+
+@pytest.mark.parametrize(
+    ("x", "width", "window_size", "num_frames"),
+    [
+        (10.0, 0, 100, 1800),
+        (10.0, 500, -1, 1800),
+        (10.0, 500, 100, 0),
+        (math.nan, 500, 100, 1800),
+    ],
+)
+def test_detail_x_to_frame_returns_none_on_invalid_inputs(
+    x: float, width: int, window_size: int, num_frames: int
+) -> None:
+    """Invalid geometry, negative window size, empty video, or non-finite x returns None."""
+    assert detail_x_to_frame(x, width, 100, window_size, num_frames) is None

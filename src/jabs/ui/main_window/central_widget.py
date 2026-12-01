@@ -183,6 +183,7 @@ class CentralWidget(QtWidgets.QWidget):
         # timeline widgets
         self._jabs_timeline = BehaviorTimelineWidget(self)
         self._jabs_timeline.identity_selected.connect(self._select_identity_by_index)
+        self._jabs_timeline.frame_seek_requested.connect(self.seek_to_frame_only)
 
         # video player
         self._player_widget = PlayerWidget(self)

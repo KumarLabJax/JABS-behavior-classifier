@@ -57,6 +57,63 @@ def frame_edge_x(window_index: int, frame_width: float) -> int:
     return math.floor(window_index * frame_width)
 
 
+def overview_x_to_frame(x: float, width: int, num_frames: int) -> int | None:
+    """Map an x pixel position on an overview bar to a clamped video frame index.
+
+    Overview bars span ``[0, num_frames)`` linearly across ``[0, width)``. Out-of-range
+    x positions (e.g. from mouse release drift) clamp cleanly to the first or last
+    valid frame.
+
+    Args:
+        x: Horizontal coordinate in bar pixel space.
+        width: Total width of the overview bar in pixels.
+        num_frames: Total number of frames in the loaded video.
+
+    Returns:
+        Zero-based frame index in ``[0, num_frames - 1]``, or ``None`` if the bar
+        has non-positive width, no frames, or a non-finite ``x``.
+    """
+    if width <= 0 or num_frames <= 0 or not math.isfinite(x):
+        return None
+    frame = math.floor((x / width) * num_frames)
+    return max(0, min(num_frames - 1, frame))
+
+
+def detail_x_to_frame(
+    x: float,
+    width: int,
+    current_frame: int,
+    window_size: int,
+    num_frames: int,
+) -> int | None:
+    """Map an x pixel position in a sliding-window bar or ruler to a video frame.
+
+    Maps continuous window slot ``k`` spanning ``[k * fw, (k + 1) * fw)``
+    (where ``fw = width / window_frame_count(window_size)``, matching
+    :func:`frame_edge_x` across slot interiors) back to frame
+    ``(current_frame - window_size) + k``. Positions falling into hatched
+    out-of-bounds margins near the start or end of the video clamp to ``0`` or
+    ``num_frames - 1``.
+
+    Args:
+        x: Horizontal coordinate relative to the window's left edge, in pixels.
+        width: Total pixel width of the sliding window.
+        current_frame: Center frame of the sliding window.
+        window_size: Number of frames shown on each side of ``current_frame``.
+        num_frames: Total number of frames in the loaded video.
+
+    Returns:
+        Zero-based frame index in ``[0, num_frames - 1]``, or ``None`` if the window
+        has non-positive width, no frames, negative ``window_size``, or a non-finite ``x``.
+    """
+    if width <= 0 or num_frames <= 0 or window_size < 0 or not math.isfinite(x):
+        return None
+    window_frames = window_frame_count(window_size)
+    slot = max(0, min(window_frames - 1, math.floor((x * window_frames) / width)))
+    frame = (current_frame - window_size) + slot
+    return max(0, min(num_frames - 1, frame))
+
+
 @dataclass(frozen=True)
 class WindowGeometry:
     """Frame and pixel extents of a detail bar's sliding window.

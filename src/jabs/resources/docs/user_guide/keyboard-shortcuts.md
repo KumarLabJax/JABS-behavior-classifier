@@ -2,22 +2,23 @@
 
 ## Application
 
-| Action                      | Shortcut      |
-|-----------------------------|---------------|
-| Quit JABS                   | Ctrl+Q / ⌘Q   |
-| Export current frame        | Ctrl+E / ⌘E   |
-| Export training data        | Ctrl+T / ⌘T   |
-| Open behavior search dialog | Ctrl+F / ⌘F   |
+| Action                      | Shortcut    |
+|-----------------------------|-------------|
+| Quit JABS                   | Ctrl+Q / ⌘Q |
+| Export current frame        | Ctrl+E / ⌘E |
+| Export training data        | Ctrl+T / ⌘T |
+| Open behavior search dialog | Ctrl+F / ⌘F |
 
 ## Video Navigation
 
-| Action                        | Shortcut    |
-|-------------------------------|-------------|
-| Play / Pause video            | Space bar        |
-| Play current bout             | Shift+Space bar  |
-| Previous / Next frame         | ← / →       |
-| Move forward / back 10 frames | ↑ / ↓       |
-| Previous / Next video         | , / .       |
+| Action                        | Shortcut               |
+|-------------------------------|------------------------|
+| Play / Pause video            | Space bar              |
+| Play current bout             | Shift+Space bar        |
+| Previous / Next frame         | ← / →                  |
+| Move forward / back 10 frames | ↑ / ↓                  |
+| Previous / Next video         | , / .                  |
+| Seek to clicked frame         | Double-click timeline  |
 
 ## Labeling
 

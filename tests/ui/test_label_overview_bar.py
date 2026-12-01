@@ -1,7 +1,9 @@
 import pytest
 
 try:
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication, QWidget
 
     from jabs.ui.behavior_timeline.track_widgets.label_overview_bar import LabelOverviewBar
 
@@ -56,3 +58,37 @@ def test_highlight_span_not_shifted_by_separate_rounding() -> None:
     bar._current_frame = 114
 
     assert bar._highlight_span(3000 / 1000) == (4, 67)
+
+
+def _send_double_click(widget: QWidget, x: float, button: Qt.MouseButton) -> None:
+    """Dispatch a synthetic MouseButtonDblClick at ``(x, center_y)`` on ``widget``."""
+    pos = QPointF(x, max(widget.height() / 2.0, 1.0))
+    event = QMouseEvent(
+        QMouseEvent.Type.MouseButtonDblClick,
+        pos,
+        pos,
+        pos,
+        button,
+        button,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(widget, event)
+
+
+def test_double_click_overview_bar_emits_frame_seek_requested() -> None:
+    """Left double-click emits frame_seek_requested; right-click and empty video do not."""
+    bar = LabelOverviewBar()
+    bar.resize(1000, bar.sizeHint().height())
+    bar.set_num_frames(1800)
+
+    emitted: list[int] = []
+    bar.frame_seek_requested.connect(emitted.append)
+
+    _send_double_click(bar, 500.0, Qt.MouseButton.LeftButton)
+    _send_double_click(bar, 250.0, Qt.MouseButton.RightButton)
+    assert emitted == [900]
+
+    bar.set_num_frames(0)
+    _send_double_click(bar, 500.0, Qt.MouseButton.LeftButton)
+    assert emitted == [900]
+    bar.close()

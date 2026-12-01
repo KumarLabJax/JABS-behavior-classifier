@@ -1146,3 +1146,47 @@ def test_key_press_digit_ignores_out_of_range_modifiers_and_missing_pose() -> No
     )
     CentralWidget.keyPressEvent(stub, in_range_no_pose)
     controls.set_identity_index.assert_not_called()
+
+
+def test_seek_to_frame_only_seeks_and_clamps_when_paused() -> None:
+    """seek_to_frame_only seeks directly when paused, clamps bounds, and skips empty video."""
+    player = SimpleNamespace(
+        num_frames=1000,
+        is_playing_or_pending=False,
+        stop=MagicMock(),
+        seek_to_frame=MagicMock(),
+    )
+    stub = SimpleNamespace(_player_widget=player)
+
+    CentralWidget.seek_to_frame_only(stub, 425)
+    CentralWidget.seek_to_frame_only(stub, -5)
+    CentralWidget.seek_to_frame_only(stub, 5000)
+
+    player.stop.assert_not_called()
+    assert [call.args[0] for call in player.seek_to_frame.call_args_list] == [425, 0, 999]
+
+    player.num_frames = 0
+    player.seek_to_frame.reset_mock()
+    CentralWidget.seek_to_frame_only(stub, 10)
+    player.seek_to_frame.assert_not_called()
+
+
+def test_seek_to_frame_only_stops_playback_before_seeking() -> None:
+    """seek_to_frame_only stops active playback cleanly before seeking to frame_idx."""
+    call_order: list[str] = []
+    player = SimpleNamespace(num_frames=1000, is_playing_or_pending=True)
+
+    def _stop() -> None:
+        call_order.append("stop")
+        player.is_playing_or_pending = False
+
+    def _seek(frame: int) -> None:
+        call_order.append(f"seek:{frame}")
+
+    player.stop = _stop
+    player.seek_to_frame = _seek
+    stub = SimpleNamespace(_player_widget=player)
+
+    CentralWidget.seek_to_frame_only(stub, 910)
+
+    assert call_order == ["stop", "seek:910"]

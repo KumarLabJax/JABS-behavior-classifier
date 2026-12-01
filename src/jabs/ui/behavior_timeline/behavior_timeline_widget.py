@@ -193,6 +193,7 @@ class BehaviorTimelineWidget(QWidget):
         ACTIVE = 1
 
     identity_selected = Signal(int)
+    frame_seek_requested = Signal(int)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -215,6 +216,7 @@ class BehaviorTimelineWidget(QWidget):
         self._widget_to_identity_index: dict[QObject, int] = {}
         self._identity_selector_widget: _IdentitySelectorWidget | None = None
         self._frame_labels = FrameRulerWidget(self)
+        self._frame_labels.frame_seek_requested.connect(self.frame_seek_requested)
         self._pose: PoseLike | None = None
 
         self._classifier_mode: ClassifierMode = ClassifierMode.BINARY
@@ -241,6 +243,7 @@ class BehaviorTimelineWidget(QWidget):
         widget = LabelTrackWidget(parent, compact=self._identity_mode == self.IdentityMode.ALL)
         widget.num_frames = self.num_frames
         widget.framerate = self.framerate
+        widget.frame_seek_requested.connect(self.frame_seek_requested)
         return widget
 
     def _prediction_overview_widget_factory(self, parent) -> PredictionTrackWidget:
@@ -250,6 +253,7 @@ class BehaviorTimelineWidget(QWidget):
         )
         widget.num_frames = self.num_frames
         widget.framerate = self.framerate
+        widget.frame_seek_requested.connect(self.frame_seek_requested)
         return widget
 
     @property
@@ -504,6 +508,7 @@ class BehaviorTimelineWidget(QWidget):
                 none_pw.framerate = self.framerate
                 none_pw.set_color_lut(self._build_none_lut())
                 none_pw.setVisible(False)
+                none_pw.frame_seek_requested.connect(self.frame_seek_requested)
                 prediction_widgets.append(none_pw)
                 for behavior_name in self._behavior_names:
                     pw = PerClassPredictionTrackWidget(frame, compact=True)
@@ -511,6 +516,7 @@ class BehaviorTimelineWidget(QWidget):
                     pw.framerate = self.framerate
                     pw.set_color_lut(self._build_class_lut(behavior_name))
                     pw.setVisible(False)
+                    pw.frame_seek_requested.connect(self.frame_seek_requested)
                     prediction_widgets.append(pw)
             else:
                 combined_pw = None
@@ -570,6 +576,7 @@ class BehaviorTimelineWidget(QWidget):
             self._active_identity_index = None
         self._update_frame_border()
 
+        self._frame_labels.set_num_frames(self._num_frames)
         self._layout.addWidget(self._frame_labels)
         if identity_display_names:
             self._identity_selector_widget = _IdentitySelectorWidget(

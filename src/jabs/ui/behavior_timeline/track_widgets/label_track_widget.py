@@ -1,6 +1,6 @@
 import numpy as np
 import numpy.typing as npt
-from PySide6.QtCore import QSize, Slot
+from PySide6.QtCore import QSize, Signal, Slot
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
 from jabs.behavior_search import SearchHit
@@ -26,6 +26,8 @@ class LabelTrackWidget(QWidget):
         num_frames: int number of frames in the current video.
     """
 
+    frame_seek_requested = Signal(int)
+
     def __init__(self, *args, **kwargs) -> None:
         # need to strip "compact" out of kwargs before calling super
         compact = kwargs.pop("compact", False)
@@ -41,6 +43,8 @@ class LabelTrackWidget(QWidget):
 
         self._timeline_widget = self._timeline_widget_factory(self._container)
         self._label_widget = self._label_widget_factory(self._container, compact)
+        self._timeline_widget.frame_seek_requested.connect(self.frame_seek_requested)
+        self._label_widget.frame_seek_requested.connect(self.frame_seek_requested)
 
         self._set_layout()
 
