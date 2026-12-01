@@ -63,8 +63,8 @@ def frame_widget() -> Iterator[FrameWithOverlaysWidget]:
 def _mouse_event(
     event_type: QtCore.QEvent.Type,
     pos: QtCore.QPoint,
-    button: QtCore.Qt.MouseButton = QtCore.Qt.MouseButton.NoButton,
-    buttons: QtCore.Qt.MouseButton = QtCore.Qt.MouseButton.NoButton,
+    button: QtCore.Qt.MouseButton | None = None,
+    buttons: QtCore.Qt.MouseButton | None = None,
 ) -> QtGui.QMouseEvent:
     """Build a synthetic QMouseEvent at widget coordinates ``pos``."""
     pos_f = QtCore.QPointF(pos)
@@ -72,8 +72,8 @@ def _mouse_event(
         event_type,
         pos_f,
         pos_f,
-        button,
-        buttons,
+        QtCore.Qt.MouseButton.NoButton if button is None else button,
+        QtCore.Qt.MouseButton.NoButton if buttons is None else buttons,
         QtCore.Qt.KeyboardModifier.NoModifier,
     )
 
