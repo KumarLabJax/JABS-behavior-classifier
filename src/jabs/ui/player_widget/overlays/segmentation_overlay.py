@@ -69,7 +69,7 @@ class SegmentationOverlay(Overlay):
         if predictions is None or identity >= len(predictions):
             return SEGMENTATION_NO_PREDICTION_COLOR
         identity_predictions = predictions[identity]
-        if frame >= len(identity_predictions):
+        if frame < 0 or frame >= len(identity_predictions):
             # predictions come from the saved record and can be shorter than the video
             return SEGMENTATION_NO_PREDICTION_COLOR
         return segmentation_prediction_color(

@@ -192,6 +192,8 @@ def _draw_label_markers(
     side by side in that order, again matching the player, and the group as a whole
     keeps clear of the centroid.
     """
+    if frame_index < 0:
+        return
     marker_size, gap, pair_gap = native_label_marker_sizes(width, height)
     stride = marker_size + pair_gap
     group_width = (
@@ -203,7 +205,13 @@ def _draw_label_markers(
         if all(value is None for value in values):
             continue
 
-        shape = pose_est.get_identity_convex_hulls(identity)[frame_index]
+        hulls = pose_est.get_identity_convex_hulls(identity)
+        if isinstance(hulls, dict):
+            shape = hulls.get(frame_index)
+        elif frame_index >= len(hulls):
+            continue
+        else:
+            shape = hulls[frame_index]
         if shape is None:
             # No pose for this identity on this frame, so nothing to sit beside.
             continue

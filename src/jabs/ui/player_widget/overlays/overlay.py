@@ -70,12 +70,21 @@ class Overlay(QObject):
             identity (int): The identity index to get the centroid for.
 
         Returns:
-            tuple[float, float]: The (x, y) coordinates of the centroid or
-                None if there is no convex hull for the identity in the current frame.
+            Point | None: The centroid point or None if there is no convex hull
+                for the identity in the current frame.
         """
-        convex_hull = self.parent.pose.get_identity_convex_hulls(identity)[
-            self.parent.current_frame
-        ]
+        if self.parent.pose is None:
+            return None
+        frame = self.parent.current_frame
+        if frame < 0:
+            return None
+        hulls = self.parent.pose.get_identity_convex_hulls(identity)
+        if isinstance(hulls, dict):
+            convex_hull = hulls.get(frame)
+        elif frame >= len(hulls):
+            return None
+        else:
+            convex_hull = hulls[frame]
 
         if convex_hull is None:
             return None

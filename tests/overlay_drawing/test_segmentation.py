@@ -295,3 +295,31 @@ def test_a_contour_clipped_across_its_wrap_around_stays_in_one_piece() -> None:
 
     # The left edge runs between the two visible corners.
     assert _painted(image, 10, 30)
+
+
+@pytest.mark.parametrize("bad_frame", [-1, 10, 11])
+def test_out_of_range_frame_returns_no_contours_and_draws_nothing(bad_frame: int) -> None:
+    """Out-of-range frame indices (including VideoReader off-by-one EOF) must not raise."""
+    stub = StubPose(_padded(_SQUARE))
+    stub.num_frames = 10
+
+    assert identity_contours(stub, bad_frame, 0) == []
+    assert stub.requests == []
+
+    image = QtGui.QImage(80, 80, QtGui.QImage.Format.Format_RGB888)
+    image.fill(QtGui.QColor(0, 0, 0))
+    painter = QtGui.QPainter(image)
+    try:
+        draw_identity_segmentation(
+            painter,
+            stub,
+            bad_frame,
+            0,
+            to_output=lambda x, y: (round(x), round(y)),
+            line_width=1,
+            active=True,
+        )
+    finally:
+        painter.end()
+
+    assert not any(_painted(image, x, y) for x in range(0, 80, 10) for y in range(0, 80, 10))

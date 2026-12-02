@@ -228,3 +228,24 @@ def test_an_identity_without_a_convex_hull_is_skipped(monkeypatch):
     draw = _paint(overlay, monkeypatch)
 
     draw.assert_not_called()
+
+
+@pytest.mark.parametrize("frame_index", [-1, 4, 10])
+def test_out_of_range_frame_draws_nothing(monkeypatch, frame_index: int):
+    """Negative and past-end frame indices must not wrap around or raise IndexError."""
+    hull = SimpleNamespace(centroid=SimpleNamespace(x=_CENTROID_X, y=_CENTROID_Y))
+    overlay = _overlay(manual_labels=_labels(1), predicted_labels=_labels(0))
+    overlay.parent.pose.get_identity_convex_hulls = lambda identity: [hull] * (_FRAME + 1)
+    overlay.parent.current_frame = frame_index
+
+    draw = _paint(overlay, monkeypatch)
+
+    draw.assert_not_called()
+
+
+def test_get_centroid_returns_none_without_pose():
+    """Querying centroid when pose is cleared returns None."""
+    overlay = _overlay()
+    overlay.parent.pose = None
+
+    assert overlay.get_centroid(0) is None

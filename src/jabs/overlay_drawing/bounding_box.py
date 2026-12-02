@@ -95,7 +95,7 @@ def draw_identity_bounding_box(
     if not pose_has_bounding_boxes(pose):
         return
     bboxes = pose.get_bounding_boxes(identity)
-    if bboxes is None:
+    if bboxes is None or frame_index < 0 or frame_index >= len(bboxes):
         return
 
     # bbox format is [upper_left_x, upper_left_y], [lower_right_x, lower_right_y]

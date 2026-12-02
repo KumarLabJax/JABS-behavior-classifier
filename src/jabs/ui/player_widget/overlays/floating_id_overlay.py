@@ -295,10 +295,8 @@ class FloatingIdOverlay(Overlay):
         painter.setFont(self._font)
 
         for identity in identities:
-            shape = self.parent.pose.get_identity_convex_hulls(identity)[self.parent.current_frame]
-            if shape is not None:
-                center = shape.centroid
-
+            center = self.get_centroid(identity)
+            if center is not None:
                 color = (
                     ACTIVE_ID_COLOR if self.parent.is_drawn_active(identity) else INACTIVE_ID_COLOR
                 )

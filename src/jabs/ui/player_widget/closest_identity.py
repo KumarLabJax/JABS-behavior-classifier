@@ -37,13 +37,25 @@ def closest_identity(
         The nearest identity, or ``None`` when the subject has no pose on this frame,
         there is nobody else, or nobody qualifies.
     """
+    if frame_index < 0:
+        return None
+
     idx = KeypointIndex
+
+    def _hull_for_frame(identity: int):
+        hulls = pose.get_identity_convex_hulls(identity)
+        if isinstance(hulls, dict):
+            return hulls.get(frame_index)
+        if frame_index >= len(hulls):
+            return None
+        return hulls[frame_index]
 
     # An identity counts only where it is present: a slot that jabs.pose.slot_usable
     # marks unusable can still have enough valid points for a hull, but has no pose.
-    if not pose.identity_mask(subject)[frame_index]:
+    subject_mask = pose.identity_mask(subject)
+    if frame_index >= len(subject_mask) or not subject_mask[frame_index]:
         return None
-    ref_shape = pose.get_identity_convex_hulls(subject)[frame_index]
+    ref_shape = _hull_for_frame(subject)
     if ref_shape is None:
         return None
 
@@ -51,10 +63,13 @@ def closest_identity(
     closest_dist: float | None = None
 
     for curr_id in pose.identities:
-        if curr_id == subject or not pose.identity_mask(curr_id)[frame_index]:
+        if curr_id == subject:
+            continue
+        other_mask = pose.identity_mask(curr_id)
+        if frame_index >= len(other_mask) or not other_mask[frame_index]:
             continue
 
-        other_shape = pose.get_identity_convex_hulls(curr_id)[frame_index]
+        other_shape = _hull_for_frame(curr_id)
         if other_shape is None:
             continue
 
