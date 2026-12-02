@@ -15,10 +15,16 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     ../vm /behavior-classifier/vm
     ../*.* /behavior-classifier/
 
+%environment
+    export PATH=/opt/jabs/bin:$PATH
+
 %runscript
     exec jabs-classify "$@"
 
 %post
+    # install into a venv outside the source tree so it survives the cleanup below
+    export UV_PROJECT_ENVIRONMENT=/opt/jabs
+
     cd /behavior-classifier/
     uv sync --locked --compile-bytecode --no-editable
 
@@ -26,7 +32,8 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     # skip tests of GUI components that will fail since this Singularity image does not support the JABS gui
     uv run pytest --ignore=tests/test_search_bar_widget.py  tests
 
-    uv build && python3 -m pip install dist/*.whl
+    # drop the dev dependencies, keeping the locked runtime versions the tests ran against
+    uv sync --locked --compile-bytecode --no-editable --no-dev
 
     # Cleanup
     rm -R /behavior-classifier

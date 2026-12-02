@@ -15,6 +15,9 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     ../vm /behavior-classifier/vm
     ../*.* /behavior-classifier/
 
+%environment
+    export PATH=/opt/jabs/bin:$PATH
+
 %runscript
     exec jabs "$@"
 
@@ -34,6 +37,8 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
 
     export UV_SYSTEM_PYTHON=1
     export UV_PYTHON=/usr/local/bin/python
+    # install into a venv outside the source tree so it survives the cleanup below
+    export UV_PROJECT_ENVIRONMENT=/opt/jabs
 
     cd /behavior-classifier/
     uv sync --locked --compile-bytecode --no-editable
@@ -41,7 +46,8 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     # Run unittests to ensure build environment should work as intended
     uv run pytest tests
 
-    uv build && python3 -m pip install dist/*.whl
+    # drop the dev dependencies, keeping the locked runtime versions the tests ran against
+    uv sync --locked --compile-bytecode --no-editable --no-dev
 
     # Cleanup
     rm -R /behavior-classifier
