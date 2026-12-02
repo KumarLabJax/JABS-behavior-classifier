@@ -9,6 +9,7 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     mkdir -p ${SINGULARITY_ROOTFS}/behavior-classifier
 
 %files
+    ../packages /behavior-classifier/packages
     ../src /behavior-classifier/src
     ../tests /behavior-classifier/tests
     ../vm /behavior-classifier/vm
