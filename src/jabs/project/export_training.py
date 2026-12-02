@@ -56,6 +56,48 @@ def _write_pose_capabilities(out_h5: h5py.File, capabilities: AbstractSet[PoseCa
     )
 
 
+def _write_common_attributes(
+    out_h5: h5py.File,
+    capabilities: AbstractSet[PoseCapability],
+    classifier_type: "ClassifierType",
+    training_seed: int,
+) -> None:
+    """Write the attributes every training export carries, binary or multi-class.
+
+    The mode-specific attributes (``behavior`` for a binary export,
+    ``classifier_mode`` for a multi-class one) are written by the exporter itself.
+
+    Args:
+        out_h5: Open HDF5 file to write into.
+        capabilities: Pose capabilities the exported features were computed with.
+        classifier_type: The classifier type the data is exported for.
+        training_seed: Random seed that makes the training split reproducible.
+    """
+    out_h5.attrs["file_version"] = jabs.feature_extraction.FEATURE_VERSION
+    out_h5.attrs["app_version"] = jabs.version.version_str()
+    _write_pose_capabilities(out_h5, capabilities)
+    out_h5.attrs["classifier_type"] = classifier_type.value
+    out_h5.attrs["training_seed"] = training_seed
+
+
+def _write_features(out_h5: h5py.File, features: dict) -> None:
+    """Write the per-frame and window feature matrices into the ``features`` group.
+
+    Both exports lay the feature matrices out identically -- one dataset per
+    feature under ``features/per_frame`` and ``features/window`` -- which is what
+    lets :func:`jabs.project.read_training` read either file with one decoder.
+
+    Args:
+        out_h5: Open HDF5 file to write into.
+        features: Labeled feature data, whose ``per_frame`` and ``window`` entries
+            map a feature name to its column of values.
+    """
+    feature_group = out_h5.create_group("features")
+    for kind in ("per_frame", "window"):
+        for feature, data in features[kind].items():
+            feature_group.create_dataset(f"{kind}/{feature}", data=data)
+
+
 def _write_group_mapping(
     out_h5: h5py.File, group_mapping: dict[int, dict], string_type: np.dtype
 ) -> None:
@@ -125,18 +167,10 @@ def export_training_data(
     string_type = h5py.special_dtype(vlen=str)
 
     with h5py.File(out_file, "w") as out_h5:
-        out_h5.attrs["file_version"] = jabs.feature_extraction.FEATURE_VERSION
-        out_h5.attrs["app_version"] = jabs.version.version_str()
-        _write_pose_capabilities(out_h5, capabilities)
+        _write_common_attributes(out_h5, capabilities, classifier_type, training_seed)
         out_h5.attrs["behavior"] = behavior
         write_project_settings(out_h5, project.settings_manager.get_behavior(behavior), "settings")
-        out_h5.attrs["classifier_type"] = classifier_type.value
-        out_h5.attrs["training_seed"] = training_seed
-        feature_group = out_h5.create_group("features")
-        for feature, data in features["per_frame"].items():
-            feature_group.create_dataset(f"per_frame/{feature}", data=data)
-        for feature, data in features["window"].items():
-            feature_group.create_dataset(f"window/{feature}", data=data)
+        _write_features(out_h5, features)
 
         out_h5.create_dataset("group", data=features["groups"])
         out_h5.create_dataset("label", data=features["labels"])
@@ -189,12 +223,8 @@ def export_training_data_multiclass(
     class_names = [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
 
     with h5py.File(out_file, "w") as out_h5:
-        out_h5.attrs["file_version"] = jabs.feature_extraction.FEATURE_VERSION
-        out_h5.attrs["app_version"] = jabs.version.version_str()
-        _write_pose_capabilities(out_h5, capabilities)
+        _write_common_attributes(out_h5, capabilities, classifier_type, training_seed)
         out_h5.attrs["classifier_mode"] = ClassifierMode.MULTICLASS.value
-        out_h5.attrs["classifier_type"] = classifier_type.value
-        out_h5.attrs["training_seed"] = training_seed
 
         # Full ordered class list: class_names[i] is the name for class index i.
         names_ds = out_h5.create_dataset(
@@ -205,11 +235,7 @@ def export_training_data_multiclass(
 
         write_project_settings(out_h5, project.get_project_defaults(), "settings")
 
-        feature_group = out_h5.create_group("features")
-        for feature, data in features["per_frame"].items():
-            feature_group.create_dataset(f"per_frame/{feature}", data=data)
-        for feature, data in features["window"].items():
-            feature_group.create_dataset(f"window/{feature}", data=data)
+        _write_features(out_h5, features)
 
         # Label arrays stored by class index so behavior names are never used as HDF5 paths.
         labels_group = out_h5.create_group("labels")
