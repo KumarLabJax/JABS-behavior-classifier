@@ -88,12 +88,13 @@ def detail_x_to_frame(
 ) -> int | None:
     """Map an x pixel position in a sliding-window bar or ruler to a video frame.
 
-    Maps continuous window slot ``k`` spanning ``[k * fw, (k + 1) * fw)``
-    (where ``fw = width / window_frame_count(window_size)``, matching
-    :func:`frame_edge_x` across slot interiors) back to frame
-    ``(current_frame - window_size) + k``. Positions falling into hatched
-    out-of-bounds margins near the start or end of the video clamp to ``0`` or
-    ``num_frames - 1``.
+    Inverts :func:`frame_edge_x` at pixel column ``floor(x)`` so that clicking
+    on any visible frame boundary lands on the slot painted at that pixel
+    ``[frame_edge_x(k, fw), frame_edge_x(k + 1, fw))``, where
+    ``fw = width / window_frame_count(window_size)``. When frames are narrower
+    than one pixel (some slots occupy zero pixels), returns the slot painted at
+    that pixel column. Positions outside ``[0, width)`` or in hatched
+    out-of-bounds margins clamp to ``0`` or ``num_frames - 1``.
 
     Args:
         x: Horizontal coordinate relative to the window's left edge, in pixels.
@@ -109,7 +110,22 @@ def detail_x_to_frame(
     if width <= 0 or num_frames <= 0 or window_size < 0 or not math.isfinite(x):
         return None
     window_frames = window_frame_count(window_size)
-    slot = max(0, min(window_frames - 1, math.floor((x * window_frames) / width)))
+    if x < 0:
+        slot = 0
+    elif x >= width:
+        slot = window_frames - 1
+    else:
+        pixel = math.floor(x)
+        frame_width = width / window_frames
+        lo = 0
+        hi = window_frames - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if frame_edge_x(mid, frame_width) <= pixel:
+                lo = mid
+            else:
+                hi = mid - 1
+        slot = lo
     frame = (current_frame - window_size) + slot
     return max(0, min(num_frames - 1, frame))
 

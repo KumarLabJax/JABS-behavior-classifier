@@ -223,45 +223,82 @@ def test_overview_x_to_frame_returns_none_on_invalid_inputs(
     assert overview_x_to_frame(x, width, num_frames) is None
 
 
-@pytest.mark.parametrize("width", [1005, 600, 180, 1213])
-@pytest.mark.parametrize("window_offset", [0, 50, 100, 150, 200])
-def test_detail_x_to_frame_inverts_slot_center(width: int, window_offset: int) -> None:
-    """Clicking the continuous center of any window slot recovers that exact frame."""
-    window_size = 100
+@pytest.mark.parametrize(
+    ("x", "expected"),
+    [
+        (0.0, 9),
+        (2.99, 9),
+        (3.0, 10),
+        (3.2, 10),
+        (5.99, 10),
+        (6.0, 11),
+        (6.5, 11),
+        (9.99, 11),
+    ],
+)
+def test_detail_x_to_frame_matches_drawn_pixel_boundaries(x: float, expected: int) -> None:
+    """Floored frame_edge_x boundaries map to the slot actually painted at that pixel."""
+    # width=10, window_size=1 -> frame_width = 10/3, so frame_edge_x is 0, 3, 6, 10.
+    assert detail_x_to_frame(x, width=10, current_frame=10, window_size=1, num_frames=100) == (
+        expected
+    )
+    assert detail_x_to_frame(5.0, width=10, current_frame=10, window_size=0, num_frames=100) == 10
+
+
+@pytest.mark.parametrize("window_size", [1, 100])
+@pytest.mark.parametrize("width", [10, 180, 600, 1005, 1213])
+def test_detail_x_to_frame_matches_frame_pixel_widths_every_pixel(
+    width: int, window_size: int
+) -> None:
+    """Every widget pixel column seeks to the exact frame draw_frame_colors paints there."""
     current_frame = 500
     num_frames = 1800
-    fw = width / window_frame_count(window_size)
-    slot_center_x = (window_offset + 0.5) * fw
+    window_frames = window_frame_count(window_size)
+    frame_width = width / window_frames
+    geometry = window_geometry(current_frame, window_size, num_frames, frame_width)
+    painted_slots = np.repeat(np.arange(window_frames), frame_pixel_widths(geometry, frame_width))
+    assert len(painted_slots) == width
 
-    expected_frame = (current_frame - window_size) + window_offset
-    assert detail_x_to_frame(slot_center_x, width, current_frame, window_size, num_frames) == (
-        expected_frame
-    )
+    for px, expected_slot in enumerate(painted_slots):
+        expected_frame = geometry.start + int(expected_slot)
+        assert (
+            detail_x_to_frame(float(px), width, current_frame, window_size, num_frames)
+            == expected_frame
+        )
+        assert (
+            detail_x_to_frame(px + 0.5, width, current_frame, window_size, num_frames)
+            == expected_frame
+        )
 
 
 @pytest.mark.parametrize("width", [1005, 600, 1213])
 @pytest.mark.parametrize("window_offset", [0, 50, 100, 150, 200])
 def test_detail_x_to_frame_inverts_frame_edge_x(width: int, window_offset: int) -> None:
-    """Clicking inside the drawn span of a non-collapsed slot recovers that exact frame."""
+    """Clicking the left edge, midpoint, or rightmost pixel of a slot recovers its frame."""
     window_size = 100
     current_frame = 500
     num_frames = 1800
     fw = width / window_frame_count(window_size)
     left = frame_edge_x(window_offset, fw)
     right = frame_edge_x(window_offset + 1, fw)
-    midpoint_x = (left + right) / 2.0
+    assert right > left
 
     expected_frame = (current_frame - window_size) + window_offset
-    assert detail_x_to_frame(midpoint_x, width, current_frame, window_size, num_frames) == (
-        expected_frame
-    )
+    for click_x in (float(left), (left + right) / 2.0, float(right - 1)):
+        assert (
+            detail_x_to_frame(click_x, width, current_frame, window_size, num_frames)
+            == expected_frame
+        )
 
 
 def test_detail_x_to_frame_clamps_out_of_bounds_padding() -> None:
-    """Clicks in hatched start/end padding clamp cleanly to [0, num_frames - 1]."""
+    """Clicks outside [0, width) or in hatched start/end padding clamp cleanly."""
     assert detail_x_to_frame(0.0, 1005, 0, 100, 1800) == 0
     assert detail_x_to_frame(1004.0, 1005, 1799, 100, 1800) == 1799
     assert detail_x_to_frame(-50.0, 1005, 500, 100, 1800) == 400
+    assert detail_x_to_frame(1050.0, 1005, 500, 100, 1800) == 600
+    assert detail_x_to_frame(-50.0, 180, 500, 100, 1800) == 400
+    assert detail_x_to_frame(200.0, 180, 500, 100, 1800) == 600
 
 
 @pytest.mark.parametrize(
