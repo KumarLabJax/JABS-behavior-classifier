@@ -26,14 +26,14 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     export UV_PROJECT_ENVIRONMENT=/opt/jabs
 
     cd /behavior-classifier/
-    uv sync --locked --compile-bytecode --no-editable
+    uv sync --locked --compile-bytecode --no-editable --extra extra-classifiers
 
     # Run unittests to ensure build environment should work as intended
     # skip tests of GUI components that will fail since this Singularity image does not support the JABS gui
     uv run pytest --ignore=tests/test_search_bar_widget.py  tests
 
     # drop the dev dependencies, keeping the locked runtime versions the tests ran against
-    uv sync --locked --compile-bytecode --no-editable --no-dev
+    uv sync --locked --compile-bytecode --no-editable --extra extra-classifiers --no-dev
 
     # Cleanup
     rm -R /behavior-classifier
