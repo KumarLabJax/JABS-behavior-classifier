@@ -2823,6 +2823,12 @@ def test_perf_ui_interactive_header_o1_ring_search_debounce_and_clean_close(
             QTest.qWait(80)
             dlg.table.selectRow(0)
             QTest.qWait(80)
+            for _ in range(25):
+                if not dlg._scatter_redraw_timer.isActive():
+                    break
+                QTest.qWait(20)
+            QtWidgets.QApplication.processEvents()
+            assert not dlg._scatter_redraw_timer.isActive()
             with patch.object(dlg, "_draw_scatter", wraps=dlg._draw_scatter) as spy_draw:
                 dlg.table.selectRow(1)
                 QTest.qWait(70)
@@ -4339,6 +4345,169 @@ def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
     finally:
         dlg.close()
         assert not popup.isVisible()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_scatter_legend_stays_outside_axes_when_zoomed_and_toggles(
+    tmp_path: Path,
+) -> None:
+    """Verify the 2D map legend sits outside above axes on zoom/resize and respects visibility toggle."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "legend_zoom_proj", all_multiclass=True
+    )
+    records = list(base_rep.feature_matrix.records)
+    n_bouts = len(records)
+    assert n_bouts >= 6
+
+    patched_records = []
+    confusion = np.zeros(n_bouts, dtype=np.float32)
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            patched_records.append(
+                dc_replace(rec, source="labeled", origin_source="labeled", is_label_halo=False)
+            )
+            confusion[idx] = 0.15
+        elif idx == 1:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=True,
+                )
+            )
+            confusion[idx] = 0.25
+        elif idx == 2:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    behavior="Turn_Left",
+                    class_name="Turn_Left",
+                    is_positive=True,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior="Turn_Left",
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.85
+        else:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.20
+
+    rep = dc_replace(
+        base_rep,
+        feature_matrix=dc_replace(base_rep.feature_matrix, records=patched_records),
+        diagnostics=dc_replace(base_rep.diagnostics, confusion_scores=confusion),
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 620.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 625.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 110, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.5,
+        ),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        all_idx = dlg.behavior_combo.findData("__ALL_MC__")
+        assert all_idx >= 0
+        dlg.behavior_combo.blockSignals(True)
+        dlg.behavior_combo.setCurrentIndex(all_idx)
+        dlg.behavior_combo.blockSignals(False)
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg.qf_all_btn.setChecked(True)
+        dlg._on_queue_filter_pill_clicked(1)
+
+        # 1. PCA split canvas: legend must sit outside above axes and below title
+        dlg.scatter_canvas.resize(640, 420)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        leg_pca = dlg.scatter_ax.get_legend()
+        assert leg_pca is not None and leg_pca.get_visible()
+        renderer = dlg.scatter_fig.canvas.get_renderer()
+        assert (
+            leg_pca.get_window_extent(renderer).y0
+            >= dlg.scatter_ax.get_window_extent(renderer).y1 - 1.0
+        )
+        assert (
+            dlg.scatter_ax.title.get_window_extent(renderer).y0
+            >= leg_pca.get_window_extent(renderer).y1 - 1.0
+        )
+
+        # 2. Zoomed Arena Spatial Map: legend stays outside above axes frame
+        dlg._toggle_arena_map(True)
+        zoom_bounds = ((120.0, 220.0), (220.0, 120.0))
+        dlg._apply_scatter_zoom_limits(*zoom_bounds)
+        dlg.scatter_canvas.resize(640, 420)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        leg_arena = dlg.scatter_ax.get_legend()
+        assert leg_arena is not None and leg_arena.get_visible()
+        renderer = dlg.scatter_fig.canvas.get_renderer()
+        assert (
+            leg_arena.get_window_extent(renderer).y0
+            >= dlg.scatter_ax.get_window_extent(renderer).y1 - 1.0
+        )
+        assert (
+            dlg.scatter_ax.title.get_window_extent(renderer).y0
+            >= leg_arena.get_window_extent(renderer).y1 - 1.0
+        )
+
+        # 3. Toggle legend off via Show 2D Map Legend action without losing zoom
+        assert dlg.show_map_legend_action.isChecked()
+        dlg.show_map_legend_action.setChecked(False)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.scatter_ax.get_legend() is None
+        assert dlg._scatter_view_limits == zoom_bounds
+
+        # 4. Toggle legend back on and widen canvas -> reflows cleanly with multiple columns
+        dlg.show_map_legend_action.setChecked(True)
+        dlg.scatter_canvas.resize(1200, 520)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        leg_wide = dlg.scatter_ax.get_legend()
+        assert leg_wide is not None and leg_wide.get_visible()
+        assert getattr(leg_wide, "_ncols", 1) >= 2
+        renderer = dlg.scatter_fig.canvas.get_renderer()
+        assert (
+            leg_wide.get_window_extent(renderer).y0
+            >= dlg.scatter_ax.get_window_extent(renderer).y1 - 1.0
+        )
+        assert (
+            dlg.scatter_ax.title.get_window_extent(renderer).y0
+            >= leg_wide.get_window_extent(renderer).y1 - 1.0
+        )
+    finally:
+        dlg.close()
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
         QtWidgets.QApplication.processEvents()

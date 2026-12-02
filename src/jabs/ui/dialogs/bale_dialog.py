@@ -1013,6 +1013,58 @@ class _FlowLayout(QtWidgets.QLayout):
         return (y - eff.y()) + margins.top() + margins.bottom()
 
 
+def _place_outside_top_legend(
+    ax: Any,
+    title_text: str,
+    fig_w_in: float,
+    *,
+    title_fontsize: float = 11.5,
+    visible: bool = True,
+) -> None:
+    """Place a borderless horizontal legend outside above `ax` so it never obscures points."""
+    old_leg = ax.get_legend()
+    if old_leg is not None:
+        old_leg.remove()
+    handles, labels = ax.get_legend_handles_labels()
+    if not visible or not labels:
+        ax.set_title(
+            title_text,
+            fontsize=title_fontsize,
+            fontweight="bold",
+            color="#0F172A",
+            pad=8.0,
+        )
+        return
+    n_items = len(labels)
+    max_len = max((len(lbl) for lbl in labels), default=12)
+    col_w_in = max(1.15, 0.42 + 0.062 * max_len)
+    avail_w_in = max(2.2, float(fig_w_in) - 0.35)
+    leg_ncol = max(1, min(n_items, int(avail_w_in // col_w_in)))
+    leg_rows = (n_items + leg_ncol - 1) // leg_ncol
+    title_pad = 8.0 + 13.5 * leg_rows
+    ax.set_title(
+        title_text,
+        fontsize=title_fontsize,
+        fontweight="bold",
+        color="#0F172A",
+        pad=title_pad,
+    )
+    ax.legend(
+        handles,
+        labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 1.01),
+        ncol=leg_ncol,
+        fontsize=8.0,
+        frameon=False,
+        handletextpad=0.30,
+        columnspacing=0.80,
+        borderaxespad=0.0,
+        labelspacing=0.25,
+        markerscale=0.85,
+    )
+
+
 class _InteractiveAggCanvas(QtWidgets.QWidget):
     """Pure-Qt interactive Matplotlib canvas rendered offscreen via `FigureCanvasAgg`.
 
@@ -1043,6 +1095,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         interactive_scatter: bool = False,
         interactive_x_scrub: bool = False,
         interactive_y_pick: bool = False,
+        on_before_layout: Callable[[float], None] | None = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1052,6 +1105,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         self._interactive_scatter = interactive_scatter
         self._interactive_x_scrub = interactive_x_scrub
         self._interactive_y_pick = interactive_y_pick
+        self._on_before_layout = on_before_layout
         self._drag_mode: ScatterDragMode = "box"
         self._pixmap: QtGui.QPixmap | None = None
         self._pick_coords: np.ndarray | None = None
@@ -1135,6 +1189,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         """Stop all queued and coalesced render timers before widget deletion."""
         self._is_disposed = True
         self._render_pending = False
+        self._on_before_layout = None
         self._idle_render_timer.stop()
         self._resize_timer.stop()
         self._viewport_timer.stop()
@@ -1180,6 +1235,8 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         self.figure.set_size_inches(w_log / base_dpi, h_log / base_dpi, forward=False)
         layout_key = (w_log, h_log, round(dpr, 3))
         if self._layout_dirty or layout_key != self._last_layout_key:
+            if self._on_before_layout is not None:
+                self._on_before_layout(w_log / base_dpi)
             with contextlib.suppress(Exception), warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
                 self.figure.tight_layout(pad=0.65)
@@ -1770,6 +1827,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._bout_scatter_sel_artist: Any = None
         self._bout_scatter_vis_coords: np.ndarray | None = None
         self._bout_scatter_vis_map: dict[int, int] = {}
+        self._scatter_legend_title: str = ""
+        self._scatter_legend_title_fontsize: float = 11.5
+        self._scatter_outside_legend_active: bool = False
         self._video_table_mouse_press_btn: Qt.MouseButton | None = None
         self._pending_video_click_already_sought_row: int | None = None
         self._pending_select_video_after_refresh: str | None = None
@@ -2292,6 +2352,7 @@ class BaleDialog(QtWidgets.QDialog):
             self.scatter_fig,
             self.scatter_ax,
             interactive_scatter=True,
+            on_before_layout=self._on_scatter_before_layout,
             parent=scatter_panel,
         )
         self.scatter_canvas.point_clicked.connect(self._on_scatter_point_clicked)
@@ -3055,6 +3116,11 @@ class BaleDialog(QtWidgets.QDialog):
         self.sync_plot_to_queue_tab_action.setCheckable(True)
         self.sync_plot_to_queue_tab_action.setChecked(False)
         self.sync_plot_to_queue_tab_action.toggled.connect(lambda _c=False: self._draw_scatter())
+
+        self.show_map_legend_action = menu.addAction("Show 2D Map Legend")
+        self.show_map_legend_action.setCheckable(True)
+        self.show_map_legend_action.setChecked(True)
+        self.show_map_legend_action.toggled.connect(self._on_show_map_legend_toggled)
 
         menu.addSeparator()
         reset_beh_act = menu.addAction("↺ Reset Examined Flags (Current Behavior)…")
@@ -6201,6 +6267,41 @@ class BaleDialog(QtWidgets.QDialog):
         self._draw_scatter()
         self._update_inspector_card()
 
+    def _current_scatter_fig_width_in(self) -> float:
+        base_dpi = max(1.0, float(self.scatter_fig.dpi or 100.0))
+        w_px = int(self.scatter_canvas.width())
+        if w_px >= 80:
+            return float(w_px) / base_dpi
+        return float(self.scatter_fig.get_figwidth())
+
+    def _on_scatter_before_layout(self, fig_w_in: float) -> None:
+        if not self._scatter_outside_legend_active:
+            return
+        show_legend = bool(
+            hasattr(self, "show_map_legend_action") and self.show_map_legend_action.isChecked()
+        )
+        _place_outside_top_legend(
+            self.scatter_ax,
+            self._scatter_legend_title,
+            fig_w_in,
+            title_fontsize=self._scatter_legend_title_fontsize,
+            visible=show_legend,
+        )
+
+    def _on_show_map_legend_toggled(self, checked: bool) -> None:
+        if self._scatter_outside_legend_active:
+            _place_outside_top_legend(
+                self.scatter_ax,
+                self._scatter_legend_title,
+                self._current_scatter_fig_width_in(),
+                title_fontsize=self._scatter_legend_title_fontsize,
+                visible=bool(checked),
+            )
+            self.scatter_canvas.mark_layout_dirty()
+            self.scatter_canvas.draw_idle()
+        else:
+            self._draw_scatter()
+
     def _draw_scatter(self) -> None:
         if self._mode == "videos":
             self._draw_video_scatter()
@@ -6216,6 +6317,7 @@ class BaleDialog(QtWidgets.QDialog):
         records = self._report.feature_matrix.records
         is_spatial = self._proj_method == "spatial"
         if is_spatial and self._report.spatial is None:
+            self._scatter_outside_legend_active = False
             ax.set_aspect("auto", adjustable="box")
             ax.text(
                 0.5,
@@ -6262,6 +6364,7 @@ class BaleDialog(QtWidgets.QDialog):
             backdrop_indices = [gi for gi in backdrop_indices if np.isfinite(all_coords[gi]).all()]
 
         if not vis_indices:
+            self._scatter_outside_legend_active = False
             if is_spatial:
                 sp = self._report.spatial
                 assert sp is not None
@@ -6693,13 +6796,6 @@ class BaleDialog(QtWidgets.QDialog):
                 "subtypes": f"2D Sub-Types ({emb.optimal_k} Clusters • {lens_lbl}){filt_cnt_tag}{zoom_tag}",
             }
             title_txt = mode_titles[self._mode]
-        ax.set_title(
-            title_txt,
-            fontsize=11.5,
-            fontweight="bold",
-            color="#0F172A",
-            pad=8.0,
-        )
         ax.set_xlabel(xlab, fontsize=11.0, fontweight="bold", color="#1E293B")
         ax.set_ylabel(ylab, fontsize=11.0, fontweight="bold", color="#1E293B")
         ax.spines["top"].set_visible(False)
@@ -6710,13 +6806,18 @@ class BaleDialog(QtWidgets.QDialog):
             alpha=0.55 if is_spatial else 1.0,
             linewidth=0.8,
         )
-        ax.legend(
-            loc="upper right",
-            fontsize=8.5 if is_spatial else 9.0,
-            frameon=True,
-            facecolor="#FFFFFF",
-            framealpha=0.92,
-            edgecolor="#CBD5E1",
+        self._scatter_legend_title = title_txt
+        self._scatter_legend_title_fontsize = 11.5
+        self._scatter_outside_legend_active = True
+        show_legend = bool(
+            hasattr(self, "show_map_legend_action") and self.show_map_legend_action.isChecked()
+        )
+        _place_outside_top_legend(
+            ax,
+            title_txt,
+            self._current_scatter_fig_width_in(),
+            title_fontsize=11.5,
+            visible=show_legend,
         )
 
         if is_spatial:
@@ -8089,6 +8190,12 @@ class BaleDialog(QtWidgets.QDialog):
         if self._has_active_category_filter():
             act_all_cls = menu.addAction("✕ Reset Category Filters [Esc]")
             act_all_cls.triggered.connect(self._on_filter_reset_all)
+
+        menu.addSeparator()
+        act_legend = menu.addAction("Show 2D Map Legend")
+        act_legend.setCheckable(True)
+        act_legend.setChecked(self.show_map_legend_action.isChecked())
+        act_legend.toggled.connect(self.show_map_legend_action.setChecked)
 
         if menu.actions():
             menu.exec(global_pos)
@@ -10354,6 +10461,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._video_scatter_sel_artist = None
 
         if self._video_report is None:
+            self._scatter_outside_legend_active = False
             ax.text(
                 0.5,
                 0.5,
@@ -10380,6 +10488,7 @@ class BaleDialog(QtWidgets.QDialog):
             unlabeled_only=self._video_unlabeled_only,
         )
         if not base_recs:
+            self._scatter_outside_legend_active = False
             ax.text(
                 0.5,
                 0.5,
@@ -10462,7 +10571,6 @@ class BaleDialog(QtWidgets.QDialog):
             ("Extreme", "#1E40AF", "o", 64, 0.90, 5),
             ("Doubt/Fragile", "#B91C1C", "D", 62, 0.90, 6),
         )
-        n_leg_items = 0
         for grp_name, col_hex, mk, sz, alp, zord in group_specs:
             in_grp = [i for i, r in enumerate(base_recs) if _semantic_group(r) == grp_name]
             if not in_grp:
@@ -10493,7 +10601,6 @@ class BaleDialog(QtWidgets.QDialog):
                     zorder=zord,
                     label=f"{grp_name} ({len(in_act)})",
                 )
-                n_leg_items += 1
 
         # Highlight map box/lasso selection
         if self._video_lasso_selected:
@@ -10509,7 +10616,6 @@ class BaleDialog(QtWidgets.QDialog):
                     zorder=8,
                     label=f"Selected ({len(sel_loc)})",
                 )
-                n_leg_items += 1
 
         # Persistent selected-video ring artist for instant O(1) offset updates on row stepping
         if self._selected_video_name is not None and self._selected_video_name in names:
@@ -10547,35 +10653,25 @@ class BaleDialog(QtWidgets.QDialog):
             if self._video_report.include_all_multiclass
             else self._video_report.behavior
         )
-        fig_w_in = float(self.scatter_canvas.figure.get_figwidth())
-        leg_ncol = (
-            min(2, n_leg_items) if (n_leg_items >= 3 and fig_w_in < 5.6) else min(4, n_leg_items)
-        )
-        leg_rows = (n_leg_items + leg_ncol - 1) // max(1, leg_ncol) if n_leg_items > 0 else 0
-        ax.set_title(
-            f"Video Map • {scope_lbl} ({len(active_set)}/{len(base_recs)}){zoom_tag}",
-            fontsize=10.2,
-            fontweight="bold",
-            color="#0F172A",
-            pad=(34.0 if leg_rows >= 2 else 22.0) if n_leg_items > 0 else 8.0,
-        )
+        title_txt = f"Video Map • {scope_lbl} ({len(active_set)}/{len(base_recs)}){zoom_tag}"
         ax.set_xlabel("Behavior Bouts / Video", fontsize=9.5, fontweight="bold", color="#1E293B")
         ax.set_ylabel("Behavior Time (%)", fontsize=9.5, fontweight="bold", color="#1E293B")
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.grid(True, color="#E2E8F0", linewidth=0.8)
-        if n_leg_items > 0:
-            ax.legend(
-                loc="lower center",
-                bbox_to_anchor=(0.5, 1.01),
-                ncol=leg_ncol,
-                fontsize=8.0,
-                frameon=False,
-                handletextpad=0.25,
-                columnspacing=0.80,
-                borderaxespad=0.0,
-                markerscale=0.85,
-            )
+        self._scatter_legend_title = title_txt
+        self._scatter_legend_title_fontsize = 10.2
+        self._scatter_outside_legend_active = True
+        show_legend = bool(
+            hasattr(self, "show_map_legend_action") and self.show_map_legend_action.isChecked()
+        )
+        _place_outside_top_legend(
+            ax,
+            title_txt,
+            self._current_scatter_fig_width_in(),
+            title_fontsize=10.2,
+            visible=show_legend,
+        )
 
         hover_tips = [
             f"{_short_video_name(r.video)} • {r.primary_bucket}\n"
