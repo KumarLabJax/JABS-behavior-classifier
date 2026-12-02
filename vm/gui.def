@@ -44,6 +44,10 @@ From: ghcr.io/astral-sh/uv:python3.13-bookworm
     uv sync --locked --compile-bytecode --no-editable --extra extra-classifiers
 
     # Run unittests to ensure build environment should work as intended
+    # A --fakeroot build runs as root, and Chromium (QtWebEngine, used by the training
+    # report dialog) won't start as root with its sandbox enabled. Without this the UI
+    # tests hang. %post variables don't carry into the image, so the GUI keeps its sandbox.
+    export QTWEBENGINE_DISABLE_SANDBOX=1
     uv run pytest tests
 
     # drop the dev dependencies, keeping the locked runtime versions the tests ran against
