@@ -4,12 +4,13 @@ from unittest import mock
 
 import pytest
 
+from jabs.core.enums import ClassifierMode
+
 try:
     from PySide6.QtCore import QPointF, Qt
     from PySide6.QtGui import QMouseEvent
     from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
-    from jabs.core.enums import ClassifierMode
     from jabs.ui.behavior_timeline.behavior_timeline_widget import BehaviorTimelineWidget
 
     SKIP_UI_TESTS = False
