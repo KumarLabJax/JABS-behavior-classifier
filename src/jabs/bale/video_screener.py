@@ -394,17 +394,20 @@ def _load_video_annotation_details(
                 if vl is None or not hasattr(vl, "iter_identity_behavior_labels"):
                     continue
                 live_dict: dict[str, dict[str, list[dict[str, Any]]]] = {}
-                max_n = 0
+                # Frame count comes from the VideoLabels, which is what the JSON path
+                # reads too. TrackLabels exposes no frame count, so asking the tracks
+                # for one always yielded 0 and left every live-labeled video with
+                # num_frames == 0.
+                n_frames = int(getattr(vl, "num_frames", 0) or 0)
                 try:
                     for id_str, beh_key, tl in vl.iter_identity_behavior_labels():
                         blocks = tl.get_blocks()
                         if blocks:
                             live_dict.setdefault(str(id_str), {})[str(beh_key)] = blocks
-                            max_n = max(max_n, int(getattr(tl, "num_frames", 0) or 0))
                 except Exception:
                     continue
                 if live_dict:
-                    _merge_label_dict(v_name, live_dict, max_n)
+                    _merge_label_dict(v_name, live_dict, n_frames)
     except Exception:
         pass
 
