@@ -3339,3 +3339,41 @@ def test_pr608_round4_stale_and_missing_cache_counts_and_mc_video_refresh(
     )
     assert g_cnt == 2 and j_met is True
     clear_bout_extractor_cache()
+
+
+def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> None:
+    """Live VideoManager labels carry the video's frame count, not 0.
+
+    The live-label path is used for videos whose annotation JSON has not been written
+    yet. It reads the frame count from the `VideoLabels`, the same per-video count the
+    JSON path takes from the document, so a track labeled only near the start of a
+    video does not make the video look that short.
+    """
+    from jabs.bale.video_screener import _load_video_annotation_details
+    from jabs.project.video_labels import VideoLabels
+
+    n_frames = 900
+    video_name = "live_only.mp4"
+
+    video_labels = VideoLabels(video_name, n_frames)
+    track = video_labels.get_track_labels("0", "Grooming")
+    track.label_behavior(10, 40)
+    track.label_not_behavior(60, 90)
+
+    project = MagicMock()
+    project.project_paths.project_dir = tmp_path / "no_annotations_written"
+    project.settings_manager.behavior_names = ["Grooming"]
+    project.settings_manager.is_video_excluded.return_value = False
+    project.video_manager.videos = [video_name]
+    project.video_manager.load_video_labels.side_effect = (
+        lambda name: video_labels if name == video_name else None
+    )
+
+    details = _load_video_annotation_details(
+        project, "Grooming", is_multiclass=False, include_all_multiclass=False
+    )
+
+    entry = details[video_name][0]
+    assert entry["num_frames"] == n_frames
+    assert entry["pos_spans"] == [(10, 40)]
+    assert entry["neg_spans"] == [(60, 90)]
