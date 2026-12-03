@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from PySide6 import QtGui
 
+from jabs.core.utils.pose_util import identity_hull_at
 from jabs.overlay_drawing import (
     draw_identity_bounding_box,
     draw_identity_pose,
@@ -192,6 +193,8 @@ def _draw_label_markers(
     side by side in that order, again matching the player, and the group as a whole
     keeps clear of the centroid.
     """
+    if frame_index < 0:
+        return
     marker_size, gap, pair_gap = native_label_marker_sizes(width, height)
     stride = marker_size + pair_gap
     group_width = (
@@ -203,7 +206,7 @@ def _draw_label_markers(
         if all(value is None for value in values):
             continue
 
-        shape = pose_est.get_identity_convex_hulls(identity)[frame_index]
+        shape = identity_hull_at(pose_est, identity, frame_index)
         if shape is None:
             # No pose for this identity on this frame, so nothing to sit beside.
             continue

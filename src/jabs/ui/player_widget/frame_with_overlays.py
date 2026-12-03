@@ -821,15 +821,16 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
 
         # Step 3: Draw the scaled pixmap in the center of the widget
         painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
-        painter.drawPixmap(point, scaled_pix)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+            painter.drawPixmap(point, scaled_pix)
 
-        # Step 4: Draw overlays in widget coordinates, but only if inside crop_rect
-        for overlay in self.overlays:
-            overlay.paint(painter, crop_rect)
-
-        painter.end()
+            # Step 4: Draw overlays in widget coordinates, but only if inside crop_rect
+            for overlay in self.overlays:
+                overlay.paint(painter, crop_rect)
+        finally:
+            painter.end()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
         """Handle mouse move events for viewport panning and overlay hover interaction.

@@ -439,3 +439,40 @@ def test_render_overlay_frame_ignores_landmarks_without_data(blank_frame: np.nda
     )
 
     assert (result == blank_frame).all()
+
+
+@pytest.mark.parametrize("frame_index", [-1, 5, 6])
+def test_render_overlay_frame_skips_out_of_range_frame(
+    blank_frame: np.ndarray, frame_index: int
+) -> None:
+    """All export overlays skip cleanly when frame_index is outside pose.num_frames."""
+
+    class _AllEnabledStubPose(_BoxedPose):
+        def __init__(self) -> None:
+            super(_BoxedPose, self).__init__(
+                num_frames=5,
+                identities=[0],
+                has_segmentation=True,
+                contours=True,
+            )
+            self.has_bounding_boxes = True
+
+    pose = _AllEnabledStubPose()
+    # Longer than pose.num_frames so _draw_label_markers relies on the hull bounds guard.
+    overlay = LabelMarkerOverlay(
+        manual_labels=[np.ones(10, dtype=np.int8)],
+        predicted_labels=[np.ones(10, dtype=np.int8)],
+    )
+
+    result = render_overlay_frame(
+        blank_frame,
+        pose,
+        frame_index,
+        draw_pose=True,
+        draw_segmentation=True,
+        draw_bounding_boxes=True,
+        label_overlay=overlay,
+    )
+
+    assert (result == blank_frame).all()
+    assert pose.segmentation_calls == []
