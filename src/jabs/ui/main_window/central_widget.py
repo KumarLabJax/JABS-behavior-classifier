@@ -2926,9 +2926,14 @@ class CentralWidget(QtWidgets.QWidget):
         num_frames = self._player_widget.num_frames
         if num_frames <= 0:
             return
+        clamped = max(0, min(int(frame_idx), num_frames - 1))
         if self._player_widget.is_playing_or_pending:
             self._player_widget.stop()
-        clamped = max(0, min(int(frame_idx), num_frames - 1))
+            # Frames the player thread queued before it stopped are still waiting in the
+            # event loop, and each one moves the slider. Seek after they have been
+            # delivered so the last of them doesn't override the seek.
+            QtCore.QTimer.singleShot(0, lambda: self._player_widget.seek_to_frame(clamped))
+            return
         self._player_widget.seek_to_frame(clamped)
 
     def sync_external_video_labels(
