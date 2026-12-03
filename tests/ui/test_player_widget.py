@@ -3,6 +3,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+from shapely.geometry import box as shapely_box
 
 try:
     from PySide6 import QtCore, QtGui
@@ -477,8 +478,6 @@ def test_paint_event_survives_frame_past_pose_num_frames(
     qapp: "QApplication", frame_index: int
 ) -> None:
     """Overlays must skip cleanly when a seek-imprecise frame index is out of range."""
-    from shapely.geometry import box as shapely_box
-
     widget = PlayerWidget()
     frame_widget = widget._frame_widget
     n_frames = 10
@@ -545,8 +544,6 @@ def test_bounding_box_overlay_keeps_painter_balanced_when_tab_exceeds_frame(
     qapp: "QApplication",
 ) -> None:
     """Skipping an oversized identity tab or unwinding on error balances save/restore."""
-    from jabs.ui.player_widget.overlays.bounding_box import BoundingBoxOverlay
-
     widget = PlayerWidget()
     frame_widget = widget._frame_widget
     pose = mock.Mock(has_bounding_boxes=True, identities=[0, 1])

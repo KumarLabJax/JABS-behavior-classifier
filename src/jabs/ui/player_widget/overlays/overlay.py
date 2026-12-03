@@ -4,6 +4,8 @@ from PySide6 import QtCore, QtGui
 from PySide6.QtCore import QEvent, QObject
 from shapely import Point
 
+from jabs.core.utils.pose_util import identity_hull_at
+
 if TYPE_CHECKING:
     from ..frame_with_overlays import FrameWithOverlaysWidget
 
@@ -75,17 +77,7 @@ class Overlay(QObject):
         """
         if self.parent.pose is None:
             return None
-        frame = self.parent.current_frame
-        if frame < 0:
-            return None
-        hulls = self.parent.pose.get_identity_convex_hulls(identity)
-        if isinstance(hulls, dict):
-            convex_hull = hulls.get(frame)
-        elif frame >= len(hulls):
-            return None
-        else:
-            convex_hull = hulls[frame]
-
+        convex_hull = identity_hull_at(self.parent.pose, identity, self.parent.current_frame)
         if convex_hull is None:
             return None
 

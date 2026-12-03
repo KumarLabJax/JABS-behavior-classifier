@@ -28,6 +28,7 @@ import numpy as np
 import numpy.typing as npt
 from PySide6 import QtGui
 
+from jabs.core.utils.pose_util import identity_hull_at
 from jabs.overlay_drawing import (
     draw_identity_bounding_box,
     draw_identity_pose,
@@ -205,13 +206,7 @@ def _draw_label_markers(
         if all(value is None for value in values):
             continue
 
-        hulls = pose_est.get_identity_convex_hulls(identity)
-        if isinstance(hulls, dict):
-            shape = hulls.get(frame_index)
-        elif frame_index >= len(hulls):
-            continue
-        else:
-            shape = hulls[frame_index]
+        shape = identity_hull_at(pose_est, identity, frame_index)
         if shape is None:
             # No pose for this identity on this frame, so nothing to sit beside.
             continue

@@ -3,8 +3,9 @@
 import numpy as np
 import pytest
 from shapely.geometry import MultiPoint
+from shapely.geometry.base import BaseGeometry
 
-from jabs.core.utils.pose_util import build_identity_mask, identity_centroids
+from jabs.core.utils.pose_util import build_identity_mask, identity_centroids, identity_hull_at
 
 
 class _StubPose:
@@ -171,3 +172,19 @@ def test_build_identity_mask_no_frames() -> None:
     mask = build_identity_mask(np.zeros((0, 12), dtype=np.uint16), min_valid_keypoints=3)
 
     assert mask.shape == (0,)
+
+
+@pytest.mark.parametrize(
+    ("frame_index", "expected_index"),
+    [(0, 0), (1, None), (2, 2), (-1, None), (3, None), (10, None)],
+    ids=["first", "no-hull", "last", "negative", "one-past-end", "far-past-end"],
+)
+def test_identity_hull_at(
+    square_hull: BaseGeometry, frame_index: int, expected_index: int | None
+) -> None:
+    """In-range frames return that frame's hull; frames outside the video return None."""
+    hulls = [square_hull, None, square_hull.buffer(1.0)]
+    poses = _StubPose(np.ones(len(hulls), dtype=np.uint8), hulls)
+
+    expected = None if expected_index is None else hulls[expected_index]
+    assert identity_hull_at(poses, 0, frame_index) is expected

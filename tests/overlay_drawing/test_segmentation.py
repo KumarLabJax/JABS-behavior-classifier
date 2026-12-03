@@ -41,6 +41,8 @@ _SQUARE = [(10, 10), (50, 10), (50, 50), (10, 50)]
 class StubPose:
     """Minimal pose stand-in returning canned segmentation data, one window per request."""
 
+    num_frames = 10
+
     def __init__(self, contours: np.ndarray | None, has_segmentation: bool = True) -> None:
         self._contours = contours
         self.has_segmentation = has_segmentation

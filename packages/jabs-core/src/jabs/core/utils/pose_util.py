@@ -5,6 +5,7 @@ from collections.abc import Generator, Iterable
 import numpy as np
 import numpy.typing as npt
 import shapely
+from shapely.geometry.base import BaseGeometry
 
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
@@ -103,3 +104,28 @@ def identity_centroids(poses: PoseLike, identity: int) -> npt.NDArray[np.float32
     centroids[frames, 0] = shapely.get_x(hull_centroids)
     centroids[frames, 1] = shapely.get_y(hull_centroids)
     return centroids
+
+
+def identity_hull_at(poses: PoseLike, identity: int, frame_index: int) -> BaseGeometry | None:
+    """Return an identity's convex hull on one frame, or None when there is none.
+
+    A frame index outside the video returns None rather than raising ``IndexError`` or,
+    for a negative index, wrapping around to a frame at the end. The video player can
+    report a frame just past the end of the video, so callers that draw or hit-test the
+    current frame need this.
+
+    Args:
+        poses: Pose estimation object to read the convex hulls from.
+        identity: Identity whose hull to return.
+        frame_index: Frame to look up.
+
+    Returns:
+        The identity's convex hull on ``frame_index``, or None if the frame is outside the
+        video or the identity has no hull on it.
+    """
+    if frame_index < 0:
+        return None
+    hulls = poses.get_identity_convex_hulls(identity)
+    if frame_index >= len(hulls):
+        return None
+    return hulls[frame_index]

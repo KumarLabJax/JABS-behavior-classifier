@@ -7,11 +7,11 @@ changes, so the result wants computing once per frame and reusing.
 """
 
 import numpy as np
-from shapely.geometry.base import BaseGeometry
 
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.utils import signed_angle_degrees
+from jabs.core.utils.pose_util import identity_hull_at
 from jabs.feature_extraction.social_features.social_distance import ClosestIdentityInfo
 
 # Beyond this half-angle either side of the subject's nose, an animal is behind it.
@@ -43,20 +43,12 @@ def closest_identity(
 
     idx = KeypointIndex
 
-    def _hull_for_frame(identity: int) -> BaseGeometry | None:
-        hulls = pose.get_identity_convex_hulls(identity)
-        if isinstance(hulls, dict):
-            return hulls.get(frame_index)
-        if frame_index >= len(hulls):
-            return None
-        return hulls[frame_index]
-
     # An identity counts only where it is present: a slot that jabs.pose.slot_usable
     # marks unusable can still have enough valid points for a hull, but has no pose.
     subject_mask = pose.identity_mask(subject)
     if frame_index >= len(subject_mask) or not subject_mask[frame_index]:
         return None
-    ref_shape = _hull_for_frame(subject)
+    ref_shape = identity_hull_at(pose, subject, frame_index)
     if ref_shape is None:
         return None
 
@@ -70,7 +62,7 @@ def closest_identity(
         if frame_index >= len(other_mask) or not other_mask[frame_index]:
             continue
 
-        other_shape = _hull_for_frame(curr_id)
+        other_shape = identity_hull_at(pose, curr_id, frame_index)
         if other_shape is None:
             continue
 

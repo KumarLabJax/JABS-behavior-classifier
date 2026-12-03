@@ -71,10 +71,7 @@ def draw_identity_pose(
         active: Whether this is the active identity. Inactive identities are drawn more
             translucent.
     """
-    if frame_index < 0:
-        return
-    num_frames = getattr(pose, "num_frames", None)
-    if num_frames is not None and frame_index >= num_frames:
+    if frame_index < 0 or frame_index >= pose.num_frames:
         return
     points, mask = pose.get_points(frame_index, identity)
     if points is None or mask is None:
