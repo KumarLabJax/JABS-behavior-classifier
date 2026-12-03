@@ -7,6 +7,7 @@ changes, so the result wants computing once per frame and reusing.
 """
 
 import numpy as np
+from shapely.geometry.base import BaseGeometry
 
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
@@ -42,7 +43,7 @@ def closest_identity(
 
     idx = KeypointIndex
 
-    def _hull_for_frame(identity: int):
+    def _hull_for_frame(identity: int) -> BaseGeometry | None:
         hulls = pose.get_identity_convex_hulls(identity)
         if isinstance(hulls, dict):
             return hulls.get(frame_index)
