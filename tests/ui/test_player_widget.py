@@ -251,6 +251,22 @@ def test_end_of_file_from_a_seek_leaves_the_position_alone(qapp: "QApplication")
     assert emitted == []
 
 
+def test_end_of_file_from_a_seek_keeps_the_current_frame_displayed(qapp: "QApplication") -> None:
+    """The empty image a seek emits at end of file must not replace the displayed frame.
+
+    The player thread emits ``None`` for the image, which arrives as an empty QImage.
+    """
+    widget, _thread = _widget_with_mock_thread(num_frames=10)
+    image = QtGui.QImage(8, 8, QtGui.QImage.Format.Format_RGB888)
+    image.fill(QtGui.QColor(60, 60, 60))
+    widget._display_image(image, 7)
+
+    widget._display_image(QtGui.QImage(), -1)
+
+    assert widget._frame_widget.current_frame == 7
+    assert not widget._frame_widget.pixmap().isNull()
+
+
 def test_slider_release_seeks_immediately_and_drops_pending_seek(qapp) -> None:
     """Releasing the slider shows its final frame at once, without a stale seek after it."""
     widget, thread = _widget_with_mock_thread()

@@ -858,6 +858,10 @@ class PlayerWidget(QtWidgets.QWidget):
         that arrives after this one during playback, so the overlays would be drawn
         against the previous frame.
         """
+        if frame_number < 0:
+            # a seek reached the end of the file, which comes with no image; keep
+            # showing the current frame rather than blanking it
+            return
         self._frame_widget.update_frame(image, self._clamp_to_last_frame(frame_number))
 
     @QtCore.Slot(int)
