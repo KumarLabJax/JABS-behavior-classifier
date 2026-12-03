@@ -492,6 +492,7 @@ class _FilterPopup(QtWidgets.QFrame):
     """Floating frameless popup container tracking dismiss time for toggle-button debouncing."""
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        """Initialize the floating frameless filter popup frame."""
         super().__init__(
             parent,
             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
@@ -523,6 +524,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         max_width: int = 235,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
+        """Initialize the stay-open multi-select category filter button and scroll popup."""
         super().__init__(parent)
         self._get_spec_fn = get_spec_fn
         self._on_toggle_fn = on_toggle_fn
@@ -569,6 +571,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         return self._popup
 
     def _on_button_clicked(self) -> None:
+        """Toggle popup visibility while debouncing immediate reopen after focus-loss dismiss."""
         if self._popup.isVisible():
             self._popup.hide()
             return
@@ -652,6 +655,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
             self._update_panel_widgets_in_place(active_spec)
 
     def _on_section_all_clicked(self) -> None:
+        """Reset all rows in the clicked filter section to their inclusive state."""
         sender = self.sender()
         if isinstance(sender, QtWidgets.QPushButton):
             group = sender.property("filter_group")
@@ -659,6 +663,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
                 self._on_section_all_fn(group)
 
     def _on_checkbox_toggled(self, checked: bool) -> None:
+        """Forward row checkbox state changes to the parent dialog filter handler."""
         sender = self.sender()
         if isinstance(sender, QtWidgets.QCheckBox):
             group = sender.property("filter_group")
@@ -667,6 +672,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
                 self._on_toggle_fn(group, key, bool(checked))
 
     def _on_only_clicked(self) -> None:
+        """Solo the clicked filter row within its section via the parent handler."""
         sender = self.sender()
         if isinstance(sender, QtWidgets.QPushButton):
             group = sender.property("filter_group")
@@ -675,6 +681,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
                 self._on_solo_fn(group, key)
 
     def _clear_layout_items(self, layout: QtWidgets.QLayout) -> None:
+        """Recursively detach and schedule deletion for all child widgets and sublayouts."""
         while layout.count():
             item = layout.takeAt(0)
             if item is None:
@@ -710,6 +717,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         self._popup.setFixedSize(target_w, target_h)
 
     def _rebuild_panel_widgets(self, spec: dict[str, Any]) -> None:
+        """Rebuild popup section headers, row checkboxes, Only buttons, and footer from `spec`."""
         self._checkboxes.clear()
         self._only_buttons.clear()
         self._section_all_buttons.clear()
@@ -822,6 +830,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         self._resize_popup_to_contents()
 
     def _update_panel_widgets_in_place(self, spec: dict[str, Any]) -> None:
+        """Update popup row labels, checkmarks, header buttons, and summary counts in-place."""
         sections: list[dict[str, Any]] = spec["sections"]
         for sec in sections:
             group = str(sec["group"])
@@ -3619,6 +3628,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._on_subtypes_controls_changed()
 
     def _on_subtypes_controls_changed(self) -> None:
+        """Apply Sub-Types scope, lens, or k changes and recompute the embedding."""
         scope_val = self.subtypes_scope_combo.currentData()
         self._subtypes_scope = "all_labeled" if scope_val == "all_labeled" else "pos_only"
         self._subtypes_lens_ui = str(self.subtypes_lens_combo.currentData() or "intrinsic")
@@ -3670,6 +3680,7 @@ class BaleDialog(QtWidgets.QDialog):
     # Mode & Option Switching (Instant Warm Switch Where Possible)
     # ------------------------------------------------------------------
     def _on_recalc_btn_clicked(self) -> None:
+        """Recompute either the video summary or bout embedding for the active mode."""
         if self._mode == "videos":
             self.refresh_video_summary(force=True)
         else:
@@ -3975,6 +3986,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     @staticmethod
     def _is_bout_unlabeled(rec: BoutRecord, unlabeled_ids: set[int]) -> bool:
+        """Return True if a bout is unlabeled in the current session or source record."""
         return rec.bout_id in unlabeled_ids or rec.source == "unlabeled"
 
     @property
@@ -3988,10 +4000,20 @@ class BaleDialog(QtWidgets.QDialog):
 
     @_class_filter.setter
     def _class_filter(self, value: str) -> None:
-        key = str(value or "all")
-        self._selected_class_filters = None if key == "all" else {key}
+        """Set a single canonical class filter, resetting unknown keys to `all`."""
+        key = self._normalize_class_key(str(value or "all"))
+        if key == "all":
+            self._selected_class_filters = None
+            return
+        if self._report is not None:
+            eligible = self._mode_eligible_indices()
+            valid_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
+            self._selected_class_filters = {key} if key in valid_keys else None
+        else:
+            self._selected_class_filters = {key}
 
     def _is_all_multiclass_view(self) -> bool:
+        """Return whether the active report or behavior selector displays all multiclass labels."""
         if self._report is None:
             return False
         return bool(
@@ -4023,7 +4045,7 @@ class BaleDialog(QtWidgets.QDialog):
         if is_rev:
             return "reviewed"
         if self._mode == "predict":
-            if bool(getattr(rec, "is_label_halo", False)):
+            if self._bout_is_label_halo(b_idx):
                 return "label_edge"
             if self._bout_is_flagged(b_idx):
                 return "flagged"
@@ -4044,6 +4066,11 @@ class BaleDialog(QtWidgets.QDialog):
 
         include_all_mc = self._is_all_multiclass_view()
         selected_classes = self._selected_class_filters
+        hide_neg_row = (
+            self._mode == "subtypes"
+            and self._effective_subtype_scope() == "pos_only"
+            and counts.get("neg", 0) == 0
+        )
         rows: list[dict[str, Any]] = []
         if include_all_mc:
             cls_keys = sorted(k for k in counts if k.startswith("class:"))
@@ -4060,17 +4087,18 @@ class BaleDialog(QtWidgets.QDialog):
                         "checked": selected_classes is None or k in selected_classes,
                     }
                 )
-            n_neg = counts.get("neg", 0)
-            rows.append(
-                {
-                    "key": "neg",
-                    "label": f"- None ({n_neg})",
-                    "short": "None",
-                    "count": n_neg,
-                    "color": "#377EB8",
-                    "checked": selected_classes is None or "neg" in selected_classes,
-                }
-            )
+            if not hide_neg_row:
+                n_neg = counts.get("neg", 0)
+                rows.append(
+                    {
+                        "key": "neg",
+                        "label": f"- None ({n_neg})",
+                        "short": "None",
+                        "count": n_neg,
+                        "color": "#377EB8",
+                        "checked": selected_classes is None or "neg" in selected_classes,
+                    }
+                )
         else:
             beh = self._selected_single_behavior() or self._report.behavior
             neg_lbl = "None" if self._report.is_multiclass else f"Not-{beh}"
@@ -4086,19 +4114,20 @@ class BaleDialog(QtWidgets.QDialog):
                     "checked": selected_classes is None or "pos" in selected_classes,
                 }
             )
-            rows.append(
-                {
-                    "key": "neg",
-                    "label": f"- {neg_lbl} ({n_neg})",
-                    "short": f"- {neg_lbl}",
-                    "count": n_neg,
-                    "color": "#475569",
-                    "checked": selected_classes is None or "neg" in selected_classes,
-                }
-            )
+            if not hide_neg_row:
+                rows.append(
+                    {
+                        "key": "neg",
+                        "label": f"- {neg_lbl} ({n_neg})",
+                        "short": f"- {neg_lbl}",
+                        "count": n_neg,
+                        "color": "#475569",
+                        "checked": selected_classes is None or "neg" in selected_classes,
+                    }
+                )
 
         n_unlbl = counts.get("unlabeled", 0)
-        if n_unlbl > 0 or (selected_classes is not None and "unlabeled" in selected_classes):
+        if n_unlbl > 0:
             rows.append(
                 {
                     "key": "unlabeled",
@@ -4109,23 +4138,22 @@ class BaleDialog(QtWidgets.QDialog):
                     "checked": selected_classes is None or "unlabeled" in selected_classes,
                 }
             )
-        # Keep any class key explicitly active in `_selected_class_filters` even if 0 rows remain
-        if selected_classes is not None:
-            present = {str(r["key"]) for r in rows}
-            for extra_k in sorted(selected_classes):
-                if extra_k not in present:
-                    cname = extra_k.split(":", 1)[1] if extra_k.startswith("class:") else extra_k
-                    rows.append(
-                        {
-                            "key": extra_k,
-                            "label": f"● {cname} (0)",
-                            "short": cname,
-                            "count": 0,
-                            "color": "#475569",
-                            "checked": True,
-                        }
-                    )
         return rows
+
+    def _sanitize_class_filters(self, eligible: list[int]) -> None:
+        """Drop stale or invalid keys from `_selected_class_filters`, resetting to `all` if none stay valid."""
+        if (
+            self._report is None
+            or self._selected_class_filters is None
+            or not self._selected_class_filters
+        ):
+            return
+        valid_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
+        kept = self._selected_class_filters & valid_keys
+        if not kept or (valid_keys and kept >= valid_keys):
+            self._selected_class_filters = None
+        else:
+            self._selected_class_filters = kept
 
     def _available_state_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
         """Build disjoint Status/Category rows matching legend categories with live counts."""
@@ -4226,6 +4254,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "tooltip": "",
             }
         eligible = self._mode_eligible_indices()
+        self._sanitize_class_filters(eligible)
         class_rows = self._available_class_rows(eligible)
         state_rows = self._available_state_rows(eligible)
         sel_rows = self._available_selection_rows(eligible)
@@ -4247,27 +4276,18 @@ class BaleDialog(QtWidgets.QDialog):
             },
         ]
         if sel_rows:
-            is_sel_default = (
-                self._selected_cohort_filters is None
-                or self._selected_cohort_filters == {"selected"}
-            )
+            is_sel_both = self._selected_cohort_filters == {"selected", "unselected"}
             sections.append(
                 {
                     "group": "selection",
                     "title": "SELECTION COHORT",
                     "all_label": "Both",
-                    "is_default": is_sel_default,
+                    "is_default": is_sel_both,
                     "rows": sel_rows,
                 }
             )
 
-        cohort_set = set(self._lasso_selected_indices)
-        n_shown = sum(
-            1
-            for gi in eligible
-            if self._bout_matches_category_filters(gi)
-            and self._bout_matches_selection_filter(gi, cohort_set)
-        )
+        n_shown = len(self._filtered_bout_indices())
         is_filtered = self._has_active_category_filter()
 
         parts: list[str] = []
@@ -4310,7 +4330,7 @@ class BaleDialog(QtWidgets.QDialog):
             tip = "\n".join(tip_lines) + f"\nShowing {n_shown} / {len(eligible)} bouts"
         else:
             btn_text = f"Filter: All ({n_shown}) ▾"
-            tip = "All behavior classes and categories shown"
+            tip = f"All behavior classes and categories shown\nShowing {n_shown} / {len(eligible)} bouts"
 
         return {
             "sections": sections,
@@ -4384,6 +4404,7 @@ class BaleDialog(QtWidgets.QDialog):
         states: set[str] | None = _FILTER_UNSET,
         selection: set[str] | None = _FILTER_UNSET,
         redraw: bool = True,
+        allow_subtypes_scope_expand: bool = False,
     ) -> None:
         """Apply combinable class, status, and cohort selection filters across Map and Table."""
         eligible = self._mode_eligible_indices() if self._report is not None else []
@@ -4394,17 +4415,22 @@ class BaleDialog(QtWidgets.QDialog):
                 self._selected_class_filters = None
             else:
                 norm_cls = set(classes)
+                if allow_subtypes_scope_expand:
+                    scope_changed = self._ensure_subtypes_scope_allows_negative(norm_cls)
+                    if scope_changed and self._report is not None:
+                        eligible = self._mode_eligible_indices()
                 if self._report is not None:
                     all_cls_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
-                    if all_cls_keys and norm_cls >= all_cls_keys:
-                        self._selected_class_filters = None
+                    if not norm_cls:
+                        self._selected_class_filters = set()
                     else:
-                        self._selected_class_filters = norm_cls
+                        kept_cls = norm_cls & all_cls_keys
+                        if not kept_cls or (all_cls_keys and kept_cls >= all_cls_keys):
+                            self._selected_class_filters = None
+                        else:
+                            self._selected_class_filters = kept_cls
                 else:
                     self._selected_class_filters = norm_cls
-                scope_changed = self._ensure_subtypes_scope_allows_negative(
-                    self._selected_class_filters
-                )
 
         if states is not _FILTER_UNSET:
             if states is None:
@@ -4435,6 +4461,7 @@ class BaleDialog(QtWidgets.QDialog):
                 self._update_inspector_card()
 
     def _normalize_class_key(self, raw_key: str) -> str:
+        """Map raw `class:<Name>` strings to `pos` or `neg` in single-behavior view."""
         key = str(raw_key or "all")
         if self._report is not None and key.startswith("class:"):
             cls_name = key.split(":", 1)[1]
@@ -4454,9 +4481,11 @@ class BaleDialog(QtWidgets.QDialog):
         self._set_category_filters(
             classes=None if key == "all" else {key},
             redraw=redraw,
+            allow_subtypes_scope_expand=(key == "neg"),
         )
 
     def _on_filter_item_toggled(self, group: str, key: str, checked: bool) -> None:
+        """Toggle an individual Behavior Class, Status, or Selection Cohort checkbox."""
         eligible = self._mode_eligible_indices() if self._report is not None else []
         if group == "class":
             all_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
@@ -4469,7 +4498,11 @@ class BaleDialog(QtWidgets.QDialog):
                 cur.add(key)
             else:
                 cur.discard(key)
-            self._set_category_filters(classes=cur, redraw=True)
+            self._set_category_filters(
+                classes=cur,
+                redraw=True,
+                allow_subtypes_scope_expand=(key == "neg" and checked),
+            )
         elif group == "state":
             all_keys = {str(r["key"]) for r in self._available_state_rows(eligible)}
             cur = (
@@ -4495,14 +4528,20 @@ class BaleDialog(QtWidgets.QDialog):
             self._set_category_filters(selection=cur, redraw=True)
 
     def _on_filter_item_soloed(self, group: str, key: str) -> None:
+        """Isolate a single item (`Only`) inside the specified filter section."""
         if group == "class":
-            self._set_category_filters(classes={key}, redraw=True)
+            self._set_category_filters(
+                classes={key},
+                redraw=True,
+                allow_subtypes_scope_expand=(key == "neg"),
+            )
         elif group == "state":
             self._set_category_filters(states={key}, redraw=True)
         elif group == "selection":
             self._set_category_filters(selection={key}, redraw=True)
 
     def _on_filter_section_all(self, group: str) -> None:
+        """Enable all items (`All` or `Both`) within the given filter section."""
         if group == "class":
             self._set_category_filters(classes=None, redraw=True)
         elif group == "state":
@@ -4511,6 +4550,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._set_category_filters(selection={"selected", "unselected"}, redraw=True)
 
     def _on_filter_reset_all(self) -> None:
+        """Reset all Behavior Class, Status, and Selection Cohort filters from the popup."""
         self._reset_category_filters(redraw=True)
 
     def _reset_category_filters(self, *, redraw: bool = True) -> None:
@@ -4981,6 +5021,7 @@ class BaleDialog(QtWidgets.QDialog):
         return self._report.behavior if self._report is not None else ""
 
     def _bout_is_label_halo(self, b_idx: int) -> bool:
+        """Return whether bout `b_idx` is a predicted fragment overlapping an existing human label."""
         if self._report is None:
             return False
         rec = self._report.feature_matrix.records[b_idx]
@@ -5323,11 +5364,7 @@ class BaleDialog(QtWidgets.QDialog):
             return True
         if not self._selected_class_filters:
             return False
-        cls_key = self._bout_class_key(b_idx)
-        if cls_key in self._selected_class_filters:
-            return True
-        # Support `pos` alias when `_selected_class_filters` explicitly holds `"pos"` in all-MC view
-        return "pos" in self._selected_class_filters and cls_key.startswith("class:")
+        return self._bout_class_key(b_idx) in self._selected_class_filters
 
     def _bout_matches_state_filter(self, b_idx: int) -> bool:
         """Return whether bout index `b_idx` satisfies `self._selected_state_filters`."""
@@ -5400,6 +5437,7 @@ class BaleDialog(QtWidgets.QDialog):
             or self._mode != "predict"
             or not self.show_pred_backdrop_action.isChecked()
             or self._lasso_selected_indices
+            or self._selected_state_filters is not None
             or (
                 self._selected_class_filters is not None
                 and self._selected_class_filters == {"unlabeled"}
@@ -5806,6 +5844,7 @@ class BaleDialog(QtWidgets.QDialog):
             and self._mode_eligible_indices()
         ):
             self._set_queue_filter("all", redraw=False)
+            self._refresh_category_filter_buttons()
             indices = self._filtered_bout_indices()
 
         records = self._report.feature_matrix.records
@@ -6258,6 +6297,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.scatter_canvas.draw_idle()
 
     def _redraw_scatter_and_inspector(self) -> None:
+        """Redraw the active scatter plot and inspector card for bout or video mode."""
         if self._mode == "videos":
             self._draw_video_scatter()
             self._update_video_inspector_card()
@@ -6268,6 +6308,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._update_inspector_card()
 
     def _current_scatter_fig_width_in(self) -> float:
+        """Return the active 2D scatter canvas width in inches for legend wrapping."""
         base_dpi = max(1.0, float(self.scatter_fig.dpi or 100.0))
         w_px = int(self.scatter_canvas.width())
         if w_px >= 80:
@@ -6275,6 +6316,7 @@ class BaleDialog(QtWidgets.QDialog):
         return float(self.scatter_fig.get_figwidth())
 
     def _on_scatter_before_layout(self, fig_w_in: float) -> None:
+        """Reflow the outside top map legend to fit `fig_w_in` before constrained layout runs."""
         if not self._scatter_outside_legend_active:
             return
         show_legend = bool(
@@ -6289,6 +6331,7 @@ class BaleDialog(QtWidgets.QDialog):
         )
 
     def _on_show_map_legend_toggled(self, checked: bool) -> None:
+        """Toggle visibility of the outside 2D scatter map legend without resetting zoom."""
         if self._scatter_outside_legend_active:
             _place_outside_top_legend(
                 self.scatter_ax,
@@ -8088,9 +8131,9 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if hit_b_idx >= 0:
             self._on_scatter_point_clicked(hit_b_idx, seek_and_mark=False)
-            self._show_bout_context_menu(global_pos, hit_b_idx)
+            self._show_bout_context_menu(global_pos, hit_b_idx, from_scatter=True)
         else:
-            self._show_bout_context_menu(global_pos, self._selected_bout_idx)
+            self._show_bout_context_menu(global_pos, self._selected_bout_idx, from_scatter=True)
 
     def _on_table_context_menu(self, local_pos: QtCore.QPoint) -> None:
         self._clear_table_mouse_press_state()
@@ -8109,9 +8152,18 @@ class BaleDialog(QtWidgets.QDialog):
                     finally:
                         self._suppress_auto_seek = False
                 self._pending_click_already_sought_row = None
-        self._show_bout_context_menu(self.table.viewport().mapToGlobal(local_pos), b_idx)
+        self._show_bout_context_menu(
+            self.table.viewport().mapToGlobal(local_pos), b_idx, from_scatter=False
+        )
 
-    def _show_bout_context_menu(self, global_pos: QtCore.QPoint, b_idx: int | None) -> None:
+    def _show_bout_context_menu(
+        self,
+        global_pos: QtCore.QPoint,
+        b_idx: int | None,
+        *,
+        from_scatter: bool = False,
+    ) -> None:
+        """Build and show context actions for the bout table or 2D scatter map."""
         if self._report is None:
             return
         menu = QtWidgets.QMenu(self)
@@ -8175,7 +8227,7 @@ class BaleDialog(QtWidgets.QDialog):
                 lambda: self._mark_cohort_examined(list(self._lasso_selected_indices))
             )
 
-        if (
+        if menu.actions() and (
             self._scatter_view_limits is not None
             or self._lasso_selected_indices
             or self._has_active_category_filter()
@@ -8191,11 +8243,13 @@ class BaleDialog(QtWidgets.QDialog):
             act_all_cls = menu.addAction("✕ Reset Category Filters [Esc]")
             act_all_cls.triggered.connect(self._on_filter_reset_all)
 
-        menu.addSeparator()
-        act_legend = menu.addAction("Show 2D Map Legend")
-        act_legend.setCheckable(True)
-        act_legend.setChecked(self.show_map_legend_action.isChecked())
-        act_legend.toggled.connect(self.show_map_legend_action.setChecked)
+        if from_scatter and bool(eligible):
+            if menu.actions():
+                menu.addSeparator()
+            act_legend = menu.addAction("Show 2D Map Legend")
+            act_legend.setCheckable(True)
+            act_legend.setChecked(self.show_map_legend_action.isChecked())
+            act_legend.toggled.connect(self.show_map_legend_action.setChecked)
 
         if menu.actions():
             menu.exec(global_pos)
