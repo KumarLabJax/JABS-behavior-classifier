@@ -169,10 +169,12 @@ class FrameRulerWidget(QWidget):
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """Seek to the clicked frame when double-clicking with the left mouse button."""
-        if event.button() == Qt.MouseButton.LeftButton:
-            x0, bar_width = self._bar_span()
+        x0, bar_width = self._bar_span()
+        bar_x = event.position().x() - x0
+        # the margins either side of the ruler's ticks have no frame to seek to
+        if event.button() == Qt.MouseButton.LeftButton and 0 <= bar_x < bar_width:
             frame = detail_x_to_frame(
-                event.position().x() - x0,
+                bar_x,
                 bar_width,
                 self._current_frame,
                 self._window_size,

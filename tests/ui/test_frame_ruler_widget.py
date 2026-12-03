@@ -161,3 +161,30 @@ def test_double_click_ruler_emits_frame_seek_aligned_with_ticks() -> None:
 
     ruler.close()
     timeline.close()
+
+
+def test_double_click_in_the_ruler_margins_does_not_seek() -> None:
+    """Double-clicks outside the reference bar's span have no frame and do not seek."""
+    pose = mock.Mock(num_identities=2, num_frames=1000)
+    pose.identity_index_to_display.side_effect = str
+    timeline = BehaviorTimelineWidget()
+    timeline.pose = pose
+    timeline.set_current_frame(500)
+    timeline.resize(900, 300)
+    timeline.show()
+    QApplication.processEvents()
+
+    emitted: list[int] = []
+    timeline.frame_seek_requested.connect(emitted.append)
+    ruler = timeline._frame_labels
+    x0, bar_width = ruler._bar_span()
+    assert x0 > 1, "the reference bar is inset from the ruler's left edge"
+
+    _send_double_click(ruler, x0 / 2, Qt.MouseButton.LeftButton)
+    _send_double_click(ruler, x0 + bar_width + 0.5, Qt.MouseButton.LeftButton)
+    assert emitted == []
+
+    _send_double_click(ruler, x0 + bar_width / 2, Qt.MouseButton.LeftButton)
+    assert emitted == [500]
+
+    timeline.close()
