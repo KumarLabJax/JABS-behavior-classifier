@@ -1,11 +1,14 @@
+from __future__ import annotations
+
 from unittest import mock
 
 import numpy as np
 import pytest
 
 try:
-    from PySide6.QtCore import QPoint
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from PySide6.QtWidgets import QApplication, QWidget
 
     from jabs.ui.behavior_timeline.behavior_timeline_widget import BehaviorTimelineWidget
     from jabs.ui.behavior_timeline.frame_ruler_widget import FrameRulerWidget
@@ -107,3 +110,81 @@ def test_has_tick_only_on_existing_frames(frame: int, expected: bool) -> None:
     ruler.set_num_frames(1000)
 
     assert ruler._has_tick(frame) is expected
+
+
+def _send_double_click(widget: QWidget, x: float, button: Qt.MouseButton) -> None:
+    """Dispatch a synthetic MouseButtonDblClick at ``(x, center_y)`` on ``widget``."""
+    pos = QPointF(x, max(widget.height() / 2.0, 1.0))
+    event = QMouseEvent(
+        QMouseEvent.Type.MouseButtonDblClick,
+        pos,
+        pos,
+        pos,
+        button,
+        button,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(widget, event)
+
+
+def test_double_click_ruler_emits_frame_seek_aligned_with_ticks() -> None:
+    """Double-clicking a tick label in standalone or layout mode seeks to that frame."""
+    ruler = FrameRulerWidget()
+    ruler.resize(1005, ruler.sizeHint().height())
+    ruler.set_num_frames(1000)
+    ruler.set_current_frame(500)
+
+    emitted: list[int] = []
+    ruler.frame_seek_requested.connect(emitted.append)
+
+    tick_550_x = ruler._frame_center_x(550, 400)
+    _send_double_click(ruler, tick_550_x, Qt.MouseButton.LeftButton)
+    _send_double_click(ruler, tick_550_x, Qt.MouseButton.RightButton)
+    assert emitted == [550]
+
+    # Also verify alignment inside BehaviorTimelineWidget where reference bar is inset
+    pose = mock.Mock(num_identities=2, num_frames=1000)
+    pose.identity_index_to_display.side_effect = str
+    timeline = BehaviorTimelineWidget()
+    timeline.pose = pose
+    timeline.set_current_frame(500)
+    timeline.resize(900, 300)
+    timeline.show()
+    QApplication.processEvents()
+
+    layout_emitted: list[int] = []
+    timeline.frame_seek_requested.connect(layout_emitted.append)
+    layout_ruler = timeline._frame_labels
+    tick_450_x = layout_ruler._frame_center_x(450, 400)
+    _send_double_click(layout_ruler, tick_450_x, Qt.MouseButton.LeftButton)
+    assert layout_emitted == [450]
+
+    ruler.close()
+    timeline.close()
+
+
+def test_double_click_in_the_ruler_margins_does_not_seek() -> None:
+    """Double-clicks outside the reference bar's span have no frame and do not seek."""
+    pose = mock.Mock(num_identities=2, num_frames=1000)
+    pose.identity_index_to_display.side_effect = str
+    timeline = BehaviorTimelineWidget()
+    timeline.pose = pose
+    timeline.set_current_frame(500)
+    timeline.resize(900, 300)
+    timeline.show()
+    QApplication.processEvents()
+
+    emitted: list[int] = []
+    timeline.frame_seek_requested.connect(emitted.append)
+    ruler = timeline._frame_labels
+    x0, bar_width = ruler._bar_span()
+    assert x0 > 1, "the reference bar is inset from the ruler's left edge"
+
+    _send_double_click(ruler, x0 / 2, Qt.MouseButton.LeftButton)
+    _send_double_click(ruler, x0 + bar_width + 0.5, Qt.MouseButton.LeftButton)
+    assert emitted == []
+
+    _send_double_click(ruler, x0 + bar_width / 2, Qt.MouseButton.LeftButton)
+    assert emitted == [500]
+
+    timeline.close()

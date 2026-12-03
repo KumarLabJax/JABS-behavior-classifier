@@ -13,6 +13,7 @@ from jabs.core.enums import CrossValidationGroupingStrategy, ProjectDistanceUnit
 from jabs.project.unusable_report import UnusableNotice
 
 try:
+    from PySide6 import QtCore
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QApplication
 
@@ -20,6 +21,7 @@ try:
     from jabs.core.enums import ClassifierMode
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
     from jabs.ui.main_window.central_widget import CentralWidget
+    from jabs.ui.player_widget import PlayerWidget
 
     SKIP_UI_TESTS = False
     SKIP_REASON = None
@@ -1147,6 +1149,82 @@ def test_key_press_digit_ignores_out_of_range_modifiers_and_missing_pose() -> No
     )
     CentralWidget.keyPressEvent(stub, in_range_no_pose)
     controls.set_identity_index.assert_not_called()
+
+
+def test_seek_to_frame_only_seeks_and_clamps_when_paused() -> None:
+    """seek_to_frame_only seeks directly when paused, clamps bounds, and skips empty video."""
+    player = SimpleNamespace(
+        num_frames=1000,
+        is_playing_or_pending=False,
+        stop=MagicMock(),
+        seek_to_frame=MagicMock(),
+    )
+    stub = SimpleNamespace(_player_widget=player)
+
+    CentralWidget.seek_to_frame_only(stub, 425)
+    CentralWidget.seek_to_frame_only(stub, -5)
+    CentralWidget.seek_to_frame_only(stub, 5000)
+
+    player.stop.assert_not_called()
+    assert [call.args[0] for call in player.seek_to_frame.call_args_list] == [425, 0, 999]
+
+    player.num_frames = 0
+    player.seek_to_frame.reset_mock()
+    CentralWidget.seek_to_frame_only(stub, 10)
+    player.seek_to_frame.assert_not_called()
+
+
+def test_seek_to_frame_only_stops_playback_before_seeking() -> None:
+    """seek_to_frame_only stops active playback cleanly before seeking to frame_idx."""
+    call_order: list[str] = []
+    player = SimpleNamespace(num_frames=1000, is_playing_or_pending=True)
+
+    def _stop() -> None:
+        call_order.append("stop")
+        player.is_playing_or_pending = False
+
+    def _seek(frame: int) -> None:
+        call_order.append(f"seek:{frame}")
+
+    player.stop = _stop
+    player.seek_to_frame = _seek
+    stub = SimpleNamespace(_player_widget=player)
+
+    app = QApplication.instance() or QApplication([])
+
+    CentralWidget.seek_to_frame_only(stub, 910)
+    assert call_order == ["stop"], "the seek waits for frames queued before the stop"
+
+    app.processEvents()
+    assert call_order == ["stop", "seek:910"]
+
+
+def test_seek_during_playback_is_not_undone_by_frames_queued_before_stop() -> None:
+    """A frame the player thread queued before playback stopped must not override the seek.
+
+    Stopping joins the player thread, but frame updates it already posted are still in
+    the event loop. Delivered after the seek, the last one moved the slider back.
+    """
+    app = QApplication.instance() or QApplication([])
+    player = PlayerWidget()
+    player._player_thread = MagicMock()
+    player._video_stream = MagicMock(num_frames=2000)
+    player._video_stream.get_frame_time.return_value = "00:00:00"
+    player._position_slider.setMaximum(1999)
+    player._position_slider.setEnabled(True)
+    player._playing = True
+    # posted by the player thread while it was still playing
+    QtCore.QMetaObject.invokeMethod(
+        player,
+        "_on_frame_number_changed",
+        Qt.ConnectionType.QueuedConnection,
+        QtCore.Q_ARG(int, 1201),
+    )
+
+    CentralWidget.seek_to_frame_only(SimpleNamespace(_player_widget=player), 300)
+    app.processEvents()
+
+    assert player.current_frame == 300
 
 
 def _click_stub(curr_frame_index: int) -> SimpleNamespace:
