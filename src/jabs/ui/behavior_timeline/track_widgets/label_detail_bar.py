@@ -161,16 +161,23 @@ class LabelDetailBar(QWidget):
         w = self.size().width()
         self._frame_width = w / self._window_frames_total if w > 0 else 0.0
 
+    def frame_at_x(self, x: float) -> int | None:
+        """Return the frame at widget x-coordinate ``x``, or None if there is none.
+
+        Args:
+            x: Horizontal position in this widget's coordinates.
+
+        Returns:
+            The frame a double-click at ``x`` seeks to.
+        """
+        return detail_x_to_frame(
+            x, self.width(), self._current_frame, self._window_size, self._num_frames
+        )
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """Seek to the clicked frame when double-clicking with the left mouse button."""
         if event.button() == Qt.MouseButton.LeftButton:
-            frame = detail_x_to_frame(
-                event.position().x(),
-                self.width(),
-                self._current_frame,
-                self._window_size,
-                self._num_frames,
-            )
+            frame = self.frame_at_x(event.position().x())
             if frame is not None:
                 self.frame_seek_requested.emit(frame)
                 event.accept()

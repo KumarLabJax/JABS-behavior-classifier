@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from unittest import mock
 
 import pytest
@@ -11,6 +12,7 @@ try:
     from PySide6.QtGui import QMouseEvent
     from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
+    import jabs.ui.behavior_timeline.behavior_timeline_widget as timeline_module
     from jabs.ui.behavior_timeline.behavior_timeline_widget import BehaviorTimelineWidget
 
     SKIP_UI_TESTS = False
@@ -263,5 +265,78 @@ def test_double_click_seek_preserves_selection_and_handles_all_mode() -> None:
     _send_mouse_double_click(other_bar, other_bar.width() * 0.6, Qt.MouseButton.LeftButton)
     assert identities == []
     assert seek_frames == [600]
+
+    timeline.close()
+
+
+def _all_mode_timeline() -> tuple[BehaviorTimelineWidget, list[int]]:
+    """An All Animals timeline for two animals at frame 400, and the frames it seeks to."""
+    pose = mock.Mock(num_identities=2, num_frames=1000)
+    pose.identity_index_to_display.side_effect = str
+    timeline = BehaviorTimelineWidget()
+    timeline.identity_mode = BehaviorTimelineWidget.IdentityMode.ALL
+    timeline.pose = pose
+    timeline.set_current_frame(400)
+    timeline.resize(1100, 400)
+    timeline.show()
+    QApplication.processEvents()
+
+    seek_frames: list[int] = []
+    timeline.frame_seek_requested.connect(seek_frames.append)
+    return timeline, seek_frames
+
+
+def test_double_click_that_switches_animals_seeks_to_the_pressed_frame() -> None:
+    """A double-click on another animal's row seeks to the frame under its first press.
+
+    The first press makes that animal active, which can expand its bars and move a
+    different widget under the cursor before the second press. Each case below sends the
+    double-click to a different widget than the press, as a moved layout would.
+    """
+    timeline, seek_frames = _all_mode_timeline()
+    assert timeline._active_identity_index == 0
+    overview = timeline._label_overview_widgets[1]._timeline_widget
+    row = next(w for w, i in timeline._widget_to_identity_index.items() if i == 1)
+
+    # pressed at the overview bar's center (frame 500); the second press lands on a bar
+    # that maps its own position to frame 100
+    other_bar = timeline._label_overview_widgets[0]._timeline_widget
+    _send_mouse_press(overview, Qt.MouseButton.LeftButton)
+    _send_mouse_double_click(other_bar, other_bar.width() * 0.1, Qt.MouseButton.LeftButton)
+    assert seek_frames == [500]
+
+    # the second press lands on the row itself, where no bar handles it
+    seek_frames.clear()
+    _send_mouse_press(overview, Qt.MouseButton.LeftButton)
+    _send_mouse_double_click(row, 1.0, Qt.MouseButton.LeftButton)
+    assert seek_frames == [500]
+
+    timeline.close()
+
+
+def test_double_click_without_an_animal_switch_seeks_to_its_own_frame() -> None:
+    """A press on the active animal's row moves nothing, so the bar's own frame is used."""
+    timeline, seek_frames = _all_mode_timeline()
+    active_bar = timeline._label_overview_widgets[0]._timeline_widget
+
+    _send_mouse_press(active_bar, Qt.MouseButton.LeftButton)
+    _send_mouse_double_click(active_bar, active_bar.width() * 0.25, Qt.MouseButton.LeftButton)
+    assert seek_frames == [250]
+
+    timeline.close()
+
+
+def test_an_old_animal_switching_press_does_not_redirect_a_double_click(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A press longer ago than the double-click interval is not part of the double-click."""
+    timeline, seek_frames = _all_mode_timeline()
+    overview = timeline._label_overview_widgets[1]._timeline_widget
+
+    _send_mouse_press(overview, Qt.MouseButton.LeftButton)
+    later = time.monotonic() + 10
+    monkeypatch.setattr(timeline_module.time, "monotonic", lambda: later)
+    _send_mouse_double_click(overview, overview.width() * 0.25, Qt.MouseButton.LeftButton)
+    assert seek_frames == [250]
 
     timeline.close()

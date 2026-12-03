@@ -200,10 +200,21 @@ class LabelOverviewBar(QWidget):
         self._update_bar()
         self.update()
 
+    def frame_at_x(self, x: float) -> int | None:
+        """Return the frame at widget x-coordinate ``x``, or None if there is none.
+
+        Args:
+            x: Horizontal position in this widget's coordinates.
+
+        Returns:
+            The frame a double-click at ``x`` seeks to.
+        """
+        return overview_x_to_frame(x, self.width(), self._num_frames)
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """Seek to the clicked frame when double-clicking with the left mouse button."""
         if event.button() == Qt.MouseButton.LeftButton:
-            frame = overview_x_to_frame(event.position().x(), self.width(), self._num_frames)
+            frame = self.frame_at_x(event.position().x())
             if frame is not None:
                 self.frame_seek_requested.emit(frame)
                 event.accept()
