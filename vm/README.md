@@ -27,6 +27,22 @@ singularity build --fakeroot JABS-GUI.sif gui.def  # or: apptainer build ...
 > **Note:** `gui.def` installs additional system packages for Qt6/OpenGL support
 > (`qt6-base-dev`, `libglu1-mesa-dev`, `libxcb*`, etc.).
 
+#### Building on JAX's Sumner2 cluster
+
+Build `gui.def` on the `build` partition, where `apt-get` works under `--fakeroot`:
+
+```bash
+srun -p build -q build -c 8 --mem=32G -t 02:00:00 --pty bash
+module load apptainer/1.1.9
+apptainer build --fakeroot JABS-GUI.sif gui.def
+```
+
+On regular compute nodes (for example, an `sinteractive` job), `apt-get` fails under
+`--fakeroot`, but the build continues and produces an image without the Qt/OpenGL system
+packages. Launching the GUI from that image fails with
+`ImportError: libGL.so.1: cannot open shared object file`. `headless.def` installs no
+system packages, so it builds fine in a regular interactive job.
+
 ## SLURM Batch Scripts
 
 These scripts are written for JAX's Sumner cluster but can be adapted for other

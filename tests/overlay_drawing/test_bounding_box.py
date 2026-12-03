@@ -64,13 +64,13 @@ class StubPose:
         return str(identity)
 
 
-def _draw(pose: StubPose) -> QtGui.QImage:
-    """Draw identity 0's box on frame 0 of a black image and return the image."""
+def _draw(pose: StubPose, frame_index: int = 0) -> QtGui.QImage:
+    """Draw identity 0's box on frame ``frame_index`` of a black image and return it."""
     image = QtGui.QImage(WIDTH, HEIGHT, QtGui.QImage.Format.Format_RGB888)
     image.fill(QtGui.QColor(0, 0, 0))
     painter = QtGui.QPainter(image)
     try:
-        draw_identity_bounding_box(painter, pose, 0, 0, width=WIDTH, height=HEIGHT)
+        draw_identity_bounding_box(painter, pose, frame_index, 0, width=WIDTH, height=HEIGHT)
     finally:
         painter.end()
     return image
@@ -111,6 +111,15 @@ def test_draws_identity_tab_above_the_box() -> None:
 def test_draws_nothing_without_a_usable_box(pose: StubPose) -> None:
     """Missing, degenerate or unavailable boxes leave the frame untouched."""
     image = _draw(pose)
+    array = np.frombuffer(image.constBits(), dtype=np.uint8)
+
+    assert not array.any()
+
+
+@pytest.mark.parametrize("frame_index", [-1, 1, 5])
+def test_draw_identity_bounding_box_skips_out_of_range_frame(frame_index: int) -> None:
+    """Negative and past-end frame indices leave the frame untouched."""
+    image = _draw(StubPose([[60, 60], [140, 140]]), frame_index=frame_index)
     array = np.frombuffer(image.constBits(), dtype=np.uint8)
 
     assert not array.any()

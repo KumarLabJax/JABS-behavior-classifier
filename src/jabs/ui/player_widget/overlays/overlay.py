@@ -4,6 +4,8 @@ from PySide6 import QtCore, QtGui
 from PySide6.QtCore import QEvent, QObject
 from shapely import Point
 
+from jabs.core.utils.pose_util import identity_hull_at
+
 if TYPE_CHECKING:
     from ..frame_with_overlays import FrameWithOverlaysWidget
 
@@ -70,13 +72,12 @@ class Overlay(QObject):
             identity (int): The identity index to get the centroid for.
 
         Returns:
-            tuple[float, float]: The (x, y) coordinates of the centroid or
-                None if there is no convex hull for the identity in the current frame.
+            Point | None: The centroid point or None if there is no convex hull
+                for the identity in the current frame.
         """
-        convex_hull = self.parent.pose.get_identity_convex_hulls(identity)[
-            self.parent.current_frame
-        ]
-
+        if self.parent.pose is None:
+            return None
+        convex_hull = identity_hull_at(self.parent.pose, identity, self.parent.current_frame)
         if convex_hull is None:
             return None
 

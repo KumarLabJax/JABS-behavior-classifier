@@ -66,6 +66,8 @@ def draw_identity_track(
         point_index: Keypoint to track. Defaults to the nose.
     """
     points, mask = pose.get_identity_poses(identity)
+    if frame_index < 0 or frame_index >= len(points):
+        return
 
     # The current frame belongs to the past track, so both halves meet at it.
     future = _visible_points(

@@ -67,11 +67,10 @@ class LabelOverlay(Overlay):
         identities = self.parent.pose.identities
 
         for identity in identities:
-            shape = self.parent.pose.get_identity_convex_hulls(identity)[self.parent.current_frame]
-            if shape is None:
+            center = self.get_centroid(identity)
+            if center is None:
                 continue
 
-            center = shape.centroid
             widget_coords = self.parent.image_to_widget_coords_cropped(
                 center.x, center.y, crop_rect
             )
@@ -100,7 +99,9 @@ class LabelOverlay(Overlay):
                     continue
 
                 identity_values = values[identity]
-                if self.parent.current_frame >= len(identity_values):
+                if self.parent.current_frame < 0 or self.parent.current_frame >= len(
+                    identity_values
+                ):
                     # and a source can be shorter than the video: manual labels are sized
                     # to the pose file while predictions come from the saved record, so in
                     # BOTH mode the two can run out on different frames

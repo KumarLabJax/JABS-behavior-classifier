@@ -107,7 +107,7 @@ def identity_contours(
         this identity has no contours on this frame, or when the pose file has no
         segmentation data at all.
     """
-    if not pose.has_segmentation:
+    if not pose.has_segmentation or frame_index < 0 or frame_index >= pose.num_frames:
         return []
 
     window = pose.segmentation_window(identity, frame_index, frame_index + 1)

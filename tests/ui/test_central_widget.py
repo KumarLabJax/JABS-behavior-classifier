@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from shapely.geometry import box
 
 from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
@@ -1224,3 +1225,38 @@ def test_seek_during_playback_is_not_undone_by_frames_queued_before_stop() -> No
     app.processEvents()
 
     assert player.current_frame == 300
+
+
+def _click_stub(curr_frame_index: int) -> SimpleNamespace:
+    """Minimal stand-in exposing what _on_pixmap_clicked reads from self.
+
+    One identity with three frames of pose data, and a hull only on the last frame, so a
+    frame index that wrapped around would land on it.
+    """
+    pose = SimpleNamespace(
+        identities=[0],
+        num_frames=3,
+        get_identity_convex_hulls=lambda identity: [None, None, box(0, 0, 10, 10)],
+    )
+    return SimpleNamespace(
+        _pose_est=pose, _curr_frame_index=curr_frame_index, _controls=MagicMock()
+    )
+
+
+def test_pixmap_click_inside_a_hull_selects_that_identity() -> None:
+    """Clicking inside an identity's hull on the current frame makes it active."""
+    stub = _click_stub(curr_frame_index=2)
+
+    CentralWidget._on_pixmap_clicked(stub, {"x": 5, "y": 5})
+
+    stub._controls.set_identity_index.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize("frame_index", [-1, 3], ids=["negative", "past-end"])
+def test_pixmap_click_outside_the_pose_frames_selects_nobody(frame_index: int) -> None:
+    """A click on a frame outside the pose data neither raises nor wraps to the last frame."""
+    stub = _click_stub(curr_frame_index=frame_index)
+
+    CentralWidget._on_pixmap_clicked(stub, {"x": 5, "y": 5})
+
+    stub._controls.set_identity_index.assert_not_called()

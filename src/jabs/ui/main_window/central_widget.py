@@ -2273,7 +2273,9 @@ class CentralWidget(QtWidgets.QWidget):
         if user clicks on one of the mice, make that one active
         """
         clicked_identity = None
-        if self._pose_est is not None:
+        # a frame outside the pose data has no hulls to click on; without this check a
+        # frame past the end raises IndexError and -1 wraps around to the last frame
+        if self._pose_est is not None and 0 <= self._curr_frame_index < self._pose_est.num_frames:
             pt = Point(event["x"], event["y"])
             for i, ident in enumerate(self._pose_est.identities):
                 c_hulls = self._pose_est.get_identity_convex_hulls(ident)
