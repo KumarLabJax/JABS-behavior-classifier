@@ -1,4 +1,5 @@
 import enum
+from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -629,6 +630,15 @@ class PlayerWidget(QtWidgets.QWidget):
     def overlay_landmarks(self, enabled: bool | None = None) -> None:
         """Toggle or set the 'overlay landmarks' overlay state."""
         self._toggle_overlay("landmark_overlay_enabled", enabled)
+
+    def overlay_dynamic_objects(self, names: Set[str]) -> None:
+        """Set which of the pose file's dynamic objects are drawn.
+
+        Args:
+            names: Names of the dynamic objects to draw, e.g. ``{"fecal_boli"}``; names
+                the pose file does not record are ignored.
+        """
+        self._frame_widget.dynamic_objects_drawn = names
 
     def overlay_bounding_boxes(self, enabled: bool | None = None) -> None:
         """Toggle or set whether bounding boxes are drawn.

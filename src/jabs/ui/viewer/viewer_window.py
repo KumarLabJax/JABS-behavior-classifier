@@ -37,6 +37,11 @@ BUSY_DIALOG_DELAY_MS = 300
 POSE_ONLY_BACKGROUND = (40, 40, 40)
 
 
+def _dynamic_object_label(name: str) -> str:
+    """Return the menu label for a dynamic object, e.g. "Fecal Boli" for ``fecal_boli``."""
+    return name.replace("_", " ").title()
+
+
 class ViewerWindow(QtWidgets.QMainWindow):
     """Window that plays a video or a pose file with pose and segmentation overlays.
 
@@ -45,7 +50,9 @@ class ViewerWindow(QtWidgets.QMainWindow):
     segmentation contours, bounding boxes and arena landmarks are drawn over the video.
     A pose file can also be opened on its own, and is played over a solid background.
     Each overlay can be toggled from the View menu or the toolbar, and the current frame
-    or the whole video can be exported with the overlays drawn from the File menu.
+    or the whole video can be exported with the overlays drawn from the File menu. The
+    pose file's dynamic objects, such as fecal boli, can be drawn too, each switched on
+    from View > Dynamic Objects; they are off by default, and are not exported.
 
     Pose files are opened on a worker thread, behind a busy indicator, since opening a
     legacy file may convert it first.
@@ -116,6 +123,10 @@ class ViewerWindow(QtWidgets.QMainWindow):
         )
         self._landmarks_action.toggled.connect(self._player.overlay_landmarks)
 
+        # Names of the dynamic objects the user has switched on, kept across files so a
+        # choice carries over to the next file that records the same object.
+        self._dynamic_objects_shown: set[str] = set()
+
         self._exporter = OverlayExporter(self, self._player, self.statusBar().showMessage)
 
         self._export_frame_action = QtGui.QAction("Export &Frame...", self)
@@ -144,6 +155,8 @@ class ViewerWindow(QtWidgets.QMainWindow):
         view_menu.addAction(self._segmentation_action)
         view_menu.addAction(self._bbox_action)
         view_menu.addAction(self._landmarks_action)
+        # Filled in from the open pose file by _update_dynamic_objects_menu
+        self._dynamic_objects_menu = view_menu.addMenu("&Dynamic Objects")
         view_menu.addSeparator()
         self._frame_size_action = view_menu.addAction("Set &Frame Size...")
         self._frame_size_action.triggered.connect(self._prompt_frame_size)
@@ -646,6 +659,42 @@ class ViewerWindow(QtWidgets.QMainWindow):
         self._frame_size_action.setEnabled(pose_only)
         self._export_frame_action.setEnabled(self._player.num_frames > 0)
         self._export_video_action.setEnabled(has_pose)
+        self._update_dynamic_objects_menu()
+
+    def _update_dynamic_objects_menu(self) -> None:
+        """List the open pose file's dynamic objects in View > Dynamic Objects.
+
+        Each gets a checkable entry, checked if the user switched that object on before.
+        An object with no samples (its video is shorter than the detector's sampling
+        interval) has nothing to draw, so its entry is disabled. The menu itself is
+        disabled when the pose file records no dynamic objects, or no pose is open.
+        """
+        menu = self._dynamic_objects_menu
+        menu.clear()
+        dynamic_objects = self._pose_est.dynamic_objects if self._pose_est is not None else {}
+        for name in sorted(dynamic_objects):
+            label = _dynamic_object_label(name)
+            has_samples = dynamic_objects[name].sample_indices.size > 0
+            action = menu.addAction(label if has_samples else f"{label} (no samples)")
+            action.setCheckable(True)
+            action.setChecked(has_samples and name in self._dynamic_objects_shown)
+            action.setEnabled(has_samples)
+            action.setStatusTip(
+                f"Show the {label.lower()} found by the most recent detection at or before "
+                "the current frame; the pose file only has detections for sampled frames"
+            )
+            action.toggled.connect(
+                lambda checked, name=name: self._set_dynamic_object_overlay(name, checked)
+            )
+        menu.setEnabled(bool(dynamic_objects))
+
+    def _set_dynamic_object_overlay(self, name: str, enabled: bool) -> None:
+        """Show or hide one of the pose file's dynamic objects."""
+        if enabled:
+            self._dynamic_objects_shown.add(name)
+        else:
+            self._dynamic_objects_shown.discard(name)
+        self._player.overlay_dynamic_objects(self._dynamic_objects_shown)
 
     def _set_pose_overlay(self, enabled: bool) -> None:
         """Show or hide the pose skeletons for every identity."""
