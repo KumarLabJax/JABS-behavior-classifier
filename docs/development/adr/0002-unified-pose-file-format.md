@@ -627,8 +627,10 @@ declaration.
 
 - **One geometry per component.** Every object in every sample shares it, as it shares the
   `point` axis length.
-- **Every point of a valid object is real.** A missing policy on an object component counts
-  objects (`.points`' `length` → `.counts`), never points within one.
+- **Every point of a valid object is real.** A component that declares `geometry` marks only
+  whole objects missing: its missing policy is `none`, a `mask` whose axes stop before `point`, or
+  a `length` that bounds an axis before `point` (`.points`' `length` → `.counts` bounds `object`).
+  `nan` is not allowed, since a NaN can fall on a single point.
 - **Vertex order is the producer's obligation.** A `polygon`'s outline does not cross itself; its
   orientation, clockwise or counterclockwise, is unspecified. Neither is validated: checking that
   every outline is simple would cost a pass over every object.
@@ -1248,6 +1250,7 @@ question, not a requirement of this revision.
 | a `coord` axis has length exactly 2 — `coord_order` describes two values and nothing else | error |
 | a component that declares `geometry` has `object`, `point`, `coord` as its last three axes | error |
 | a `polyline`'s `point` axis has length at least 2, and a `polygon`'s at least 3 | error |
+| a component that declares `geometry` has a missing policy of `none`, a `mask` whose axes stop before `point`, or a `length` that bounds an axis before `point` | error |
 | offset datasets are `uint64`, as the encoding text requires; a float offset cannot index an array, a signed one admits negatives, and a narrower unsigned one is not the declared type | error |
 | a `mask` reference is boolean, and a `length` reference is a non-negative integer no larger than the axis it bounds | error |
 | dense segmentation's `contour_count` is a non-negative integer no larger than the `contour` axis of `jabs.segmentation.contours` — it is not a `length` reference, so the row above does not cover it | error |
