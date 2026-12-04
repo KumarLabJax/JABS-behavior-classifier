@@ -80,6 +80,23 @@ All animals are drawn the same way. There is no selected animal in the viewer.
 All are on by default and can be toggled from the **View** menu or the toolbar.
 They are unavailable when no pose file is open.
 
+### Dynamic Objects
+
+**View→Dynamic Objects** lists the dynamic objects the pose file records, such as
+**Fecal Boli** (for legacy files, version 7 or newer and generated with the fecal
+boli step, which is optional). Check an object to circle each one on the video. The
+menu is unavailable when the pose file records no dynamic objects.
+
+Dynamic objects are not detected on every frame, only on sampled frames (for fecal
+boli, every 1,800th frame by default, which is once a minute at 30 fps). Each frame
+shows the objects found at the most recent sample at or before it, so nothing is
+drawn before the first sample, and an object that appears between samples is not
+drawn until the next one. A video shorter than the sampling interval has no samples,
+and its entry is listed as unavailable.
+
+Dynamic objects are off by default, have no toolbar button, and stay switched on for
+the next file you open that records them. They are not drawn in exports.
+
 ## Exporting
 
 ### Export Frame

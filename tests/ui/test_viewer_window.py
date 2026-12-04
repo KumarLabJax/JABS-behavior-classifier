@@ -9,8 +9,11 @@ from unittest import mock
 import numpy as np
 import pytest
 
+from jabs.core.types import DynamicObjectData
+
 try:
     from PySide6.QtCore import QObject, Signal
+    from PySide6.QtGui import QAction
     from PySide6.QtWidgets import QApplication
 
     from jabs.ui.player_widget import PlayerWidget
@@ -107,7 +110,10 @@ def window() -> "ViewerWindow":
 
 
 def _fake_pose(
-    has_segmentation: bool = True, has_bounding_boxes: bool = False, has_landmarks: bool = False
+    has_segmentation: bool = True,
+    has_bounding_boxes: bool = False,
+    has_landmarks: bool = False,
+    dynamic_objects: dict[str, DynamicObjectData] | None = None,
 ) -> mock.Mock:
     """Build a stand-in pose file with 100 frames.
 
@@ -119,7 +125,22 @@ def _fake_pose(
     pose.has_segmentation = has_segmentation
     pose.has_bounding_boxes = has_bounding_boxes
     pose.static_objects = {"corners": np.zeros((4, 2))} if has_landmarks else {}
+    pose.dynamic_objects = dynamic_objects or {}
     return pose
+
+
+def _dynamic_object(samples: int) -> DynamicObjectData:
+    """Build a dynamic object with one point per sample, sampled every 10 frames."""
+    return DynamicObjectData(
+        points=np.zeros((samples, 1, 1, 2)),
+        counts=np.ones(samples, dtype=np.int64),
+        sample_indices=np.arange(samples, dtype=np.int64) * 10,
+    )
+
+
+def _dynamic_object_actions(window: "ViewerWindow") -> dict[str, "QAction"]:
+    """Return the View > Dynamic Objects entries by label."""
+    return {action.text(): action for action in window._dynamic_objects_menu.actions()}
 
 
 def _patch_pose_lookup(monkeypatch, pose_path: Path | None, pose=None) -> mock.Mock:
@@ -475,6 +496,64 @@ def test_landmark_toggle_sets_landmark_overlay() -> None:
 
     window._landmarks_action.setChecked(True)
     assert frame_widget.landmark_overlay_enabled
+
+
+def test_dynamic_objects_menu_lists_the_pose_files_dynamic_objects(monkeypatch, window) -> None:
+    """View > Dynamic Objects offers each object the pose file records, and nothing else."""
+    assert not window._dynamic_objects_menu.isEnabled()
+
+    _patch_pose_lookup(monkeypatch, POSE_PATH, _fake_pose())
+    window.open_video(VIDEO_PATH)
+    assert not window._dynamic_objects_menu.isEnabled()
+    assert _dynamic_object_actions(window) == {}
+
+    pose = _fake_pose(dynamic_objects={"fecal_boli": _dynamic_object(3)})
+    _patch_pose_lookup(monkeypatch, POSE_PATH, pose)
+    window.open_video(VIDEO_PATH)
+    assert window._dynamic_objects_menu.isEnabled()
+    action = _dynamic_object_actions(window)["Fecal Boli"]
+    assert action.isEnabled()
+    assert action.isCheckable()
+    assert not action.isChecked()
+
+
+def test_a_dynamic_object_with_no_samples_is_listed_but_disabled(monkeypatch, window) -> None:
+    """A video shorter than the sampling interval records the object with no samples."""
+    pose = _fake_pose(dynamic_objects={"fecal_boli": _dynamic_object(0)})
+    _patch_pose_lookup(monkeypatch, POSE_PATH, pose)
+
+    window.open_video(VIDEO_PATH)
+
+    assert window._dynamic_objects_menu.isEnabled()
+    assert not _dynamic_object_actions(window)["Fecal Boli (no samples)"].isEnabled()
+
+
+def test_dynamic_object_toggle_sets_the_players_overlay(monkeypatch, window) -> None:
+    """Checking an object draws it on the player; unchecking stops drawing it."""
+    pose = _fake_pose(dynamic_objects={"fecal_boli": _dynamic_object(3)})
+    _patch_pose_lookup(monkeypatch, POSE_PATH, pose)
+    window.open_video(VIDEO_PATH)
+    frame_widget = window._player._frame_widget
+    assert frame_widget.dynamic_objects_drawn == frozenset()
+
+    _dynamic_object_actions(window)["Fecal Boli"].setChecked(True)
+    assert frame_widget.dynamic_objects_drawn == {"fecal_boli"}
+
+    _dynamic_object_actions(window)["Fecal Boli"].setChecked(False)
+    assert frame_widget.dynamic_objects_drawn == frozenset()
+
+
+def test_dynamic_object_choice_carries_over_to_the_next_file(monkeypatch, window) -> None:
+    """Opening another file that records the same object keeps it switched on."""
+    pose = _fake_pose(dynamic_objects={"fecal_boli": _dynamic_object(3)})
+    _patch_pose_lookup(monkeypatch, POSE_PATH, pose)
+    window.open_video(VIDEO_PATH)
+    _dynamic_object_actions(window)["Fecal Boli"].setChecked(True)
+
+    window.open_video(VIDEO_PATH)
+
+    assert _dynamic_object_actions(window)["Fecal Boli"].isChecked()
+    assert window._player._frame_widget.dynamic_objects_drawn == {"fecal_boli"}
 
 
 def test_export_actions_follow_what_is_open(monkeypatch, window) -> None:

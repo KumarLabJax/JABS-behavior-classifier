@@ -1,5 +1,6 @@
 import enum
 import math
+from collections.abc import Set
 
 import numpy as np
 import numpy.typing as npt
@@ -13,6 +14,7 @@ from .overlays.annotation_overlay import AnnotationOverlay
 from .overlays.bounding_box import BoundingBoxOverlay
 from .overlays.closest_identity_overlay import ClosestIdentityOverlay
 from .overlays.control_overlay import ControlOverlay
+from .overlays.dynamic_object_overlay import DynamicObjectOverlay
 from .overlays.floating_id_overlay import FloatingIdOverlay
 from .overlays.label_overlay import LabelOverlay
 from .overlays.landmark_overlay import LandmarkOverlay
@@ -33,6 +35,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
       * an overlay for displaying segmentation contours.
       * an overlay marking the animal closest to the active identity.
       * an overlay for displaying the arena landmarks from the pose file.
+      * an overlay for displaying dynamic objects, such as fecal boli, from the pose file.
       * an overlay for displaying pose estimation keypoints and skeletons.
       * an overlay for displaying identity labels, which can be in different modes.
       * an overlay for displaying labels next to each mouse, which can be manual labels,
@@ -129,6 +132,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._segmentation_overlay = SegmentationOverlay(self)
         self._closest_identity_overlay = ClosestIdentityOverlay(self)
         self._landmark_overlay = LandmarkOverlay(self)
+        self._dynamic_object_overlay = DynamicObjectOverlay(self)
         floating_id_overlay = FloatingIdOverlay(self)
         floating_id_overlay.id_label_clicked.connect(self.id_label_clicked)
         self._bbox_overlay = BoundingBoxOverlay(self)
@@ -144,6 +148,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             self._segmentation_overlay,
             self._closest_identity_overlay,
             self._landmark_overlay,
+            self._dynamic_object_overlay,
             PoseOverlay(self),
             LabelOverlay(self),
             self._bbox_overlay,
@@ -198,6 +203,18 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         """Set whether the arena landmark overlay is enabled."""
         if self._landmark_overlay.enabled != enabled:
             self._landmark_overlay.enabled = enabled
+            self.update()
+
+    @property
+    def dynamic_objects_drawn(self) -> frozenset[str]:
+        """Get the names of the pose file's dynamic objects being drawn."""
+        return self._dynamic_object_overlay.names
+
+    @dynamic_objects_drawn.setter
+    def dynamic_objects_drawn(self, names: Set[str]) -> None:
+        """Set the names of the pose file's dynamic objects to draw, e.g. ``"fecal_boli"``."""
+        if self._dynamic_object_overlay.names != names:
+            self._dynamic_object_overlay.names = names
             self.update()
 
     @property
