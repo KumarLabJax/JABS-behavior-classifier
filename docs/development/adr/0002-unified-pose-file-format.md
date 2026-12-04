@@ -1527,6 +1527,14 @@ started.
 12. **Should the NWB export carry object geometry?** It writes an object's skeleton as one node per
     slot and point, with no edges. A `polyline` or `polygon` could be written as edges, but
     whether import should recover `geometry` from them, or from `jabs_metadata`, is open.
+13. **Should an object component allow a different number of points per object?** Every object
+    has as many points as the `point` axis is long, so a producer whose outlines vary in vertex
+    count, such as a nest that changes shape as the mouse builds it, must resample each outline to
+    a fixed count. Segmentation's pattern would lift that: an optional `.point_counts`
+    (`sample, object`) as `.points`' `length` reference, with `.counts` kept as the object count
+    the way `contour_count` is, and the whole-object rule in Object geometry relaxed to let a
+    `length` bound `point` as long as every valid object meets its geometry's minimum. Both are
+    additive, so this can wait for a producer that needs exact contours.
 
 ## References
 
