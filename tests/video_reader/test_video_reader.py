@@ -29,6 +29,9 @@ class FakeCapture:
     Seeking to frame 0 always lands on the first frame, as OpenCV's does.
     ``reported_count`` stands in for a container whose frame count is only an estimate.
     ``timestamp_step_ms`` rounds timestamps to that step, like a coarse container time base.
+    ``timestamp_offsets_ms`` moves the timestamps of the frames it names, like a recording
+    stamped with each frame's capture time. ``reported_fps`` replaces the slightly high
+    reported rate, e.g. with the true one.
     ``broken_frame`` fails to decode, like a corrupt packet. ``set_ok`` False makes
     every seek fail without moving.
 
@@ -43,14 +46,17 @@ class FakeCapture:
         reported_count: int | None = None,
         timestamp_step_ms: float | None = None,
         broken_frame: int | None = None,
+        timestamp_offsets_ms: dict[int, float] | None = None,
+        reported_fps: float | None = None,
     ) -> None:
         self.num_frames = num_frames
         self.landing_shift = landing_shift
         self.reported_count = reported_count or num_frames
         self.timestamp_step_ms = timestamp_step_ms
         self.broken_frame = broken_frame
+        self.timestamp_offsets_ms = timestamp_offsets_ms or {}
         self.set_ok = True
-        self.reported_fps = _FPS * num_frames / (num_frames - 1)
+        self.reported_fps = reported_fps or _FPS * num_frames / (num_frames - 1)
         self._next = 0  # frame the next grab() decodes
         self._grabbed: int | None = None  # frame the last grab() decoded
 
@@ -72,10 +78,11 @@ class FakeCapture:
             # like OpenCV, the timestamp of the last decoded frame
             if self._grabbed is None:
                 return 0.0
+            ms = self._grabbed * _FRAME_MS + self.timestamp_offsets_ms.get(self._grabbed, 0.0)
             if self.timestamp_step_ms is None:
-                return self._grabbed * _FRAME_MS
+                return ms
             step = self.timestamp_step_ms
-            return round(self._grabbed * _FRAME_MS / step) * step
+            return round(ms / step) * step
         raise AssertionError(f"unexpected property {prop}")
 
     def set(self, prop: int, value: float) -> bool:
@@ -225,6 +232,46 @@ def test_seek_trusts_opencv_when_timestamps_are_too_coarse(
         reader.seek(10)
 
     assert reader.load_next_frame()["index"] == 10
+    assert "Unable to measure frame timing" in caplog.text
+
+
+# One frame stamped 0.74 frame late, as in a real recording whose timestamps are each
+# frame's capture time: enough to stop the frame timing being measured.
+_JITTERED_FRAME = {13: 0.74 * _FRAME_MS}
+
+
+def test_jittery_timestamps_with_a_true_reported_rate_do_not_warn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """OpenCV's own seeks are trusted quietly when the reported rate fits the timestamps.
+
+    OpenCV numbers frames from the reported rate, so with a true rate its seeks are
+    right however irregular the timestamps between keyframes.
+    """
+    capture = FakeCapture(
+        num_frames=1800, timestamp_offsets_ms=_JITTERED_FRAME, reported_fps=float(_FPS)
+    )
+    reader = _open_fake(monkeypatch, tmp_path, capture)
+
+    with caplog.at_level(logging.WARNING, logger=video_reader_module.__name__):
+        for target in (13, 900, 1790):
+            reader.seek(target)
+            _assert_plays_in_sync(reader, target)
+
+    assert reader._timing is None
+    assert caplog.text == ""
+
+
+def test_jittery_timestamps_with_a_misreported_rate_still_warn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reported rate that puts the last frame a frame away still warns: seeks can miss."""
+    capture = FakeCapture(num_frames=1800, timestamp_offsets_ms=_JITTERED_FRAME)
+    reader = _open_fake(monkeypatch, tmp_path, capture)
+
+    with caplog.at_level(logging.WARNING, logger=video_reader_module.__name__):
+        reader.seek(10)
+
     assert "Unable to measure frame timing" in caplog.text
 
 

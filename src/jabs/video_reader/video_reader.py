@@ -38,6 +38,13 @@ _TIMING_STAGE_DRIFT_FRAMES = 0.2
 # How many stages _frame_timing() takes to reach the last frame before giving up.
 _MAX_TIMING_STAGES = 12
 
+# How far, in frames, the reported frame rate may place the last frame from its reported
+# number for OpenCV's own seeks to be trusted without a warning. OpenCV numbers a frame
+# it lands on from that rate, so it is right while the rate keeps a keyframe within half
+# a frame of its number; this leaves the other quarter frame for a keyframe's own
+# timestamp jitter.
+_MAX_REPORTED_RATE_DRIFT_FRAMES = 0.25
+
 # How many frames past the reported end _frame_timing() decodes after landing near it
 # before deciding the frame count is an underestimate, rather than decoding the rest
 # of the video.
@@ -353,11 +360,41 @@ class VideoReader:
             numbered = index
             if final:
                 return first_ms, frame_ms, index
-        logger.warning(
-            "Unable to measure frame timing of %s precisely; seeking may be off by a frame",
-            self._filename,
-        )
+        if self._reported_rate_fits(first_ms, last_ms):
+            logger.debug(
+                "Frame timestamps of %s are too irregular to measure frame timing, but its "
+                "reported frame rate fits them; seeking with OpenCV",
+                self._filename,
+            )
+        else:
+            logger.warning(
+                "Unable to measure frame timing of %s precisely; seeking may be off by a frame",
+                self._filename,
+            )
         return None
+
+    def _reported_rate_fits(self, first_ms: float, last_ms: float) -> bool:
+        """Return whether the reported frame rate and count agree with the timestamps.
+
+        OpenCV seeks by landing on a keyframe, numbering it from its timestamp and the
+        reported frame rate, and counting frames on from there. Timestamp jitter on the
+        frames between keyframes, as in recordings stamped with each frame's capture
+        time, stops _measure_timing() from numbering frames itself, but does not move
+        OpenCV's seeks. Those are right while the reported rate is, so the rate is
+        checked where an error in it is largest: it must place the last frame within
+        _MAX_REPORTED_RATE_DRIFT_FRAMES of the reported last frame number.
+
+        Args:
+            first_ms: Timestamp of the first frame, in milliseconds.
+            last_ms: Timestamp of the last frame, in milliseconds.
+
+        Returns:
+            True if OpenCV's own seeks can be trusted for this file.
+        """
+        # the reported rate itself; self._fps is rounded to a whole number
+        fps = self.stream.get(cv2.CAP_PROP_FPS)
+        position = (last_ms - first_ms) * fps / 1000
+        return abs(position - (self._num_frames - 1)) <= _MAX_REPORTED_RATE_DRIFT_FRAMES
 
     def _frame_ms_near(self, index: int) -> float | None:
         """Return the timestamp of a frame at or near ``index``, or None on failure."""
