@@ -4763,3 +4763,118 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
         QtWidgets.QApplication.processEvents()
+
+
+def test_bale_predict_scatter_legend_matches_reviewed_state_filter(tmp_path: Path) -> None:
+    """Examined-but-unconfirmed predictions and label-edge halos render as Reviewed in scatter legends."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "scatter_state_sync_proj", all_multiclass=True
+    )
+    records = list(base_rep.feature_matrix.records)
+    n_bouts = len(records)
+    assert n_bouts >= 6
+
+    # Craft Predict-mode Turn_Left bouts across all status types:
+    # idx 0: labeled context backdrop
+    # idx 1: unreviewed label-edge halo prediction
+    # idx 2: unreviewed flagged prediction (confusion >= 0.65)
+    # idx 3: examined-but-unconfirmed standalone prediction (will be added to _reviewed_bout_ids)
+    # idx 4+: unreviewed standalone prediction
+    patched_records = []
+    confusion = np.zeros(n_bouts, dtype=np.float32)
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            patched_records.append(
+                dc_replace(rec, source="labeled", origin_source="labeled", is_label_halo=False)
+            )
+            confusion[idx] = 0.10
+        else:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    behavior="Turn_Left",
+                    class_name="Turn_Left",
+                    is_positive=True,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior="Turn_Left",
+                    is_label_halo=(idx == 1),
+                )
+            )
+            confusion[idx] = 0.85 if idx == 2 else 0.20
+
+    rep = dc_replace(
+        base_rep,
+        feature_matrix=dc_replace(base_rep.feature_matrix, records=patched_records),
+        diagnostics=dc_replace(base_rep.diagnostics, confusion_scores=confusion),
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 620.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 625.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 110, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.5,
+        ),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        all_idx = dlg.behavior_combo.findData("__ALL_MC__")
+        assert all_idx >= 0
+        dlg.behavior_combo.blockSignals(True)
+        dlg.behavior_combo.setCurrentIndex(all_idx)
+        dlg.behavior_combo.blockSignals(False)
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg.qf_all_btn.setChecked(True)
+        dlg._on_queue_filter_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+
+        # Mark standalone prediction idx 3 as examined-but-unconfirmed (source stays "predicted")
+        dlg._reviewed_bout_ids.add(patched_records[3].bout_id)
+
+        # Filtering by Status=Reviewed in PCA and Arena must show Reviewed legend entry, never Predicted/Label Edge
+        for is_arena in (False, True):
+            dlg._toggle_arena_map(is_arena)
+            dlg._set_category_filters(states={"reviewed"}, redraw=True)
+            QtWidgets.QApplication.processEvents()
+
+            assert list(dlg.scatter_canvas._pick_global_indices.tolist()) == [3]
+            _handles, labels = dlg.scatter_ax.get_legend_handles_labels()
+            assert "Reviewed Turn_Left (1)" in labels
+            assert all(not lbl.startswith("Predicted ") for lbl in labels)
+            assert all(not lbl.startswith("Label Edge ") for lbl in labels)
+
+        # Marking the label-edge halo (idx 1) and flagged bout (idx 2) as reviewed moves both into Reviewed
+        dlg._toggle_arena_map(False)
+        dlg._reviewed_bout_ids.add(patched_records[1].bout_id)
+        dlg._reviewed_bout_ids.add(patched_records[2].bout_id)
+        dlg._set_category_filters(states=None, redraw=True)
+        QtWidgets.QApplication.processEvents()
+
+        _handles, labels_all = dlg.scatter_ax.get_legend_handles_labels()
+        n_unrev = len(patched_records) - 4
+        assert "Reviewed Turn_Left (3)" in labels_all
+        assert all(not lbl.startswith("Label Edge ") for lbl in labels_all)
+        assert all(not lbl.startswith("Flagged ") for lbl in labels_all)
+        if n_unrev > 0:
+            assert f"Predicted Turn_Left ({n_unrev})" in labels_all
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()

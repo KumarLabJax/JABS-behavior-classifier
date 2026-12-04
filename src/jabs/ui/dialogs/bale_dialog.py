@@ -6529,25 +6529,21 @@ class BaleDialog(QtWidgets.QDialog):
             for cls_name in vis_classes:
                 color = beh_cmap.get(cls_name, "#1E40AF")
                 if self._mode == "predict":
-                    unrev_local = [
-                        k
-                        for k, gi in enumerate(vis_indices)
-                        if records[gi].class_name == cls_name
-                        and records[gi].source == "predicted"
-                        and not bool(getattr(records[gi], "is_label_halo", False))
-                    ]
-                    halo_local = [
-                        k
-                        for k, gi in enumerate(vis_indices)
-                        if records[gi].class_name == cls_name
-                        and records[gi].source == "predicted"
-                        and bool(getattr(records[gi], "is_label_halo", False))
-                    ]
-                    rev_local = [
-                        k
-                        for k, gi in enumerate(vis_indices)
-                        if records[gi].class_name == cls_name and records[gi].source == "labeled"
-                    ]
+                    unrev_local: list[int] = []
+                    halo_local: list[int] = []
+                    rev_local: list[int] = []
+                    for k, gi in enumerate(vis_indices):
+                        if records[gi].class_name != cls_name:
+                            continue
+                        state_key = self._bout_state_key(gi)
+                        if state_key == "reviewed":
+                            rev_local.append(k)
+                        elif state_key == "label_edge":
+                            halo_local.append(k)
+                        else:
+                            # "predicted" and "flagged" share the base Predicted diamond;
+                            # flagged bouts also receive the crimson Flagged ring overlay below.
+                            unrev_local.append(k)
                     if unrev_local:
                         ax.scatter(
                             coords[unrev_local, 0],
