@@ -461,40 +461,52 @@ def run_cross_validation(
                 "metrics (no enabled stages, or no scorable held-out frames).[/yellow]"
             )
 
-    # train final model on all data
-    with console.status(
-        "Training final model on all labeled data for feature importance...", spinner="dots"
-    ):
-        if is_multiclass:
-            # the features collected for cross-validation already cover every behavior
-            final_top_features = _train_final_multiclass(classifier, features, settings)
-        else:
-            features, _ = project.get_labeled_features(behavior)
-            full_dataset = classifier.combine_data(features["per_frame"], features["window"])
-            feature_names = full_dataset.columns.to_list()
-            # cross-validation folds set these as a side effect, but a run with no
-            # valid splits reaches the final fit without them
-            classifier.behavior_name = behavior
-            classifier.set_project_settings(project, behavior)
-            classifier.train(
-                {
-                    "training_data": full_dataset,
-                    "training_labels": features["labels"],
-                    "feature_names": feature_names,
-                },
-                random_seed=FINAL_TRAIN_SEED,
-            )
-            final_top_features = classifier.get_feature_importance(limit=10)
+    # train final model on all data for classifiers that expose feature importances
+    if classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING:
+        final_top_features: list[tuple[str, float]] = []
+        console.print(
+            f"\n[dim]Feature importances are not natively exposed by {classifier_type.value}; "
+            "skipping final full-data fit.[/dim]"
+        )
+    else:
+        with console.status(
+            "Training final model on all labeled data for feature importance...", spinner="dots"
+        ):
+            if is_multiclass:
+                # the features collected for cross-validation already cover every behavior
+                final_top_features = _train_final_multiclass(classifier, features, settings)
+            else:
+                features, _ = project.get_labeled_features(behavior)
+                full_dataset = classifier.combine_data(features["per_frame"], features["window"])
+                feature_names = full_dataset.columns.to_list()
+                # cross-validation folds set these as a side effect, but a run with no
+                # valid splits reaches the final fit without them
+                classifier.behavior_name = behavior
+                classifier.set_project_settings(project, behavior)
+                classifier.train(
+                    {
+                        "training_data": full_dataset,
+                        "training_labels": features["labels"],
+                        "feature_names": feature_names,
+                    },
+                    random_seed=FINAL_TRAIN_SEED,
+                )
+                final_top_features = classifier.get_feature_importance(limit=10)
 
-    # output final top features
-    console.print("\nTop 10 Features from Final Model Trained on All Data:")
-    feature_table = Table(title="Final Model Feature Importance")
-    feature_table.add_column("Rank", justify="right")
-    feature_table.add_column("Feature Name", justify="left")
-    feature_table.add_column("Importance", justify="right")
-    for rank, (feature, importance) in enumerate(final_top_features, start=1):
-        feature_table.add_row(str(rank), feature, f"{importance:.2f}")
-    console.print(feature_table)
+        # output final top features
+        console.print("\nTop 10 Features from Final Model Trained on All Data:")
+        if final_top_features:
+            feature_table = Table(title="Final Model Feature Importance")
+            feature_table.add_column("Rank", justify="right")
+            feature_table.add_column("Feature Name", justify="left")
+            feature_table.add_column("Importance", justify="right")
+            for rank, (feature, importance) in enumerate(final_top_features, start=1):
+                feature_table.add_row(str(rank), feature, f"{importance:.2f}")
+            console.print(feature_table)
+        else:
+            console.print(
+                f"[dim]Feature importances are not natively exposed by {classifier_type.value}.[/dim]"
+            )
 
     # Prepare training report
     elapsed_ms = int((time.perf_counter_ns() - t0_ns) // 1_000_000)

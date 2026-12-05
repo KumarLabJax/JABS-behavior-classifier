@@ -1,18 +1,20 @@
 """Factory functions and registry for behavior classifiers.
 
-``XGBOOST_AVAILABLE``, ``CATBOOST_AVAILABLE`` and ``LIGHTGBM_AVAILABLE`` are set
-at import time by probing for the ``xgboost``, ``catboost`` and ``lightgbm``
-packages. CatBoost and LightGBM are optional dependencies, installed with the
-``extra-classifiers`` extra. The factory registry below maps each ``ClassifierType`` to its
-constructor for both binary and multi-class modes; mode-specific lookup is
-exposed via :func:`get_factory` and :func:`supported_classifier_types`.
+Random Forest and HistGradientBoosting are built into scikit-learn and are
+always available. ``XGBOOST_AVAILABLE``, ``CATBOOST_AVAILABLE`` and
+``LIGHTGBM_AVAILABLE`` are set at import time by probing for the ``xgboost``,
+``catboost`` and ``lightgbm`` packages. CatBoost and LightGBM are optional
+dependencies, installed with the ``extra-classifiers`` extra. The factory
+registry below maps each ``ClassifierType`` to its constructor for both binary
+and multi-class modes; mode-specific lookup is exposed via :func:`get_factory`
+and :func:`supported_classifier_types`.
 """
 
 import logging
 import typing
 
 from sklearn.base import ClassifierMixin
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 
 from jabs.core.enums import ClassifierType
 
@@ -92,6 +94,26 @@ def make_random_forest(n_jobs: int, random_seed: int | None) -> RandomForestClas
         A configured ``RandomForestClassifier``.
     """
     return RandomForestClassifier(n_jobs=n_jobs, random_state=random_seed)
+
+
+def make_hist_gradient_boosting(
+    n_jobs: int, random_seed: int | None
+) -> HistGradientBoostingClassifier:
+    """Construct a scikit-learn HistGradientBoosting classifier.
+
+    ``HistGradientBoostingClassifier`` is built into scikit-learn (no extra
+    dependencies) and handles ``NaN`` missing values natively. Parallelism is
+    controlled internally by OpenMP rather than an ``n_jobs`` parameter.
+
+    Args:
+        n_jobs: Unused parallel jobs argument required by :data:`ClassifierFactory`.
+        random_seed: Random seed for reproducibility.
+
+    Returns:
+        A configured ``HistGradientBoostingClassifier``.
+    """
+    del n_jobs
+    return HistGradientBoostingClassifier(random_state=random_seed)
 
 
 def _optional_module(classifier_type: ClassifierType, module: typing.Any) -> typing.Any:
@@ -222,10 +244,12 @@ def make_lightgbm(n_jobs: int, random_seed: int | None) -> ClassifierMixin:
 
 _BINARY_FACTORIES: dict[ClassifierType, ClassifierFactory] = {
     ClassifierType.RANDOM_FOREST: make_random_forest,
+    ClassifierType.HIST_GRADIENT_BOOSTING: make_hist_gradient_boosting,
 }
 
 _MULTICLASS_FACTORIES: dict[ClassifierType, ClassifierFactory] = {
     ClassifierType.RANDOM_FOREST: make_random_forest,
+    ClassifierType.HIST_GRADIENT_BOOSTING: make_hist_gradient_boosting,
 }
 
 if CATBOOST_AVAILABLE:

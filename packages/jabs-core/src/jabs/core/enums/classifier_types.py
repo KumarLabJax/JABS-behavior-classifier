@@ -8,3 +8,4 @@ class ClassifierType(str, Enum):
     CATBOOST = "CatBoost"
     XGBOOST = "XGBoost"
     LIGHTGBM = "LightGBM"
+    HIST_GRADIENT_BOOSTING = "HistGradientBoosting"
