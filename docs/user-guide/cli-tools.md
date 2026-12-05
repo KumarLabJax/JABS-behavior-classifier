@@ -21,7 +21,7 @@ usage: jabs-classify classify [-h] [--random-forest | --xgboost]
                             (--training TRAINING | --classifier CLASSIFIER) --input-pose
                             INPUT_POSE --out-dir OUT_DIR [--fps FPS]
                             [--feature-dir FEATURE_DIR] [--skip-window-cache]
-                            [--use-pose-hash] [--cache-dir CACHE_DIR]
+                            [--use-pose-hash] [--cache-dir CACHE_DIR] [-j N]
 
 optional arguments:
   -h, --help            show this help message and exit
@@ -40,6 +40,9 @@ optional arguments:
                         in, so later runs reuse them. By default a legacy file is converted into
                         a temporary directory removed when the command finishes, so a batch run
                         does not fill the per-user cache.
+  -j N, --n-jobs N      Maximum number of CPU threads for classifier training and prediction.
+                        Defaults to all available cores; set it when sharing a machine, such as
+                        an HPC node (e.g. -j $SLURM_CPUS_PER_TASK).
 
 required arguments:
   --input-pose INPUT_POSE
@@ -109,7 +112,7 @@ A pose file that cannot be opened (for example a legacy file the converter refus
 ### Train Command
 
 ```text
-usage: jabs-classify train [-h] [--random-forest | --xgboost]
+usage: jabs-classify train [-h] [--random-forest | --xgboost] [-j N]
                          training_file out_file
 
 positional arguments:
@@ -118,6 +121,9 @@ positional arguments:
 
 optional arguments:
   -h, --help           show this help message and exit
+  -j N, --n-jobs N     Maximum number of CPU threads for classifier training and prediction.
+                       Defaults to all available cores; set it when sharing a machine, such as
+                       an HPC node (e.g. -j $SLURM_CPUS_PER_TASK).
 
 optionally override the classifier specified in the training file:
  (the following options are mutually exclusive):
@@ -130,6 +136,17 @@ optionally override the classifier specified in the training file:
 > Note: CatBoost (`--catboost`) and LightGBM (`--lightgbm`) are only offered when JABS is installed with the `extra-classifiers` extra. See [Choosing a Classifier Type](classifier-types.md).
 
 > Note: `--fps` is deprecated and ignored (a warning is logged). Speed and velocity features are scaled from "per frame" to "per second" with the frame rate recorded in the pose file, or 30 when the file records none.
+
+### Limiting CPU use on shared machines
+
+`jabs-classify classify`, `jabs-classify train`, `jabs-cli cross-validation` and `jabs-cli evaluate` train and run classifiers on all available CPU cores. On a machine shared with other jobs, such as an HPC node, pass `-j N` (or `--n-jobs N`) to limit classifier training and prediction to `N` threads, for example the job's allocation under SLURM:
+
+```bash
+jabs-classify classify -j "$SLURM_CPUS_PER_TASK" --classifier model.pickle \
+    --input-pose video_pose.h5 --out-dir results/
+```
+
+The limit also applies to a classifier loaded with `--classifier`: it predicts with this run's thread count, whatever count it was trained with.
 
 ## jabs-features
 

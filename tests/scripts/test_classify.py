@@ -240,3 +240,117 @@ def test_classify_cache_dir_option_is_forwarded(
     classify.classify_main()
 
     assert classify_pose.call_args.kwargs["cache_dir"] == tmp_path / "conversions"
+
+
+def _classify_argv(tmp_path: Path, source: str, *extra_args: str) -> list[str]:
+    """Build a ``jabs-classify classify`` argv reading the classifier from ``source``."""
+    source_path = "classifier.pickle" if source == "--classifier" else "training.h5"
+    return [
+        "jabs-classify",
+        "classify",
+        source,
+        str(tmp_path / source_path),
+        "--input-pose",
+        str(tmp_path / "clip_pose_est_v8.h5"),
+        "--out-dir",
+        str(tmp_path / "out"),
+        *extra_args,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected"), [((), -1), (("-j", "4"), 4)], ids=["default", "limited"]
+)
+def test_classify_sets_n_jobs_on_a_loaded_classifier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    extra_args: tuple[str, ...],
+    expected: int,
+) -> None:
+    """A pickled classifier predicts with this run's thread count, not the one it was saved with."""
+    classifier = mock.Mock(
+        classifier_type=next(iter(classify.Classifier().classifier_choices())),
+        behavior_name="grooming",
+        project_settings={"window_size": 5, "social": False, "cm_units": False},
+    )
+    monkeypatch.setattr(classify, "load_classifier_from_pickle", lambda _path: classifier)
+    monkeypatch.setattr(classify, "classify_pose", mock.Mock())
+    monkeypatch.setattr("sys.argv", _classify_argv(tmp_path, "--classifier", *extra_args))
+
+    classify.classify_main()
+
+    classifier.set_n_jobs.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected"), [((), -1), (("--n-jobs", "3"), 3)], ids=["default", "limited"]
+)
+def test_classify_forwards_n_jobs_when_training(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    extra_args: tuple[str, ...],
+    expected: int,
+) -> None:
+    """``classify --training`` trains and predicts with the ``-j`` thread count."""
+    train_and_classify = mock.Mock()
+    monkeypatch.setattr(classify, "train_and_classify", train_and_classify)
+    monkeypatch.setattr("sys.argv", _classify_argv(tmp_path, "--training", *extra_args))
+
+    classify.classify_main()
+
+    assert train_and_classify.call_args.kwargs["n_jobs"] == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two"])
+def test_classify_rejects_an_invalid_n_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    """``-j`` takes a whole number of at least 1."""
+    monkeypatch.setattr(classify, "train_and_classify", mock.Mock())
+    monkeypatch.setattr("sys.argv", _classify_argv(tmp_path, "--training", "-j", value))
+
+    with pytest.raises(SystemExit) as raised:
+        classify.classify_main()
+
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multi"])
+def test_train_main_forwards_n_jobs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, multiclass: bool
+) -> None:
+    """``jabs-classify train -j`` trains with that many threads."""
+    training_file = tmp_path / "training.h5"
+    training_file.touch()
+    trainer = mock.Mock()
+    monkeypatch.setattr(classify, "_is_multiclass_training_file", lambda _path: multiclass)
+    monkeypatch.setattr(classify, "train_multiclass" if multiclass else "train", trainer)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["jabs-classify", "train", "-j", "6", str(training_file), str(tmp_path / "out.pickle")],
+    )
+
+    classify.train_main()
+
+    assert trainer.call_args.kwargs["n_jobs"] == 6
+    trainer.return_value.save.assert_called_once_with(tmp_path / "out.pickle")
+
+
+class _StopAfterTraining(Exception):
+    """Raised by a stubbed ``from_training_file`` to end ``train`` once it has been called."""
+
+
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multi"])
+def test_training_passes_n_jobs_to_the_classifier(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, multiclass: bool
+) -> None:
+    """``train`` and ``train_multiclass`` build the classifier with the given thread count."""
+    owner = MultiClassClassifier if multiclass else classify.Classifier
+    from_training_file = mock.Mock(side_effect=_StopAfterTraining)
+    monkeypatch.setattr(owner, "from_training_file", from_training_file)
+    trainer = classify.train_multiclass if multiclass else classify.train
+
+    with pytest.raises(_StopAfterTraining):
+        trainer(tmp_path / "training.h5", n_jobs=2)
+
+    assert from_training_file.call_args.kwargs["n_jobs"] == 2
