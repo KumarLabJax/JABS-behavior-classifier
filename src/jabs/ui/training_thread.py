@@ -159,7 +159,9 @@ class TrainingThread(QThread):
                 postprocessing_config=strategy.postprocessing_config,
             )
 
-            self.current_status.emit("Training Classifier")
+            self.current_status.emit(
+                f"Training Final Classifier ({self._classifier.classifier_name})"
+            )
             full_dataset = self._classifier.combine_data(features["per_frame"], features["window"])
             feature_names = full_dataset.columns.to_list()
             # the final fit must not depend on cross-validation having run: a run
@@ -170,8 +172,15 @@ class TrainingThread(QThread):
                 random_seed=FINAL_TRAIN_SEED,
             )
             final_top_features = self._classifier.get_feature_importance(limit=20)
-            strategy.save_classifier()
+            tasks_complete += 1
+            self.update_progress.emit(tasks_complete)
 
+            self.current_status.emit("Saving Classifier")
+            strategy.save_classifier()
+            tasks_complete += 1
+            self.update_progress.emit(tasks_complete)
+
+            self.current_status.emit("Generating Training Report")
             elapsed_ms = int((time.perf_counter_ns() - t0_ns) // 1_000_000)
             unit = (
                 "cm"
