@@ -4,13 +4,19 @@ import logging
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
+import numpy as np
+import pandas as pd
 import pytest
+import xgboost
+from sklearn.ensemble import RandomForestClassifier
 
 from jabs.classifier import Classifier, MultiClassClassifier, UnsupportedClassifierError
 from jabs.classifier import base as base_module
 from jabs.classifier.base import unpickle_classifier
+from jabs.classifier.factories import CATBOOST_AVAILABLE
 from jabs.core.enums import ClassifierType
 from jabs.scripts.classify import load_classifier_from_pickle
 
@@ -193,3 +199,75 @@ def test_unavailable_training_file_type_keeps_default(
 
     assert two_type_classifier.classifier_type is ClassifierType.RANDOM_FOREST
     assert "LIGHTGBM is unavailable" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("classifier_type", "estimator"),
+    [
+        (ClassifierType.RANDOM_FOREST, RandomForestClassifier(n_estimators=2, n_jobs=1)),
+        (ClassifierType.XGBOOST, xgboost.XGBClassifier(n_estimators=2, n_jobs=1)),
+    ],
+    ids=["random_forest", "xgboost"],
+)
+def test_set_n_jobs_updates_a_trained_model(classifier_type: ClassifierType, estimator) -> None:
+    """A model loaded with one thread count runs with the count set afterwards."""
+    features = pd.DataFrame({"a": [0.0, 1.0, 2.0, 3.0]})
+    classifier = Classifier(classifier_type, n_jobs=1)
+    classifier._classifier = estimator.fit(features, [0, 1, 0, 1])
+
+    classifier.set_n_jobs(3)
+
+    assert classifier._classifier.get_params()["n_jobs"] == 3
+
+
+def test_set_n_jobs_before_training_sets_the_training_threads() -> None:
+    """The thread count set before training is the one the new model is built with."""
+    classifier = Classifier(ClassifierType.RANDOM_FOREST, n_jobs=1)
+
+    classifier.set_n_jobs(4)
+
+    assert classifier._create_classifier().n_jobs == 4
+
+
+def _recording_estimator() -> mock.Mock:
+    """A stand-in trained model whose predict calls can be inspected."""
+    estimator = mock.Mock(spec=["get_params", "predict", "predict_proba", "feature_names_"])
+    estimator.get_params.return_value = {}
+    estimator.feature_names_ = ["a"]
+    estimator.predict.return_value = np.zeros(2, dtype=np.int64)
+    estimator.predict_proba.return_value = np.full((2, 2), 0.5)
+    return estimator
+
+
+@pytest.mark.skipif(not CATBOOST_AVAILABLE, reason="catboost not installed")
+@pytest.mark.parametrize("cls", [Classifier, MultiClassClassifier], ids=["binary", "multi"])
+def test_catboost_predicts_with_the_classifier_thread_count(cls: type) -> None:
+    """CatBoost ignores its trained thread count when predicting, so each call passes it."""
+    if cls is MultiClassClassifier:
+        classifier = MultiClassClassifier(["Walk"], classifier_type=ClassifierType.CATBOOST)
+    else:
+        classifier = Classifier(ClassifierType.CATBOOST)
+    estimator = _recording_estimator()
+    classifier._classifier = estimator
+    classifier.set_n_jobs(2)
+    features = pd.DataFrame({"a": [0.0, 1.0]})
+
+    classifier.predict(features)
+    classifier.predict_proba(features)
+
+    assert estimator.predict.call_args.kwargs == {"thread_count": 2}
+    assert estimator.predict_proba.call_args.kwargs == {"thread_count": 2}
+
+
+def test_other_classifiers_predict_without_extra_arguments() -> None:
+    """Only CatBoost needs the thread count on each predict call."""
+    classifier = Classifier(ClassifierType.RANDOM_FOREST)
+    estimator = _recording_estimator()
+    classifier._classifier = estimator
+    features = pd.DataFrame({"a": [0.0, 1.0]})
+
+    classifier.predict(features)
+    classifier.predict_proba(features)
+
+    assert estimator.predict.call_args.kwargs == {}
+    assert estimator.predict_proba.call_args.kwargs == {}

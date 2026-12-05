@@ -376,6 +376,32 @@ class BaseClassifier:
         factory = factories.get_factory(self._classifier_type, multiclass=self._MULTICLASS)
         return factory(self._n_jobs, random_seed)
 
+    def set_n_jobs(self, n_jobs: int) -> None:
+        """Set how many CPU threads the classifier trains and predicts with.
+
+        This also applies to an already-trained model, so a classifier loaded from
+        a pickle predicts with ``n_jobs`` threads rather than the count it was
+        trained with.
+
+        Args:
+            n_jobs: Number of CPU threads; -1 uses all available cores.
+        """
+        self._n_jobs = n_jobs
+        # CatBoost has no n_jobs parameter; it gets its thread count per prediction
+        # call instead (see _predict_kwargs)
+        if self._classifier is not None and "n_jobs" in self._classifier.get_params():
+            self._classifier.set_params(n_jobs=n_jobs)
+
+    def _predict_kwargs(self) -> dict[str, int]:
+        """Return extra keyword arguments for the trained model's predict methods.
+
+        CatBoost predicts with every core unless each call passes ``thread_count``,
+        whatever ``thread_count`` the model was trained with.
+        """
+        if self._classifier_type == ClassifierType.CATBOOST:
+            return {"thread_count": self._n_jobs}
+        return {}
+
     def _clean_features(self, features: pd.DataFrame) -> pd.DataFrame:
         """Replace ±inf/NaN in feature matrix per classifier type."""
         return classifier_utils.clean_features(features, self._classifier_type)

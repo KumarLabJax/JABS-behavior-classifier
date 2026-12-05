@@ -29,6 +29,7 @@ from jabs.feature_extraction import (
 )
 from jabs.pose_estimation import PoseOpenError, is_pose_file, open_pose_file
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
+from jabs.scripts.n_jobs_option import ALL_CORES, add_n_jobs_argument
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ def _is_multiclass_training_file(path: Path) -> bool:
 
 
 def train_multiclass(
-    training_file: Path, classifier_type: ClassifierType | None = None
+    training_file: Path, classifier_type: ClassifierType | None = None, n_jobs: int = ALL_CORES
 ) -> MultiClassClassifier:
     """Train a multi-class classifier using the provided training file.
 
@@ -107,6 +108,7 @@ def train_multiclass(
         training_file: Path to the multi-class training HDF5 file exported by JABS.
         classifier_type: Override the classifier algorithm stored in the training file.
             If ``None``, the type recorded in the file is used.
+        n_jobs: Number of CPU threads to train with; -1 uses all available cores.
 
     Returns:
         Trained ``MultiClassClassifier`` instance.
@@ -118,7 +120,7 @@ def train_multiclass(
     with console.status("Training multi-class classifier...", spinner="dots"):
         try:
             classifier = MultiClassClassifier.from_training_file(
-                training_file, classifier_type=classifier_type
+                training_file, classifier_type=classifier_type, n_jobs=n_jobs
             )
         except ClassifierFeatureVersionError as e:
             sys.exit(f"Unable to train from {training_file}: {e}")
@@ -144,6 +146,7 @@ def train_and_classify(
     use_pose_hash: bool = False,
     classifier_type: ClassifierType | None = None,
     cache_dir: Path | None = None,
+    n_jobs: int = ALL_CORES,
 ) -> None:
     """Train a classifier using the provided training file and classify behaviors in a pose file.
 
@@ -161,16 +164,18 @@ def train_and_classify(
             If ``None``, the type recorded in the file is used.
         cache_dir: Directory to keep a legacy pose file's conversion in; None
             converts it into a temporary directory removed when done.
+        n_jobs: Number of CPU threads to train and classify with; -1 uses all
+            available cores.
     """
     if not training_file_path.exists():
         sys.exit("Unable to open training data\n")
 
     if _is_multiclass_training_file(training_file_path):
         classifier: Classifier | MultiClassClassifier = train_multiclass(
-            training_file_path, classifier_type=classifier_type
+            training_file_path, classifier_type=classifier_type, n_jobs=n_jobs
         )
     else:
-        classifier = train(training_file_path, classifier_type=classifier_type)
+        classifier = train(training_file_path, classifier_type=classifier_type, n_jobs=n_jobs)
     classify_pose(
         classifier,
         input_pose_file,
@@ -309,7 +314,9 @@ def classify_pose(
         )
 
 
-def train(training_file: Path, classifier_type: ClassifierType | None = None) -> Classifier:
+def train(
+    training_file: Path, classifier_type: ClassifierType | None = None, n_jobs: int = ALL_CORES
+) -> Classifier:
     """Train a binary classifier using the provided training file.
 
     Loads training data from the specified HDF5 file, initializes a classifier,
@@ -320,6 +327,7 @@ def train(training_file: Path, classifier_type: ClassifierType | None = None) ->
         training_file: Path to the training HDF5 file exported by JABS.
         classifier_type: Override the classifier algorithm stored in the training file.
             If ``None``, the type recorded in the file is used.
+        n_jobs: Number of CPU threads to train with; -1 uses all available cores.
 
     Returns:
         Trained ``Classifier`` instance.
@@ -331,7 +339,7 @@ def train(training_file: Path, classifier_type: ClassifierType | None = None) ->
     with console.status("Training classifier...", spinner="dots"):
         try:
             classifier = Classifier.from_training_file(
-                training_file, classifier_type=classifier_type
+                training_file, classifier_type=classifier_type, n_jobs=n_jobs
             )
         except ClassifierFeatureVersionError as e:
             sys.exit(f"Unable to train from {training_file}: {e}")
@@ -462,6 +470,7 @@ def classify_main() -> None:
             "per-user cache."
         ),
     )
+    add_n_jobs_argument(parser)
 
     args = parser.parse_args(classify_args)
     if args.fps is not None:
@@ -496,6 +505,7 @@ def _classify_with(args: argparse.Namespace, in_pose_path: Path, out_dir: Path) 
             use_pose_hash=args.use_pose_hash,
             classifier_type=args.classifier_type,
             cache_dir=args.cache_dir,
+            n_jobs=args.n_jobs,
         )
     elif args.classifier is not None:
         try:
@@ -503,6 +513,8 @@ def _classify_with(args: argparse.Namespace, in_pose_path: Path, out_dir: Path) 
         except Exception as e:
             print(f"Unable to load classifier from {args.classifier}:")
             sys.exit(str(e))
+        # the pickle holds the thread count it was trained with; use this run's instead
+        classifier.set_n_jobs(args.n_jobs)
 
         classifier_settings = classifier.project_settings
         print(f"Classifying using trained classifier: {args.classifier}")
@@ -542,6 +554,7 @@ def train_main() -> None:
     parser = argparse.ArgumentParser(prog=f"{script_name()} train")
     parser.add_argument("training_file", help=f"Training h5 file exported by {APP_NAME}")
     parser.add_argument("out_file", help="output filename")
+    add_n_jobs_argument(parser)
 
     args = parser.parse_args(train_args)
     training_path = Path(args.training_file)
@@ -551,9 +564,9 @@ def train_main() -> None:
 
     trained: Classifier | MultiClassClassifier
     if _is_multiclass_training_file(training_path):
-        trained = train_multiclass(training_path)
+        trained = train_multiclass(training_path, n_jobs=args.n_jobs)
     else:
-        trained = train(training_path)
+        trained = train(training_path, n_jobs=args.n_jobs)
 
     print(f"Saving trained classifier to '{args.out_file}'")
     trained.save(Path(args.out_file))
