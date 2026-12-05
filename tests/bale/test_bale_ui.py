@@ -2664,11 +2664,11 @@ def test_arena_spatial_map_toggle_inverted_y_zoom_and_nan_selection(tmp_path: Pa
         assert dlg._proj_method == "pca"
         assert not dlg.arena_map_btn.isChecked()
 
-        # Mode 4 (Videos) hides the Arena button and Map Class Filter
+        # Mode 4 (Videos) hides the Arena button and Map Filter button
         dlg.mode_videos_btn.setChecked(True)
         dlg._on_mode_pill_clicked(3)
         assert not dlg.arena_map_btn.isVisible()
-        assert not dlg.map_class_combo.isVisible()
+        assert not dlg.map_filter_btn.isVisible()
     finally:
         dlg.close()
 
@@ -2703,9 +2703,9 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         dlg.show()
         QtWidgets.QApplication.processEvents()
 
-        # Both Class Filter combos carry NoFocus so Spacebar still plays clips cleanly
-        assert dlg.map_class_combo.focusPolicy() == Qt.FocusPolicy.NoFocus
-        assert dlg.class_filter_combo.focusPolicy() == Qt.FocusPolicy.NoFocus
+        # Both Filter buttons carry NoFocus so Spacebar still plays clips cleanly
+        assert dlg.map_filter_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert dlg.table_filter_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
 
         records = rep.feature_matrix.records
         pos_ids = {i for i, r in enumerate(records) if r.is_positive}
@@ -2718,12 +2718,18 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         assert dlg._scatter_default_limits is not None
         full_pca_xlim, full_pca_ylim = dlg._scatter_default_limits
 
-        # 1. Selecting Positive Only in map_class_combo syncs table combo, table rows, AND PCA plot
-        idx_pos = dlg.map_class_combo.findData("pos")
-        assert idx_pos >= 0
-        dlg.map_class_combo.setCurrentIndex(idx_pos)
+        # 1. Selecting Positive Only in map_filter_btn syncs table button, table rows, AND PCA plot
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.map_filter_btn.popup_widget().isVisible()
+        assert (
+            dlg.map_filter_btn.popup_widget().height()
+            >= dlg.map_filter_btn._panel_layout.sizeHint().height()
+        )
+        dlg.map_filter_btn._only_buttons[("class", "pos")].click()
+        dlg.map_filter_btn.popup_widget().hide()
         assert dlg._class_filter == "pos"
-        assert dlg.class_filter_combo.currentData() == "pos"
+        assert dlg.table_filter_btn.text() == dlg.map_filter_btn.text()
         pca_picks = set(dlg.scatter_canvas._pick_global_indices.tolist())
         assert pca_picks == pos_ids
         assert dlg.table.rowCount() == len(pos_ids)
@@ -2736,19 +2742,20 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         ay0, ay1 = dlg.scatter_ax.get_ylim()
         assert ay0 > ay1
 
-        # 2. Selecting Negative Only in table class_filter_combo updates Arena plot & map combo
-        idx_neg = dlg.class_filter_combo.findData("neg")
-        assert idx_neg >= 0
-        dlg.class_filter_combo.setCurrentIndex(idx_neg)
+        # 2. Selecting Negative Only in table_filter_btn updates Arena plot & map button
+        dlg.table_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.table_filter_btn.popup_widget().isVisible()
+        dlg.table_filter_btn._only_buttons[("class", "neg")].click()
         assert dlg._class_filter == "neg"
-        assert dlg.map_class_combo.currentData() == "neg"
+        assert dlg.map_filter_btn.text() == dlg.table_filter_btn.text()
         arena_picks_neg = set(dlg.scatter_canvas._pick_global_indices.tolist())
         assert arena_picks_neg == neg_ids
         assert dlg.table.rowCount() == len(neg_ids)
 
-        # Back to All Classes
-        idx_all = dlg.class_filter_combo.findData("all")
-        dlg.class_filter_combo.setCurrentIndex(idx_all)
+        # Back to All Classes via Reset All button
+        dlg.table_filter_btn._reset_btn.click()
+        dlg.table_filter_btn.popup_widget().hide()
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (pos_ids | neg_ids)
 
         # 3. Text filtering ("Grooming" vs "Not-Grooming") never matches "Not-Grooming" for "Grooming"
@@ -2816,6 +2823,12 @@ def test_perf_ui_interactive_header_o1_ring_search_debounce_and_clean_close(
             QTest.qWait(80)
             dlg.table.selectRow(0)
             QTest.qWait(80)
+            for _ in range(25):
+                if not dlg._scatter_redraw_timer.isActive():
+                    break
+                QTest.qWait(20)
+            QtWidgets.QApplication.processEvents()
+            assert not dlg._scatter_redraw_timer.isActive()
             with patch.object(dlg, "_draw_scatter", wraps=dlg._draw_scatter) as spy_draw:
                 dlg.table.selectRow(1)
                 QTest.qWait(70)
@@ -3360,7 +3373,7 @@ def test_pr608_round2_ui_video_queue_cancel_spatial_race_all_mc_none_and_close_c
         # 1. All-Classes multiclass "Filter Class: None" maps to `neg` instead of resetting to `all`
         dlg._set_class_filter("class:None")
         assert dlg._class_filter == "neg"
-        assert dlg.class_filter_combo.currentData() == "neg"
+        assert "None" in dlg.table_filter_btn.text()
         dlg._set_class_filter("all")
 
         # 2. `refresh_analysis()` cancels in-flight `_spatial_worker` & bumps `_spatial_request_id`
@@ -4108,6 +4121,760 @@ def test_pr608_round4_mc_single_video_edit_undo_stale_notice_and_queued_video_sc
         assert dlg2._queued_video_refresh is False
     finally:
         dlg2.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
+    tmp_path: Path,
+) -> None:
+    """Verify multi-select combinations of Class, Status (Predicted/Label Edge/Reviewed/Flagged), and Selection."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "comb_filter_proj", all_multiclass=True
+    )
+    records = list(base_rep.feature_matrix.records)
+    n_bouts = len(records)
+    assert n_bouts >= 6
+
+    # Craft explicit Predict-mode categories matching all 4 disjoint status buckets across multiple classes:
+    # 0: Reviewed (labeled), 1: Label Edge halo (predicted + is_label_halo),
+    # 2: Flagged (predicted + confusion>=0.65), 3+: Predicted (unflagged standalone predicted)
+    patched_records = []
+    confusion = np.zeros(n_bouts, dtype=np.float32)
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            patched_records.append(
+                dc_replace(rec, source="labeled", origin_source="labeled", is_label_halo=False)
+            )
+            confusion[idx] = 0.15
+        elif idx == 1:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=True,
+                )
+            )
+            confusion[idx] = 0.25
+        elif idx == 2:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    behavior="Turn_Left",
+                    class_name="Turn_Left",
+                    is_positive=True,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior="Turn_Left",
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.85
+        else:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.20
+
+    rep = dc_replace(
+        base_rep,
+        feature_matrix=dc_replace(base_rep.feature_matrix, records=patched_records),
+        diagnostics=dc_replace(base_rep.diagnostics, confusion_scores=confusion),
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 620.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 625.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 110, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.5,
+        ),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        all_idx = dlg.behavior_combo.findData("__ALL_MC__")
+        assert all_idx >= 0
+        dlg.behavior_combo.blockSignals(True)
+        dlg.behavior_combo.setCurrentIndex(all_idx)
+        dlg.behavior_combo.blockSignals(False)
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg.qf_all_btn.setChecked(True)
+        dlg._on_queue_filter_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+
+        # Predict eligible excludes index 0 if origin_source=="labeled", so also mark index 0 as reviewed predicted
+        # by testing on a second predicted-reviewed bout if idx 0 is in backdrop; verify exact eligible set first
+        elig = set(dlg._mode_eligible_indices())
+        assert 1 in elig and 2 in elig and 3 in elig
+
+        # Mark index 3 as Examined/Reviewed in-place -> now elig contains:
+        # idx 1 = label_edge, idx 2 = flagged, idx 3 = reviewed, idx >=4 = predicted
+        dlg._reviewed_bout_ids.add(patched_records[3].bout_id)
+        dlg._refresh_category_filter_buttons()
+
+        expected_flagged = {i for i in elig if dlg._bout_state_key(i) == "flagged"}
+        expected_reviewed = {i for i in elig if dlg._bout_state_key(i) == "reviewed"}
+        expected_halo = {i for i in elig if dlg._bout_state_key(i) == "label_edge"}
+        expected_pred = {i for i in elig if dlg._bout_state_key(i) == "predicted"}
+        assert expected_flagged == {2}
+        assert expected_reviewed == {3}
+        assert expected_halo == {1}
+        assert len(expected_pred) >= 1
+
+        # 1. Popup menu stay-open toggle: combine Flagged + Reviewed in PCA & Arena
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        popup = dlg.map_filter_btn.popup_widget()
+        assert popup.isVisible()
+        assert popup.width() >= 300
+        assert popup.height() >= 180
+        assert popup.height() >= dlg.map_filter_btn._panel_layout.sizeHint().height()
+        two_sec_h = popup.height()
+        assert dlg.map_filter_btn._checkboxes[("state", "flagged")].isChecked()
+        dlg.map_filter_btn._only_buttons[("state", "flagged")].click()
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == expected_flagged
+        assert dlg.table.rowCount() == len(expected_flagged)
+
+        # Toggle Reviewed ON alongside Flagged -> union {2, 3}
+        dlg.map_filter_btn._checkboxes[("state", "reviewed")].setChecked(True)
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (
+            expected_flagged | expected_reviewed
+        )
+        assert dlg.table.rowCount() == len(expected_flagged | expected_reviewed)
+        assert dlg.table_filter_btn.text() == dlg.map_filter_btn.text()
+        popup.hide()
+
+        # Arena Spatial Map [A] shows exact same combined Reviewed + Flagged subset
+        dlg._toggle_arena_map(True)
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (
+            expected_flagged | expected_reviewed
+        )
+
+        # 2. Hide only Label Edge (enable Predicted + Flagged + Reviewed) across Arena + PCA
+        dlg._set_category_filters(states={"predicted", "flagged", "reviewed"}, redraw=True)
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (elig - expected_halo)
+        dlg._toggle_arena_map(False)
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (elig - expected_halo)
+
+        # 3. Combine Multi-Class subset with Status subset (e.g., 2 classes intersect Status)
+        dlg._on_filter_reset_all()
+        cls_keys = sorted({dlg._bout_class_key(i) for i in elig})
+        if len(cls_keys) >= 2:
+            chosen_cls = {cls_keys[0], cls_keys[1]}
+            dlg._set_category_filters(
+                classes=chosen_cls,
+                states={"flagged", "predicted"},
+                redraw=True,
+            )
+            expected_combo = {
+                i
+                for i in elig
+                if dlg._bout_class_key(i) in chosen_cls
+                and dlg._bout_state_key(i) in {"flagged", "predicted"}
+            }
+            assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == expected_combo
+            assert dlg.table.rowCount() == len(expected_combo)
+
+        # 4. Selection Cohort toggle & live schema rebuild while popup is already visible
+        dlg._on_filter_reset_all()
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        assert popup.isVisible()
+        assert popup.height() == two_sec_h
+
+        sel_cohort = sorted(elig)[:2]
+        dlg._apply_custom_selection(sel_cohort, "Manual Cohort")
+        QtWidgets.QApplication.processEvents()
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == set(sel_cohort)
+
+        assert popup.isVisible()
+        assert ("selection", "selected") in dlg.map_filter_btn._checkboxes
+        assert popup.height() > two_sec_h
+        assert popup.height() >= 180
+        assert popup.height() >= dlg.map_filter_btn._panel_layout.sizeHint().height()
+        assert all(chk.isVisible() for chk in dlg.map_filter_btn._checkboxes.values())
+        dlg.map_filter_btn._only_buttons[("selection", "unselected")].click()
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (elig - set(sel_cohort))
+
+        # Show Both Selected & Unselected together (Selected wears blue ring overlay)
+        dlg._on_filter_section_all("selection")
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == elig
+
+        # Esc first clears custom cohort, then next Esc resets any active category filters
+        dlg.map_filter_btn._only_buttons[("state", "flagged")].click()
+        dlg.map_filter_btn.popup_widget().hide()
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == expected_flagged
+        ev_esc = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, ""
+        )
+        dlg.keyPressEvent(ev_esc)
+        assert not dlg._lasso_selected_indices
+        assert dlg._selected_state_filters == {"flagged"}
+        dlg.keyPressEvent(ev_esc)
+        assert dlg._selected_state_filters is None
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == elig
+
+        # Closing BaleDialog hides any open filter popup cleanly
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        assert popup.isVisible()
+    finally:
+        dlg.close()
+        assert not popup.isVisible()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_scatter_legend_stays_outside_axes_when_zoomed_and_toggles(
+    tmp_path: Path,
+) -> None:
+    """Verify the 2D map legend sits outside above axes on zoom/resize and respects visibility toggle."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "legend_zoom_proj", all_multiclass=True
+    )
+    records = list(base_rep.feature_matrix.records)
+    n_bouts = len(records)
+    assert n_bouts >= 6
+
+    patched_records = []
+    confusion = np.zeros(n_bouts, dtype=np.float32)
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            patched_records.append(
+                dc_replace(rec, source="labeled", origin_source="labeled", is_label_halo=False)
+            )
+            confusion[idx] = 0.15
+        elif idx == 1:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=True,
+                )
+            )
+            confusion[idx] = 0.25
+        elif idx == 2:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    behavior="Turn_Left",
+                    class_name="Turn_Left",
+                    is_positive=True,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior="Turn_Left",
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.85
+        else:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.20
+
+    rep = dc_replace(
+        base_rep,
+        feature_matrix=dc_replace(base_rep.feature_matrix, records=patched_records),
+        diagnostics=dc_replace(base_rep.diagnostics, confusion_scores=confusion),
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 620.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 625.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 110, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.5,
+        ),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        all_idx = dlg.behavior_combo.findData("__ALL_MC__")
+        assert all_idx >= 0
+        dlg.behavior_combo.blockSignals(True)
+        dlg.behavior_combo.setCurrentIndex(all_idx)
+        dlg.behavior_combo.blockSignals(False)
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg.qf_all_btn.setChecked(True)
+        dlg._on_queue_filter_pill_clicked(1)
+
+        # 1. PCA split canvas: legend must sit outside above axes and below title
+        dlg.scatter_canvas.resize(640, 420)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        leg_pca = dlg.scatter_ax.get_legend()
+        assert leg_pca is not None and leg_pca.get_visible()
+        renderer = dlg.scatter_fig.canvas.get_renderer()
+        assert (
+            leg_pca.get_window_extent(renderer).y0
+            >= dlg.scatter_ax.get_window_extent(renderer).y1 - 1.0
+        )
+        assert (
+            dlg.scatter_ax.title.get_window_extent(renderer).y0
+            >= leg_pca.get_window_extent(renderer).y1 - 1.0
+        )
+
+        # 2. Zoomed Arena Spatial Map: legend stays outside above axes frame
+        dlg._toggle_arena_map(True)
+        zoom_bounds = ((120.0, 220.0), (220.0, 120.0))
+        dlg._apply_scatter_zoom_limits(*zoom_bounds)
+        dlg.scatter_canvas.resize(640, 420)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        leg_arena = dlg.scatter_ax.get_legend()
+        assert leg_arena is not None and leg_arena.get_visible()
+        renderer = dlg.scatter_fig.canvas.get_renderer()
+        assert (
+            leg_arena.get_window_extent(renderer).y0
+            >= dlg.scatter_ax.get_window_extent(renderer).y1 - 1.0
+        )
+        assert (
+            dlg.scatter_ax.title.get_window_extent(renderer).y0
+            >= leg_arena.get_window_extent(renderer).y1 - 1.0
+        )
+
+        # 3. Toggle legend off via Show 2D Map Legend action without losing zoom
+        assert dlg.show_map_legend_action.isChecked()
+        dlg.show_map_legend_action.setChecked(False)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.scatter_ax.get_legend() is None
+        assert dlg._scatter_view_limits == zoom_bounds
+
+        # 4. Toggle legend back on and widen canvas -> reflows cleanly with multiple columns
+        dlg.show_map_legend_action.setChecked(True)
+        dlg.scatter_canvas.resize(1200, 520)
+        dlg.scatter_canvas._render_now()
+        QtWidgets.QApplication.processEvents()
+        leg_wide = dlg.scatter_ax.get_legend()
+        assert leg_wide is not None and leg_wide.get_visible()
+        assert getattr(leg_wide, "_ncols", 1) >= 2
+        renderer = dlg.scatter_fig.canvas.get_renderer()
+        assert (
+            leg_wide.get_window_extent(renderer).y0
+            >= dlg.scatter_ax.get_window_extent(renderer).y1 - 1.0
+        )
+        assert (
+            dlg.scatter_ax.title.get_window_extent(renderer).y0
+            >= leg_wide.get_window_extent(renderer).y1 - 1.0
+        )
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_review_filter_state_backdrop_and_context_menu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PR #627 fixes across filter state, backdrop, counts, and menus."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "review_fixes_proj", all_multiclass=True
+    )
+    records = list(base_rep.feature_matrix.records)
+    n_bouts = len(records)
+    assert n_bouts >= 6
+
+    # idx 0: labeled backdrop with stale is_label_halo=True -> _bout_is_label_halo False
+    # idx 1: predicted label halo -> "label_edge"
+    # idx 2: predicted flagged (Turn_Left) -> "flagged"
+    # idx 3: predicted reviewed -> "reviewed"
+    # idx 4+: predicted -> "predicted"
+    patched_records = []
+    confusion = np.zeros(n_bouts, dtype=np.float32)
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            patched_records.append(
+                dc_replace(rec, source="labeled", origin_source="labeled", is_label_halo=True)
+            )
+            confusion[idx] = 0.10
+        elif idx == 1:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=True,
+                )
+            )
+            confusion[idx] = 0.25
+        elif idx == 2:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    behavior="Turn_Left",
+                    class_name="Turn_Left",
+                    is_positive=True,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior="Turn_Left",
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.85
+        else:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior=rec.behavior,
+                    is_label_halo=False,
+                )
+            )
+            confusion[idx] = 0.20
+
+    rep = dc_replace(
+        base_rep,
+        feature_matrix=dc_replace(base_rep.feature_matrix, records=patched_records),
+        diagnostics=dc_replace(base_rep.diagnostics, confusion_scores=confusion),
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 620.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 625.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 110, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.5,
+        ),
+    )
+
+    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+
+    captured_menus: list[list[tuple[str, bool]]] = []
+    _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
+
+    class _SpyMenu(_OrigQMenu):
+        def exec(self, *_args: object, **_kwargs: object) -> None:
+            captured_menus.append([(act.text(), act.isSeparator()) for act in self.actions()])
+            return None
+
+    monkeypatch.setattr(_bale_dialog_mod.QtWidgets, "QMenu", _SpyMenu)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        all_idx = dlg.behavior_combo.findData("__ALL_MC__")
+        assert all_idx >= 0
+        dlg.behavior_combo.blockSignals(True)
+        dlg.behavior_combo.setCurrentIndex(all_idx)
+        dlg.behavior_combo.blockSignals(False)
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg.qf_all_btn.setChecked(True)
+        dlg._on_queue_filter_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+
+        dlg._reviewed_bout_ids.add(patched_records[3].bout_id)
+        elig = set(dlg._mode_eligible_indices())
+        assert 0 not in elig
+
+        # 1. _bout_state_key respects _bout_is_label_halo for origin_source=="labeled"
+        assert not dlg._bout_is_label_halo(0)
+        assert dlg._bout_state_key(0) == "reviewed"
+        assert dlg._bout_is_label_halo(1)
+        assert dlg._bout_state_key(1) == "label_edge"
+
+        # 2. Validation of _class_filter setter & no fake "(0)" rows
+        dlg._class_filter = "pos"
+        assert dlg._selected_class_filters is None
+        assert dlg._class_filter == "all"
+        dlg._class_filter = "class:DoesNotExist"
+        assert dlg._selected_class_filters is None
+        avail_keys = {row["key"] for row in dlg._available_class_rows(list(elig))}
+        assert "class:DoesNotExist" not in avail_keys
+
+        # 3. _scatter_backdrop_indices clears whenever Status filter is active
+        assert 0 in set(dlg._scatter_backdrop_indices())
+        dlg._set_category_filters(states={"reviewed"}, redraw=True)
+        assert dlg._scatter_backdrop_indices() == []
+        dlg._set_category_filters(states={"label_edge"}, redraw=True)
+        assert dlg._scatter_backdrop_indices() == []
+        dlg._set_category_filters(states=None, redraw=True)
+        assert 0 in set(dlg._scatter_backdrop_indices())
+
+        # 4. Selection Cohort "Both" button enabled in default {"selected"} state
+        sel_cohort = sorted(elig)[:2]
+        dlg._apply_custom_selection(sel_cohort, "Manual Cohort")
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        sel_both_btn = dlg.map_filter_btn._section_all_buttons["selection"]
+        assert sel_both_btn.isEnabled()
+        sel_both_btn.click()
+        assert dlg._selected_cohort_filters == {"selected", "unselected"}
+        assert not sel_both_btn.isEnabled()
+        assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == elig
+        dlg.map_filter_btn._only_buttons[("selection", "unselected")].click()
+        assert sel_both_btn.isEnabled()
+        dlg._on_filter_reset_all()
+        dlg.map_filter_btn.popup_widget().hide()
+
+        # 5. Sub-Types pos_only hides "neg" & unchecking rows keeps pos_only; explicit "neg" widens
+        dlg.mode_subtypes_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(2)
+        scope_pos_idx = dlg.subtypes_scope_combo.findData("pos_only")
+        assert scope_pos_idx >= 0
+        dlg.subtypes_scope_combo.setCurrentIndex(scope_pos_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._effective_subtype_scope() == "pos_only"
+        sub_keys = {row["key"] for row in dlg._available_class_rows(dlg._mode_eligible_indices())}
+        assert "neg" not in sub_keys
+
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        if ("class", "class:Turn_Left") in dlg.map_filter_btn._checkboxes:
+            dlg.map_filter_btn._checkboxes[("class", "class:Turn_Left")].setChecked(False)
+            assert dlg._effective_subtype_scope() == "pos_only"
+        dlg.map_filter_btn.popup_widget().hide()
+
+        dlg._set_class_filter("neg")
+        assert dlg._effective_subtype_scope() == "all_labeled"
+
+        # 6. Button, popup footer, and table count include search & queue filter (and auto-fallback)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg._on_filter_reset_all()
+        dlg._on_queue_filter_pill_clicked(0)  # Needs Review
+        dlg.map_filter_btn.open_popup()
+        QtWidgets.QApplication.processEvents()
+        spec_nr = dlg._build_category_filter_spec()
+        assert spec_nr["n_shown"] == dlg.table.rowCount()
+        assert dlg.map_filter_btn._footer_summary_label.text().startswith(
+            f"Showing {dlg.table.rowCount()} / "
+        )
+        dlg.map_filter_btn.popup_widget().hide()
+
+        dlg._on_queue_filter_pill_clicked(1)  # All
+        target_vid = patched_records[2].video
+        dlg.search_input.setText(target_vid)
+        dlg._on_bout_search_applied()
+        QtWidgets.QApplication.processEvents()
+        spec_search = dlg._build_category_filter_spec()
+        assert spec_search["n_shown"] == dlg.table.rowCount()
+        assert str(dlg.table.rowCount()) in dlg.map_filter_btn.text()
+        dlg.search_input.clear()
+        dlg._on_bout_search_applied()
+
+        # Auto-fallback switches queue filter from clean empty view and refreshes filter button counts
+        dlg._reviewed_bout_ids.update(
+            patched_records[i].bout_id for i in dlg._mode_eligible_indices()
+        )
+        dlg._queue_filter = "needs_review"
+        dlg._populate_table(auto_fallback_if_clean=True)
+        assert dlg._queue_filter == "all"
+        spec_fb = dlg._build_category_filter_spec()
+        assert spec_fb["n_shown"] == dlg.table.rowCount()
+        assert f"Showing {spec_fb['n_shown']} /" in dlg.map_filter_btn.toolTip()
+
+        # 7. Context menus: table never includes Show 2D Map Legend; empty scatter skips exec;
+        # populated scatter with b_idx=None has no leading separator.
+        captured_menus.clear()
+        dlg._on_table_context_menu(QtCore.QPoint(5, 5))
+        assert len(captured_menus) == 1
+        table_actions = captured_menus[0]
+        assert not table_actions[0][1]
+        assert all("Show 2D Map Legend" not in txt for txt, _sep in table_actions)
+
+        captured_menus.clear()
+        dlg._on_scatter_context_menu(QtCore.QPoint(10, 10), -1)
+        assert len(captured_menus) == 1
+        scatter_actions = captured_menus[0]
+        assert not scatter_actions[0][1]
+        assert any("Show 2D Map Legend" in txt for txt, _sep in scatter_actions)
+
+        # Empty scatter with no active zoom/selection/filter skips QMenu.exec
+        captured_menus.clear()
+        dlg._on_filter_reset_all()
+        dlg.scatter_canvas._x_limits = None
+        dlg.scatter_canvas._y_limits = None
+        dlg._scatter_view_limits = None
+        dlg._lasso_selected_indices = set()
+        empty_rep = dc_replace(
+            rep,
+            feature_matrix=dc_replace(rep.feature_matrix, records=[]),
+        )
+        dlg._report = empty_rep
+        dlg._on_scatter_context_menu(QtCore.QPoint(10, 10), -1)
+        assert captured_menus == []
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_predict_scatter_legend_matches_reviewed_state_filter(tmp_path: Path) -> None:
+    """Examined-but-unconfirmed predictions and label-edge halos render as Reviewed in scatter legends."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "scatter_state_sync_proj", all_multiclass=True
+    )
+    records = list(base_rep.feature_matrix.records)
+    n_bouts = len(records)
+    assert n_bouts >= 6
+
+    # Craft Predict-mode Turn_Left bouts across all status types:
+    # idx 0: labeled context backdrop
+    # idx 1: unreviewed label-edge halo prediction
+    # idx 2: unreviewed flagged prediction (confusion >= 0.65)
+    # idx 3: examined-but-unconfirmed standalone prediction (will be added to _reviewed_bout_ids)
+    # idx 4+: unreviewed standalone prediction
+    patched_records = []
+    confusion = np.zeros(n_bouts, dtype=np.float32)
+    for idx, rec in enumerate(records):
+        if idx == 0:
+            patched_records.append(
+                dc_replace(rec, source="labeled", origin_source="labeled", is_label_halo=False)
+            )
+            confusion[idx] = 0.10
+        else:
+            patched_records.append(
+                dc_replace(
+                    rec,
+                    behavior="Turn_Left",
+                    class_name="Turn_Left",
+                    is_positive=True,
+                    source="predicted",
+                    origin_source="predicted",
+                    origin_behavior="Turn_Left",
+                    is_label_halo=(idx == 1),
+                )
+            )
+            confusion[idx] = 0.85 if idx == 2 else 0.20
+
+    rep = dc_replace(
+        base_rep,
+        feature_matrix=dc_replace(base_rep.feature_matrix, records=patched_records),
+        diagnostics=dc_replace(base_rep.diagnostics, confusion_scores=confusion),
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 620.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 625.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 110, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.5,
+        ),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        all_idx = dlg.behavior_combo.findData("__ALL_MC__")
+        assert all_idx >= 0
+        dlg.behavior_combo.blockSignals(True)
+        dlg.behavior_combo.setCurrentIndex(all_idx)
+        dlg.behavior_combo.blockSignals(False)
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg.qf_all_btn.setChecked(True)
+        dlg._on_queue_filter_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+
+        # Mark standalone prediction idx 3 as examined-but-unconfirmed (source stays "predicted")
+        dlg._reviewed_bout_ids.add(patched_records[3].bout_id)
+
+        # Filtering by Status=Reviewed in PCA and Arena must show Reviewed legend entry, never Predicted/Label Edge
+        for is_arena in (False, True):
+            dlg._toggle_arena_map(is_arena)
+            dlg._set_category_filters(states={"reviewed"}, redraw=True)
+            QtWidgets.QApplication.processEvents()
+
+            assert list(dlg.scatter_canvas._pick_global_indices.tolist()) == [3]
+            _handles, labels = dlg.scatter_ax.get_legend_handles_labels()
+            assert "Reviewed Turn_Left (1)" in labels
+            assert all(not lbl.startswith("Predicted ") for lbl in labels)
+            assert all(not lbl.startswith("Label Edge ") for lbl in labels)
+
+        # Marking the label-edge halo (idx 1) and flagged bout (idx 2) as reviewed moves both into Reviewed
+        dlg._toggle_arena_map(False)
+        dlg._reviewed_bout_ids.add(patched_records[1].bout_id)
+        dlg._reviewed_bout_ids.add(patched_records[2].bout_id)
+        dlg._set_category_filters(states=None, redraw=True)
+        QtWidgets.QApplication.processEvents()
+
+        _handles, labels_all = dlg.scatter_ax.get_legend_handles_labels()
+        n_unrev = len(patched_records) - 4
+        assert "Reviewed Turn_Left (3)" in labels_all
+        assert all(not lbl.startswith("Label Edge ") for lbl in labels_all)
+        assert all(not lbl.startswith("Flagged ") for lbl in labels_all)
+        if n_unrev > 0:
+            assert f"Predicted Turn_Left ({n_unrev})" in labels_all
+    finally:
+        dlg.close()
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
         QtWidgets.QApplication.processEvents()
