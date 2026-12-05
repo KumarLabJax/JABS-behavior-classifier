@@ -79,6 +79,10 @@ class CustomProgressDialog(QDialog):
         else:
             super().keyPressEvent(event)
 
+    def set_status(self, text: str) -> None:
+        """Update the status label text shown above the progress bar."""
+        self._label.setText(text)
+
     def setValue(self, value: int) -> None:
         """Set the current value of the progress bar."""
         self._progress.setValue(value)

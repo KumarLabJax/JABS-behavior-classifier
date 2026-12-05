@@ -1179,13 +1179,14 @@ class CentralWidget(QtWidgets.QWidget):
         self._training_thread.training_complete.connect(self._training_thread_complete)
         self._training_thread.error_callback.connect(self._training_thread_error_callback)
         self._training_thread.update_progress.connect(self._update_training_progress)
-        self._training_thread.current_status.connect(lambda m: self.status_message.emit(m, 0))
+        self._training_thread.current_status.connect(self._update_training_status)
         self._training_thread.training_report.connect(self._on_training_report)
         self._training_thread.cv_warning.connect(self._on_cv_warning)
 
         # setup progress dialog
-        # use one task for reading features from each video, plus one for training, plus one each for cross validation iterations.
-        total_steps = self._project.video_manager.num_videos + 1
+        # use one task for reading features from each video, one each for cross
+        # validation iterations, plus three final phases (train, save, report).
+        total_steps = self._project.video_manager.num_videos + 3
         if self._controls.all_kfold:
             if self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
                 behavior_names = [MULTICLASS_NONE_BEHAVIOR, *self._controls.behaviors]
@@ -1553,6 +1554,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._project.invalidate_feature_cache_status(self._classification_targets)
         self._classification_targets = None
         self.feature_cache_changed.emit()
+
+    def _update_training_status(self, message: str) -> None:
+        """Update both the status bar and the modal training progress dialog."""
+        self.status_message.emit(message, 0)
+        if self._progress_dialog is not None:
+            self._progress_dialog.set_status(message)
 
     def _update_training_progress(self, step: int) -> None:
         """update progress bar with the number of completed tasks"""
