@@ -12,10 +12,16 @@ from click.testing import CliRunner
 from sklearn.ensemble import HistGradientBoostingClassifier
 
 import jabs.scripts.cli.cli as cli_module
+import jabs.scripts.cli.cross_validation as cv_module
 from jabs.classifier import Classifier, MultiClassClassifier, classifier_utils, factories
 from jabs.classifier.cross_validation import run_leave_one_group_out_cv
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
-from jabs.core.enums import ClassifierType
+from jabs.core.constants import FINAL_TRAIN_SEED, MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import (
+    ClassifierMode,
+    ClassifierType,
+    CrossValidationGroupingStrategy,
+    ProjectDistanceUnit,
+)
 from jabs.project import TrackLabels, export_training_data
 from jabs.scripts import classify
 from jabs.scripts.cli.cli import cli
@@ -402,3 +408,177 @@ class TestHistGradientBoostingCLIIntegration:
 
         spy.assert_called_once()
         assert spy.call_args.kwargs["classifier_type"] == ClassifierType.HIST_GRADIENT_BOOSTING
+
+    def test_cli_cross_validation_binary_skips_final_fit_for_hist_gradient_boosting(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Binary CLI cross-validation skips the redundant full-data final fit."""
+        rng = np.random.default_rng(seed=11)
+        rows_per_class_per_group = 25
+        n_groups = 2
+        n_rows = n_groups * 2 * rows_per_class_per_group
+        label_cycle = np.array(
+            [TrackLabels.Label.NOT_BEHAVIOR] * rows_per_class_per_group
+            + [TrackLabels.Label.BEHAVIOR] * rows_per_class_per_group,
+            dtype=np.int8,
+        )
+        labels = np.tile(label_cycle, n_groups)
+        groups = np.repeat(np.arange(n_groups, dtype=np.int32), 2 * rows_per_class_per_group)
+        signal = np.where(labels[:, None] == TrackLabels.Label.BEHAVIOR, 2.0, -2.0) + rng.normal(
+            0.0, 0.25, size=(n_rows, len(_FEATURE_NAMES))
+        )
+        df = pd.DataFrame(signal, columns=_FEATURE_NAMES)
+        features = {
+            "per_frame": df.iloc[:, :2],
+            "window": df.iloc[:, 2:],
+            "labels": labels,
+            "groups": groups,
+            "excluded_groups": set(),
+        }
+        group_mapping = {
+            0: {"video": "vid_0.avi", "identity": "0"},
+            1: {"video": "vid_1.avi", "identity": "0"},
+        }
+        settings = {"window_size": 5, "balance_labels": False, "symmetric_behavior": False}
+
+        fake_project = mock.MagicMock()
+        fake_project.settings_manager = SimpleNamespace(
+            classifier_mode=ClassifierMode.BINARY,
+            behavior_names=["Grooming"],
+            cv_grouping_strategy=CrossValidationGroupingStrategy.VIDEO,
+            cv_grouping_regex=None,
+            get_behavior=lambda _behavior: dict(settings),
+            evaluate_postprocessing_in_cv=lambda _behavior: False,
+        )
+        fake_project.get_project_defaults.return_value = dict(settings)
+        fake_project.get_labeled_features.return_value = (features, group_mapping)
+        fake_project.counts.return_value = {
+            "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 3)}},
+            "vid_1.avi": {0: {"unfragmented_bout_counts": (1, 2)}},
+        }
+        fake_project.feature_manager.distance_unit = ProjectDistanceUnit.CM
+
+        project_cls = mock.MagicMock(return_value=fake_project)
+        project_cls.is_valid_project_directory.return_value = True
+        monkeypatch.setattr(cv_module, "Project", project_cls)
+
+        report_path = tmp_path / "binary_histgb_report.md"
+        with mock.patch.object(
+            Classifier, "train", autospec=True, side_effect=Classifier.train
+        ) as train_spy:
+            cv_module.run_cross_validation(
+                project_dir=tmp_path,
+                behavior="Grooming",
+                classifier_type=ClassifierType.HIST_GRADIENT_BOOSTING,
+                grouping_strategy=None,
+                k=2,
+                report_file=report_path,
+            )
+
+        assert train_spy.call_count == 2
+        assert all(
+            call.kwargs.get("random_seed") != FINAL_TRAIN_SEED for call in train_spy.call_args_list
+        )
+        assert fake_project.get_labeled_features.call_count == 1
+        report_text = report_path.read_text()
+        assert (
+            "Feature importances are not natively exposed by HistGradientBoosting." in report_text
+        )
+        assert str(int(np.sum(labels == 1))) in report_text
+        assert str(int(np.sum(labels == 0))) in report_text
+        stdout = " ".join(capsys.readouterr().out.split())
+        assert "skipping final full-data fit" in stdout
+
+    def test_cli_cross_validation_multiclass_skips_final_fit_for_hist_gradient_boosting(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Multi-class CLI cross-validation skips the redundant full-data final fit."""
+        rng = np.random.default_rng(seed=13)
+        classes = [MULTICLASS_NONE_BEHAVIOR, "running", "grooming"]
+        rows_per_class_per_group = 25
+        n_groups = 2
+        n_rows = n_groups * len(classes) * rows_per_class_per_group
+        class_idx = np.tile(np.repeat(np.arange(len(classes)), rows_per_class_per_group), n_groups)
+        groups = np.repeat(
+            np.arange(n_groups, dtype=np.int32), len(classes) * rows_per_class_per_group
+        )
+        signal = (class_idx[:, None] * 2.5) + rng.normal(
+            0.0, 0.25, size=(n_rows, len(_FEATURE_NAMES))
+        )
+        df = pd.DataFrame(signal, columns=_FEATURE_NAMES)
+        labels_by_behavior = {}
+        for idx, name in enumerate(classes):
+            arr = np.full(n_rows, TrackLabels.Label.NONE, dtype=np.int8)
+            arr[class_idx == idx] = TrackLabels.Label.BEHAVIOR
+            labels_by_behavior[name] = arr
+        features = {
+            "per_frame": df.iloc[:, :2],
+            "window": df.iloc[:, 2:],
+            "labels_by_behavior": labels_by_behavior,
+            "groups": groups,
+            "excluded_groups": set(),
+        }
+        group_mapping = {
+            0: {"video": "vid_0.avi", "identity": None},
+            1: {"video": "vid_1.avi", "identity": None},
+        }
+        settings = {"window_size": 5, "balance_labels": False, "symmetric_behavior": False}
+
+        fake_project = mock.MagicMock()
+        fake_project.settings_manager = SimpleNamespace(
+            classifier_mode=ClassifierMode.MULTICLASS,
+            behavior_names=["running", "grooming"],
+            cv_grouping_strategy=CrossValidationGroupingStrategy.VIDEO,
+            cv_grouping_regex=None,
+            is_video_excluded=lambda _video: False,
+        )
+        fake_project.get_project_defaults.return_value = dict(settings)
+        fake_project.get_multiclass_labeled_features.return_value = (features, group_mapping)
+        fake_project.counts.return_value = {
+            "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 0)}},
+            "vid_1.avi": {0: {"unfragmented_bout_counts": (3, 0)}},
+        }
+        fake_project.feature_manager.distance_unit = ProjectDistanceUnit.CM
+
+        project_cls = mock.MagicMock(return_value=fake_project)
+        project_cls.is_valid_project_directory.return_value = True
+        monkeypatch.setattr(cv_module, "Project", project_cls)
+
+        report_path = tmp_path / "multiclass_histgb_report.md"
+        with (
+            mock.patch.object(cv_module, "_train_final_multiclass") as final_spy,
+            mock.patch.object(
+                MultiClassClassifier,
+                "train",
+                autospec=True,
+                side_effect=MultiClassClassifier.train,
+            ) as train_spy,
+        ):
+            cv_module.run_cross_validation(
+                project_dir=tmp_path,
+                behavior=None,
+                classifier_type=ClassifierType.HIST_GRADIENT_BOOSTING,
+                grouping_strategy=None,
+                k=2,
+                report_file=report_path,
+            )
+
+        final_spy.assert_not_called()
+        assert train_spy.call_count == 2
+        assert all(
+            call.kwargs.get("random_seed") != FINAL_TRAIN_SEED for call in train_spy.call_args_list
+        )
+        report_text = report_path.read_text()
+        assert (
+            "Feature importances are not natively exposed by HistGradientBoosting." in report_text
+        )
+        for class_name in classes:
+            assert class_name in report_text
+        stdout = " ".join(capsys.readouterr().out.split())
+        assert "skipping final full-data fit" in stdout
