@@ -36,18 +36,23 @@ def clean_features(features: pd.DataFrame, classifier_type: ClassifierType) -> p
         classifier_type: Type of classifier being used.
 
     Returns:
-        Cleaned DataFrame with missing and infinite values handled.
+        A float32 copy of ``features`` with missing and infinite values handled.
     """
+    # Random forest, XGBoost and CatBoost all train and predict on float32 internally,
+    # so converting here does not change their models; it halves the size of the copy
+    # and saves CatBoost converting a float64 DataFrame itself, which is slow.
+    cleaned = features.to_numpy(dtype=np.float32, copy=True)
     if classifier_type in (
         ClassifierType.XGBOOST,
         ClassifierType.CATBOOST,
         ClassifierType.LIGHTGBM,
     ):
         # these classifiers can handle NaN, just replace infinities
-        return features.replace([np.inf, -np.inf], np.nan)
+        cleaned[np.isinf(cleaned)] = np.nan
     else:
         # Random forests can't handle NAs & infs, so fill them with 0s
-        return features.replace([np.inf, -np.inf], 0).fillna(0)
+        np.nan_to_num(cleaned, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return pd.DataFrame(cleaned, index=features.index, columns=features.columns)
 
 
 def combine_data(per_frame: pd.DataFrame, window: pd.DataFrame) -> pd.DataFrame:
