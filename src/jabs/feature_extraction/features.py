@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 
 # Type aliases for the nested feature dict structures used throughout this module.
 # PerFrameFeatureMap / FlatFeatureMap use np.generic because per-frame features
-# contain mixed dtypes: most columns are float64, but auxiliary columns such as
-# point_mask are uint16. WindowFeatureMap stays float64 because all window
-# operations (mean, std, etc.) produce float64 regardless of input dtype.
+# contain mixed dtypes: most columns are float32, but some are float64 and auxiliary
+# columns such as point_mask are uint16. Window features are returned and cached as
+# float32 (see _float64_to_float32).
 FlatFeatureMap: TypeAlias = dict[str, npt.NDArray[np.generic]]
 PerFrameFeatureMap: TypeAlias = dict[str, dict[str, npt.NDArray[np.generic]]]
 WindowFeatureMap: TypeAlias = dict[str, dict[str, dict[str, npt.NDArray[np.generic]]]]
@@ -89,6 +89,32 @@ def _migrate_legacy_cache_dir(directory: Path, source_file: str | Path) -> None:
             normalized,
             exc_info=True,
         )
+
+
+def _float64_to_float32(arrays: dict[str, npt.NDArray[np.generic]]) -> None:
+    """Replace the float64 arrays in ``arrays`` with float32 copies, in place.
+
+    Window operations run in float64 where float32 would lose precision, but their
+    results are kept as float32: the classifiers train and predict on float32
+    features anyway (see ``classifier_utils.clean_features``), so this shrinks the
+    cache and the memory window features take without changing what a classifier
+    sees. Replacing one array at a time frees each float64 array as soon as its
+    copy is made, so converting never holds both versions of every array at once.
+
+    A finite value beyond float32's range is clipped to the largest float32, as
+    ``clean_features`` does, rather than overflowing to an infinity that would later
+    be treated as a missing value.
+
+    Args:
+        arrays: Feature name to values; modified in place.
+    """
+    for name, values in arrays.items():
+        if values.dtype == np.float64:
+            with np.errstate(over="ignore"):
+                converted = values.astype(np.float32)
+            overflowed = np.isinf(converted) & np.isfinite(values)
+            converted[overflowed] = np.copysign(np.finfo(np.float32).max, values[overflowed])
+            arrays[name] = converted
 
 
 def _normalize_op_settings(settings: dict) -> dict:
@@ -464,6 +490,8 @@ class IdentityFeatures:
         if flat:
             first = next(iter(flat.values()))
             assert len(first) == self._num_frames
+        # caches written before window features were float32 hold float64
+        _float64_to_float32(flat)
         return self._unflatten_window(flat)
 
     def _labeled_frame_mask(self, labels: npt.NDArray[np.integer]) -> npt.NDArray[np.bool_]:
@@ -799,6 +827,10 @@ class IdentityFeatures:
             window_features.update(
                 self._feature_modules[key].window(self._identity, window_size, self._per_frame)
             )
+
+        for module_features in window_features.values():
+            for op_features in module_features.values():
+                _float64_to_float32(op_features)
 
         return window_features
 

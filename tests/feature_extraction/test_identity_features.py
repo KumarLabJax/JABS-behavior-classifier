@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+import jabs.feature_extraction.features as features_module
 import jabs.pose_estimation as pose_est_module
 from jabs.core.enums import CacheFormat
 from jabs.core.pose_protocol import PoseLike
@@ -193,6 +194,126 @@ def test_window_cache_readable_after_first_compute(
     assert set(first_flat) == set(second_flat)
     for key in first_flat:
         np.testing.assert_array_equal(second_flat[key], first_flat[key], err_msg=key)
+
+
+def _flat_window(instance: IdentityFeatures, *, force: bool = False) -> dict[str, np.ndarray]:
+    """Return an instance's window features for ``_WINDOW_SIZE`` as a flat dict."""
+    return IdentityFeatures.merge_window_features(
+        instance.get_window_features(_WINDOW_SIZE, force=force)
+    )
+
+
+def _forbid_window_compute(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make computing window features fail, so a test can require a cache hit."""
+
+    def _fail(self: IdentityFeatures, window_size: int) -> None:
+        raise AssertionError("window features were recomputed instead of loaded")
+
+    monkeypatch.setattr(IdentityFeatures, "_IdentityFeatures__compute_window_features", _fail)
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_float64_to_float32_converts_only_float64_and_clips_overflow() -> None:
+    """Finite values beyond float32's range are clipped; infinities, NaN and non-floats keep."""
+    largest = np.finfo(np.float32).max
+    arrays = {
+        "values": np.array([1e39, -1e39, np.inf, -np.inf, np.nan, 1.5]),
+        "mask": np.array([1, 0], dtype=np.uint16),
+    }
+
+    features_module._float64_to_float32(arrays)
+
+    assert arrays["values"].dtype == np.float32
+    np.testing.assert_array_equal(
+        arrays["values"],
+        np.array([largest, -largest, np.inf, -np.inf, np.nan, 1.5], dtype=np.float32),
+    )
+    assert arrays["mask"].dtype == np.uint16
+
+
+def test_window_features_are_float32_rounded_from_float64(
+    pose_est_v5_short: PoseLike, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Window features are computed in float64 and rounded to float32, not computed in float32.
+
+    The classifiers already train on float32 features, so rounding here must give
+    exactly the values the classifier saw before.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(features_module, "_float64_to_float32", lambda _arrays: None)
+        reference = _flat_window(_make_identity_features(pose_est_v5_short, None, force=True))
+    float64_names = [name for name, values in reference.items() if values.dtype == np.float64]
+    assert float64_names, "no float64 window features to check"
+
+    window = _flat_window(_make_identity_features(pose_est_v5_short, None, force=True))
+
+    assert {values.dtype for values in window.values()} == {np.dtype(np.float32)}
+    for name in float64_names:
+        np.testing.assert_array_equal(
+            window[name], reference[name].astype(np.float32), err_msg=name
+        )
+
+
+@pytest.mark.parametrize(
+    "cache_format", [CacheFormat.PARQUET, CacheFormat.HDF5], ids=["parquet", "hdf5"]
+)
+def test_cached_window_features_match_a_fresh_compute_exactly(
+    tmp_path: Path,
+    pose_est_v5_short: PoseLike,
+    monkeypatch: pytest.MonkeyPatch,
+    cache_format: CacheFormat,
+) -> None:
+    """A window cache hit returns exactly the float32 values a fresh compute returns."""
+    fresh = _flat_window(
+        _make_identity_features(
+            pose_est_v5_short, tmp_path, force=True, cache_format=cache_format
+        ),
+        force=True,
+    )
+    _forbid_window_compute(monkeypatch)
+
+    cached = _flat_window(
+        _make_identity_features(
+            pose_est_v5_short, tmp_path, force=False, cache_format=cache_format
+        )
+    )
+
+    assert set(cached) == set(fresh)
+    for name, values in fresh.items():
+        assert cached[name].dtype == np.float32, name
+        np.testing.assert_array_equal(cached[name], values, err_msg=name)
+
+
+@pytest.mark.parametrize(
+    "cache_format", [CacheFormat.PARQUET, CacheFormat.HDF5], ids=["parquet", "hdf5"]
+)
+def test_float64_window_cache_loads_as_float32(
+    tmp_path: Path,
+    pose_est_v5_short: PoseLike,
+    monkeypatch: pytest.MonkeyPatch,
+    cache_format: CacheFormat,
+) -> None:
+    """A window cache written before window features were float32 still loads, as float32."""
+    with monkeypatch.context() as patch:
+        patch.setattr(features_module, "_float64_to_float32", lambda _arrays: None)
+        old = _flat_window(
+            _make_identity_features(
+                pose_est_v5_short, tmp_path, force=True, cache_format=cache_format
+            ),
+            force=True,
+        )
+    assert any(values.dtype == np.float64 for values in old.values())
+    _forbid_window_compute(monkeypatch)
+
+    loaded = _flat_window(
+        _make_identity_features(
+            pose_est_v5_short, tmp_path, force=False, cache_format=cache_format
+        )
+    )
+
+    for name, values in old.items():
+        assert loaded[name].dtype == np.float32, name
+        np.testing.assert_array_equal(loaded[name], values.astype(np.float32), err_msg=name)
 
 
 def test_window_compute_after_flat_per_frame_cache_hit(
