@@ -41,7 +41,15 @@ def clean_features(features: pd.DataFrame, classifier_type: ClassifierType) -> p
     # Random forest, XGBoost and CatBoost all train and predict on float32 internally,
     # so converting here does not change their models; it halves the size of the copy
     # and saves CatBoost converting a float64 DataFrame itself, which is slow.
-    cleaned = features.to_numpy(dtype=np.float32, copy=True)
+    with np.errstate(over="ignore"):
+        cleaned = features.to_numpy(dtype=np.float32, copy=True)
+    # A finite value beyond float32's range overflows to inf in the cast; clip it to the
+    # largest float32 instead, so it is not treated as a missing value below. Only
+    # columns that came out with an inf can hold one.
+    for col in np.flatnonzero(np.isinf(cleaned).any(axis=0)):
+        source = features.iloc[:, col].to_numpy()
+        overflowed = np.isinf(cleaned[:, col]) & np.isfinite(source)
+        cleaned[overflowed, col] = np.copysign(np.finfo(np.float32).max, source[overflowed])
     if classifier_type in (
         ClassifierType.XGBOOST,
         ClassifierType.CATBOOST,

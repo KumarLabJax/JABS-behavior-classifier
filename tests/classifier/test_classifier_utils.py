@@ -44,6 +44,25 @@ def test_clean_features_random_forest_fills_nonfinite_with_zero(
     np.testing.assert_array_equal(cleaned["b"].to_numpy(), [2.25, -3.5, 4.0, 0.0])
 
 
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize(
+    ("classifier_type", "missing"),
+    [*((t, np.nan) for t in _NAN_CAPABLE), (ClassifierType.RANDOM_FOREST, 0.0)],
+    ids=lambda v: v.name if isinstance(v, ClassifierType) else "",
+)
+def test_clean_features_clips_finite_values_beyond_float32_range(
+    classifier_type: ClassifierType, missing: float
+) -> None:
+    """A finite value too large for float32 is clipped, not mistaken for a missing value."""
+    largest = np.finfo(np.float32).max
+    features = pd.DataFrame({"a": [1e39, -1e39, np.inf, 1.0], "b": [np.nan, 2.0, 3.0, 4.0]})
+
+    cleaned = classifier_utils.clean_features(features, classifier_type)
+
+    np.testing.assert_array_equal(cleaned["a"].to_numpy(), [largest, -largest, missing, 1.0])
+    np.testing.assert_array_equal(cleaned["b"].to_numpy(), [missing, 2.0, 3.0, 4.0])
+
+
 @pytest.mark.parametrize(
     "classifier_type", [*_NAN_CAPABLE, ClassifierType.RANDOM_FOREST], ids=lambda t: t.name
 )
