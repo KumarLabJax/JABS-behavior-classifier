@@ -42,6 +42,7 @@ def clean_features(features: pd.DataFrame, classifier_type: ClassifierType) -> p
         ClassifierType.XGBOOST,
         ClassifierType.CATBOOST,
         ClassifierType.LIGHTGBM,
+        ClassifierType.HIST_GRADIENT_BOOSTING,
     ):
         # these classifiers can handle NaN, just replace infinities
         return features.replace([np.inf, -np.inf], np.nan)

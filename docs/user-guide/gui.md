@@ -67,7 +67,7 @@ When training completes, JABS displays a training report in a modal dialog. The 
 - **Training summary** - behavior name, classifier type, distance unit, and training time
 - **Label counts** - Number of labeled frames and bouts for both behavior and not-behavior classes
 - **Cross-validation results** - Performance metrics (accuracy, precision, recall, F1 score) for each leave-one-out iteration, along with which video/identity was held out as the test set
-- **Feature importance** - Top 20 most important features from the final trained classifier
+- **Feature importance** - Top 20 most important features from the final trained classifier (omitted when the selected algorithm, such as HistGradientBoosting, does not expose native feature importances)
 
 The training report is also saved as a Markdown file in the `jabs/training_logs` directory within your project. The filename includes the behavior name and timestamp (e.g., `Grooming_20260102_143022_training_report.md`). These reports provide a permanent record of your training sessions and can be useful for:
 

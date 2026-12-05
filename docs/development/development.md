@@ -325,7 +325,7 @@ logic into independent, headless-capable packages in the `packages/` directory.
 
 - **`ui/`**: PySide6-based GUI components.
 
-- **`classifier/`**: Implements machine learning classifiers (currently scikit-learn Random Forest, XGBoost and CatBoost).
+- **`classifier/`**: Implements machine learning classifiers (scikit-learn Random Forest and HistGradientBoosting, XGBoost, CatBoost, and LightGBM).
 
 - **`scripts/`**: Entry points for command-line tools (installed as console scripts).
 
@@ -835,9 +835,9 @@ Add tests in `tests/feature_extraction/`. See existing feature tests for example
 
 #### Classifiers
 
-Classifiers wrap scikit-learn, XGBoost or CatBoost models:
+Classifiers wrap scikit-learn, XGBoost, LightGBM, or CatBoost models:
 
-- Support for the classifier types in `ClassifierType` (Random Forest, XGBoost, CatBoost)
+- Support for the classifier types in `ClassifierType` (Random Forest, HistGradientBoosting, XGBoost, LightGBM, CatBoost)
 - K-fold cross-validation
 - Model persistence and versioning
 
@@ -1390,10 +1390,11 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 
 ### Adding a New Classifier
 
-1. Add classifier type to `src/jabs/classifier/classifier.py`
-2. Ensure scikit-learn compatibility
-3. Add tests
-4. Update GUI to expose new classifier in UI
+1. Add the enum value to `ClassifierType` in `packages/jabs-core/src/jabs/core/enums/classifier_types.py`
+2. Add a factory and register it in `_BINARY_FACTORIES` and `_MULTICLASS_FACTORIES` in `src/jabs/classifier/factories.py`
+3. Update `clean_features()` in `src/jabs/classifier/classifier_utils.py` if the classifier handles missing values natively
+4. Ensure scikit-learn compatibility and empty feature-importance handling in `training_report.py` / `cross_validation.py` if needed (the GUI dropdown populates dynamically from `Classifier().classifier_choices()`)
+5. Add unit and integration tests and update `docs/user-guide/classifier-types.md` / `cli-tools.md` (synced with `src/jabs/resources/docs/user_guide/`)
 
 ### Extending the GUI
 

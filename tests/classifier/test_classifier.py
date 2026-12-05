@@ -96,6 +96,11 @@ class TestClassifierInitialization:
         assert clf.classifier_type == ClassifierType.RANDOM_FOREST
         assert clf._n_jobs == 4
 
+    def test_initialization_with_hist_gradient_boosting(self):
+        """Test creating a classifier with HistGradientBoosting type."""
+        clf = Classifier(classifier=ClassifierType.HIST_GRADIENT_BOOSTING)
+        assert clf.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING
+
     @pytest.mark.skipif(
         ClassifierType.XGBOOST not in Classifier()._supported_classifiers,
         reason="XGBoost not available",

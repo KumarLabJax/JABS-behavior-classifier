@@ -546,17 +546,20 @@ def generate_markdown_report(data: TrainingReportData) -> str:
 
     lines.append("## Feature Importance")
     lines.append("")
-    lines.append("Top 20 features from final model (trained on all labeled data):")
-    lines.append("")
+    if data.final_top_features:
+        lines.append("Top 20 features from final model (trained on all labeled data):")
+        lines.append("")
 
-    feature_table = [
-        [rank, _escape_markdown(feature_name), f"{importance:.2f}"]
-        for rank, (feature_name, importance) in enumerate(data.final_top_features, start=1)
-    ]
-    feature_markdown = tabulate(
-        feature_table, headers=["Rank", "Feature Name", "Importance"], tablefmt="github"
-    )
-    lines.append(feature_markdown)
+        feature_table = [
+            [rank, _escape_markdown(feature_name), f"{importance:.2f}"]
+            for rank, (feature_name, importance) in enumerate(data.final_top_features, start=1)
+        ]
+        feature_markdown = tabulate(
+            feature_table, headers=["Rank", "Feature Name", "Importance"], tablefmt="github"
+        )
+        lines.append(feature_markdown)
+    else:
+        lines.append(f"*Feature importances are not natively exposed by {data.classifier_type}.*")
     lines.append("")
 
     return "\n".join(lines)

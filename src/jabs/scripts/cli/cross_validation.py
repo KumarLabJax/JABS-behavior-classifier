@@ -488,13 +488,18 @@ def run_cross_validation(
 
     # output final top features
     console.print("\nTop 10 Features from Final Model Trained on All Data:")
-    feature_table = Table(title="Final Model Feature Importance")
-    feature_table.add_column("Rank", justify="right")
-    feature_table.add_column("Feature Name", justify="left")
-    feature_table.add_column("Importance", justify="right")
-    for rank, (feature, importance) in enumerate(final_top_features, start=1):
-        feature_table.add_row(str(rank), feature, f"{importance:.2f}")
-    console.print(feature_table)
+    if final_top_features:
+        feature_table = Table(title="Final Model Feature Importance")
+        feature_table.add_column("Rank", justify="right")
+        feature_table.add_column("Feature Name", justify="left")
+        feature_table.add_column("Importance", justify="right")
+        for rank, (feature, importance) in enumerate(final_top_features, start=1):
+            feature_table.add_row(str(rank), feature, f"{importance:.2f}")
+        console.print(feature_table)
+    else:
+        console.print(
+            f"[dim]Feature importances are not natively exposed by {classifier_type.value}.[/dim]"
+        )
 
     # Prepare training report
     elapsed_ms = int((time.perf_counter_ns() - t0_ns) // 1_000_000)
