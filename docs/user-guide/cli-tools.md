@@ -17,46 +17,63 @@ See `jabs-classify COMMAND --help` for information on a specific command.
 ### Classify Command
 
 ```text
-usage: jabs-classify classify [-h] [--random-forest | --xgboost]
-                            (--training TRAINING | --classifier CLASSIFIER) --input-pose
-                            INPUT_POSE --out-dir OUT_DIR [--fps FPS]
-                            [--feature-dir FEATURE_DIR] [--skip-window-cache]
-                            [--use-pose-hash] [--cache-dir CACHE_DIR]
+usage: jabs-classify classify [-h]
+                              [--catboost | --hist-gradient-boosting | --lightgbm | --random-forest | --xgboost]
+                              (--training TRAINING | --classifier CLASSIFIER)
+                              --input-pose INPUT_POSE --out-dir OUT_DIR
+                              [--fps FPS] [--feature-dir FEATURE_DIR]
+                              [--skip-window-cache] [--use-pose-hash]
+                              [--cache-dir CACHE_DIR]
 
-optional arguments:
+options:
   -h, --help            show this help message and exit
-  --fps FPS             deprecated and ignored, the frame rate is read from the pose file
+  --fps FPS             deprecated and ignored, the frame rate is read from
+                        the pose file
   --feature-dir FEATURE_DIR
-                        Feature cache dir. If present, look here for features before computing.
-                        If features need to be computed, they will be saved here.
-  --skip-window-cache   Only cache per-frame features when --feature-dir is provided, reducing
-                        cache size at the cost of needing to re-calculate window features.
-  --use-pose-hash       Include the pose file hash as a subdirectory level in the feature cache
-                        path (e.g. <feature-dir>/<video>/<pose-hash>/<identity>). Prevents
-                        collisions when multiple pipelines share a feature cache directory and
-                        different pose files happen to share the same video name.
+                        Feature cache dir. If present, look here for features
+                        before computing. If features need to be computed, they
+                        will be saved here.
+  --skip-window-cache   Default will cache all features when --feature-dir is
+                        provided. Providing this flag will only cache per-
+                        frame features, reducing cache size at the cost of
+                        needing to re-calculate window features.
+  --use-pose-hash       Include the pose file hash as a subdirectory level in
+                        the feature cache path (e.g. <feature-
+                        dir>/<video>/<pose-hash>/<identity>). Prevents
+                        collisions when multiple pipelines share a feature
+                        cache directory and different pose files happen to
+                        share the same video name.
   --cache-dir CACHE_DIR
-                        Directory to keep conversions of legacy *_pose_est_v<N>.h5 pose files
-                        in, so later runs reuse them. By default a legacy file is converted into
-                        a temporary directory removed when the command finishes, so a batch run
-                        does not fill the per-user cache.
+                        Directory to keep conversions of legacy
+                        *_pose_est_v<N>.h5 pose files in, so later runs reuse
+                        them. By default a legacy file is converted into a
+                        temporary directory removed when the command finishes,
+                        so a batch run does not fill the per-user cache.
 
 required arguments:
   --input-pose INPUT_POSE
-                        input HDF5 pose file (v2, v3, or v4).
+                        input HDF5 pose file.
   --out-dir OUT_DIR     directory to store classification output
 
 optionally override the classifier specified in the training file:
  Ignored if trained classifier passed with --classifier option.
  (the following options are mutually exclusive):
+  --catboost            Use CatBoost
+  --hist-gradient-boosting
+                        Use HistGradientBoosting
+  --lightgbm            Use LightGBM
   --random-forest       Use Random Forest
   --xgboost             Use XGBoost
 
 Classifier Input (one of the following is required):
   --training TRAINING   Training data h5 file exported from JABS
   --classifier CLASSIFIER
-                        Classifier file produced from the `jabs-classify train` command
+                        Classifier file produced from the `jabs-classify
+                        train` command or saved by the JABS GUI (binary
+                        .pickle or multi-class _multiclass.pickle)
 ```
+
+> Note: HistGradientBoosting (`--hist-gradient-boosting`) and Random Forest (`--random-forest`) are always available via scikit-learn. XGBoost (`--xgboost`) may be unavailable on macOS if `libomp` isn't installed, and CatBoost (`--catboost`) and LightGBM (`--lightgbm`) are only shown when JABS is installed with the `extra-classifiers` extra. See `jabs-classify classify --help` output for the exact flags supported in the current execution environment.
 
 When `--feature-dir` is provided, `jabs-classify` automatically detects the existing cache format (HDF5 or Parquet) and reads from it. New cache files are always written in Parquet format. If the directory already contains an HDF5 cache, it is read as-is and any new window features are added to the existing HDF5 file — no conversion takes place.
 
@@ -109,25 +126,19 @@ A pose file that cannot be opened (for example a legacy file the converter refus
 ### Train Command
 
 ```text
-usage: jabs-classify train [-h] [--random-forest | --xgboost]
-                         training_file out_file
+usage: jabs-classify train [-h] training_file out_file
 
 positional arguments:
-  training_file        Training h5 file exported by JABS
-  out_file             output filename
+  training_file  Training h5 file exported by JABS
+  out_file       output filename
 
-optional arguments:
-  -h, --help           show this help message and exit
-
-optionally override the classifier specified in the training file:
- (the following options are mutually exclusive):
-  --random-forest      Use Random Forest
-  --xgboost            Use XGBoost
+options:
+  -h, --help     show this help message and exit
 ```
 
-> Note: XGBoost may be unavailable on macOS if `libomp` isn't installed. See `jabs-classify classify --help` output for list of classifiers supported in the current execution environment.
+`jabs-classify train` trains whichever classifier type is recorded in `training_file`.
 
-> Note: CatBoost (`--catboost`) and LightGBM (`--lightgbm`) are only offered when JABS is installed with the `extra-classifiers` extra. See [Choosing a Classifier Type](classifier-types.md).
+> Note: XGBoost may be unavailable on macOS if `libomp` isn't installed, and CatBoost and LightGBM are only available when JABS is installed with the `extra-classifiers` extra. See `jabs-classify classify --help` output for the list of classifiers supported in the current execution environment, and see [Choosing a Classifier Type](classifier-types.md).
 
 > Note: `--fps` is deprecated and ignored (a warning is logged). Speed and velocity features are scaled from "per frame" to "per second" with the frame rate recorded in the pose file, or 30 when the file records none.
 
@@ -726,7 +737,7 @@ jabs-cli convert-parquet session_poses.parquet \
 
 ## jabs-cli cross-validation
 
-The `jabs-cli cross-validation` command runs leave-one-group-out cross-validation in a JABS project, then trains a final model on all labeled data to report feature importance. It prints per-iteration metrics to the console and writes a training report file (the same report produced by the GUI). Use it to estimate how well a classifier generalizes before committing to a trained model.
+The `jabs-cli cross-validation` command runs leave-one-group-out cross-validation in a JABS project and, for classifiers that expose native feature importances, trains a final model on all labeled data to report feature importance. It prints per-iteration metrics to the console and writes a training report file (the same report produced by the GUI). Use it to estimate how well a classifier generalizes before committing to a trained model.
 
 For a binary project, cross-validation is run for a single behavior chosen with `--behavior`. For a [multi-class](multi-class.md) project, all behaviors (plus the None class) are cross-validated together as one classifier, exactly as in the GUI, and the report gives macro- and micro-averaged metrics and per-class counts. `--behavior` is not needed for multi-class projects and is ignored if given.
 
@@ -739,7 +750,7 @@ jabs-cli cross-validation DIRECTORY [--behavior BEHAVIOR] \
     [-k SPLITS] \
     [--grouping-strategy {video|individual|filename}] \
     [--grouping-pattern REGEX] \
-    [--classifier {catboost|lightgbm|random_forest|xgboost}] \
+    [--classifier {catboost|hist_gradient_boosting|lightgbm|random_forest|xgboost}] \
     [--postprocessing | --no-postprocessing] \
     [--report-file FILE] \
     [--mlflow [ENV_FILE]] [--mlflow-experiment NAME] [--mlflow-tag KEY=VALUE] \
@@ -751,7 +762,7 @@ jabs-cli cross-validation DIRECTORY [--behavior BEHAVIOR] \
 - `-k SPLITS`: Number of cross-validation iterations. `0` (the default) uses the maximum number of splits supported by the data and grouping strategy.
 - `--grouping-strategy {video|individual|filename}`: How labeled frames are grouped into cross-validation folds (see [Grouping strategies](#grouping-strategies)). If omitted, the project's saved setting is used.
 - `--grouping-pattern REGEX`: Regular expression applied to each video filename to derive a grouping key. Only used with `--grouping-strategy filename`. If omitted, the pattern saved in the project is used.
-- `--classifier {catboost|lightgbm|random_forest|xgboost}`: Classifier to evaluate. Defaults to `xgboost`. The available choices depend on which classifier libraries are installed; see [Classifier Types](classifier-types.md).
+- `--classifier {catboost|hist_gradient_boosting|lightgbm|random_forest|xgboost}`: Classifier to evaluate. Defaults to `xgboost` when available, otherwise `random_forest`. The available choices depend on which classifier libraries are installed; see [Classifier Types](classifier-types.md).
 - `--postprocessing` / `--no-postprocessing`: Whether to also report metrics with the behavior's prediction postprocessing pipeline applied. If omitted, the behavior's saved **Evaluate in Cross-Validation** setting is used. Evaluating postprocessing re-predicts each held-out animal's full track, so it costs roughly one extra classification pass over the labeled animals. Binary classifiers only; on a multi-class project the evaluation is skipped with a warning.
 - `--report-file FILE`: Where to write the training report. The format is chosen by extension: `.md` (Markdown) or `.json` (JSON). If omitted, a timestamped Markdown file is written to the current directory (`<behavior>_<timestamp>_training_report.md`, or `multiclass_<timestamp>_training_report.md` for a multi-class project).
 - `--mlflow`, `--mlflow-experiment`, `--mlflow-tag`, `--mlflow-no-report`, `--mlflow-no-annotations`: Optional MLflow logging (see [MLflow logging](#mlflow-logging)).
@@ -773,7 +784,7 @@ For the `filename` strategy, the pattern is applied with `re.search`, so it matc
 The report includes:
 
 - Per-iteration accuracy, precision and recall for both classes, and F1 for the behavior class, plus the held-out test group label for each iteration.
-- The top features (by importance) from a final model trained on all labeled data.
+- The top features (by importance) from a final model trained on all labeled data, when supported by the classifier (skipped for classifiers without native feature importances, such as `HistGradientBoosting`).
 - Labeled frame and bout counts, the window size, distance unit, classifier type, and the grouping strategy/pattern used.
 - When postprocessing evaluation is enabled, a second set of per-iteration metrics with the postprocessing pipeline applied, next to the raw ones, and the stage configuration that was evaluated. The console shows only the postprocessed accuracy and F1 per iteration; the full postprocessed metrics and the stage configuration are in the report. If the postprocessed pass does not reproduce an iteration's raw labels and predictions frame for frame, the two are not measuring the same thing, and the report and console say so rather than presenting the comparison as sound.
 
