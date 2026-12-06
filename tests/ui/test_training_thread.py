@@ -317,3 +317,41 @@ def test_training_thread_records_cv_warning_in_the_report(monkeypatch, tmp_path)
     assert errors == []
     assert len(reported) == 1
     assert reported[0].cv_warning == NO_VALID_SPLITS_WARNING
+
+
+def test_training_thread_emits_granular_final_phase_status_and_progress(
+    monkeypatch, tmp_path
+) -> None:
+    """Final classifier fit, save, and report each emit status updates and advance progress."""
+    features = {
+        "per_frame": pd.DataFrame({"feat_a": [1.0, 2.0]}),
+        "window": pd.DataFrame({"feat_b": [3.0, 4.0]}),
+        "labels": np.array([1, 0], dtype=np.int8),
+        "groups": np.array([0, 1], dtype=np.int32),
+    }
+    project = FakeTrainingProject(tmp_path, ClassifierMode.BINARY, binary_features=features)
+    classifier = FakeTrainingClassifier(name="catboost")
+
+    monkeypatch.setattr("jabs.ui.training_thread.run_leave_one_group_out_cv", lambda **_kwargs: [])
+    monkeypatch.setattr(
+        "jabs.ui.training_thread.save_training_report", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        "jabs.ui.training_thread.generate_markdown_report", lambda *_args, **_kwargs: "report"
+    )
+
+    thread = TrainingThread(classifier, project, "Walk", (3, 4), k=1)
+    statuses: list[str] = []
+    progress_steps: list[int] = []
+    thread.current_status.connect(statuses.append)
+    thread.update_progress.connect(progress_steps.append)
+
+    thread.run()
+
+    assert statuses == [
+        "Extracting Features",
+        "Training Final Classifier (catboost)",
+        "Saving Classifier",
+        "Generating Training Report",
+    ]
+    assert progress_steps == [1, 2, 3, 4]

@@ -94,3 +94,12 @@ def test_set_value_tracks_progress(dialog) -> None:
     assert dialog._progress.value() == 10
     assert dialog.maximum() == 10
     assert dialog.isVisible(), "unlike QProgressDialog, this one does not auto-close"
+
+
+def test_set_status_updates_dialog_label(dialog) -> None:
+    """set_status updates the visible status text without resetting progress."""
+    dialog.setValue(3)
+    dialog.set_status("Training Final Classifier (catboost)")
+
+    assert dialog._label.text() == "Training Final Classifier (catboost)"
+    assert dialog._progress.value() == 3
