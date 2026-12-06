@@ -364,3 +364,18 @@ def test_window_signal_features_use_the_numpy_detrend(monkeypatch) -> None:
     assert calls, "the STFT did not use the numpy detrend"
     # one call per batch, with each segment the full window width on the last axis
     assert all(shape[-1] == 7 for shape in calls)
+
+
+def test_name_returns_the_class_name_member() -> None:
+    """`Feature.name` returns the subclass's `_name` without an instance."""
+    assert _StandardStubFeature.name() == "standard_stub"
+
+
+def test_name_raises_when_name_member_is_not_set() -> None:
+    """`Feature.name` fails on a class that does not set `_name` instead of returning None."""
+
+    class _UnnamedFeature(_StandardStubFeature):
+        _name = None
+
+    with pytest.raises(NotImplementedError, match="_UnnamedFeature must override _name"):
+        _UnnamedFeature.name()
