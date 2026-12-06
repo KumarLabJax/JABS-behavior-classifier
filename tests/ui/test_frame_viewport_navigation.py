@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 import pytest
 from shapely.geometry import box
+
+from jabs.pose_estimation import open_pose_file
 
 try:
     from PySide6 import QtCore, QtGui
@@ -1046,4 +1050,173 @@ def test_jabs_settings_dialog_and_main_window_keep_crop_preference(
         dialog.deleteLater()
         mw.close()
         mw.deleteLater()
+        QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_follow_active_animal_stabilizes_jitter_and_snaps_on_seek(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Auto-Follow holds steady through small pose jitter/gaps and snaps on seek."""
+    rng = np.random.default_rng(7)
+    hulls: list[object] = []
+    for frame_idx in range(70):
+        if frame_idx < 35:
+            # Stationary animal near (250, 250) with +-3 px jitter, a 1-frame spike, and a 3-frame gap.
+            if frame_idx in (12, 13, 14):
+                hulls.append(None)
+                continue
+            if frame_idx == 20:
+                cx, cy = 340.0, 340.0
+            else:
+                cx = 250.0 + float(rng.uniform(-3.0, 3.0))
+                cy = 250.0 + float(rng.uniform(-3.0, 3.0))
+        else:
+            # Animal relocated to (550, 520) by frame 50.
+            cx, cy = 550.0, 520.0
+        hulls.append(box(cx - 20.0, cy - 20.0, cx + 20.0, cy + 20.0))
+
+    pose = _make_pose_mock([0], {0: hulls})
+    frame_widget.set_pose(pose)
+    frame_widget.set_crop_rect(QtCore.QRect(0, 0, 200, 200))
+    frame_widget.follow_active_animal = True
+    initial_crop = frame_widget.crop_rect
+    assert initial_crop is not None
+
+    # Sequential playback over stationary + noisy/gapped frames produces zero camera shake.
+    for frame_idx in range(1, 30):
+        frame_widget.update_frame(_make_frame(800, 800), frame_idx)
+        assert frame_widget.crop_rect == initial_crop
+
+    # Timeline seek across > SEEK_SNAP_FRAME_GAP snaps immediately onto the new location.
+    frame_widget.update_frame(_make_frame(800, 800), 50)
+    assert frame_widget.crop_rect == QtCore.QRect(450, 420, 200, 200)
+
+
+def test_follow_active_animal_tracks_walking_mouse_past_deadzone(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Auto-Follow glides cleanly once smoothed trajectory leaves the center deadzone."""
+    hulls = [box(180 + i * 6, 180, 220 + i * 6, 220) for i in range(40)]
+    pose = _make_pose_mock([0], {0: hulls})
+    frame_widget.set_pose(pose)
+    frame_widget.set_crop_rect(QtCore.QRect(0, 0, 200, 200))
+    frame_widget.follow_active_animal = True
+
+    centers_x: list[int] = []
+    for frame_idx in range(1, 35):
+        frame_widget.update_frame(_make_frame(800, 800), frame_idx)
+        assert frame_widget.crop_rect is not None
+        centers_x.append(frame_widget.crop_rect.center().x())
+
+    assert centers_x[-1] > centers_x[0] + 100
+    assert all(b >= a for a, b in itertools.pairwise(centers_x))
+
+
+def test_follow_active_animal_holds_on_long_dropout_and_resnaps_on_return(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Long missing-pose dropouts hold the viewport steady and re-center when pose returns."""
+    hulls: list[object] = [box(180, 180, 220, 220) for _ in range(10)]
+    hulls.extend([None] * 25)  # > 0.5 s gap at 30 fps
+    hulls.extend([box(530, 480, 570, 520) for _ in range(15)])
+    pose = _make_pose_mock([0], {0: hulls})
+    frame_widget.set_pose(pose)
+    frame_widget.set_crop_rect(QtCore.QRect(0, 0, 200, 200))
+    frame_widget.follow_active_animal = True
+    assert frame_widget.crop_rect == QtCore.QRect(100, 100, 200, 200)
+
+    for frame_idx in range(10, 35):
+        frame_widget.update_frame(_make_frame(800, 800), frame_idx)
+        assert frame_widget.crop_rect == QtCore.QRect(100, 100, 200, 200)
+
+    frame_widget.update_frame(_make_frame(800, 800), 38)
+    assert frame_widget.crop_rect == QtCore.QRect(450, 400, 200, 200)
+
+
+def test_follow_track_cache_invalidation_and_lru_bound(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Follow track cache stays bounded and clears on set_pose, reset, and closeEvent."""
+    identities = list(range(1, 21))
+    hulls_by_id = {ident: [box(180, 180, 220, 220)] for ident in identities}
+    pose = _make_pose_mock(identities, hulls_by_id)
+    frame_widget.set_pose(pose)
+    frame_widget.set_crop_rect(QtCore.QRect(0, 0, 200, 200))
+
+    for ident in identities:
+        frame_widget.set_active_identity(ident)
+
+    assert list(frame_widget._follow_track_cache) == list(range(5, 21))
+    assert pose.get_identity_convex_hulls.call_count == 20
+
+    # Calling set_pose clears cached tracks.
+    frame_widget.set_pose(pose)
+    assert frame_widget._follow_track_cache == {}
+
+    frame_widget.set_active_identity(1)
+    assert len(frame_widget._follow_track_cache) == 1
+    frame_widget.reset(preserve_crop=True)
+    assert frame_widget._follow_track_cache == {}
+
+    frame_widget.update_frame(_make_frame(800, 800), 0)
+    frame_widget.set_pose(pose)
+    frame_widget.set_active_identity(1)
+    assert len(frame_widget._follow_track_cache) == 1
+    frame_widget.close()
+    assert frame_widget._follow_track_cache == {}
+
+
+def test_follow_active_animal_disabled_for_zero_identity_pose(
+    frame_widget: FrameWithOverlaysWidget,
+) -> None:
+    """Auto-Follow is unavailable when the loaded pose has zero identities."""
+    empty_pose = _make_pose_mock([], {})
+    frame_widget.set_pose(empty_pose)
+    frame_widget.set_crop_rect(QtCore.QRect(0, 0, 200, 200))
+    assert frame_widget.can_follow_active_animal is False
+    frame_widget.follow_active_animal = True
+    assert frame_widget.follow_active_animal is False
+
+
+def test_player_widget_auto_follow_seek_switch_and_no_pose_reset() -> None:
+    """PlayerWidget preserves Auto-Follow across seeks/switches and clears on pose-less load."""
+    pose_path = Path(__file__).resolve().parents[1] / "data" / "sample_pose_est_v6.h5"
+    player = PlayerWidget()
+    try:
+        player._frame_widget.resize(400, 400)
+        player.keep_crop_on_video_change = True
+        with open_pose_file(pose_path) as pose:
+            frames = BlankFrameReader(pose.num_frames, int(pose.fps), 800, 800)
+            player.load_blank_frames(frames, pose)
+            fw = player._frame_widget
+            fw.set_crop_rect(QtCore.QRect(0, 0, 200, 200))
+            fw.follow_active_animal = True
+            assert fw.follow_active_animal is True
+            crop_start = fw.crop_rect
+            assert crop_start is not None
+
+            player.seek_to_frame(500)
+            QApplication.processEvents()
+            crop_seek = fw.crop_rect
+            assert crop_seek is not None
+            assert crop_seek != crop_start
+
+            player.set_active_identity(1)
+            QApplication.processEvents()
+            crop_id1 = fw.crop_rect
+            assert crop_id1 is not None
+            assert crop_id1 != crop_seek
+
+            # Switching to a video without pose data preserves crop but turns Follow off.
+            player._load_stream(
+                BlankFrameReader(10, 30, 800, 800),
+                None,
+                None,
+                None,
+            )
+            assert fw.is_cropped is True
+            assert fw.follow_active_animal is False
+    finally:
+        player.close()
+        player.deleteLater()
         QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
