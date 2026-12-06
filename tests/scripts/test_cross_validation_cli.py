@@ -56,6 +56,28 @@ def _invoke(tmp_path: Path, *extra_args: str):
     )
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "expected"), [((), -1), (("-j", "3"), 3)], ids=["default", "limited"]
+)
+def test_n_jobs_forwarded(
+    tmp_path: Path, run_cv_spy: mock.Mock, extra_args: tuple[str, ...], expected: int
+) -> None:
+    """``-j`` limits the thread count; without it cross-validation uses all cores (-1)."""
+    result = _invoke(tmp_path, *extra_args)
+
+    assert result.exit_code == 0, result.output
+    assert run_cv_spy.call_args.kwargs["n_jobs"] == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_n_jobs_below_one_is_rejected(tmp_path: Path, run_cv_spy: mock.Mock, value: str) -> None:
+    """``-j`` takes a whole number of at least 1."""
+    result = _invoke(tmp_path, "--n-jobs", value)
+
+    assert result.exit_code == 2, result.output
+    run_cv_spy.assert_not_called()
+
+
 def test_behavior_is_optional(tmp_path: Path, run_cv_spy: mock.Mock) -> None:
     """``--behavior`` is only needed for binary projects, so the command accepts its absence."""
     result = CliRunner().invoke(cli, ["cross-validation", str(tmp_path)])

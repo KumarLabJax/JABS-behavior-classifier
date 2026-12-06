@@ -23,6 +23,7 @@ from jabs.project import (
     export_training_data_multiclass,
     get_videos_to_prune,
 )
+from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from .compute_features import compute_features_command
 from .convert_parquet import convert_parquet_command
@@ -448,6 +449,7 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
     help="With --mlflow, skip uploading the zipped jabs/annotations directory. "
     "No-op without --mlflow.",
 )
+@n_jobs_option
 @click.pass_context
 def cross_validation(
     ctx: click.Context,
@@ -464,6 +466,7 @@ def cross_validation(
     mlflow_tags: tuple[str, ...],
     mlflow_no_report: bool,
     mlflow_no_annotations: bool,
+    n_jobs: int | None,
 ):
     """Run leave-one-group-out cross-validation for a JABS project."""
     if report_file is not None and report_file.suffix.lower() not in {".md", ".json"}:
@@ -528,6 +531,7 @@ def cross_validation(
             mlflow_tags=parsed_mlflow_tags,
             mlflow_log_report=not mlflow_no_report,
             mlflow_log_annotations=not mlflow_no_annotations,
+            n_jobs=resolve_n_jobs(n_jobs),
         )
     except MlflowLoggingError:
         # Cross-validation and the report succeeded; only the optional MLflow

@@ -79,6 +79,7 @@ from jabs.feature_extraction import IdentityFeatures, require_pose_capabilities
 from jabs.project import Project
 from jabs.project.prediction_manager import PredictionManager
 from jabs.scripts.classify import load_classifier_from_pickle
+from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from . import evaluate_report
 from .evaluate_results import (
@@ -961,6 +962,7 @@ def run_evaluation(
     show_default=True,
     help="Also print a per-video breakdown to the console.",
 )
+@n_jobs_option
 @click.pass_context
 def evaluate_command(
     ctx: click.Context,
@@ -979,6 +981,7 @@ def evaluate_command(
     csv_out: Path | None,
     report_out: Path | None,
     per_video: bool,
+    n_jobs: int | None,
 ) -> None:
     """Evaluate a trained classifier against a densely labeled JABS project."""
     if fps is not None:
@@ -995,6 +998,8 @@ def evaluate_command(
     # load the classifier first: the behavior name it records is what the
     # postprocessing config lookup and the generated filenames key off
     classifier = load_binary_classifier(classifier_path)
+    # the pickle holds the thread count it was trained with; use this run's instead
+    classifier.set_n_jobs(resolve_n_jobs(n_jobs))
     behavior = resolve_behavior(classifier, behavior)
 
     plan = None
