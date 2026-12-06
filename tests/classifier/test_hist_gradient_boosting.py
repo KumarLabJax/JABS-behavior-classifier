@@ -1,15 +1,20 @@
 """Tests for built-in HistGradientBoostingClassifier support in JABS."""
 
 import logging
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import joblib
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 import pytest
+import threadpoolctl
 from click.testing import CliRunner
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.exceptions import NotFittedError
 
 import jabs.scripts.cli.cli as cli_module
 import jabs.scripts.cli.cross_validation as cv_module
@@ -60,7 +65,7 @@ def _make_binary_training_data(seed: int = 0) -> dict[str, object]:
 
 def _make_multiclass_training_data(
     seed: int = 0,
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, np.ndarray]]:
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, npt.NDArray[np.int8]]]:
     """Create separable 3-class (None + 2 behaviors) features with NaNs."""
     rng = np.random.default_rng(seed)
     n_per_class = 40
@@ -106,7 +111,7 @@ class TestHistGradientBoostingFactory:
         )
 
     def test_factory_constructs_default_sklearn_estimator(self) -> None:
-        """Factory constructs HistGradientBoostingClassifier ignoring n_jobs cleanly."""
+        """Factory constructs HistGradientBoostingClassifier with early stopping disabled."""
         for multiclass in (False, True):
             factory = factories.get_factory(
                 ClassifierType.HIST_GRADIENT_BOOSTING, multiclass=multiclass
@@ -115,6 +120,122 @@ class TestHistGradientBoostingFactory:
             estimator = factory(n_jobs=8, random_seed=17)
             assert isinstance(estimator, HistGradientBoostingClassifier)
             assert estimator.random_state == 17
+            assert estimator.early_stopping is False
+
+    def test_supports_feature_importance_property_reflects_estimator_capability(self) -> None:
+        """supports_feature_importance inspects the estimator rather than hardcoding types."""
+        for ct in factories.supported_classifier_types(multiclass=False):
+            clf = Classifier(classifier=ct)
+            expected = ct != ClassifierType.HIST_GRADIENT_BOOSTING
+            assert clf.supports_feature_importance is expected
+
+        for ct in factories.supported_classifier_types(multiclass=True):
+            mc = MultiClassClassifier(["running", "grooming"], classifier_type=ct)
+            expected = ct != ClassifierType.HIST_GRADIENT_BOOSTING
+            assert mc.supports_feature_importance is expected
+
+        # Verify descriptor-raising unfitted estimators (e.g., XGBoost/LightGBM semantics)
+        # and post-fit instance attributes are both handled without hardcoding ClassifierType.
+        class _UnfittedPropertyEstimator:
+            @property
+            def feature_importances_(self) -> npt.NDArray[np.float64]:
+                raise NotFittedError("not fitted yet")
+
+        class _PostFitOnlyEstimator:
+            pass
+
+        clf_unfitted = Classifier(classifier=ClassifierType.HIST_GRADIENT_BOOSTING)
+        with mock.patch.object(
+            clf_unfitted, "_create_classifier", return_value=_UnfittedPropertyEstimator()
+        ):
+            assert clf_unfitted.supports_feature_importance is True
+
+        clf_postfit = Classifier(classifier=ClassifierType.HIST_GRADIENT_BOOSTING)
+        fitted_est = _PostFitOnlyEstimator()
+        fitted_est.feature_importances_ = np.array([1.0])  # type: ignore[attr-defined]
+        clf_postfit._classifier = fitted_est
+        with mock.patch.object(
+            clf_postfit, "_create_classifier", return_value=_PostFitOnlyEstimator()
+        ):
+            assert clf_postfit.supports_feature_importance is True
+
+    def test_hist_gradient_boosting_respects_n_jobs_openmp_limit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Positive/negative n_jobs cap OpenMP threads during fit/predict and restore on exit."""
+        observed_limits: list[tuple[int | str | None, str | None]] = []
+        observed_pool_threads: list[int] = []
+        restored_pool_threads: list[list[int]] = []
+        real_threadpool_limits = threadpoolctl.threadpool_limits
+
+        def _openmp_threads() -> list[int]:
+            return [
+                int(info["num_threads"])
+                for info in threadpoolctl.threadpool_info()
+                if info.get("user_api") == "openmp"
+            ]
+
+        @contextmanager
+        def recording_threadpool_limits(limits=None, user_api=None):
+            observed_limits.append((limits, user_api))
+            with real_threadpool_limits(limits=limits, user_api=user_api) as ctx:
+                observed_pool_threads.extend(_openmp_threads())
+                yield ctx
+            restored_pool_threads.append(_openmp_threads())
+
+        monkeypatch.setattr(threadpoolctl, "threadpool_limits", recording_threadpool_limits)
+
+        baseline_openmp = _openmp_threads()
+        payload = _make_binary_training_data(seed=17)
+        clf = Classifier(classifier=ClassifierType.HIST_GRADIENT_BOOSTING, n_jobs=1)
+        clf.set_dict_settings({"balance_labels": False, "symmetric_behavior": False})
+        clf.train(payload, random_seed=42)
+        test_df: pd.DataFrame = payload["training_data"]  # type: ignore[assignment]
+        _ = clf.predict(test_df)
+        _ = clf.predict_proba(test_df)
+
+        assert observed_limits == [(1, "openmp"), (1, "openmp"), (1, "openmp")]
+        assert all(t <= 1 for t in observed_pool_threads)
+        if baseline_openmp:
+            assert restored_pool_threads[-1] == baseline_openmp
+
+        observed_limits.clear()
+        observed_pool_threads.clear()
+        per_frame, window, labels_by_behavior = _make_multiclass_training_data(seed=19)
+        mc = MultiClassClassifier(
+            ["running", "grooming"],
+            classifier_type=ClassifierType.HIST_GRADIENT_BOOSTING,
+            n_jobs=2,
+        )
+        mc.train(
+            {
+                "per_frame": per_frame,
+                "window": window,
+                "labels_by_behavior": labels_by_behavior,
+            },
+            random_seed=42,
+        )
+        combined = pd.concat([per_frame, window], axis=1)
+        _ = mc.predict(combined)
+        _ = mc.predict_proba(combined)
+
+        assert observed_limits == [(2, "openmp"), (2, "openmp"), (2, "openmp")]
+        assert all(t <= 2 for t in observed_pool_threads)
+
+        observed_limits.clear()
+        for unbounded_jobs in (-1, 0):
+            unbounded = Classifier(
+                classifier=ClassifierType.HIST_GRADIENT_BOOSTING, n_jobs=unbounded_jobs
+            )
+            unbounded.set_dict_settings({"balance_labels": False, "symmetric_behavior": False})
+            unbounded.train(payload, random_seed=42)
+        assert observed_limits == []
+
+        expected_minus_two = joblib.effective_n_jobs(-2)
+        neg_clf = Classifier(classifier=ClassifierType.HIST_GRADIENT_BOOSTING, n_jobs=-2)
+        neg_clf.set_dict_settings({"balance_labels": False, "symmetric_behavior": False})
+        neg_clf.train(payload, random_seed=42)
+        assert observed_limits == [(expected_minus_two, "openmp")]
 
     def test_clean_features_preserves_nan_and_converts_inf(self) -> None:
         """HistGradientBoosting handles NaN natively so only infinities become NaN."""
@@ -221,7 +342,7 @@ class TestBinaryHistGradientBoosting:
         payload = _make_binary_training_data(seed=19)
         per_frame: pd.DataFrame = payload["per_frame"]  # type: ignore[assignment]
         window: pd.DataFrame = payload["window"]  # type: ignore[assignment]
-        labels: np.ndarray = payload["training_labels"]  # type: ignore[assignment]
+        labels: npt.NDArray[np.int8] = payload["training_labels"]  # type: ignore[assignment]
         groups = np.tile([0, 1], len(labels) // 2).astype(np.int32)
 
         project = mock.MagicMock()
@@ -582,3 +703,83 @@ class TestHistGradientBoostingCLIIntegration:
             assert class_name in report_text
         stdout = " ".join(capsys.readouterr().out.split())
         assert "skipping final full-data fit" in stdout
+
+    def test_cli_cross_validation_binary_runs_final_fit_when_importances_supported(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Binary CLI cross-validation still runs final full-data fit for RandomForest."""
+        rng = np.random.default_rng(seed=23)
+        rows_per_class_per_group = 25
+        n_groups = 2
+        n_rows = n_groups * 2 * rows_per_class_per_group
+        label_cycle = np.array(
+            [TrackLabels.Label.NOT_BEHAVIOR] * rows_per_class_per_group
+            + [TrackLabels.Label.BEHAVIOR] * rows_per_class_per_group,
+            dtype=np.int8,
+        )
+        labels = np.tile(label_cycle, n_groups)
+        groups = np.repeat(np.arange(n_groups, dtype=np.int32), 2 * rows_per_class_per_group)
+        signal = np.where(labels[:, None] == TrackLabels.Label.BEHAVIOR, 2.0, -2.0) + rng.normal(
+            0.0, 0.25, size=(n_rows, len(_FEATURE_NAMES))
+        )
+        df = pd.DataFrame(signal, columns=_FEATURE_NAMES)
+        features = {
+            "per_frame": df.iloc[:, :2],
+            "window": df.iloc[:, 2:],
+            "labels": labels,
+            "groups": groups,
+            "excluded_groups": set(),
+        }
+        group_mapping = {
+            0: {"video": "vid_0.avi", "identity": "0"},
+            1: {"video": "vid_1.avi", "identity": "0"},
+        }
+        settings = {"window_size": 5, "balance_labels": False, "symmetric_behavior": False}
+
+        fake_project = mock.MagicMock()
+        fake_project.settings_manager = SimpleNamespace(
+            classifier_mode=ClassifierMode.BINARY,
+            behavior_names=["Grooming"],
+            cv_grouping_strategy=CrossValidationGroupingStrategy.VIDEO,
+            cv_grouping_regex=None,
+            get_behavior=lambda _behavior: dict(settings),
+            evaluate_postprocessing_in_cv=lambda _behavior: False,
+        )
+        fake_project.get_project_defaults.return_value = dict(settings)
+        fake_project.get_labeled_features.return_value = (features, group_mapping)
+        fake_project.counts.return_value = {
+            "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 3)}},
+            "vid_1.avi": {0: {"unfragmented_bout_counts": (1, 2)}},
+        }
+        fake_project.feature_manager.distance_unit = ProjectDistanceUnit.CM
+
+        project_cls = mock.MagicMock(return_value=fake_project)
+        project_cls.is_valid_project_directory.return_value = True
+        monkeypatch.setattr(cv_module, "Project", project_cls)
+
+        report_path = tmp_path / "binary_rf_report.md"
+        with mock.patch.object(
+            Classifier, "train", autospec=True, side_effect=Classifier.train
+        ) as train_spy:
+            cv_module.run_cross_validation(
+                project_dir=tmp_path,
+                behavior="Grooming",
+                classifier_type=ClassifierType.RANDOM_FOREST,
+                grouping_strategy=None,
+                k=2,
+                report_file=report_path,
+            )
+
+        assert train_spy.call_count == 3
+        assert (
+            sum(
+                call.kwargs.get("random_seed") == FINAL_TRAIN_SEED
+                for call in train_spy.call_args_list
+            )
+            == 1
+        )
+        assert fake_project.get_labeled_features.call_count == 2
+        report_text = report_path.read_text()
+        assert "Top 20 features from final model" in report_text

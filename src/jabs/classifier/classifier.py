@@ -230,7 +230,7 @@ class Classifier(BaseClassifier):
 
         classifier = self._create_classifier(random_seed=random_seed)
         cleaned_features = self._clean_features(features)
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             self._classifier = classifier.fit(cleaned_features, labels)
 
@@ -251,7 +251,7 @@ class Classifier(BaseClassifier):
             assigned -1.
         """
         cleaned_features = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             result = self._classifier.predict(cleaned_features)
 
@@ -276,7 +276,7 @@ class Classifier(BaseClassifier):
             are assigned zero probabilities.
         """
         cleaned_features = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             result = self._classifier.predict_proba(cleaned_features)
 

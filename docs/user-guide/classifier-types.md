@@ -45,7 +45,7 @@ HistGradientBoosting (`HistGradientBoostingClassifier` from scikit-learn) is a h
 **Cons:**
 
 - ⚠️ **No native feature importances** - Unlike Random Forest, XGBoost, CatBoost, and LightGBM, scikit-learn's `HistGradientBoostingClassifier` does not expose `feature_importances_`, so feature importance tables are omitted in training reports
-- ⚠️ **Fixed scikit-learn defaults** - Uses default scikit-learn settings without per-behavior hyperparameter tuning in JABS
+- ⚠️ **Fixed scikit-learn settings** - Uses fixed scikit-learn settings without per-behavior hyperparameter tuning in JABS (with internal `early_stopping=False` so all labeled frames are used rather than holding out a random 10% validation split)
 
 **Best for:** A fast, reliable gradient boosting baseline across both binary and multi-class behaviors without installing optional classifier packages.
 

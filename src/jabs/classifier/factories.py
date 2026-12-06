@@ -102,18 +102,25 @@ def make_hist_gradient_boosting(
     """Construct a scikit-learn HistGradientBoosting classifier.
 
     ``HistGradientBoostingClassifier`` is built into scikit-learn (no extra
-    dependencies) and handles ``NaN`` missing values natively. Parallelism is
-    controlled internally by OpenMP rather than an ``n_jobs`` parameter.
+    dependencies) and handles ``NaN`` missing values natively. Sets
+    ``early_stopping=False`` so scikit-learn's ``early_stopping="auto"`` does
+    not hold out a random 10% of frames once a training set exceeds 10,000
+    samples, ensuring every labeled frame reaches the model across CV folds
+    and final fits instead of stopping on an optimistic correlated split.
+    OpenMP parallelism is capped to positive ``n_jobs`` during training and
+    prediction via :meth:`BaseClassifier._openmp_thread_limit`.
 
     Args:
-        n_jobs: Unused parallel jobs argument required by :data:`ClassifierFactory`.
+        n_jobs: Parallel thread limit argument required by
+            :data:`ClassifierFactory`; enforced at fit/predict time via OpenMP
+            thread limits rather than an estimator constructor parameter.
         random_seed: Random seed for reproducibility.
 
     Returns:
         A configured ``HistGradientBoostingClassifier``.
     """
     del n_jobs
-    return HistGradientBoostingClassifier(random_state=random_seed)
+    return HistGradientBoostingClassifier(random_state=random_seed, early_stopping=False)
 
 
 def _optional_module(classifier_type: ClassifierType, module: typing.Any) -> typing.Any:

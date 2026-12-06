@@ -462,7 +462,7 @@ def run_cross_validation(
             )
 
     # train final model on all data for classifiers that expose feature importances
-    if classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING:
+    if not classifier.supports_feature_importance:
         final_top_features: list[tuple[str, float]] = []
         console.print(
             f"\n[dim]Feature importances are not natively exposed by {classifier_type.value}; "
