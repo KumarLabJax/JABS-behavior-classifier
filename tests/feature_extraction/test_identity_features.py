@@ -196,7 +196,9 @@ def test_window_cache_readable_after_first_compute(
         np.testing.assert_array_equal(second_flat[key], first_flat[key], err_msg=key)
 
 
-def _flat_window(instance: IdentityFeatures, *, force: bool = False) -> dict[str, np.ndarray]:
+def _flat_window(
+    instance: IdentityFeatures, *, force: bool = False
+) -> features_module.FlatFeatureMap:
     """Return an instance's window features for ``_WINDOW_SIZE`` as a flat dict."""
     return IdentityFeatures.merge_window_features(
         instance.get_window_features(_WINDOW_SIZE, force=force)
