@@ -2484,16 +2484,6 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         dlg.close()
 
 
-def test_bale_user_guide_docs_in_sync() -> None:
-    """Verify bundled and web BALE user guide Markdown files exist and are byte-identical."""
-    repo_root = Path(__file__).resolve().parents[2]
-    bundled = repo_root / "src" / "jabs" / "resources" / "docs" / "user_guide" / "bale.md"
-    web_doc = repo_root / "docs" / "user-guide" / "bale.md"
-    assert bundled.is_file(), f"Missing bundled guide: {bundled}"
-    assert web_doc.is_file(), f"Missing web guide: {web_doc}"
-    assert bundled.read_bytes() == web_doc.read_bytes()
-
-
 def test_examined_bout_store_legacy_filename_fallback(tmp_path: Path) -> None:
     """Verify ExaminedBoutStore reads legacy label_explorer_reviewed.json and writes bale_reviewed.json."""
     from jabs.bale.examined_store import (

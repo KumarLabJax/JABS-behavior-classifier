@@ -16,22 +16,22 @@ Behavior Search allows you to quickly find and review all labeled bouts of a spe
 ## How to Use Behavior Search
 
 1. **Open the Behavior Search Dialog:**
-   - Use the Ctrl+F (Cmd+F on Mac) shortcut or select Search Behaviors in the Tools menu.
+    - Use the Ctrl+F (Cmd+F on Mac) shortcut or select Search Behaviors in the Tools menu.
 2. **Select Search Mode:**
-   - Label Search: find user-labeled bouts
-   - Prediction Search: find classifier predictions
-   - Timeline Annotation Search: find timeline annotations
+    - Label Search: find user-labeled bouts
+    - Prediction Search: find classifier predictions
+    - Timeline Annotation Search: find timeline annotations
 3. **Select a Behavior:**
-   - Choose the behavior you want to search for from the dropdown menu (for Label or Prediction Search).
+    - Choose the behavior you want to search for from the dropdown menu (for Label or Prediction Search).
 4. **Configure Search Options:**
-   - Set filters such as minimum confidence, minimum/maximum duration, etc.
-   - Search options may vary based on the selected search mode.
+    - Set filters such as minimum confidence, minimum/maximum duration, etc.
+    - Search options may vary based on the selected search mode.
 5. **Run the Search:**
-   - Click "OK" to scan all project videos for candidate bouts.
+    - Click "OK" to scan all project videos for candidate bouts.
 6. **Review Results:**
-   - The video list will be updated to display the number of search hits next to each video name. 
-   - A search toolbar will appear at the top of the main window, showing the total number of results found, as well as navigation buttons to move between results.
-   - Search hits will also be highlighted in the timeline view.
+    - The video list will be updated to display the number of search hits next to each video name. 
+    - A search toolbar will appear at the top of the main window, showing the total number of results found, as well as navigation buttons to move between results.
+    - Search hits will also be highlighted in the timeline view.
 7. **Label or Edit Bouts:**
-   - Use the standard controls to add or update labels as needed.
+    - Use the standard controls to add or update labels as needed.
 

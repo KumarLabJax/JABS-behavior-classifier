@@ -45,6 +45,11 @@ uv run ruff check --fix .                  # Auto-fix lint issues
 uv run ruff format .                       # Format code
 uv run ruff check --fix . && uv run ruff format .  # Fix all (use after failed pre-commit)
 
+# Documentation (edit the user guide in src/jabs/resources/docs/user_guide/ only;
+# docs/user-guide/ is a gitignored copy made by this script)
+./dev/docs.sh build                        # Build the online docs into site/
+./dev/docs.sh serve                        # Preview the online docs locally
+
 # Dependency Management (always use uv, never pip)
 uv add <package>                           # Add a dependency to root
 uv add --package jabs-core <pkg>           # Add a dependency to a sub-package
@@ -70,8 +75,8 @@ uv run jabs-cli prune                      # Remove videos from a project
 
 ### Optional dependencies and the test environment
 
-A plain `uv sync` installs neither the optional extras (`nwb`, `parquet`, `mlflow`,
-`yaml`) nor `jabs-vision` (not a root dependency). To run the suite the way CI does,
+A plain `uv sync` installs neither the optional extras (`nwb`, `parquet`, `mlflow`)
+nor `jabs-vision` (not a root dependency). To run the suite the way CI does,
 use the same command CI uses (`.github/workflows/_run-tests-action.yml`):
 
 ```bash

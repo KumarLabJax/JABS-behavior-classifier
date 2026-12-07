@@ -67,7 +67,7 @@ When training completes, JABS displays a training report in a modal dialog. The 
 - **Training summary** - behavior name, classifier type, distance unit, and training time
 - **Label counts** - Number of labeled frames and bouts for both behavior and not-behavior classes
 - **Cross-validation results** - Performance metrics (accuracy, precision, recall, F1 score) for each leave-one-out iteration, along with which video/identity was held out as the test set
-- **Feature importance** - Top 20 most important features from the final trained classifier
+- **Feature importance** - Top 20 most important features from the final trained classifier (omitted when the selected algorithm, such as HistGradientBoosting, does not expose native feature importances)
 
 The training report is also saved as a Markdown file in the `jabs/training_logs` directory within your project. The filename includes the behavior name and timestamp (e.g., `Grooming_20260102_143022_training_report.md`). These reports provide a permanent record of your training sessions and can be useful for:
 
@@ -133,34 +133,34 @@ Clicking the video or moving the mouse off the video frame will dismiss the slid
 - **File→Archive Behavior:** Remove behavior and its labels from project. Labels are archived in the `jabs/archive` directory.
 - **File→Prune Project:** Remove videos and pose files that are not labeled.
 - **Tools:**
-  - **Tools→Search Behaviors:** Open Behavior Search dialog.
-  - **Tools→Prediction Postprocessing:** Open dialog to configure prediction postprocessing settings for the current behavior.
+    - **Tools→Search Behaviors:** Open Behavior Search dialog.
+    - **Tools→Prediction Postprocessing:** Open dialog to configure prediction postprocessing settings for the current behavior.
 - **View:** Menu to control various display options.
-  - **View→View Playlist:** can be used to hide/show video playlist
-  - **View→Timeline:** Menu to control the timeline display.
-  - **View→Label Overlay:** Control the floating display of manual labels, predicted classes, or both at once. "Labels and Predictions" draws two markers beside each animal: the manual label first, then the prediction, so you can compare them frame by frame.
-  - **View→Identity Overlay:** Configure the identity overlay mode.
-  - **View→Show Track:** show/hide track overlay for the subject. The track overlay shows the nose position for the previous 5 frames and the next 10 frames. The nose position for the next 10 frames is colored red, and the previous 5 frames it is a shade of pink.
-  - **View→Overlay Pose:** toggle the overlay of the pose on top of the subject mouse
-  - **View→Overlay Landmarks:** toggle the overlay of arena landmarks over the video.
-  - **View→Segmentation:** options for the segmentation contours drawn over each animal. Requires a pose file with segmentation data (version 6 or newer, generated with segmentation); the overlay draws nothing otherwise.
-    - **Show Segmentation:** toggle the overlay of segmentation contours.
-    - **Color by Identity:** the selected animal's contours are red and the others blue (the default).
-    - **Color by Prediction:** each animal's contours are colored by its prediction for the current frame: orange for behavior, blue for not behavior, and white where there is no prediction. Follows the raw/post-processed choice under View→Timeline. In a multi-class project, each animal is drawn in its predicted class's timeline color.
+    - **View→View Playlist:** can be used to hide/show video playlist
+    - **View→Timeline:** Menu to control the timeline display.
+    - **View→Label Overlay:** Control the floating display of manual labels, predicted classes, or both at once. "Labels and Predictions" draws two markers beside each animal: the manual label first, then the prediction, so you can compare them frame by frame.
+    - **View→Identity Overlay:** Configure the identity overlay mode.
+    - **View→Show Track:** show/hide track overlay for the subject. The track overlay shows the nose position for the previous 5 frames and the next 10 frames. The nose position for the next 10 frames is colored red, and the previous 5 frames it is a shade of pink.
+    - **View→Overlay Pose:** toggle the overlay of the pose on top of the subject mouse
+    - **View→Overlay Landmarks:** toggle the overlay of arena landmarks over the video.
+    - **View→Segmentation:** options for the segmentation contours drawn over each animal. Requires a pose file with segmentation data (version 6 or newer, generated with segmentation); the overlay draws nothing otherwise.
+        - **Show Segmentation:** toggle the overlay of segmentation contours.
+        - **Color by Identity:** the selected animal's contours are red and the others blue (the default).
+        - **Color by Prediction:** each animal's contours are colored by its prediction for the current frame: orange for behavior, blue for not behavior, and white where there is no prediction. Follows the raw/post-processed choice under View→Timeline. In a multi-class project, each animal is drawn in its predicted class's timeline color.
 - **Features:** Menu item for controlling per-behavior classifier settings. Menu items are disabled when at least 1 pose file in the project does not contain the data to calculate features.
-  - **Features→CM Units:** toggle using CM or pixel units (Warning! Changing this will require features to be re-calculated)
-  - **Features→Enable Window Features:** toggle using statistical window features
-  - **Features→Enable Signal Features:** toggle using fft-based window features
-  - **Features→Enable Social Features:** toggle using social features (projects whose pose files can all hold more than one animal: legacy v3+ files, or unified files with more than one slot)
-  - **Features→Enable Corners Features:** toggle using arena corner features (v5+ projects with arena corner static object)
-  - **Features→Enable Lixit Features:** toggle using lixit features (v5+ projects with lixit static object)
-  - **Features→Enable Food_hopper Features:** toggle using food hopper features (v5+ projects with food hopper static object)
-  - **Features→Enable Segmentation Features:** toggle using segmentation features (projects whose pose files all have segmentation)
+    - **Features→CM Units:** toggle using CM or pixel units (Warning! Changing this will require features to be re-calculated)
+    - **Features→Enable Window Features:** toggle using statistical window features
+    - **Features→Enable Signal Features:** toggle using fft-based window features
+    - **Features→Enable Social Features:** toggle using social features (projects whose pose files can all hold more than one animal: legacy v3+ files, or unified files with more than one slot)
+    - **Features→Enable Corners Features:** toggle using arena corner features (v5+ projects with arena corner static object)
+    - **Features→Enable Lixit Features:** toggle using lixit features (v5+ projects with lixit static object)
+    - **Features→Enable Food_hopper Features:** toggle using food hopper features (v5+ projects with food hopper static object)
+    - **Features→Enable Segmentation Features:** toggle using segmentation features (projects whose pose files all have segmentation)
 - **Window:** Menu for managing JABS windows.
-  - **Window→Minimize:** Minimize the main window (⌘M on macOS, Ctrl+M on other platforms)
-  - **Window→Zoom:** Toggle between normal and maximized window state
-  - **Window→Bring All to Front:** Bring all JABS windows to the front
-  - The Window menu also displays a list of all open JABS windows (main window, user guide, training reports, etc.) with a checkmark (✓) next to the currently active window. Click any window in the list to activate and bring it to the front.
+    - **Window→Minimize:** Minimize the main window (⌘M on macOS, Ctrl+M on other platforms)
+    - **Window→Zoom:** Toggle between normal and maximized window state
+    - **Window→Bring All to Front:** Bring all JABS windows to the front
+    - The Window menu also displays a list of all open JABS windows (main window, user guide, training reports, etc.) with a checkmark (✓) next to the currently active window. Click any window in the list to activate and bring it to the front.
 
 ## JABS Preferences Dialog
 The **JABS Preferences Dialog**, available from the JABS menu, allows you to configure application-wide settings. These settings affect behavior of the JABS application and are not specific to any single project. These preferences are saved across application restarts, and apply regardless of which project is opened.

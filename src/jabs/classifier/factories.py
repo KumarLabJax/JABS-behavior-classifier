@@ -1,18 +1,20 @@
 """Factory functions and registry for behavior classifiers.
 
-``XGBOOST_AVAILABLE``, ``CATBOOST_AVAILABLE`` and ``LIGHTGBM_AVAILABLE`` are set
-at import time by probing for the ``xgboost``, ``catboost`` and ``lightgbm``
-packages. CatBoost and LightGBM are optional dependencies, installed with the
-``extra-classifiers`` extra. The factory registry below maps each ``ClassifierType`` to its
-constructor for both binary and multi-class modes; mode-specific lookup is
-exposed via :func:`get_factory` and :func:`supported_classifier_types`.
+Random Forest and HistGradientBoosting are built into scikit-learn and are
+always available. ``XGBOOST_AVAILABLE``, ``CATBOOST_AVAILABLE`` and
+``LIGHTGBM_AVAILABLE`` are set at import time by probing for the ``xgboost``,
+``catboost`` and ``lightgbm`` packages. CatBoost and LightGBM are optional
+dependencies, installed with the ``extra-classifiers`` extra. The factory
+registry below maps each ``ClassifierType`` to its constructor for both binary
+and multi-class modes; mode-specific lookup is exposed via :func:`get_factory`
+and :func:`supported_classifier_types`.
 """
 
 import logging
 import typing
 
 from sklearn.base import ClassifierMixin
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 
 from jabs.core.enums import ClassifierType
 
@@ -92,6 +94,33 @@ def make_random_forest(n_jobs: int, random_seed: int | None) -> RandomForestClas
         A configured ``RandomForestClassifier``.
     """
     return RandomForestClassifier(n_jobs=n_jobs, random_state=random_seed)
+
+
+def make_hist_gradient_boosting(
+    n_jobs: int, random_seed: int | None
+) -> HistGradientBoostingClassifier:
+    """Construct a scikit-learn HistGradientBoosting classifier.
+
+    ``HistGradientBoostingClassifier`` is built into scikit-learn (no extra
+    dependencies) and handles ``NaN`` missing values natively. Sets
+    ``early_stopping=False`` so scikit-learn's ``early_stopping="auto"`` does
+    not hold out a random 10% of frames once a training set exceeds 10,000
+    samples, ensuring every labeled frame reaches the model across CV folds
+    and final fits instead of stopping on an optimistic correlated split.
+    OpenMP parallelism is capped to positive ``n_jobs`` during training and
+    prediction via :meth:`BaseClassifier._openmp_thread_limit`.
+
+    Args:
+        n_jobs: Parallel thread limit argument required by
+            :data:`ClassifierFactory`; enforced at fit/predict time via OpenMP
+            thread limits rather than an estimator constructor parameter.
+        random_seed: Random seed for reproducibility.
+
+    Returns:
+        A configured ``HistGradientBoostingClassifier``.
+    """
+    del n_jobs
+    return HistGradientBoostingClassifier(random_state=random_seed, early_stopping=False)
 
 
 def _optional_module(classifier_type: ClassifierType, module: typing.Any) -> typing.Any:
@@ -222,10 +251,12 @@ def make_lightgbm(n_jobs: int, random_seed: int | None) -> ClassifierMixin:
 
 _BINARY_FACTORIES: dict[ClassifierType, ClassifierFactory] = {
     ClassifierType.RANDOM_FOREST: make_random_forest,
+    ClassifierType.HIST_GRADIENT_BOOSTING: make_hist_gradient_boosting,
 }
 
 _MULTICLASS_FACTORIES: dict[ClassifierType, ClassifierFactory] = {
     ClassifierType.RANDOM_FOREST: make_random_forest,
+    ClassifierType.HIST_GRADIENT_BOOSTING: make_hist_gradient_boosting,
 }
 
 if CATBOOST_AVAILABLE:

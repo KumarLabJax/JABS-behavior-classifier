@@ -163,6 +163,6 @@ class TestTrainingReportDialog:
 
         html = dialog._markdown_to_html(markdown_with_code)
 
-        # Without the fenced-code-blocks extra markdown2 renders the fence as inline
-        # ``<code>``, so only a ``<pre>`` block shows the extra is enabled.
+        # Without the fenced_code extension the fence renders as inline ``<code>``,
+        # so only a ``<pre>`` block shows the extension is enabled.
         assert "<pre>" in html

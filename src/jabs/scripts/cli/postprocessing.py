@@ -33,19 +33,13 @@ from typing import Any
 
 import click
 import h5py
+import yaml
 from rich.console import Console
 
 from jabs import io
 from jabs.behavior.postprocessing import PostprocessingPipeline
 from jabs.behavior.postprocessing.stages import stage_registry
 from jabs.core.types.prediction import BehaviorPrediction
-
-try:
-    import yaml as _yaml
-
-    _YAML_AVAILABLE = True
-except ImportError:
-    _YAML_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -225,9 +219,8 @@ def load_config_file(config_path: Path) -> list[dict[str, Any]] | _BehaviorConfi
         behavior names to lists of stage configs (multi-behavior format).
 
     Raises:
-        click.ClickException: If the file extension is unsupported, PyYAML is
-            not installed when a YAML file is requested, or the file cannot be
-            parsed.
+        click.ClickException: If the file extension is unsupported or the file
+            cannot be parsed.
     """
     suffix = config_path.suffix.lower()
     try:
@@ -241,13 +234,8 @@ def load_config_file(config_path: Path) -> list[dict[str, Any]] | _BehaviorConfi
         except json.JSONDecodeError as exc:
             raise click.ClickException(f"Invalid JSON in config file: {exc}") from exc
     elif suffix in {".yaml", ".yml"}:
-        if not _YAML_AVAILABLE:
-            raise click.ClickException(
-                "PyYAML is required for YAML config files but is not installed. "
-                "Install the yaml extra: pip install 'jabs-behavior-classifier[yaml]'"
-            )
         try:
-            return _yaml.safe_load(text)
+            return yaml.safe_load(text)
         except Exception as exc:
             raise click.ClickException(f"Invalid YAML in config file: {exc}") from exc
     else:

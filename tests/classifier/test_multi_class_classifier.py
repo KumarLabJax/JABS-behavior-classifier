@@ -214,6 +214,12 @@ class TestMultiClassClassifierInit:
         names.append("c")
         assert clf.behavior_names == ["a", "b"]
 
+    def test_hist_gradient_boosting_initialization(self):
+        """HistGradientBoosting is accepted without optional extras in multi-class mode."""
+        clf = MultiClassClassifier(BEHAVIOR_NAMES, ClassifierType.HIST_GRADIENT_BOOSTING)
+        assert clf.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING
+        assert clf.classifier_name == ClassifierType.HIST_GRADIENT_BOOSTING.value
+
     def test_invalid_classifier_type_raises(self):
         """Unsupported classifier type raises ValueError."""
         with (

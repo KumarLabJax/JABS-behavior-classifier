@@ -222,7 +222,7 @@ class MultiClassClassifier(BaseClassifier):
 
         clf = self._create_classifier(random_seed=random_seed)
         cleaned = self._clean_features(features)
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             self._classifier = clf.fit(cleaned, multiclass_labels)
 
@@ -247,7 +247,7 @@ class MultiClassClassifier(BaseClassifier):
             or -1 for frames with no pose data.
         """
         cleaned = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             # ravel() normalizes CatBoost MultiClass, which returns (n, 1).
             result = np.ravel(self._classifier.predict(cleaned, **self._predict_kwargs())).astype(
@@ -279,7 +279,7 @@ class MultiClassClassifier(BaseClassifier):
             behaviors. Column 0 is the ``MULTICLASS_NONE_BEHAVIOR`` class.
         """
         cleaned = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             result = self._classifier.predict_proba(cleaned, **self._predict_kwargs()).astype(
                 np.float32
