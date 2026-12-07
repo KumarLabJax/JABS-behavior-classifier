@@ -44,6 +44,10 @@ Sizing note:
   --files-per-task times the worst case time per file must fit inside --time.
   The defaults (16 files, 4 hours) assume 15 minutes per file.
 
+CPU note:
+  Each task passes `-j <its --cpus>` to jabs-classify, capping classifier
+  training and prediction at the task's CPU allocation.
+
 USAGE
     jabs_common_usage
 }
