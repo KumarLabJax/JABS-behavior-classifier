@@ -91,6 +91,29 @@ def test_load_config_file_invalid_json(tmp_path: Path) -> None:
         load_config_file(cfg_file)
 
 
+def test_load_config_file_yaml_list(tmp_path: Path) -> None:
+    """Load a YAML list config."""
+    cfg_file = tmp_path / "pipeline.yaml"
+    cfg_file.write_text(
+        "- stage_name: BoutDurationFilterStage\n  parameters:\n    min_duration: 5\n"
+    )
+
+    result = load_config_file(cfg_file)
+
+    assert result == [{"stage_name": "BoutDurationFilterStage", "parameters": {"min_duration": 5}}]
+
+
+def test_load_config_file_invalid_yaml(tmp_path: Path) -> None:
+    """Malformed YAML raises ClickException."""
+    import click
+
+    cfg_file = tmp_path / "bad.yml"
+    cfg_file.write_text("stages: [unclosed")
+
+    with pytest.raises(click.ClickException, match="Invalid YAML"):
+        load_config_file(cfg_file)
+
+
 def test_load_config_file_unsupported_extension(tmp_path: Path) -> None:
     """An unsupported file extension raises ClickException."""
     import click
