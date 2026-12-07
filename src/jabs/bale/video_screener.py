@@ -24,6 +24,7 @@ import pandas as pd
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.core.utils import contiguous_true_runs
 from jabs.io.annotations import read_document
 from jabs.project.track_labels import TrackLabels
 
@@ -32,7 +33,7 @@ from .bout_extractor import (
     resolve_project_video_name,
     strip_known_video_suffix,
 )
-from .prediction_extractor import _contiguous_true_runs, _lookup_identity_arr
+from .prediction_extractor import _lookup_identity_arr
 
 if TYPE_CHECKING:
     from jabs.project import Project
@@ -1133,7 +1134,7 @@ def summarize_project_videos(
                                     continue
                                 c_name = class_names[c_idx]
                                 c_mask = act_valid & (act_sub == c_idx)
-                                runs_c = _contiguous_true_runs(c_mask)
+                                runs_c = contiguous_true_runs(c_mask)
                                 if not runs_c:
                                     continue
                                 c_probs = pm_safe[:, c_idx]
@@ -1217,7 +1218,7 @@ def summarize_project_videos(
                                     )
                                     & (runner_p >= 0.25)
                                 )
-                            runs_nm = _contiguous_true_runs(low_none_mask)
+                            runs_nm = contiguous_true_runs(low_none_mask)
                             if runs_nm:
                                 cs_pn = np.empty(n_f + 1, dtype=np.float64)
                                 cs_pn[0] = 0.0
@@ -1369,7 +1370,7 @@ def summarize_project_videos(
                             },
                         )
 
-                        runs_b = _contiguous_true_runs(act_pos)
+                        runs_b = contiguous_true_runs(act_pos)
                         if runs_b:
                             cs_pv = np.empty(n_f + 1, dtype=np.int64)
                             cs_pv[0] = 0
@@ -1439,7 +1440,7 @@ def summarize_project_videos(
                             & ~near_pos_shoulder
                             & ((p_none_arr <= none_low_max) | (margin_safe < margin_low_max))
                         )
-                        runs_nm = _contiguous_true_runs(low_none_mask)
+                        runs_nm = contiguous_true_runs(low_none_mask)
                         if runs_nm:
                             cs_pn = np.empty(n_f + 1, dtype=np.float64)
                             cs_pn[0] = 0.0

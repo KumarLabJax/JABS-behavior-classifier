@@ -12,6 +12,7 @@ from enum import Enum, auto
 
 import numpy as np
 
+from jabs.core.utils import contiguous_true_runs
 from jabs.project import Project, TrackLabels
 
 logger = logging.getLogger(__name__)
@@ -373,19 +374,5 @@ def _gen_contig_true_intervals(
         case _:
             raise ValueError(f"Unsupported search kind: {pred_query.search_kind}")
 
-    # exit early if no criteria are met
-    if not np.any(crit_mask):
-        return
-
-    # find start and end of all contiguous true for crit_mask
-    crit_mask_diff = np.diff(crit_mask.astype(int))
-    starts = np.where(crit_mask_diff == 1)[0] + 1
-    ends = np.where(crit_mask_diff == -1)[0]
-
-    if crit_mask[0]:
-        starts = np.insert(starts, 0, 0)
-    if crit_mask[-1]:
-        ends = np.append(ends, crit_mask.size - 1)
-
     # yield start and end indices of contiguous blocks
-    yield from zip(starts, ends, strict=True)
+    yield from contiguous_true_runs(crit_mask)
