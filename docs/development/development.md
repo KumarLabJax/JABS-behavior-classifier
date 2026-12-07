@@ -1257,6 +1257,11 @@ Note: Bypassing hooks is discouraged as it may cause CI/CD failures.
 
 See existing code in `src/jabs/` for examples of well-documented functions and classes.
 
+**User guide**: edit `src/jabs/resources/docs/user_guide/`, the only copy. It ships in the
+package for the in-app help viewer, and `dev/docs.sh` copies it to the gitignored
+`docs/user-guide/` when the online docs are built (`./dev/docs.sh build` or
+`./dev/docs.sh serve` to preview locally). See `docs/DOCS_README.md`.
+
 ### Naming Conventions
 
 - **Classes**: `PascalCase` (e.g., `VideoManager`, `FeatureExtractor`)
@@ -1394,7 +1399,7 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 2. Add a factory and register it in `_BINARY_FACTORIES` and `_MULTICLASS_FACTORIES` in `src/jabs/classifier/factories.py`
 3. Update `clean_features()` in `src/jabs/classifier/classifier_utils.py` if the classifier handles missing values natively
 4. Ensure scikit-learn compatibility and empty feature-importance handling in `training_report.py` / `cross_validation.py` if needed (the GUI dropdown populates dynamically from `Classifier().classifier_choices()`)
-5. Add unit and integration tests and update `docs/user-guide/classifier-types.md` / `cli-tools.md` (synced with `src/jabs/resources/docs/user_guide/`)
+5. Add unit and integration tests and update `classifier-types.md` / `cli-tools.md` in `src/jabs/resources/docs/user_guide/`
 
 ### Extending the GUI
 

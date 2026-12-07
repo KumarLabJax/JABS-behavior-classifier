@@ -27,6 +27,8 @@ tests/testing_notebook.ipynb
 docs/notes.txt
 docs/work_history.md
 docs/drafts/
+# Copied from src/jabs/resources/docs/user_guide/ by dev/docs.sh; edit the package copy.
+docs/user-guide/
 site/
 scratch/
 
