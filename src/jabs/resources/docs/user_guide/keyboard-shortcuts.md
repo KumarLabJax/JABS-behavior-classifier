@@ -11,14 +11,16 @@
 
 ## Video Navigation
 
-| Action                        | Shortcut               |
-|-------------------------------|------------------------|
-| Play / Pause video            | Space bar              |
-| Play current bout             | Shift+Space bar        |
-| Previous / Next frame         | ← / →                  |
-| Move forward / back 10 frames | ↑ / ↓                  |
-| Previous / Next video         | , / .                  |
-| Seek to clicked frame         | Double-click timeline  |
+| Action                           | Shortcut                                           |
+|----------------------------------|----------------------------------------------------|
+| Play / Pause video               | Space bar                                          |
+| Play current bout                | Shift+Space bar                                    |
+| Previous / Next frame            | ← / →                                              |
+| Move forward / back 10 frames    | ↑ / ↓                                              |
+| Previous / Next video            | , / .                                              |
+| Seek to clicked frame            | Double-click timeline                              |
+| Zoom video in / out              | Scroll wheel / Two-finger scroll / Trackpad pinch  |
+| Pan zoomed video (while playing) | Click and drag on video                            |
 
 ## Labeling
 
