@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 import numpy.typing as npt
+import shapely
 
 from jabs.core.pose_protocol import PoseLike
 
@@ -64,13 +65,25 @@ def extract_raw_follow_track(pose: PoseLike, identity: int) -> npt.NDArray[np.fl
     """
     hulls = pose.get_identity_convex_hulls(identity)
     raw = np.full((len(hulls), 2), np.nan, dtype=np.float64)
-    for idx, hull in enumerate(hulls):
-        if hull is None or getattr(hull, "is_empty", False):
-            continue
-        centroid = hull.centroid
-        if math.isfinite(centroid.x) and math.isfinite(centroid.y):
+    if hulls:
+        hull_arr = np.asarray(hulls, dtype=object)
+        geom_mask = shapely.is_geometry(hull_arr)
+        valid_geom = geom_mask & ~shapely.is_empty(hull_arr)
+        if valid_geom.any():
+            raw[valid_geom] = shapely.get_coordinates(shapely.centroid(hull_arr[valid_geom]))
+
+        custom_mask = ~(geom_mask | shapely.is_missing(hull_arr))
+        for idx in np.flatnonzero(custom_mask):
+            hull = hulls[idx]
+            if getattr(hull, "is_empty", False):
+                continue
+            centroid = hull.centroid
             raw[idx, 0] = float(centroid.x)
             raw[idx, 1] = float(centroid.y)
+
+        non_finite = ~np.isfinite(raw[:, 0]) | ~np.isfinite(raw[:, 1])
+        if non_finite.any():
+            raw[non_finite] = np.nan
 
     missing = ~np.isfinite(raw[:, 0])
     if missing.any() and bool(getattr(pose, "has_bounding_boxes", False)):
@@ -79,14 +92,14 @@ def extract_raw_follow_track(pose: PoseLike, identity: int) -> npt.NDArray[np.fl
             box_arr = np.asarray(bboxes, dtype=np.float64)
             if box_arr.ndim == 3 and box_arr.shape[1:] == (2, 2):
                 limit = min(len(raw), len(box_arr))
-                for idx in np.flatnonzero(missing[:limit]):
-                    box_pts = box_arr[idx]
-                    if (
-                        np.all(np.isfinite(box_pts))
-                        and box_pts[1, 0] > box_pts[0, 0]
-                        and box_pts[1, 1] > box_pts[0, 1]
-                    ):
-                        raw[idx] = 0.5 * (box_pts[0] + box_pts[1])
+                sub = box_arr[:limit]
+                valid_box = (
+                    missing[:limit]
+                    & np.all(np.isfinite(sub), axis=(1, 2))
+                    & (sub[:, 1, 0] > sub[:, 0, 0])
+                    & (sub[:, 1, 1] > sub[:, 0, 1])
+                )
+                raw[:limit][valid_box] = 0.5 * (sub[valid_box, 0] + sub[valid_box, 1])
     return raw
 
 
@@ -174,7 +187,7 @@ def smooth_follow_track(
         return np.empty((0, 2), dtype=np.float64)
 
     fps_val = _resolve_fps(fps)
-    max_gap = max(1, round(MAX_INTERPOLATE_GAP_SECONDS * fps_val))
+    max_gap = math.floor(MAX_INTERPOLATE_GAP_SECONDS * fps_val)
     med_window = max(3, min(9, round(MEDIAN_WINDOW_SECONDS * fps_val) | 1))
     sigma = max(0.5, SMOOTH_SIGMA_SECONDS * fps_val)
     max_step_px = _resolve_max_step_px(fps_val, cm_per_pixel)

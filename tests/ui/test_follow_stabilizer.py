@@ -7,7 +7,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 
 from jabs.pose_estimation import open_pose_file
 
@@ -74,6 +74,20 @@ def test_smooth_follow_track_gap_interpolation_and_nan_isolation() -> None:
     np.testing.assert_allclose(smoothed[60:75], 400.0, rtol=0.0, atol=1e-6)
 
 
+def test_smooth_follow_track_low_fps_respects_half_second_gap_limit() -> None:
+    """Low-fps videos use floor(0.5 * fps) so > 0.5 s gaps are never interpolated."""
+    raw = np.array([[100.0, 100.0], [np.nan, np.nan], [200.0, 200.0]], dtype=np.float64)
+
+    # At 1 fps a 1-frame missing gap is > 0.5 s (max_gap = 0) -> must stay NaN.
+    low_fps = smooth_follow_track(raw, fps=1.0, cm_per_pixel=0.08)
+    assert np.all(np.isnan(low_fps[1]))
+
+    # At 2 fps floor(0.5 * 2) == 1 -> 1-frame gap interpolates cleanly.
+    two_fps = smooth_follow_track(raw, fps=2.0, cm_per_pixel=0.08)
+    assert np.all(np.isfinite(two_fps[1]))
+    assert two_fps[1].tolist() == pytest.approx([150.0, 150.0])
+
+
 @pytest.mark.parametrize(
     ("cm_per_pixel", "jump_px", "should_split"),
     [
@@ -116,7 +130,7 @@ def test_extract_raw_follow_track_bbox_fallback_and_invalid_box_guard() -> None:
     hulls = [
         box(90.0, 90.0, 110.0, 110.0),  # centroid (100, 100)
         None,  # valid bbox -> (300, 200)
-        None,  # degenerate bbox -> stays NaN
+        Polygon(),  # empty geometry + degenerate bbox -> stays NaN
         None,  # NaN bbox -> stays NaN
     ]
     bboxes = np.array(
