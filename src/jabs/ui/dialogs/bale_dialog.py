@@ -3989,29 +3989,6 @@ class BaleDialog(QtWidgets.QDialog):
         """Return True if a bout is unlabeled in the current session or source record."""
         return rec.bout_id in unlabeled_ids or rec.source == "unlabeled"
 
-    @property
-    def _class_filter(self) -> str:
-        """Backward-compatible single-key summary of `self._selected_class_filters`."""
-        if self._selected_class_filters is None:
-            return "all"
-        if len(self._selected_class_filters) == 1:
-            return next(iter(self._selected_class_filters))
-        return "multi"
-
-    @_class_filter.setter
-    def _class_filter(self, value: str) -> None:
-        """Set a single canonical class filter, resetting unknown keys to `all`."""
-        key = self._normalize_class_key(str(value or "all"))
-        if key == "all":
-            self._selected_class_filters = None
-            return
-        if self._report is not None:
-            eligible = self._mode_eligible_indices()
-            valid_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
-            self._selected_class_filters = {key} if key in valid_keys else None
-        else:
-            self._selected_class_filters = {key}
-
     def _is_all_multiclass_view(self) -> bool:
         """Return whether the active report or behavior selector displays all multiclass labels."""
         if self._report is None:
@@ -4341,17 +4318,6 @@ class BaleDialog(QtWidgets.QDialog):
             "tooltip": tip,
         }
 
-    def _class_filter_choices(self) -> list[tuple[str, str]]:
-        """Build `(display_label, filter_key)` items for the active Class Filter options."""
-        if self._report is None:
-            return [("All Classes", "all")]
-        eligible = self._mode_eligible_indices()
-        rows = self._available_class_rows(eligible)
-        choices: list[tuple[str, str]] = [(f"All Classes ({len(eligible)})", "all")]
-        for row in rows:
-            choices.append((str(row["label"]), str(row["key"])))
-        return choices
-
     def _refresh_category_filter_buttons(self) -> None:
         """Synchronize Map and Table Filter button labels, styling, and open menu state."""
         spec = self._build_category_filter_spec()
@@ -4361,10 +4327,6 @@ class BaleDialog(QtWidgets.QDialog):
         for btn in (self.map_filter_btn, self.table_filter_btn):
             btn.apply_button_appearance(text, tip, is_filtered=is_filtered)
             btn.sync_open_panel_in_place(spec)
-
-    def _refresh_class_filter_combos(self) -> None:
-        """Backward-compatible wrapper that refreshes the synchronized multi-filter buttons."""
-        self._refresh_category_filter_buttons()
 
     def _ensure_subtypes_scope_allows_negative(self, selected_classes: set[str] | None) -> bool:
         """Expand Sub-Types `pos_only` scope to `all_labeled` if negative bouts are requested."""
@@ -4758,7 +4720,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._scatter_view_limits = None
         self._scatter_default_limits = None
         self._sync_zoom_reset_button()
-        self._refresh_class_filter_combos()
+        self._refresh_category_filter_buttons()
         self.recalc_btn.setEnabled(True)
         self._update_recalc_button_badge()
 
@@ -5550,7 +5512,7 @@ class BaleDialog(QtWidgets.QDialog):
         return pool
 
     def _update_queue_filter_counts(self) -> None:
-        self._refresh_class_filter_combos()
+        self._refresh_category_filter_buttons()
         eligible = self._class_filtered_indices()
         if self._report is None:
             self.qf_needs_btn.setText("Needs Review (0)")
@@ -9275,7 +9237,7 @@ class BaleDialog(QtWidgets.QDialog):
                         if c_rec.bout_id in paired_ids and c_i != b_idx:
                             changed_undo.append(c_i)
                 self._update_queue_filter_counts()
-                self._refresh_class_filter_combos()
+                self._refresh_category_filter_buttons()
                 self._update_table_rows_in_place(changed_undo)
                 row_for_b = self._find_table_row_for_bout(b_idx)
                 if row_for_b is not None:

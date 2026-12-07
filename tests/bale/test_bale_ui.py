@@ -2728,7 +2728,7 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         )
         dlg.map_filter_btn._only_buttons[("class", "pos")].click()
         dlg.map_filter_btn.popup_widget().hide()
-        assert dlg._class_filter == "pos"
+        assert dlg._selected_class_filters == {"pos"}
         assert dlg.table_filter_btn.text() == dlg.map_filter_btn.text()
         pca_picks = set(dlg.scatter_canvas._pick_global_indices.tolist())
         assert pca_picks == pos_ids
@@ -2747,7 +2747,7 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         QtWidgets.QApplication.processEvents()
         assert dlg.table_filter_btn.popup_widget().isVisible()
         dlg.table_filter_btn._only_buttons[("class", "neg")].click()
-        assert dlg._class_filter == "neg"
+        assert dlg._selected_class_filters == {"neg"}
         assert dlg.map_filter_btn.text() == dlg.table_filter_btn.text()
         arena_picks_neg = set(dlg.scatter_canvas._pick_global_indices.tolist())
         assert arena_picks_neg == neg_ids
@@ -3372,7 +3372,7 @@ def test_pr608_round2_ui_video_queue_cancel_spatial_race_all_mc_none_and_close_c
 
         # 1. All-Classes multiclass "Filter Class: None" maps to `neg` instead of resetting to `all`
         dlg._set_class_filter("class:None")
-        assert dlg._class_filter == "neg"
+        assert dlg._selected_class_filters == {"neg"}
         assert "None" in dlg.table_filter_btn.text()
         dlg._set_class_filter("all")
 
@@ -4637,11 +4637,10 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         assert dlg._bout_is_label_halo(1)
         assert dlg._bout_state_key(1) == "label_edge"
 
-        # 2. Validation of _class_filter setter & no fake "(0)" rows
-        dlg._class_filter = "pos"
+        # 2. Unknown class keys reset to all & no fake "(0)" rows
+        dlg._set_class_filter("pos")
         assert dlg._selected_class_filters is None
-        assert dlg._class_filter == "all"
-        dlg._class_filter = "class:DoesNotExist"
+        dlg._set_class_filter("class:DoesNotExist")
         assert dlg._selected_class_filters is None
         avail_keys = {row["key"] for row in dlg._available_class_rows(list(elig))}
         assert "class:DoesNotExist" not in avail_keys
