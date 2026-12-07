@@ -642,6 +642,35 @@ declaration.
 Of the objects this revision defines, `corners`, `lixit` and `fecal_boli` are `point` objects,
 and `food_hopper` is one `geometry` cannot describe (`jabs.static_objects`).
 
+### Rendering
+
+The file states what an object's points trace (Object geometry) and nothing about how to draw
+them: no colors, sizes, line widths or marker shapes. How an object is drawn is up to the client.
+
+A client that has no rule for an object draws it from its geometry:
+
+| `geometry` | drawn as |
+|---|---|
+| `point` | a marker at each point |
+| `polyline` | line segments, each point joined to the next |
+| `polygon` | an outline: line segments, each point joined to the next and the last to the first |
+
+Missing points and objects are not drawn.
+
+A client may have its own style rules for objects it knows. `jabs-behavior-classifier` and its
+standalone viewer, `jabs-viewer`, build in rules for the objects this revision defines:
+`corners`, `lixit`, `food_hopper` and `fecal_boli`. A rule can draw an object differently from
+the default. Fecal boli, for example, are circled, large enough to enclose each bolus, rather than
+marked with a dot. A rule matches a whole component id, such as
+`jabs.dynamic_objects.fecal_boli.points`, so a foreign object that shares a name gets the default.
+
+Rendering hints were left out of the file on purpose. A size has no single meaning across clients:
+JABS draws on screen at display scale, growing with zoom, and draws exports at the video's native
+resolution with markers scaled to the frame size, and a size written in the file could suit only
+one of them. Pose files are read-only, so a style written in one could change only by
+regenerating the file, and because the format is additive-only, every style key would stay in the
+specification for good.
+
 ### Encodings
 
 Each component kind declares a **baseline** encoding. A conforming reader must implement the
