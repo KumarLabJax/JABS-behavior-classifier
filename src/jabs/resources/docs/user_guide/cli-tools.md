@@ -648,9 +648,6 @@ jabs-cli postprocess /path/to/predictions.h5 \
 
 The config file is a JSON or YAML file in one of two formats.
 
-> **Note:** YAML support requires the `yaml` extra:
-> `pip install 'jabs-behavior-classifier[yaml]'`
-
 #### List format (single behavior)
 
 A top-level list of stage configurations applied in order to a single behavior.

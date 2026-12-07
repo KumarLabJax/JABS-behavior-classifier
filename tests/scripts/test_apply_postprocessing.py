@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from jabs import io
 from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
@@ -318,9 +319,6 @@ def test_generate_config_json_dict_format(tmp_path: Path) -> None:
 
 def test_generate_config_yaml_is_valid(tmp_path: Path) -> None:
     """Generated YAML parses back to the expected structure."""
-    pytest.importorskip("yaml")
-    import yaml
-
     pred_file = tmp_path / "predictions.h5"
     _write_prediction_file(pred_file, "grooming", "rearing")
     out = tmp_path / "pipeline.yaml"
