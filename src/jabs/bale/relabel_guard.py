@@ -23,6 +23,7 @@ from jabs.core.enums import (
     ClassifierMode,
     CrossValidationGroupingStrategy,
 )
+from jabs.core.utils import contiguous_true_runs
 from jabs.feature_extraction import DEFAULT_WINDOW_SIZE
 from jabs.project import Project, TrackLabels, VideoLabels
 
@@ -607,15 +608,10 @@ def find_dual_class_pairing_candidate(
 
     cand_mask = ((probs >= 0.80) if needed_positive else (probs <= 0.20)) & (~forbidden)
 
-    padded = np.concatenate(([False], cand_mask, [False]))
-    diffs = np.diff(padded.astype(np.int8))
-    starts = np.flatnonzero(diffs == 1)
-    ends = np.flatnonzero(diffs == -1) - 1
-
     best_rec: BoutRecord | None = None
     best_conf = -1.0
 
-    for s, e in zip(starts.tolist(), ends.tolist(), strict=False):
+    for s, e in contiguous_true_runs(cand_mask):
         dur = e - s + 1
         if dur < min_duration:
             continue
