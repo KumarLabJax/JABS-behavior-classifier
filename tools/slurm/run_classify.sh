@@ -30,10 +30,33 @@ source "$JABS_JOB_ENV"
 # shellcheck source=lib/worker_common.sh disable=SC1091
 source "${JABS_SLURM_LIB:?JABS_SLURM_LIB not set in ${JABS_JOB_ENV}}/worker_common.sh"
 
+# `-j N` caps jabs-classify's classifier threads at this task's CPU allocation;
+# without it, jabs-classify uses every core it can see. Releases before -j was
+# added (0.52.1 and earlier) reject it, so check_n_jobs only adds it when the
+# installed jabs-classify accepts it. The check runs on the first file, after
+# jabs_worker_main has activated the virtualenv.
+N_JOBS_ARGS=()
+N_JOBS_CHECKED=""
+
+# Set N_JOBS_ARGS to `-j <allocated CPUs>` if jabs-classify accepts -j.
+check_n_jobs() {
+    N_JOBS_CHECKED=1
+    local help
+    help=$(jabs-classify classify --help 2>/dev/null)
+    if [[ $help == *--n-jobs* ]]; then
+        N_JOBS_ARGS=(-j "${SLURM_CPUS_PER_TASK:-1}")
+    else
+        printf 'jabs-classify has no -j option; running without it\n'
+    fi
+}
+
 # Classify a single pose file.
 classify_one() {
     local pose_file=$1
     local args=(classify --input-pose "$pose_file" --out-dir "$JABS_OUT_DIR")
+
+    if [[ -z $N_JOBS_CHECKED ]]; then check_n_jobs; fi
+    args+=(${N_JOBS_ARGS[@]+"${N_JOBS_ARGS[@]}"})
 
     if [[ -n ${JABS_CLASSIFIER:-} ]]; then
         args+=(--classifier "$JABS_CLASSIFIER")
