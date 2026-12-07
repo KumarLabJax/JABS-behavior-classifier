@@ -11,7 +11,6 @@ platform. These features are grouped into *extras* that you can choose to instal
 | `extra-classifiers` | The CatBoost and LightGBM classifier types. See [Choosing a Classifier](classifier-types.md). | `catboost`, `lightgbm`                                        |
 | `nwb`               | Exporting pose data to NWB with `jabs-cli convert-to-nwb`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`          |
 | `mlflow`            | Logging `jabs-cli cross-validation` runs to an MLflow tracking server. See [Command Line Tools](cli-tools.md#mlflow-logging). | `mlflow`                                                      |
-| `yaml`              | YAML config files for `jabs-cli postprocess` (JSON works without it). See [Command Line Tools](cli-tools.md#jabs-cli-postprocess). | `pyyaml`                                                      |
 
 Without an extra, JABS still runs: the features that need it are unavailable. For
 example, classifier types whose packages are not installed are left out of the

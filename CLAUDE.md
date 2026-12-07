@@ -75,8 +75,8 @@ uv run jabs-cli prune                      # Remove videos from a project
 
 ### Optional dependencies and the test environment
 
-A plain `uv sync` installs neither the optional extras (`nwb`, `parquet`, `mlflow`,
-`yaml`) nor `jabs-vision` (not a root dependency). To run the suite the way CI does,
+A plain `uv sync` installs neither the optional extras (`nwb`, `parquet`, `mlflow`)
+nor `jabs-vision` (not a root dependency). To run the suite the way CI does,
 use the same command CI uses (`.github/workflows/_run-tests-action.yml`):
 
 ```bash

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from jabs import io
 from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
@@ -87,6 +88,29 @@ def test_load_config_file_invalid_json(tmp_path: Path) -> None:
     cfg_file.write_text("{not valid json")
 
     with pytest.raises(click.ClickException, match="Invalid JSON"):
+        load_config_file(cfg_file)
+
+
+def test_load_config_file_yaml_list(tmp_path: Path) -> None:
+    """Load a YAML list config."""
+    cfg_file = tmp_path / "pipeline.yaml"
+    cfg_file.write_text(
+        "- stage_name: BoutDurationFilterStage\n  parameters:\n    min_duration: 5\n"
+    )
+
+    result = load_config_file(cfg_file)
+
+    assert result == [{"stage_name": "BoutDurationFilterStage", "parameters": {"min_duration": 5}}]
+
+
+def test_load_config_file_invalid_yaml(tmp_path: Path) -> None:
+    """Malformed YAML raises ClickException."""
+    import click
+
+    cfg_file = tmp_path / "bad.yml"
+    cfg_file.write_text("stages: [unclosed")
+
+    with pytest.raises(click.ClickException, match="Invalid YAML"):
         load_config_file(cfg_file)
 
 
@@ -318,9 +342,6 @@ def test_generate_config_json_dict_format(tmp_path: Path) -> None:
 
 def test_generate_config_yaml_is_valid(tmp_path: Path) -> None:
     """Generated YAML parses back to the expected structure."""
-    pytest.importorskip("yaml")
-    import yaml
-
     pred_file = tmp_path / "predictions.h5"
     _write_prediction_file(pred_file, "grooming", "rearing")
     out = tmp_path / "pipeline.yaml"

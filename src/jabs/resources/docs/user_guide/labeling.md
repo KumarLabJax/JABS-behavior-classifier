@@ -90,9 +90,9 @@ Keyboard controls are the fastest way to label behaviors. The most commonly used
 
 - **z, x, c** - Start selecting frames (if not in select mode)
 - Modify selected frames:
-  - **z** - Apply "behavior" label to selected frames.
-  - **x** - Clear label from selected frames.
-  - **c** - Apply "not behavior" label to selected frames.
+    - **z** - Apply "behavior" label to selected frames.
+    - **x** - Clear label from selected frames.
+    - **c** - Apply "not behavior" label to selected frames.
 - **← / →** - Navigate one frame backward/forward
 - **↑ / ↓** - Skip 10 frames backward/forward
 - **Esc** - Exit select mode without applying labels

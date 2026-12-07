@@ -1,6 +1,7 @@
 # Per-Frame Features
 
 > **Rotation- and scale-invariant segmentation moments (`FEATURE_VERSION = 21`):**
+>
 > 1. **Heading-aligned moments (`Moments`):** The 14 central (`mu*`) and normalized central
 >    (`nu*`) segmentation image moments are now analytically rotated into the animal's egocentric
 >    bearing frame (`+x'` along the animal's heading, `+y'` perpendicular) rather than fixed
@@ -22,6 +23,7 @@
 > Feature names do not change, but values can, so every feature cache is recomputed and
 > **classifiers trained with earlier versions must be retrained** (JABS refuses to load them, and
 > training data exported with earlier versions must be exported again). The user-visible changes:
+>
 > 1. **A social classifier refuses a file without social features:** social features follow the
 >    pose file's format, as before: a file that can hold several animals has them even when it
 >    holds one mouse (its closest distances are `NaN`, contact count 0, group size 1). That is
@@ -100,6 +102,7 @@
     * `pairwise_social_fov_distances` (9 values): All $3 \times 3$ pairwise distances between (`NOSE`, `BASE_NECK`, `BASE_TAIL`) of the subject and the closest cagemate inside the field of view.
 
 > **Unit Consistency, Resolution-Invariant Torso Blobs & Occlusion Resilience (`FEATURE_VERSION = 19`):**
+>
 > 1. **Unit Alignment (`pixel_scale`):** `closest social distance`, `closest social distance in FoV`, and `torso blob*` features apply `pixel_scale` (`cm` when `cm_per_pixel` is configured, `px` otherwise), matching `pairwise_social_distances`. Existing classifiers using these features will see `cm`-scaled values when retrained on calibrated projects.
 > 2. **Nose Occlusion Decoupling:** Nearest-neighbor identity and body-hull distances depend only on valid body hulls (`>= 3` body keypoints), while `NOSE` and `BASE_NECK` are required only for directional Field-of-View (`FoV`) features. When a sleeping mouse tucks its nose under a cagemate, social distance and huddling features remain valid instead of dropping to `NaN`.
 > 3. **Segmentation-Contour Hull Fallback & Resolution-Invariant Torso Blobs (v6+):** If a mouse buried at the bottom of a 3-animal pile has fewer than 3 confident skeletal keypoints (`confidence > 0.30`), hull-based social distance and group features use a fallback convex hull built from its visible segmentation contour (`seg_data`), with zero additional fur margin so the coat is not double-counted, while centroid speeds continue to use skeletal `identity_centroids` to avoid boundary jumps. Five `torso*` features strip tails via morphological opening scaled dynamically to each video's characteristic body length, attribute occluded cagemates across arbitrary group sizes, use exact `unary_union` cluster areas, and despike 1–2 frame mask dropouts within contiguous non-`NaN` segments.
@@ -119,11 +122,11 @@
 * distance to nearest wall using the convex hull center
 * distance to arena center using the convex hull center
 * bearing to corner using angle of the base neck - nose vector
-  * bearing to corner sine
-  * bearing to corner cosine
+    * bearing to corner sine
+    * bearing to corner cosine
 * bearing to arena center using angle of the base neck - nose vector
-  * bearing to arena center sine
-  * bearing to arena center cosine
+    * bearing to arena center sine
+    * bearing to arena center cosine
 
 ### Water Spout (Lixit)
 

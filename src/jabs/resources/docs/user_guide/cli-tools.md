@@ -301,7 +301,7 @@ jabs-init /path/to/project --cache-format parquet --force
 jabs-init /path/to/project --force --timing-report feature_timing.md --timing-top-n 10
 ```
 
-See the [Project Setup Guide](project-setup.md#initialization--jabs-init) for a brief overview and [Feature Cache Format](project-setup.md#feature-cache-format) for migration guidance.
+See the [Project Setup Guide](project-setup.md#initialization-jabs-init) for a brief overview and [Feature Cache Format](project-setup.md#feature-cache-format) for migration guidance.
 
 ## jabs-cli compute-features
 
@@ -647,9 +647,6 @@ jabs-cli postprocess /path/to/predictions.h5 \
 ### Config file format
 
 The config file is a JSON or YAML file in one of two formats.
-
-> **Note:** YAML support requires the `yaml` extra:
-> `pip install 'jabs-behavior-classifier[yaml]'`
 
 #### List format (single behavior)
 
