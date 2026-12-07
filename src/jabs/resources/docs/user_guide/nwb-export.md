@@ -496,6 +496,7 @@ NdxMultiSubjectsNWBFile
 
 A per-identity file (the default) uses a plain `NWBFile` and the same
 `processing/behavior` layout, except:
+
 - The root is a standard `NWBFile`; there is no `SubjectsTable`
 - `NWBFile.subject` is populated (when subject metadata is provided)
 - Only one animal identity container is present
