@@ -133,7 +133,7 @@ class Feature(abc.ABC):
     """Abstract Base Class to define a common interface for classes that implement one or more related features"""
 
     # every subclass must define a name
-    _name = None
+    _name: typing.ClassVar[str | None] = None
     # optional fixed list of feature names, corresponding to the columns of feature
     # values a subclass produces. Only subclasses whose column names are known
     # without computing anything set this (currently HuMoments); the rest leave it
@@ -202,7 +202,13 @@ class Feature(abc.ABC):
 
     @classmethod
     def name(cls) -> str:
-        """return a string name of the feature"""
+        """Return the string name of the feature.
+
+        Raises:
+            NotImplementedError: If the class does not set ``_name``.
+        """
+        if cls._name is None:
+            raise NotImplementedError(f"{cls.__name__} must override _name class member")
         return cls._name
 
     @classmethod
@@ -482,7 +488,7 @@ class Feature(abc.ABC):
 
     def _compute_signal_features(
         self,
-        freqs: np.ndarray,
+        freqs: np.ndarray | None,
         psd_batches: list[_SeriesBatch],
         op: typing.Callable,
         key_order: dict,
@@ -491,7 +497,8 @@ class Feature(abc.ABC):
         """helper function to compute signal window feature values.
 
         Args:
-            freqs: frequency values for psd matrices
+            freqs: frequency values for psd matrices; None only when psd_batches is
+                empty, in which case op is never called
             psd_batches: batches of (feature names, power spectral density), each psd
                 with shape (n_series, n_freqs, n_segments)
             op: function to perform the actual computation. Operation must accept frequencies and psd as input
