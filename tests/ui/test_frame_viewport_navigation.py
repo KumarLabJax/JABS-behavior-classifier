@@ -130,7 +130,7 @@ def _make_pose_mock(
     hulls_by_id: dict[int, list[object]],
 ) -> mock.Mock:
     """Create a mock pose object providing convex hulls for arbitrary identity IDs."""
-    pose = mock.Mock(identities=identities, has_bounding_boxes=False)
+    pose = mock.Mock(identities=identities, has_bounding_boxes=False, fps=30, cm_per_pixel=None)
     pose.identity_index_to_display.side_effect = str
     pose.get_identity_convex_hulls.side_effect = lambda ident: hulls_by_id[ident]
     return pose

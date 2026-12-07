@@ -34,21 +34,10 @@ SEEK_SNAP_FRAME_GAP: int = 5
 MAX_CACHED_FOLLOW_TRACKS: int = 16
 
 
-def _resolve_fps(fps: object) -> float:
-    """Return a positive finite frame rate in fps, falling back to DEFAULT_FPS."""
-    if isinstance(fps, int | float | np.number) and not isinstance(fps, bool):
-        val = float(fps)
-        if math.isfinite(val) and val > 0.0:
-            return val
-    return DEFAULT_FPS
-
-
-def _resolve_max_step_px(fps: float, cm_per_pixel: object) -> float:
+def _resolve_max_step_px(fps: float, cm_per_pixel: float | None) -> float:
     """Return the per-frame displacement threshold (pixels) for teleport splitting."""
-    if isinstance(cm_per_pixel, int | float | np.number) and not isinstance(cm_per_pixel, bool):
-        scale = float(cm_per_pixel)
-        if math.isfinite(scale) and scale > 0.0:
-            return (MAX_STEP_SPEED_CM_PER_SEC / fps) / scale
+    if cm_per_pixel is not None:
+        return (MAX_STEP_SPEED_CM_PER_SEC / fps) / cm_per_pixel
     return max(75.0, FALLBACK_MAX_STEP_PX_AT_30FPS * (DEFAULT_FPS / fps))
 
 
@@ -72,21 +61,12 @@ def extract_raw_follow_track(pose: PoseLike, identity: int) -> npt.NDArray[np.fl
         if valid_geom.any():
             raw[valid_geom] = shapely.get_coordinates(shapely.centroid(hull_arr[valid_geom]))
 
-        custom_mask = ~(geom_mask | shapely.is_missing(hull_arr))
-        for idx in np.flatnonzero(custom_mask):
-            hull = hulls[idx]
-            if getattr(hull, "is_empty", False):
-                continue
-            centroid = hull.centroid
-            raw[idx, 0] = float(centroid.x)
-            raw[idx, 1] = float(centroid.y)
-
         non_finite = ~np.isfinite(raw[:, 0]) | ~np.isfinite(raw[:, 1])
         if non_finite.any():
             raw[non_finite] = np.nan
 
     missing = ~np.isfinite(raw[:, 0])
-    if missing.any() and bool(getattr(pose, "has_bounding_boxes", False)):
+    if missing.any() and pose.has_bounding_boxes:
         bboxes = pose.get_bounding_boxes(identity)
         if bboxes is not None:
             box_arr = np.asarray(bboxes, dtype=np.float64)
@@ -186,7 +166,7 @@ def smooth_follow_track(
     if len(arr) == 0:
         return np.empty((0, 2), dtype=np.float64)
 
-    fps_val = _resolve_fps(fps)
+    fps_val = DEFAULT_FPS if fps is None else float(fps)
     max_gap = math.floor(MAX_INTERPOLATE_GAP_SECONDS * fps_val)
     med_window = max(3, min(9, round(MEDIAN_WINDOW_SECONDS * fps_val) | 1))
     sigma = max(0.5, SMOOTH_SIGMA_SECONDS * fps_val)
@@ -233,8 +213,8 @@ def build_stabilized_follow_track(pose: PoseLike, identity: int) -> npt.NDArray[
     logger.debug("Built stabilized follow track for identity %s (%d frames)", identity, len(raw))
     return smooth_follow_track(
         raw,
-        fps=getattr(pose, "fps", None),
-        cm_per_pixel=getattr(pose, "cm_per_pixel", None),
+        fps=pose.fps,
+        cm_per_pixel=pose.cm_per_pixel,
     )
 
 
