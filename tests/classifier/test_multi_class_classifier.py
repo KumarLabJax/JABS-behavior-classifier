@@ -12,6 +12,7 @@ from jabs.classifier.factories import CATBOOST_AVAILABLE
 from jabs.classifier.multi_class_classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierType, CrossValidationGroupingStrategy
+from jabs.feature_extraction import FEATURE_VERSION
 from jabs.project import TrackLabels
 
 try:
@@ -513,6 +514,38 @@ class TestTrain:
 # ---------------------------------------------------------------------------
 # predict / predict_proba
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("n_jobs_kwargs", "expected_n_jobs"),
+    [({}, -1), ({"n_jobs": 2}, 2)],
+    ids=["all-cores-by-default", "limited"],
+)
+def test_from_training_file_trains_with_n_jobs(
+    tmp_path, two_behavior_labels, synthetic_features, n_jobs_kwargs, expected_n_jobs
+) -> None:
+    """A classifier trained from an exported file uses the requested thread count."""
+    per_frame, window = synthetic_features
+    loaded = {
+        "behavior_names": BEHAVIOR_NAMES,
+        "classifier_type": ClassifierType.RANDOM_FOREST,
+        "settings": {},
+        "per_frame": per_frame,
+        "window": window,
+        "labels_by_behavior": two_behavior_labels,
+        "file_version": FEATURE_VERSION,
+        "training_seed": 42,
+    }
+    with (
+        patch(
+            "jabs.classifier.multi_class_classifier.load_multiclass_training_data",
+            return_value=(loaded, None),
+        ),
+        patch("jabs.classifier.base.hash_file", return_value="hash"),
+    ):
+        clf = MultiClassClassifier.from_training_file(tmp_path / "train.h5", **n_jobs_kwargs)
+
+    assert clf._classifier.n_jobs == expected_n_jobs
 
 
 class TestPrediction:

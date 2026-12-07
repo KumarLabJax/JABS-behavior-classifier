@@ -34,8 +34,7 @@ from jabs.core.enums import (
     ProjectDistanceUnit,
 )
 from jabs.project import Project
-
-N_JOBS = 4
+from jabs.scripts.n_jobs_option import ALL_CORES
 
 # Multi-class cross-validation covers every behavior at once, so reports and MLflow
 # runs are named for the mode rather than for a single behavior.
@@ -235,6 +234,7 @@ def run_cross_validation(
     mlflow_tags: dict[str, str] | None = None,
     mlflow_log_report: bool = True,
     mlflow_log_annotations: bool = True,
+    n_jobs: int = ALL_CORES,
 ) -> None:
     """Run cross-validation for a JABS project from the command line.
 
@@ -275,6 +275,8 @@ def run_cross_validation(
         mlflow_log_annotations (bool): Whether to upload a zip of the project's
           ``jabs/annotations`` directory as an MLflow artifact, capturing the labels
           the run was computed from. Only used when ``mlflow_enabled`` is True.
+        n_jobs (int): Number of CPU threads to train and predict with; -1 uses all
+          available cores.
 
     Raises:
         MlflowLoggingError: If MLflow logging is requested but fails. The
@@ -320,7 +322,7 @@ def run_cross_validation(
         evaluate_postprocessing = False
         report_name = MULTICLASS_REPORT_NAME
         classifier = MultiClassClassifier(
-            behavior_names, classifier_type=classifier_type, n_jobs=N_JOBS
+            behavior_names, classifier_type=classifier_type, n_jobs=n_jobs
         )
         settings = classifier.project_settings or project.get_project_defaults()
     else:
@@ -330,7 +332,7 @@ def run_cross_validation(
         if behavior not in project.settings_manager.behavior_names:
             raise ValueError(f"The specified behavior '{behavior}' is not found in the project.")
         report_name = behavior
-        classifier = Classifier(classifier=classifier_type, n_jobs=N_JOBS)
+        classifier = Classifier(classifier=classifier_type, n_jobs=n_jobs)
         settings = project.settings_manager.get_behavior(behavior)
 
         # None means "use the behavior's saved setting", matching how the grouping

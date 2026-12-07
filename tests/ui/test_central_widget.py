@@ -817,6 +817,25 @@ def test_training_completion_is_quiet_when_cross_validation_ran(monkeypatch):
     assert warnings == []
 
 
+def test_update_training_status_updates_status_bar_and_progress_dialog():
+    """Training status updates reach both the main status bar and the modal progress dialog."""
+    dialog = MagicMock()
+    stub = SimpleNamespace(
+        status_message=SimpleNamespace(emit=MagicMock()),
+        _progress_dialog=dialog,
+    )
+
+    CentralWidget._update_training_status(stub, "Training Final Classifier (catboost)")
+
+    stub.status_message.emit.assert_called_once_with("Training Final Classifier (catboost)", 0)
+    dialog.set_status.assert_called_once_with("Training Final Classifier (catboost)")
+
+    # Safe when no progress dialog is currently open
+    stub._progress_dialog = None
+    CentralWidget._update_training_status(stub, "Done")
+    assert stub.status_message.emit.call_count == 2
+
+
 def _search_stub(project, hit_file: str) -> SimpleNamespace:
     """Build a stub self for _on_search_hit_changed with one current search hit."""
     hit = SimpleNamespace(file=hit_file, start_frame=5, identity=None, behavior=None)

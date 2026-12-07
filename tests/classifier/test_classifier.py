@@ -925,7 +925,14 @@ class TestStaticMethods:
 class TestFromTrainingFile:
     """Test creating classifier from training file."""
 
-    def test_from_training_file(self, tmp_path, sample_features, sample_labels):
+    @pytest.mark.parametrize(
+        ("n_jobs_kwargs", "expected_n_jobs"),
+        [({}, -1), ({"n_jobs": 2}, 2)],
+        ids=["all-cores-by-default", "limited"],
+    )
+    def test_from_training_file(
+        self, tmp_path, sample_features, sample_labels, n_jobs_kwargs, expected_n_jobs
+    ):
         """Test creating classifier from training file."""
         training_file_path = tmp_path / "training_data.h5"
 
@@ -952,8 +959,9 @@ class TestFromTrainingFile:
             mock_load.return_value = (training_data, None)
             mock_hash.return_value = "mock_hash_value"
 
-            clf = Classifier.from_training_file(training_file_path)
+            clf = Classifier.from_training_file(training_file_path, **n_jobs_kwargs)
 
+            assert clf._classifier.n_jobs == expected_n_jobs
             assert clf.behavior_name == "Grooming"
             assert clf.classifier_type == ClassifierType.RANDOM_FOREST
             assert clf._classifier is not None

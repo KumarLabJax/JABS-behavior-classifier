@@ -17,13 +17,13 @@ See `jabs-classify COMMAND --help` for information on a specific command.
 ### Classify Command
 
 ```text
-usage: jabs-classify classify [-h]
-                              [--catboost | --hist-gradient-boosting | --lightgbm | --random-forest | --xgboost]
+usage: jabs-classify classify [-h] [--catboost | --hist-gradient-boosting |
+                              --lightgbm | --random-forest | --xgboost]
                               (--training TRAINING | --classifier CLASSIFIER)
                               --input-pose INPUT_POSE --out-dir OUT_DIR
                               [--fps FPS] [--feature-dir FEATURE_DIR]
                               [--skip-window-cache] [--use-pose-hash]
-                              [--cache-dir CACHE_DIR]
+                              [--cache-dir CACHE_DIR] [-j N]
 
 options:
   -h, --help            show this help message and exit
@@ -49,6 +49,10 @@ options:
                         them. By default a legacy file is converted into a
                         temporary directory removed when the command finishes,
                         so a batch run does not fill the per-user cache.
+  -j, --n-jobs N        Maximum number of CPU threads for classifier training
+                        and prediction. Defaults to all available cores; set
+                        it when sharing a machine, such as an HPC node (e.g.
+                        -j $SLURM_CPUS_PER_TASK).
 
 required arguments:
   --input-pose INPUT_POSE
@@ -126,14 +130,18 @@ A pose file that cannot be opened (for example a legacy file the converter refus
 ### Train Command
 
 ```text
-usage: jabs-classify train [-h] training_file out_file
+usage: jabs-classify train [-h] [-j N] training_file out_file
 
 positional arguments:
-  training_file  Training h5 file exported by JABS
-  out_file       output filename
+  training_file   Training h5 file exported by JABS
+  out_file        output filename
 
 options:
-  -h, --help     show this help message and exit
+  -h, --help      show this help message and exit
+  -j, --n-jobs N  Maximum number of CPU threads for classifier training and
+                  prediction. Defaults to all available cores; set it when
+                  sharing a machine, such as an HPC node (e.g. -j
+                  $SLURM_CPUS_PER_TASK).
 ```
 
 `jabs-classify train` trains whichever classifier type is recorded in `training_file`.
@@ -141,6 +149,17 @@ options:
 > Note: XGBoost may be unavailable on macOS if `libomp` isn't installed, and CatBoost and LightGBM are only available when JABS is installed with the `extra-classifiers` extra. See `jabs-classify classify --help` output for the list of classifiers supported in the current execution environment, and see [Choosing a Classifier Type](classifier-types.md).
 
 > Note: `--fps` is deprecated and ignored (a warning is logged). Speed and velocity features are scaled from "per frame" to "per second" with the frame rate recorded in the pose file, or 30 when the file records none.
+
+### Limiting CPU use on shared machines
+
+`jabs-classify classify`, `jabs-classify train`, `jabs-cli cross-validation` and `jabs-cli evaluate` train and run classifiers on all available CPU cores. On a machine shared with other jobs, such as an HPC node, pass `-j N` (or `--n-jobs N`) to limit classifier training and prediction to `N` threads, for example the job's allocation under SLURM:
+
+```bash
+jabs-classify classify -j "$SLURM_CPUS_PER_TASK" --classifier model.pickle \
+    --input-pose video_pose.h5 --out-dir results/
+```
+
+The limit also applies to a classifier loaded with `--classifier`: it predicts with this run's thread count, whatever count it was trained with.
 
 ## jabs-features
 
