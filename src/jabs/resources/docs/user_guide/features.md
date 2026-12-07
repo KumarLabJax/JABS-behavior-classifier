@@ -119,11 +119,11 @@
 * distance to nearest wall using the convex hull center
 * distance to arena center using the convex hull center
 * bearing to corner using angle of the base neck - nose vector
-  * bearing to corner sine
-  * bearing to corner cosine
+    * bearing to corner sine
+    * bearing to corner cosine
 * bearing to arena center using angle of the base neck - nose vector
-  * bearing to arena center sine
-  * bearing to arena center cosine
+    * bearing to arena center sine
+    * bearing to arena center cosine
 
 ### Water Spout (Lixit)
 
