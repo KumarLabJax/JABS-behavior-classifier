@@ -340,6 +340,28 @@ def test_merge_skips_annotations_of_an_unusable_video_whose_pose_differs(
     assert _foo_blocks(_labels_document(dest, "bad.avi")) == [(15, 30, False)]
 
 
+# a second usable pose, so one video name can carry a different pose in each project
+OTHER_USABLE_POSE = LEGACY_CORPUS / "v8-without-centers.h5"
+
+
+def test_merge_skips_annotations_of_a_usable_video_whose_pose_differs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A pose-hash mismatch on the usable path warns and leaves the destination alone."""
+    _write_labels(tmp_path / "src", "shared.avi", [(10, 20, True)])
+    _write_labels(tmp_path / "dest", "shared.avi", [(15, 30, False)])
+    src = _real_project(tmp_path / "src", {"shared.avi": USABLE_POSE})
+    dest = _real_project(tmp_path / "dest", {"shared.avi": OTHER_USABLE_POSE})
+    assert src.is_usable("shared.avi")
+    assert dest.is_usable("shared.avi")
+
+    with caplog.at_level(logging.WARNING, logger="jabs.project.project_merge"):
+        merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert any("shared.avi" in r.getMessage() for r in caplog.records)
+    assert _foo_blocks(_labels_document(dest, "shared.avi")) == [(15, 30, False)]
+
+
 # passes the metadata scan, but the converter refuses it: identity 2 is held twice
 CONVERSION_REFUSED_POSE = LEGACY_CORPUS / "v8-duplicate-embed.h5"
 

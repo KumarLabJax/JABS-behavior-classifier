@@ -60,6 +60,12 @@ def _merge_annotations_with_pose(
     Raises:
         PoseOpenError: If either project's pose file cannot be opened. Nothing has
             been saved for the video when this is raised.
+
+    Note:
+        Failures are reported through the module logger, the same way
+        :func:`_merge_annotations_without_pose` reports them. The per-video progress
+        lines stay on stdout: ``jabs-cli`` installs no logging handler, so moving
+        them to ``logger.info`` would silence output the user sees today.
     """
     source_labels = source.video_manager.load_video_labels(video)
 
@@ -88,7 +94,7 @@ def _merge_annotations_with_pose(
         destination_labels = destination.video_manager.load_video_labels(video)
 
     if source_pose.hash != destination_pose.hash:
-        print(f"WARNING: Pose hash mismatch for video {video}. Skipping annotation merge.")
+        logger.warning("Pose hash mismatch for video %s. Skipping annotation merge.", video)
         return
 
     if destination_labels is None:
@@ -104,10 +110,10 @@ def _merge_annotations_with_pose(
             destination_labels.merge(source_labels, strategy)
             destination.save_annotations(destination_labels, destination_pose)
         except ValueError as e:
-            print(f"ERROR: Error merging annotations for video {video}: {e}")
+            logger.error("Error merging annotations for video %s: %s", video, e, exc_info=True)
             return
         except OSError as e:
-            print(f"ERROR: Error saving annotations for video {video}: {e}")
+            logger.error("Error saving annotations for video %s: %s", video, e, exc_info=True)
             return
 
 
