@@ -241,7 +241,6 @@ def test_verdict_adds_fecal_boli() -> None:
         "frames_major_loss",
         "unreliable_keypoints",
         "corners_present",
-        "corners_square",
         "fecal_boli_complete",
         "fecal_boli_in_arena",
         "fecal_boli_count_drops",

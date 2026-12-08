@@ -9,7 +9,8 @@ Typical use::
 
 The verdict follows jabs-hub ADR-0010 Appendix A. The keypoint checks and
 metrics are pose-qc-dashboard's (KumarLabJax/pose-qc-dashboard at ``02278cbc``);
-the corner checks expect a square arena floor, and the fecal-boli checks follow
+the corner shape check expects a rectangular arena floor of a given aspect
+ratio, and the fecal-boli checks follow
 the fecal-boli step's sampling (KumarLabJax/jabs2-object-detector).
 """
 

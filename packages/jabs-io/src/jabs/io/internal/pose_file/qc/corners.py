@@ -1,12 +1,14 @@
 """QC checks on a pose file's arena corners, and the arena outline they give.
 
-An open-field arena floor is square and filmed from above, so its four corners
-should form a square in the image. ``corners_present`` checks that four were
-found; ``corners_square`` checks that they form a square, which catches a corner
-placed on the wall top or on another feature. The square is fitted to the
-corners by position, rotation and size, so a tilted or off-center arena is not
-penalized; the check's value is the largest distance from a corner to the
-fitted square's corner, as a share of its side.
+An arena floor is a rectangle filmed from above, so its four corners should
+form a rectangle of the arena's aspect ratio in the image. ``corners_present``
+checks that four were found. ``corners_shape``, when the expected aspect ratio
+is given, checks that they form that rectangle, which catches a corner placed
+on the wall top or on another feature. The rectangle is fitted to the corners by
+position, rotation and size, in either orientation, so a tilted or off-center
+arena is not penalized; the check's value is the largest distance from a corner
+to the fitted rectangle's corner, as a share of the arena's size (the square
+root of its area; the side, for a square).
 """
 
 import dataclasses
@@ -21,15 +23,12 @@ from jabs.io.internal.pose_file.qc.inputs import QCInput
 logger = logging.getLogger(__name__)
 
 CORNERS_PRESENT = "corners_present"
-CORNERS_SQUARE = "corners_square"
+CORNERS_SHAPE = "corners_shape"
 
 ARENA_CORNERS = 4
 # Provisional, until it is set from stage-1 runs: stage-1 corners measured so
 # far are within 0.6% of a square.
-DEFAULT_MAX_SQUARE_DEVIATION = 0.05
-
-# A unit square's corners in order of increasing angle about its center.
-_UNIT_SQUARE = np.array([-1 - 1j, 1 - 1j, 1 + 1j, -1 + 1j]) / 2
+DEFAULT_MAX_SHAPE_DEVIATION = 0.05
 
 
 @dataclasses.dataclass(frozen=True)
@@ -37,11 +36,14 @@ class CornerLimits:
     """The settings of the corner checks.
 
     Attributes:
-        max_square_deviation: ``corners_square`` fails when a corner is farther
-            than this share of the side from the best-fitting square.
+        aspect_ratio: The arena floor's width over its length, in either order;
+            1 for a square. None leaves out ``corners_shape``.
+        max_shape_deviation: ``corners_shape`` fails when a corner is farther
+            than this share of the arena's size from the best-fitting rectangle.
     """
 
-    max_square_deviation: float = DEFAULT_MAX_SQUARE_DEVIATION
+    aspect_ratio: float | None = None
+    max_shape_deviation: float = DEFAULT_MAX_SHAPE_DEVIATION
 
 
 def convex_hull(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -81,32 +83,57 @@ def polygon_area(polygon: npt.NDArray[np.float64]) -> float:
     return float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) / 2
 
 
-def fit_square(corners: npt.NDArray[np.float64]) -> tuple[float, float] | None:
-    """Fit a square to four corners by position, rotation and size.
+def _unit_rectangle(aspect_ratio: float) -> npt.NDArray[np.complex128]:
+    """Return a rectangle of unit area, its corners in order of increasing angle about its center."""
+    half_width, half_length = np.sqrt(aspect_ratio) / 2, 1 / np.sqrt(aspect_ratio) / 2
+    return np.array(
+        [
+            -half_width - 1j * half_length,
+            half_width - 1j * half_length,
+            half_width + 1j * half_length,
+            -half_width + 1j * half_length,
+        ]
+    )
 
-    The corners are matched to the square's in order of their angle about their
-    centroid, so their stored order does not matter, and four corners that do
-    not make a convex shape fit badly rather than not at all.
+
+def fit_rectangle(
+    corners: npt.NDArray[np.float64], aspect_ratio: float
+) -> tuple[float, float] | None:
+    """Fit a rectangle of a given aspect ratio to four corners by position, rotation and size.
+
+    The corners are matched to the rectangle's in order of their angle about
+    their centroid, so their stored order does not matter, and four corners
+    that do not make a convex shape fit badly rather than not at all. Both
+    orientations are tried, so ``aspect_ratio`` and its reciprocal fit alike.
 
     Args:
         corners: Four ``(x, y)`` points, shape ``(4, 2)``.
+        aspect_ratio: The rectangle's width over its length.
 
     Returns:
-        The fitted square's side and the largest distance from a corner to its
-        fitted corner, both in pixels; None when there are not four corners or
-        they all coincide.
+        The fitted rectangle's size (the square root of its area) and the
+        largest distance from a corner to its fitted corner, both in pixels;
+        None when there are not four corners or they all coincide.
     """
     if len(corners) != ARENA_CORNERS:
         return None
     centered = corners - corners.mean(axis=0)
     order = np.argsort(np.arctan2(centered[:, 1], centered[:, 0]))
     z = centered[order, 0] + 1j * centered[order, 1]
-    # The least-squares rotation and scale, as one complex factor (Procrustes).
-    factor = (z * _UNIT_SQUARE.conj()).sum() / (np.abs(_UNIT_SQUARE) ** 2).sum()
-    side = float(abs(factor))
-    if side == 0:
+    best: tuple[float, float, float] | None = None
+    for shift in (0, 1):
+        # Matching the corners one place round turns the rectangle a quarter turn.
+        template = np.roll(_unit_rectangle(aspect_ratio), shift)
+        # The least-squares rotation and scale, as one complex factor (Procrustes).
+        factor = (z * template.conj()).sum() / (np.abs(template) ** 2).sum()
+        residual = np.abs(z - factor * template)
+        fit = (float((residual**2).sum()), float(abs(factor)), float(residual.max()))
+        if best is None or fit[0] < best[0]:
+            best = fit
+    _, size, deviation = best
+    if size == 0:
         return None
-    return side, float(np.abs(z - factor * _UNIT_SQUARE).max())
+    return size, deviation
 
 
 def corner_checks(
@@ -119,28 +146,35 @@ def corner_checks(
         limits: The checks' settings.
 
     Returns:
-        ``corners_present`` and ``corners_square``, and the ``corners``
-        metrics: the corner points, and the fitted square's side and the
-        largest corner deviation in pixels (null when there are not four
-        corners). ``corners_square`` fails with a null value when there are not
-        four corners to fit.
+        ``corners_present``, then ``corners_shape`` when ``limits`` gives an
+        aspect ratio; and the ``corners`` metrics: the corner points and, with
+        an aspect ratio, that ratio and the fitted rectangle's size and largest
+        corner deviation in pixels (null when there are not four corners).
+        ``corners_shape`` fails with a null value when there are not four
+        corners to fit.
     """
     count = qc_input.corner_count
-    fit = fit_square(qc_input.corners)
+    checks = [make_check(CORNERS_PRESENT, count >= ARENA_CORNERS, count, ARENA_CORNERS)]
+    metrics: dict[str, object] = {"points": qc_input.corners.tolist()}
+    if limits.aspect_ratio is None:
+        logger.info("Corners: %d found", count)
+        return checks, metrics
+    fit = fit_rectangle(qc_input.corners, limits.aspect_ratio)
     deviation = None if fit is None else fit[1] / fit[0]
-    checks = [
-        make_check(CORNERS_PRESENT, count >= ARENA_CORNERS, count, ARENA_CORNERS),
+    checks.append(
         make_check(
-            CORNERS_SQUARE,
-            deviation is not None and deviation <= limits.max_square_deviation,
+            CORNERS_SHAPE,
+            deviation is not None and deviation <= limits.max_shape_deviation,
             deviation,
-            limits.max_square_deviation,
-        ),
-    ]
-    metrics = {
-        "points": qc_input.corners.tolist(),
-        "square_side_pixels": None if fit is None else round(fit[0], 2),
-        "square_max_deviation_pixels": None if fit is None else round(fit[1], 2),
-    }
-    logger.info("Corners: %d found, square deviation %s", count, deviation)
+            limits.max_shape_deviation,
+        )
+    )
+    metrics.update(
+        {
+            "expected_aspect_ratio": limits.aspect_ratio,
+            "fitted_size_pixels": None if fit is None else round(fit[0], 2),
+            "max_deviation_pixels": None if fit is None else round(fit[1], 2),
+        }
+    )
+    logger.info("Corners: %d found, shape deviation %s", count, deviation)
     return checks, metrics

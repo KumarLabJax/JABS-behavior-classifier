@@ -5,8 +5,8 @@
     jabs-pose-file convert LEGACY.h5 OUT.h5 [--width W --height H --fps F] [--block-mb N]
         [--max-memory-gb G]
     jabs-pose-file validate FILE.h5 [--deep]
-    jabs-pose-file qc FILE.h5 -o qc_verdict.json [--corners [--corners-max-deviation F]]
-        [--threshold T]
+    jabs-pose-file qc FILE.h5 -o qc_verdict.json [--threshold T]
+        [--corners [--corners-aspect-ratio R [--corners-max-deviation F]]]
         [--fecal-boli [--fecal-boli-interval N] [--fecal-boli-max-outside F]
         [--fecal-boli-max-decrease N]]
 
@@ -187,17 +187,27 @@ def _parser() -> argparse.ArgumentParser:
     qc.add_argument(
         "--corners",
         action="store_true",
-        help="also check that the file has four arena corners and that they form a square",
+        help="also check that the file has four arena corners",
     )
     corner_limits = CornerLimits()
     qc.add_argument(
+        "--corners-aspect-ratio",
+        type=_positive_float,
+        metavar="R",
+        help=(
+            "with --corners, also check that the corners form a rectangle of this width "
+            "over length (1 for a square)"
+        ),
+    )
+    qc.add_argument(
         "--corners-max-deviation",
         type=_fraction,
-        default=corner_limits.max_square_deviation,
+        default=corner_limits.max_shape_deviation,
         metavar="F",
         help=(
-            "fail the squareness check when a corner is farther than this share of the side "
-            f"from the best-fitting square (default: {corner_limits.max_square_deviation})"
+            "fail the shape check when a corner is farther than this share of the arena's "
+            "size from the best-fitting rectangle "
+            f"(default: {corner_limits.max_shape_deviation})"
         ),
     )
     qc.add_argument(
@@ -322,7 +332,12 @@ def _qc(args: argparse.Namespace) -> int:
             else None
         )
         corners = (
-            CornerLimits(max_square_deviation=args.corners_max_deviation) if args.corners else None
+            CornerLimits(
+                aspect_ratio=args.corners_aspect_ratio,
+                max_shape_deviation=args.corners_max_deviation,
+            )
+            if args.corners
+            else None
         )
         verdict = qc_pose_file(
             args.path, threshold=args.threshold, corners=corners, fecal_boli=fecal_boli
@@ -352,7 +367,10 @@ def main(argv: list[str] | None = None) -> int:
         with a validation error, or a file ``qc`` cannot read. A usage error
         exits 2 through argparse.
     """
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "qc" and args.corners_aspect_ratio is not None and not args.corners:
+        parser.error("--corners-aspect-ratio needs --corners")
     if args.command == "convert":
         return _convert(args)
     if args.command == "qc":

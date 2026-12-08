@@ -298,7 +298,6 @@ def test_qc_writes_a_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str])
         "frames_major_loss",
         "unreliable_keypoints",
         "corners_present",
-        "corners_square",
     ]
     assert verdict["metrics"]["grade"] == "Good"
     captured = capsys.readouterr()
@@ -318,7 +317,7 @@ def test_qc_failed_checks_still_exit_0(tmp_path: Path, capsys: pytest.CaptureFix
 
     verdict = json.loads(out.read_text())
     assert verdict["pass"] is False
-    assert "failed: frames_major_loss, unreliable_keypoints, corners_present, corners_square" in (
+    assert "failed: frames_major_loss, unreliable_keypoints, corners_present" in (
         capsys.readouterr().out
     )
 
@@ -450,8 +449,8 @@ def test_qc_bad_fecal_boli_options_exit_2(tmp_path: Path, extra: list[str]) -> N
     assert excinfo.value.code == 2
 
 
-def test_qc_corners_max_deviation(tmp_path: Path) -> None:
-    """``--corners-max-deviation`` sets the squareness limit."""
+def test_qc_corners_shape(tmp_path: Path) -> None:
+    """``--corners-aspect-ratio`` adds the shape check; ``--corners-max-deviation`` sets its limit."""
     # One corner 20 pixels off a 400-pixel square.
     pose = write_single_pose(
         tmp_path / "pose.h5",
@@ -460,8 +459,25 @@ def test_qc_corners_max_deviation(tmp_path: Path) -> None:
     out = tmp_path / "qc_verdict.json"
 
     for limit, passed in (("0.05", True), ("0.01", False)):
-        args = ["qc", str(pose), "-o", str(out), "--corners", "--corners-max-deviation", limit]
-        assert main(args) == 0
+        args = ["qc", str(pose), "-o", str(out), "--corners", "--corners-aspect-ratio", "1"]
+        assert main([*args, "--corners-max-deviation", limit]) == 0
         checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
-        assert checks["corners_square"]["passed"] is passed
-        assert checks["corners_square"]["threshold"] == float(limit)
+        assert checks["corners_shape"]["passed"] is passed
+        assert checks["corners_shape"]["threshold"] == float(limit)
+    verdict = json.loads(out.read_text())
+    assert verdict["metrics"]["corners"]["expected_aspect_ratio"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--corners-aspect-ratio", "1"], ["--corners", "--corners-aspect-ratio", "0"]],
+    ids=["without-corners", "zero"],
+)
+def test_qc_bad_corner_options_exit_2(tmp_path: Path, extra: list[str]) -> None:
+    """An aspect ratio without ``--corners``, or one that is not positive, is a usage error."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), *extra])
+
+    assert excinfo.value.code == 2
