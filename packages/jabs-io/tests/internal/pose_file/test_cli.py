@@ -1,6 +1,7 @@
 """The ``jabs-pose-file`` command converts and validates, and exits with a meaningful code."""
 
 import importlib.metadata
+import json
 import shutil
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from jabs.io.internal.pose_file.validate import validate
 
 from .conftest import add_outside_reference
 from .convert.conftest import legacy
+from .qc.conftest import KEYPOINTS, write_single_pose
 
 POSE_FORMAT = Path(__file__).parents[2] / "data" / "pose-format"
 
@@ -277,3 +279,108 @@ def test_console_script_is_declared() -> None:
     scripts = importlib.metadata.entry_points(group="console_scripts")
     matches = [ep for ep in scripts if ep.name == "jabs-pose-file"]
     assert [ep.value for ep in matches] == ["jabs.io.internal.pose_file.cli:main"]
+
+
+def test_qc_writes_a_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``qc`` writes a strict-JSON verdict, summarizes it on stdout and exits 0."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5",
+        confidence=np.full((6, 1, KEYPOINTS), 0.9, dtype=np.float32),
+        corners=np.zeros((4, 1, 2), dtype=np.float32),
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--corners"]) == 0
+
+    verdict = json.loads(out.read_text(), parse_constant=pytest.fail)
+    assert verdict["pass"] is True
+    assert [check["name"] for check in verdict["checks"]] == [
+        "frames_major_loss",
+        "unreliable_keypoints",
+        "corners_present",
+    ]
+    assert verdict["metrics"]["grade"] == "Good"
+    captured = capsys.readouterr()
+    assert captured.out == f"QC grade Good, pass; wrote {out}\n"
+    assert captured.err == ""
+    assert [path.name for path in tmp_path.iterdir() if path.name.startswith(".")] == []
+
+
+def test_qc_failed_checks_still_exit_0(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Failed checks are written in the verdict, never turned into a failed run."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5", confidence=np.full((6, 1, KEYPOINTS), 0.5, dtype=np.float32)
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--corners"]) == 0
+
+    verdict = json.loads(out.read_text())
+    assert verdict["pass"] is False
+    assert "failed: frames_major_loss, unreliable_keypoints, corners_present" in (
+        capsys.readouterr().out
+    )
+
+
+def test_qc_threshold_option(tmp_path: Path) -> None:
+    """``--threshold`` sets the confidence threshold the checks use."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5", confidence=np.full((6, 1, KEYPOINTS), 0.5, dtype=np.float32)
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--threshold", "0.5"]) == 0
+
+    verdict = json.loads(out.read_text())
+    assert verdict["pass"] is True
+    assert verdict["metrics"]["threshold"] == 0.5
+
+
+@pytest.mark.parametrize("threshold", ["0", "1.5", "nan", "high"])
+def test_qc_bad_threshold_exits_2(tmp_path: Path, threshold: str) -> None:
+    """A threshold outside (0, 1] is a usage error."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), "--threshold", threshold])
+
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "name", ["invalid-not-hdf5.h5", "invalid-not-a-pose-file.h5", "absent.h5"]
+)
+def test_qc_unreadable_file_exits_1(
+    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file ``qc`` cannot read gets one ``error:`` line, exit 1 and no verdict."""
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(POSE_FORMAT / name), "-o", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error:")
+    assert captured.err.count("\n") == 1
+    assert not out.exists()
+
+
+def test_qc_multi_identity_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A multi-identity file is refused in one line, with no verdict."""
+    pose = write_single_pose(tmp_path / "pose.h5", slots=2, identities=2)
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out)]) == 1
+
+    assert "2 identities" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_qc_into_a_missing_directory_exits_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An output path whose directory does not exist is an error, not a traceback."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    assert main(["qc", str(pose), "-o", str(tmp_path / "absent" / "v.json")]) == 1
+
+    assert capsys.readouterr().err.startswith("error:")

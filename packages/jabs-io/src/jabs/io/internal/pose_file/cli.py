@@ -1,24 +1,34 @@
-"""The ``jabs-pose-file`` command: convert legacy pose files, and validate pose files.
+"""The ``jabs-pose-file`` command: convert legacy pose files, and validate and QC pose files.
 
 ::
 
     jabs-pose-file convert LEGACY.h5 OUT.h5 [--width W --height H --fps F] [--block-mb N]
         [--max-memory-gb G]
     jabs-pose-file validate FILE.h5 [--deep]
+    jabs-pose-file qc FILE.h5 -o qc_verdict.json [--corners] [--threshold T]
 
-Exit codes: 0 on success, 1 when a conversion is refused or a file has a
-validation error, 2 on a usage error (argparse's own). A refusal is the
-user's input being outside what the converter accepts, so it is reported as
-one ``error:`` line, never a traceback. Refusals include a file with a link or
-storage outside itself, and one whose estimated peak memory, from its
-declared shapes, is above ``--max-memory-gb``. Any other exception is a bug
-and is left to raise.
+Exit codes: 0 on success, 1 when a conversion is refused, a file has a
+validation error, or ``qc`` cannot read its input, 2 on a usage error
+(argparse's own). A refusal is the user's input being outside what the
+converter accepts, so it is reported as one ``error:`` line, never a
+traceback. Refusals include a file with a link or storage outside itself, and
+one whose estimated peak memory, from its declared shapes, is above
+``--max-memory-gb``. Any other exception is a bug and is left to raise.
+
+``qc`` exits 0 whenever it writes a verdict, whatever its checks found: QC
+never fails a run (jabs-hub ADR-0010). It exits 1, with one ``error:`` line
+and no verdict, only when it cannot read the file, the file holds more than
+one identity, or the verdict cannot be written.
 """
 
 import argparse
+import json
 import logging
 import math
+import os
 import sys
+import tempfile
+from pathlib import Path
 
 from jabs.io.internal.pose_file.convert import (
     ConversionReport,
@@ -27,6 +37,8 @@ from jabs.io.internal.pose_file.convert import (
     convert_legacy,
 )
 from jabs.io.internal.pose_file.convert.convert import DEFAULT_MAX_MEMORY
+from jabs.io.internal.pose_file.qc import DEFAULT_THRESHOLD, PoseQCError, qc_pose_file
+from jabs.io.internal.pose_file.reader import PoseFileError
 from jabs.io.internal.pose_file.validate import validate
 
 logger = logging.getLogger(__name__)
@@ -62,11 +74,22 @@ def _positive_float(text: str) -> float:
     return value
 
 
+def _confidence_threshold(text: str) -> float:
+    """Parse a confidence threshold, a number in (0, 1]."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not 0 < value <= 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not in (0, 1]")
+    return value
+
+
 def _parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(
         prog="jabs-pose-file",
-        description="Convert legacy JABS pose files and validate jabs.pose-file files.",
+        description="Convert legacy JABS pose files, and validate and QC jabs.pose-file files.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -111,6 +134,39 @@ def _parser() -> argparse.ArgumentParser:
         "--deep",
         action="store_true",
         help="also decode every alternate and compare it with its baseline",
+    )
+
+    qc = commands.add_parser(
+        "qc",
+        help="write a single-pose QC verdict for a jabs.pose-file",
+        description=(
+            "Grade a single-identity jabs.pose-file's keypoints and write a QC verdict "
+            "(jabs-hub ADR-0010 Appendix A). Exits 0 whenever it writes a verdict, "
+            "whatever the checks found."
+        ),
+    )
+    qc.add_argument("path", metavar="FILE.h5", help="the pose file")
+    qc.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        metavar="VERDICT.json",
+        help="where to write the verdict",
+    )
+    qc.add_argument(
+        "--corners",
+        action="store_true",
+        help="also check that the file has four arena corners",
+    )
+    qc.add_argument(
+        "--threshold",
+        type=_confidence_threshold,
+        default=DEFAULT_THRESHOLD,
+        metavar="T",
+        help=(
+            "a keypoint below this confidence is lost, for the checks "
+            f"(default: {DEFAULT_THRESHOLD:.2f})"
+        ),
     )
     return parser
 
@@ -160,6 +216,38 @@ def _validate(args: argparse.Namespace) -> int:
     return 1 if any(finding.severity == "error" for finding in findings) else 0
 
 
+def _write_json(document: dict, path: Path) -> None:
+    """Write a JSON document atomically: to a temporary file, then moved into place."""
+    text = json.dumps(document, indent=2, allow_nan=False) + "\n"
+    descriptor, temporary = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+
+
+def _qc(args: argparse.Namespace) -> int:
+    """Run ``qc``."""
+    try:
+        verdict = qc_pose_file(args.path, threshold=args.threshold, corners=args.corners)
+        _write_json(verdict, Path(args.output))
+    except (PoseQCError, PoseFileError, NotImplementedError, OSError) as error:
+        print(f"error: {_one_line(error)}", file=sys.stderr)
+        return 1
+    failed = [check["name"] for check in verdict["checks"] if not check["passed"]]
+    print(
+        f"QC grade {verdict['metrics']['grade']}, "
+        f"{'pass' if verdict['pass'] else 'failed: ' + ', '.join(failed)}; "
+        f"wrote {args.output}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the ``jabs-pose-file`` command.
 
@@ -168,12 +256,15 @@ def main(argv: list[str] | None = None) -> int:
             ``sys.argv[1:]``.
 
     Returns:
-        The exit code: 0 on success, 1 on a refused conversion or a file
-        with a validation error. A usage error exits 2 through argparse.
+        The exit code: 0 on success, 1 on a refused conversion, a file
+        with a validation error, or a file ``qc`` cannot read. A usage error
+        exits 2 through argparse.
     """
     args = _parser().parse_args(argv)
     if args.command == "convert":
         return _convert(args)
+    if args.command == "qc":
+        return _qc(args)
     return _validate(args)
 
 
