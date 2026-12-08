@@ -6,6 +6,8 @@
         [--max-memory-gb G]
     jabs-pose-file validate FILE.h5 [--deep]
     jabs-pose-file qc FILE.h5 -o qc_verdict.json [--corners] [--threshold T]
+        [--fecal-boli [--fecal-boli-interval N] [--fecal-boli-max-outside F]
+        [--fecal-boli-max-decrease N]]
 
 Exit codes: 0 on success, 1 when a conversion is refused, a file has a
 validation error, or ``qc`` cannot read its input, 2 on a usage error
@@ -37,7 +39,12 @@ from jabs.io.internal.pose_file.convert import (
     convert_legacy,
 )
 from jabs.io.internal.pose_file.convert.convert import DEFAULT_MAX_MEMORY
-from jabs.io.internal.pose_file.qc import DEFAULT_THRESHOLD, PoseQCError, qc_pose_file
+from jabs.io.internal.pose_file.qc import (
+    DEFAULT_THRESHOLD,
+    FecalBoliLimits,
+    PoseQCError,
+    qc_pose_file,
+)
 from jabs.io.internal.pose_file.reader import PoseFileError
 from jabs.io.internal.pose_file.validate import validate
 
@@ -82,6 +89,28 @@ def _confidence_threshold(text: str) -> float:
         raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
     if not 0 < value <= 1:
         raise argparse.ArgumentTypeError(f"{text!r} is not in (0, 1]")
+    return value
+
+
+def _fraction(text: str) -> float:
+    """Parse a fraction option value, a number in [0, 1]."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not in [0, 1]")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    """Parse a non-negative integer option value."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is negative")
     return value
 
 
@@ -168,6 +197,42 @@ def _parser() -> argparse.ArgumentParser:
             f"(default: {DEFAULT_THRESHOLD:.2f})"
         ),
     )
+    limits = FecalBoliLimits()
+    qc.add_argument(
+        "--fecal-boli",
+        action="store_true",
+        help=(
+            "also check the fecal-boli detections: every sample is present, detections are "
+            "inside the arena, and the count rarely drops"
+        ),
+    )
+    qc.add_argument(
+        "--fecal-boli-interval",
+        type=_positive_int,
+        default=limits.frame_interval,
+        metavar="N",
+        help=f"frames between fecal-boli samples (default: {limits.frame_interval})",
+    )
+    qc.add_argument(
+        "--fecal-boli-max-outside",
+        type=_fraction,
+        default=limits.max_outside_fraction,
+        metavar="F",
+        help=(
+            "fail when more than this share of detections are outside the arena "
+            f"(default: {limits.max_outside_fraction})"
+        ),
+    )
+    qc.add_argument(
+        "--fecal-boli-max-decrease",
+        type=_non_negative_int,
+        default=limits.max_count_decrease,
+        metavar="N",
+        help=(
+            "fail when the count decreases by more than this in total from one sample "
+            f"to the next (default: {limits.max_count_decrease})"
+        ),
+    )
     return parser
 
 
@@ -234,7 +299,18 @@ def _write_json(document: dict, path: Path) -> None:
 def _qc(args: argparse.Namespace) -> int:
     """Run ``qc``."""
     try:
-        verdict = qc_pose_file(args.path, threshold=args.threshold, corners=args.corners)
+        fecal_boli = (
+            FecalBoliLimits(
+                frame_interval=args.fecal_boli_interval,
+                max_outside_fraction=args.fecal_boli_max_outside,
+                max_count_decrease=args.fecal_boli_max_decrease,
+            )
+            if args.fecal_boli
+            else None
+        )
+        verdict = qc_pose_file(
+            args.path, threshold=args.threshold, corners=args.corners, fecal_boli=fecal_boli
+        )
         _write_json(verdict, Path(args.output))
     except (PoseQCError, PoseFileError, NotImplementedError, OSError) as error:
         print(f"error: {_one_line(error)}", file=sys.stderr)

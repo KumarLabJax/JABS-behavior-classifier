@@ -14,10 +14,28 @@ logger = logging.getLogger(__name__)
 CONFIDENCE = "jabs.pose.confidence"
 POINT_VALID = "jabs.pose.point_valid"
 CORNERS = "jabs.static_objects.corners"
+FECAL_BOLI = "jabs.dynamic_objects.fecal_boli"
 
 
 class PoseQCError(Exception):
     """Raised when a pose file is readable but outside what QC accepts."""
+
+
+@dataclasses.dataclass(frozen=True)
+class FecalBoli:
+    """A file's fecal-boli detections, one sample per detection frame.
+
+    Attributes:
+        frame_index: The frame each sample was detected on, shape ``(sample,)``.
+        counts: The number of boli in each sample, shape ``(sample,)``.
+        points: Each sample's detections as ``(x, y)`` pixels, shape
+            ``(sample, object, 2)``; only the first ``counts[i]`` of sample
+            ``i`` are detections.
+    """
+
+    frame_index: npt.NDArray[np.int64]
+    counts: npt.NDArray[np.int64]
+    points: npt.NDArray[np.float64]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -33,8 +51,9 @@ class QCInput:
             or None when the file has no ``jabs.pose.confidence``.
         point_valid: Identity 0's ``jabs.pose.point_valid``, shape
             ``(frame, keypoint)``, or None when the file has none.
-        corner_count: The number of finite points in
-            ``jabs.static_objects.corners``; 0 when the file has none.
+        corners: The finite points of ``jabs.static_objects.corners`` as
+            ``(x, y)`` pixels, shape ``(point, 2)``; empty when the file has none.
+        fecal_boli: The fecal-boli detections, or None when the file has none.
     """
 
     frame_count: int
@@ -42,7 +61,13 @@ class QCInput:
     keypoints: tuple[str, ...]
     confidence: npt.NDArray[np.float32] | None
     point_valid: npt.NDArray[np.bool_] | None
-    corner_count: int
+    corners: npt.NDArray[np.float64]
+    fecal_boli: FecalBoli | None = None
+
+    @property
+    def corner_count(self) -> int:
+        """The number of finite corner points."""
+        return len(self.corners)
 
 
 def _declares(manifest: dict, component_id: str) -> dict | None:
@@ -50,24 +75,40 @@ def _declares(manifest: dict, component_id: str) -> dict | None:
     return next((spec for spec in manifest["components"] if spec["id"] == component_id), None)
 
 
+def _read_ordered(
+    reader: ComponentReader, spec: dict, axes: tuple[str, ...]
+) -> npt.NDArray[np.generic]:
+    """Read a component with its axes moved into the order given."""
+    data = reader.read(spec["id"])
+    declared = list(spec["axes"])
+    return np.moveaxis(data, [declared.index(name) for name in axes], list(range(len(axes))))
+
+
 def _identity_zero(reader: ComponentReader, spec: dict) -> npt.NDArray[np.generic]:
     """Read a ``frame, slot, keypoint`` component as identity 0's ``(frame, keypoint)`` array."""
-    data = reader.read(spec["id"])
-    axes = list(spec["axes"])
-    data = np.moveaxis(
-        data, [axes.index(name) for name in ("frame", "slot", "keypoint")], [0, 1, 2]
-    )
+    data = _read_ordered(reader, spec, ("frame", "slot", "keypoint"))
     # Slot 0 is identity 0 (ADR 0002); slots past the identities hold unassigned instances.
     return data[:, 0, :]
 
 
-def _corner_count(reader: ComponentReader, spec: dict | None) -> int:
-    """Count the finite points in the corners component; 0 when it is absent."""
+def _corners(reader: ComponentReader, spec: dict | None) -> npt.NDArray[np.float64]:
+    """Return the corners component's finite points; none when it is absent."""
     if spec is None:
-        return 0
-    corners = reader.read(spec["id"])
-    coord = list(spec["axes"]).index("coord")
-    return int(np.isfinite(corners).all(axis=coord).sum())
+        return np.empty((0, 2))
+    points = _read_ordered(reader, spec, ("object", "point", "coord")).reshape(-1, 2)
+    return points[np.isfinite(points).all(axis=1)].astype(np.float64)
+
+
+def _fecal_boli(reader: ComponentReader, manifest: dict) -> FecalBoli | None:
+    """Return the fecal-boli detections; None unless the file has all three components."""
+    specs = [_declares(manifest, f"{FECAL_BOLI}.{part}") for part in ("frame_index", "counts")]
+    points_spec = _declares(manifest, f"{FECAL_BOLI}.points")
+    if points_spec is None or None in specs:
+        return None
+    frame_index, counts = (reader.read(spec["id"]).astype(np.int64) for spec in specs)
+    points = _read_ordered(reader, points_spec, ("sample", "object", "point", "coord"))
+    # A fecal bolus is one point.
+    return FecalBoli(frame_index, counts, points[:, :, 0, :].astype(np.float64))
 
 
 def load_qc_input(path: str | Path) -> QCInput:
@@ -77,8 +118,8 @@ def load_qc_input(path: str | Path) -> QCInput:
         path: The pose file.
 
     Returns:
-        The QC input. A missing confidence, point_valid or corners component is
-        not an error: QC reports what the file lacks.
+        The QC input. A missing confidence, point_valid, corners or fecal-boli
+        component is not an error: QC reports what the file lacks.
 
     Raises:
         PoseQCError: If the file does not hold exactly one identity.
@@ -105,7 +146,8 @@ def load_qc_input(path: str | Path) -> QCInput:
             keypoints = tuple(manifest["skeletons"][confidence_spec["skeleton"]]["body_parts"])
         if point_valid_spec is not None:
             point_valid = _identity_zero(reader, point_valid_spec).astype(bool, copy=False)
-        corner_count = _corner_count(reader, _declares(manifest, CORNERS))
+        corners = _corners(reader, _declares(manifest, CORNERS))
+        fecal_boli = _fecal_boli(reader, manifest)
     expected = (manifest["dimensions"]["frame"], len(keypoints))
     for name, data in ((CONFIDENCE, confidence), (POINT_VALID, point_valid)):
         # point_valid without confidence is never used, so its shape does not matter.
@@ -120,5 +162,6 @@ def load_qc_input(path: str | Path) -> QCInput:
         keypoints=keypoints,
         confidence=confidence,
         point_valid=point_valid,
-        corner_count=corner_count,
+        corners=corners,
+        fecal_boli=fecal_boli,
     )

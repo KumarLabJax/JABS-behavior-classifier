@@ -9,7 +9,7 @@ from jabs.io.internal.pose_file.qc import PoseQCError, load_qc_input
 from jabs.io.internal.pose_file.reader import ComponentReader, PoseFileError
 
 from ..conftest import MOUSE12
-from .conftest import KEYPOINTS, write_single_pose
+from .conftest import KEYPOINTS, fecal_boli, write_single_pose
 
 
 def test_reads_identity_zero(tmp_path: Path) -> None:
@@ -95,3 +95,30 @@ def test_refuses_mismatched_point_valid(tmp_path: Path, monkeypatch: pytest.Monk
 
     with pytest.raises(PoseFileError, match="point_valid"):
         load_qc_input(path)
+
+
+def test_reads_fecal_boli(tmp_path: Path) -> None:
+    """Fecal boli come back as frame index, counts and ``(x, y)`` points."""
+    boli = fecal_boli([[(10.0, 20.0)], [(10.0, 20.0), (30.0, 40.0)]])
+    path = write_single_pose(tmp_path / "pose.h5", frames=3600, boli=boli)
+
+    loaded = load_qc_input(path).fecal_boli
+
+    assert loaded is not None
+    assert loaded.frame_index.tolist() == [1799, 3599]
+    assert loaded.counts.tolist() == [1, 2]
+    np.testing.assert_array_equal(loaded.points, boli.points)
+
+
+def test_no_fecal_boli(tmp_path: Path) -> None:
+    """A file without fecal-boli components has none."""
+    assert load_qc_input(write_single_pose(tmp_path / "pose.h5")).fecal_boli is None
+
+
+def test_corner_points(tmp_path: Path) -> None:
+    """Corners come back as their finite ``(x, y)`` points."""
+    corners = np.array([[[1, 2]], [[np.nan, 3]], [[4, 5]]], dtype=np.float32)
+
+    loaded = load_qc_input(write_single_pose(tmp_path / "pose.h5", corners=corners))
+
+    assert loaded.corners.tolist() == [[1.0, 2.0], [4.0, 5.0]]

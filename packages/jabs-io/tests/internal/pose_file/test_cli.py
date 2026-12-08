@@ -16,7 +16,7 @@ from jabs.io.internal.pose_file.validate import validate
 
 from .conftest import add_outside_reference
 from .convert.conftest import legacy
-from .qc.conftest import KEYPOINTS, write_single_pose
+from .qc.conftest import KEYPOINTS, fecal_boli, write_single_pose
 
 POSE_FORMAT = Path(__file__).parents[2] / "data" / "pose-format"
 
@@ -384,3 +384,54 @@ def test_qc_into_a_missing_directory_exits_1(
     assert main(["qc", str(pose), "-o", str(tmp_path / "absent" / "v.json")]) == 1
 
     assert capsys.readouterr().err.startswith("error:")
+
+
+def test_qc_fecal_boli(tmp_path: Path) -> None:
+    """``--fecal-boli`` adds the three fecal-boli checks; their options reach the checks."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5",
+        frames=3 * 900,
+        confidence=np.full((3 * 900, 1, KEYPOINTS), 0.9, dtype=np.float32),
+        corners=np.array([[[100, 100]], [[500, 100]], [[500, 500]], [[100, 500]]], np.float32),
+        boli=fecal_boli([[(300.0, 300.0)] * 3, [(300.0, 300.0)], [(900.0, 900.0)]], 900),
+    )
+    out = tmp_path / "qc_verdict.json"
+    options = ["--fecal-boli-interval", "900", "--fecal-boli-max-outside", "0.5"]
+
+    assert main(["qc", str(pose), "-o", str(out), "--fecal-boli", *options]) == 0
+
+    checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
+    assert (checks["fecal_boli_complete"]["passed"], checks["fecal_boli_complete"]["value"]) == (
+        True,
+        0,
+    )
+    assert checks["fecal_boli_in_arena"]["value"] == pytest.approx(1 / 5)
+    assert checks["fecal_boli_in_arena"]["threshold"] == 0.5
+    assert checks["fecal_boli_count_drops"]["value"] == 2
+    assert checks["fecal_boli_count_drops"]["threshold"] == 10
+
+    assert (
+        main(["qc", str(pose), "-o", str(out), "--fecal-boli", "--fecal-boli-max-decrease", "1"])
+        == 0
+    )
+    checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
+    assert checks["fecal_boli_count_drops"]["passed"] is False
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--fecal-boli-interval", "0"],
+        ["--fecal-boli-max-outside", "1.5"],
+        ["--fecal-boli-max-outside", "x"],
+        ["--fecal-boli-max-decrease", "-1"],
+    ],
+)
+def test_qc_bad_fecal_boli_options_exit_2(tmp_path: Path, extra: list[str]) -> None:
+    """Out-of-range fecal-boli options are usage errors."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), "--fecal-boli", *extra])
+
+    assert excinfo.value.code == 2
