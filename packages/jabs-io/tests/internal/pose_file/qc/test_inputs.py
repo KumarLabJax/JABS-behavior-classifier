@@ -72,12 +72,15 @@ def test_refuses_multi_identity(tmp_path: Path) -> None:
         load_qc_input(path)
 
 
-def test_refuses_no_identity(tmp_path: Path) -> None:
-    """A file with no assigned identity is refused too."""
-    path = write_single_pose(tmp_path / "pose.h5", identities=0)
+def test_no_identity_has_no_confidence(tmp_path: Path) -> None:
+    """A file where pose found no mouse (no identity, no slot) reads as having no confidence."""
+    path = write_single_pose(tmp_path / "pose.h5", slots=0, identities=0)
 
-    with pytest.raises(PoseQCError, match="0 identities"):
-        load_qc_input(path)
+    qc_input = load_qc_input(path)
+
+    assert qc_input.confidence is None
+    assert qc_input.point_valid is None
+    assert qc_input.frame_count == 6
 
 
 def test_refuses_mismatched_point_valid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

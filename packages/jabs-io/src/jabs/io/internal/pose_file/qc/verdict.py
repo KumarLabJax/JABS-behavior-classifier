@@ -4,8 +4,8 @@ The keypoint checks are pose-qc-dashboard's ``quality()`` grade
 (``qc_dashboard_template.html`` at ``02278cbc``): a file is Poor when more than
 30% of its frames have 6 or more keypoints lost, or 6 or more keypoints are
 each lost in more than 10% of frames. Only Poor fails a check. Unlike the
-dashboard, a file with no frames or no confidence is never Good: both keypoint
-checks fail with a null value.
+dashboard, a file with no frames, no confidence or no identity (pose found no
+mouse) is never Good: both keypoint checks fail with a null value.
 """
 
 import logging

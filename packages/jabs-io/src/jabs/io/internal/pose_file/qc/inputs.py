@@ -48,7 +48,7 @@ class QCInput:
         keypoints: Keypoint names, from the confidence component's skeleton;
             empty when the file has no confidence.
         confidence: Identity 0's keypoint confidence, shape ``(frame, keypoint)``,
-            or None when the file has no ``jabs.pose.confidence``.
+            or None when the file has no ``jabs.pose.confidence`` or no identity.
         point_valid: Identity 0's ``jabs.pose.point_valid``, shape
             ``(frame, keypoint)``, or None when the file has none.
         corners: The finite points of ``jabs.static_objects.corners`` as
@@ -122,7 +122,8 @@ def load_qc_input(path: str | Path) -> QCInput:
         component is not an error: QC reports what the file lacks.
 
     Raises:
-        PoseQCError: If the file does not hold exactly one identity.
+        PoseQCError: If the file holds more than one identity. A file with no
+            identity, where pose found no mouse, has no confidence.
         PoseFileError: If the file is not a readable ``jabs.pose-file``, or its
             confidence or point_valid does not have one row per frame and one
             column per keypoint.
@@ -133,12 +134,13 @@ def load_qc_input(path: str | Path) -> QCInput:
     with ComponentReader(path) as reader:
         manifest = reader.manifest
         identities = manifest["dimensions"]["identity"]
-        if identities != 1:
+        if identities > 1:
             raise PoseQCError(
-                f"{path}: has {identities} identities; single-pose QC needs exactly 1"
+                f"{path}: has {identities} identities; single-pose QC needs at most 1"
             )
-        confidence_spec = _declares(manifest, CONFIDENCE)
-        point_valid_spec = _declares(manifest, POINT_VALID)
+        # With no identity there is no identity 0 to read.
+        confidence_spec = _declares(manifest, CONFIDENCE) if identities else None
+        point_valid_spec = _declares(manifest, POINT_VALID) if identities else None
         confidence = point_valid = None
         keypoints: tuple[str, ...] = ()
         if confidence_spec is not None:

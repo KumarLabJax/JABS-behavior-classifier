@@ -364,6 +364,18 @@ def test_qc_unreadable_file_exits_1(
     assert not out.exists()
 
 
+def test_qc_no_mouse_writes_a_failing_verdict(tmp_path: Path) -> None:
+    """A file where pose found no mouse gets a verdict whose keypoint checks fail."""
+    pose = write_single_pose(tmp_path / "pose.h5", slots=0, identities=0)
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out)]) == 0
+
+    verdict = json.loads(out.read_text())
+    assert verdict["pass"] is False
+    assert [check["value"] for check in verdict["checks"]] == [None, None]
+
+
 def test_qc_multi_identity_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """A multi-identity file is refused in one line, with no verdict."""
     pose = write_single_pose(tmp_path / "pose.h5", slots=2, identities=2)
