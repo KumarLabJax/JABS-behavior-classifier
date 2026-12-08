@@ -1,6 +1,8 @@
 """The ``jabs-pose-file`` command converts and validates, and exits with a meaningful code."""
 
 import importlib.metadata
+import json
+import os
 import shutil
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from jabs.io.internal.pose_file.validate import validate
 
 from .conftest import add_outside_reference
 from .convert.conftest import legacy
+from .qc.conftest import KEYPOINTS, fecal_boli, write_single_pose
 
 POSE_FORMAT = Path(__file__).parents[2] / "data" / "pose-format"
 
@@ -277,3 +280,286 @@ def test_console_script_is_declared() -> None:
     scripts = importlib.metadata.entry_points(group="console_scripts")
     matches = [ep for ep in scripts if ep.name == "jabs-pose-file"]
     assert [ep.value for ep in matches] == ["jabs.io.internal.pose_file.cli:main"]
+
+
+def test_qc_writes_a_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """``qc`` writes a strict-JSON verdict, summarizes it on stdout and exits 0."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5",
+        confidence=np.full((6, 1, KEYPOINTS), 0.9, dtype=np.float32),
+        corners=np.array([[[100, 100]], [[500, 100]], [[500, 500]], [[100, 500]]], np.float32),
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--corners"]) == 0
+
+    verdict = json.loads(out.read_text(), parse_constant=pytest.fail)
+    assert verdict["pass"] is True
+    assert [check["name"] for check in verdict["checks"]] == [
+        "frames_major_loss",
+        "unreliable_keypoints",
+        "corners_present",
+    ]
+    assert verdict["metrics"]["grade"] == "Good"
+    captured = capsys.readouterr()
+    assert captured.out == f"QC grade Good, pass; wrote {out}\n"
+    assert captured.err == ""
+    assert [path.name for path in tmp_path.iterdir() if path.name.startswith(".")] == []
+
+
+def test_qc_failed_checks_still_exit_0(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Failed checks are written in the verdict, never turned into a failed run."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5", confidence=np.full((6, 1, KEYPOINTS), 0.5, dtype=np.float32)
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--corners"]) == 0
+
+    verdict = json.loads(out.read_text())
+    assert verdict["pass"] is False
+    assert "failed: frames_major_loss, unreliable_keypoints, corners_present" in (
+        capsys.readouterr().out
+    )
+
+
+def test_qc_threshold_option(tmp_path: Path) -> None:
+    """``--threshold`` sets the confidence threshold the checks use."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5", confidence=np.full((6, 1, KEYPOINTS), 0.5, dtype=np.float32)
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--threshold", "0.5"]) == 0
+
+    verdict = json.loads(out.read_text())
+    assert verdict["pass"] is True
+    assert verdict["metrics"]["threshold"] == 0.5
+
+
+@pytest.mark.parametrize("threshold", ["0", "1.5", "nan", "high"])
+def test_qc_bad_threshold_exits_2(tmp_path: Path, threshold: str) -> None:
+    """A threshold outside (0, 1] is a usage error."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), "--threshold", threshold])
+
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "name", ["invalid-not-hdf5.h5", "invalid-not-a-pose-file.h5", "absent.h5"]
+)
+def test_qc_unreadable_file_exits_1(
+    tmp_path: Path, name: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file ``qc`` cannot read gets one ``error:`` line, exit 1 and no verdict."""
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(POSE_FORMAT / name), "-o", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error:")
+    assert captured.err.count("\n") == 1
+    assert not out.exists()
+
+
+def test_qc_no_mouse_writes_a_failing_verdict(tmp_path: Path) -> None:
+    """A file where pose found no mouse gets a verdict whose keypoint checks fail."""
+    pose = write_single_pose(tmp_path / "pose.h5", slots=0, identities=0)
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out)]) == 0
+
+    verdict = json.loads(out.read_text())
+    assert verdict["pass"] is False
+    assert [check["value"] for check in verdict["checks"]] == [None, None]
+
+
+def test_qc_multi_identity_exits_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A multi-identity file is refused in one line, with no verdict."""
+    pose = write_single_pose(tmp_path / "pose.h5", slots=2, identities=2)
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out)]) == 1
+
+    assert "2 identities" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_qc_into_a_missing_directory_exits_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An output path whose directory does not exist is an error, not a traceback."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    assert main(["qc", str(pose), "-o", str(tmp_path / "absent" / "v.json")]) == 1
+
+    assert capsys.readouterr().err.startswith("error:")
+
+
+def test_qc_fecal_boli(tmp_path: Path) -> None:
+    """``--fecal-boli`` adds the three fecal-boli checks; their options reach the checks."""
+    pose = write_single_pose(
+        tmp_path / "pose.h5",
+        frames=3 * 900,
+        confidence=np.full((3 * 900, 1, KEYPOINTS), 0.9, dtype=np.float32),
+        corners=np.array([[[100, 100]], [[500, 100]], [[500, 500]], [[100, 500]]], np.float32),
+        boli=fecal_boli([[(300.0, 300.0)] * 3, [(300.0, 300.0)], [(900.0, 900.0)]], 900),
+    )
+    out = tmp_path / "qc_verdict.json"
+    options = ["--fecal-boli-interval", "900", "--fecal-boli-max-outside", "0.5"]
+
+    assert main(["qc", str(pose), "-o", str(out), "--fecal-boli", *options]) == 0
+
+    checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
+    assert (checks["fecal_boli_complete"]["passed"], checks["fecal_boli_complete"]["value"]) == (
+        True,
+        0,
+    )
+    assert checks["fecal_boli_in_arena"]["value"] == pytest.approx(1 / 5)
+    assert checks["fecal_boli_in_arena"]["threshold"] == 0.5
+    assert checks["fecal_boli_count_drops"]["value"] == 2
+    assert checks["fecal_boli_count_drops"]["threshold"] == 10
+
+    assert (
+        main(["qc", str(pose), "-o", str(out), "--fecal-boli", "--fecal-boli-max-decrease", "1"])
+        == 0
+    )
+    checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
+    assert checks["fecal_boli_count_drops"]["passed"] is False
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--fecal-boli-interval", "0"],
+        ["--fecal-boli-max-outside", "1.5"],
+        ["--fecal-boli-max-outside", "x"],
+        ["--fecal-boli-max-decrease", "-1"],
+    ],
+)
+def test_qc_bad_fecal_boli_options_exit_2(tmp_path: Path, extra: list[str]) -> None:
+    """Out-of-range fecal-boli options are usage errors."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), "--fecal-boli", *extra])
+
+    assert excinfo.value.code == 2
+
+
+def test_qc_corners_shape(tmp_path: Path) -> None:
+    """``--corners-aspect-ratio`` adds the shape check; ``--corners-max-deviation`` sets its limit."""
+    # One corner 20 pixels off a 400-pixel square.
+    pose = write_single_pose(
+        tmp_path / "pose.h5",
+        corners=np.array([[[100, 100]], [[520, 100]], [[500, 500]], [[100, 500]]], np.float32),
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    for limit, passed in (("0.05", True), ("0.01", False)):
+        args = ["qc", str(pose), "-o", str(out), "--corners", "--corners-aspect-ratio", "1"]
+        assert main([*args, "--corners-max-deviation", limit]) == 0
+        checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
+        assert checks["corners_shape"]["passed"] is passed
+        assert checks["corners_shape"]["threshold"] == float(limit)
+    verdict = json.loads(out.read_text())
+    assert verdict["metrics"]["corners"]["expected_aspect_ratio"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--corners-aspect-ratio", "1"], ["--corners", "--corners-aspect-ratio", "0"]],
+    ids=["without-corners", "zero"],
+)
+def test_qc_bad_corner_options_exit_2(tmp_path: Path, extra: list[str]) -> None:
+    """An aspect ratio without ``--corners``, or one that is not positive, is a usage error."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), *extra])
+
+    assert excinfo.value.code == 2
+
+
+def test_qc_refuses_to_overwrite_the_pose_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``-o`` naming the pose file itself is refused; the pose file is left alone."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+    before = pose.read_bytes()
+
+    assert main(["qc", str(pose), "-o", str(tmp_path / "." / "pose.h5")]) == 1
+
+    assert capsys.readouterr().err.startswith("error:")
+    assert pose.read_bytes() == before
+
+
+def test_qc_verdict_has_the_umask_mode(tmp_path: Path) -> None:
+    """The verdict gets the mode a plain open would give it, not mkstemp's owner-only 0600."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+    out = tmp_path / "qc_verdict.json"
+    umask = os.umask(0o022)
+    try:
+        assert main(["qc", str(pose), "-o", str(out)]) == 0
+    finally:
+        os.umask(umask)
+
+    assert out.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--fecal-boli-interval", "900"], "--fecal-boli"),
+        (["--fecal-boli-max-outside", "0.1"], "--fecal-boli"),
+        (["--fecal-boli-max-decrease", "3"], "--fecal-boli"),
+        (["--corners", "--corners-max-deviation", "0.1"], "--corners-aspect-ratio"),
+    ],
+    ids=["interval", "max-outside", "max-decrease", "max-deviation"],
+)
+def test_qc_options_without_their_check_exit_2(
+    tmp_path: Path, extra: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A setting for a check that is not run is a usage error, not silently ignored."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), *extra])
+
+    assert excinfo.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_qc_missing_pose_with_existing_output_exits_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing pose file is one error line even when the output is left from an earlier run."""
+    out = tmp_path / "qc_verdict.json"
+    out.write_text("{}")
+
+    assert main(["qc", str(tmp_path / "missing.h5"), "-o", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error:")
+    assert captured.err.count("\n") == 1
+    assert out.read_text() == "{}"
+
+
+def test_qc_leaves_the_umask_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Writing the verdict never changes the process-wide umask, even briefly."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+    calls: list[int] = []
+    real_umask = os.umask
+
+    def spy(mask: int) -> int:
+        calls.append(mask)
+        return real_umask(mask)
+
+    monkeypatch.setattr(os, "umask", spy)
+
+    assert main(["qc", str(pose), "-o", str(tmp_path / "qc_verdict.json")]) == 0
+
+    assert calls == []
