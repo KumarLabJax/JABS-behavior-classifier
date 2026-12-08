@@ -531,3 +531,35 @@ def test_qc_options_without_their_check_exit_2(
 
     assert excinfo.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_qc_missing_pose_with_existing_output_exits_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing pose file is one error line even when the output is left from an earlier run."""
+    out = tmp_path / "qc_verdict.json"
+    out.write_text("{}")
+
+    assert main(["qc", str(tmp_path / "missing.h5"), "-o", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err.startswith("error:")
+    assert captured.err.count("\n") == 1
+    assert out.read_text() == "{}"
+
+
+def test_qc_leaves_the_umask_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Writing the verdict never changes the process-wide umask, even briefly."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+    calls: list[int] = []
+    real_umask = os.umask
+
+    def spy(mask: int) -> int:
+        calls.append(mask)
+        return real_umask(mask)
+
+    monkeypatch.setattr(os, "umask", spy)
+
+    assert main(["qc", str(pose), "-o", str(tmp_path / "qc_verdict.json")]) == 0
+
+    assert calls == []

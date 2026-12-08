@@ -31,7 +31,7 @@ import logging
 import math
 import os
 import sys
-import tempfile
+import uuid
 from pathlib import Path
 
 from jabs.io.internal.pose_file.convert import (
@@ -308,16 +308,13 @@ def _validate(args: argparse.Namespace) -> int:
 def _write_json(document: dict, path: Path) -> None:
     """Write a JSON document atomically: to a temporary file, then moved into place."""
     text = json.dumps(document, indent=2, allow_nan=False) + "\n"
-    descriptor, temporary = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
+    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    # Created with the mode open() would give it (0o666 less the umask), not
+    # mkstemp's owner-only 0o600; O_EXCL never reuses an existing file.
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(text)
-        # mkstemp makes the file owner-only; give it the mode open() would.
-        umask = os.umask(0)
-        os.umask(umask)
-        os.chmod(temporary, 0o666 & ~umask)
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
@@ -332,11 +329,11 @@ def _given(**options: object) -> dict[str, object]:
 def _qc(args: argparse.Namespace) -> int:
     """Run ``qc``."""
     output = Path(args.output)
-    # Replacing the output would replace the pose file with its own verdict.
-    if output.exists() and os.path.samefile(args.path, output):
-        print(f"error: {args.path}: the output {output} is the pose file", file=sys.stderr)
-        return 1
     try:
+        # Replacing the output would replace the pose file with its own verdict.
+        if output.exists() and os.path.samefile(args.path, output):
+            print(f"error: {args.path}: the output {output} is the pose file", file=sys.stderr)
+            return 1
         fecal_boli = (
             FecalBoliLimits(
                 **_given(
