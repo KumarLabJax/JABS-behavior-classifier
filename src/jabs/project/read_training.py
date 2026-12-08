@@ -118,6 +118,29 @@ def _read_group_mapping(in_h5: h5py.File) -> dict[int, dict[str, Any]]:
     return group_mapping
 
 
+def _read_feature_frames(in_h5: h5py.File) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read the per-frame and window feature matrices from a training file.
+
+    Both the binary and multi-class readers use this so the matrices are decoded
+    the same way regardless of which export wrote it:
+    :func:`jabs.project.export_training._write_features` lays them out identically
+    in either file.
+
+    Args:
+        in_h5: Open training HDF5 file.
+
+    Returns:
+        Tuple of ``(per_frame, window)`` DataFrames, one column per feature.
+    """
+
+    def _frame(kind: str) -> pd.DataFrame:
+        return pd.DataFrame(
+            {name: dataset[:] for name, dataset in in_h5[f"features/{kind}"].items()}
+        )
+
+    return _frame("per_frame"), _frame("window")
+
+
 def _read_setting_value(node: h5py.Dataset) -> Any:
     """Read the value of a single project settings dataset.
 
@@ -251,7 +274,7 @@ def load_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
     Raises:
         ValueError: If the file records a classifier type that is not recognized.
     """
-    features: dict[str, Any] = {"per_frame": {}, "window": {}}
+    features: dict[str, Any] = {}
 
     with h5py.File(training_file, "r") as in_h5:
         features["pose_capabilities"] = _read_pose_capabilities(in_h5)
@@ -278,14 +301,7 @@ def load_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
         features["labels"] = in_h5["label"][:]
         features["groups"] = in_h5["group"][:]
 
-        # per frame features
-        for name, val in in_h5["features/per_frame"].items():
-            features["per_frame"][name] = val[:]
-        features["per_frame"] = pd.DataFrame(features["per_frame"])
-        # window features
-        for name, val in in_h5["features/window"].items():
-            features["window"][name] = val[:]
-        features["window"] = pd.DataFrame(features["window"])
+        features["per_frame"], features["window"] = _read_feature_frames(in_h5)
 
         # extract the group mapping from h5 file
         group_mapping = _read_group_mapping(in_h5)
@@ -333,7 +349,7 @@ def load_multiclass_training_data(
     Raises:
         ValueError: If the file does not contain a multi-class training export.
     """
-    features: dict[str, Any] = {"per_frame": {}, "window": {}}
+    features: dict[str, Any] = {}
 
     with h5py.File(training_file, "r") as in_h5:
         classifier_mode = in_h5.attrs.get("classifier_mode", "")
@@ -360,13 +376,7 @@ def load_multiclass_training_data(
 
         features["groups"] = in_h5["group"][:]
 
-        for name, val in in_h5["features/per_frame"].items():
-            features["per_frame"][name] = val[:]
-        features["per_frame"] = pd.DataFrame(features["per_frame"])
-
-        for name, val in in_h5["features/window"].items():
-            features["window"][name] = val[:]
-        features["window"] = pd.DataFrame(features["window"])
+        features["per_frame"], features["window"] = _read_feature_frames(in_h5)
 
         group_mapping = _read_group_mapping(in_h5)
 

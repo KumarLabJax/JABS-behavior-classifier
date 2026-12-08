@@ -3,6 +3,7 @@
 from .behavior_names import validate_behavior_names
 from .extras import ExtraStatus, extras_status
 from .geometry import signed_angle_degrees, wrap_degrees
+from .runs import contiguous_true_runs
 from .update_checker import check_for_update, is_pypi_install
 from .utilities import (
     copy_file_atomic,
@@ -18,6 +19,7 @@ __all__ = [
     "VIDEO_FILE_EXTENSIONS",
     "ExtraStatus",
     "check_for_update",
+    "contiguous_true_runs",
     "copy_file_atomic",
     "extras_status",
     "find_video_files",

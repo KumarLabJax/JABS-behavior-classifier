@@ -27,9 +27,9 @@ class Classifier(BaseClassifier):
     """A binary behavior classifier (behavior vs. not-behavior).
 
     Supports training, evaluating, saving, and loading classifiers for
-    behavioral data using Random Forest, CatBoost, XGBoost, or LightGBM algorithms.
-    Persistence and identity machinery are inherited from
-    :class:`BaseClassifier`.
+    behavioral data using Random Forest, HistGradientBoosting, CatBoost,
+    XGBoost, or LightGBM algorithms. Persistence and identity machinery are
+    inherited from :class:`BaseClassifier`.
 
     Attributes:
         LABEL_THRESHOLD: Minimum number of labels required per group.
@@ -58,7 +58,7 @@ class Classifier(BaseClassifier):
 
     @classmethod
     def from_training_file(
-        cls, path: Path, classifier_type: ClassifierType | None = None
+        cls, path: Path, classifier_type: ClassifierType | None = None, n_jobs: int = -1
     ) -> "Classifier":
         """Initialize a classifier from an exported training data file.
 
@@ -68,6 +68,7 @@ class Classifier(BaseClassifier):
             path: exported training data file
             classifier_type: Override the classifier algorithm stored in the training
                 file. If ``None``, the type recorded in the file is used.
+            n_jobs: Number of CPU threads to train with; -1 uses all available cores.
 
         Returns:
             trained Classifier object
@@ -75,7 +76,7 @@ class Classifier(BaseClassifier):
         loaded_training_data, _ = load_training_data(path)
         behavior = loaded_training_data["behavior"]
 
-        classifier = cls()
+        classifier = cls(n_jobs=n_jobs)
         classifier.behavior_name = behavior
         classifier.set_dict_settings(loaded_training_data["settings"])
         classifier._apply_training_file_classifier_type(
@@ -230,7 +231,7 @@ class Classifier(BaseClassifier):
 
         classifier = self._create_classifier(random_seed=random_seed)
         cleaned_features = self._clean_features(features)
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             self._classifier = classifier.fit(cleaned_features, labels)
 
@@ -251,9 +252,9 @@ class Classifier(BaseClassifier):
             assigned -1.
         """
         cleaned_features = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            result = self._classifier.predict(cleaned_features)
+            result = self._classifier.predict(cleaned_features, **self._predict_kwargs())
 
         if frame_indexes is not None:
             result_adjusted = np.full(result.shape, -1, dtype=np.int8)
@@ -276,9 +277,9 @@ class Classifier(BaseClassifier):
             are assigned zero probabilities.
         """
         cleaned_features = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            result = self._classifier.predict_proba(cleaned_features)
+            result = self._classifier.predict_proba(cleaned_features, **self._predict_kwargs())
 
         if frame_indexes is not None:
             result_adjusted = np.full(result.shape, 0, dtype=np.float32)
@@ -294,6 +295,12 @@ class Classifier(BaseClassifier):
             limit: Maximum number of features to print.
         """
         feature_importance = self.get_feature_importance(limit=limit)
+        if not feature_importance:
+            logger.info(
+                "Feature importances are not available for %s.",
+                self._classifier_type.value,
+            )
+            return
         print(f"{'Feature Name':100} Importance")
         print("-" * 120)
         for feature, importance in feature_importance[:limit]:

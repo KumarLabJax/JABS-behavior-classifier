@@ -1898,6 +1898,11 @@ class BaleDialog(QtWidgets.QDialog):
         self.setStyleSheet(
             """
             QDialog { background-color: #FFFFFF; color: #0F172A; }
+            /* the dialog is light in every system appearance, so controls that would
+               otherwise take the system text color (white in dark mode) get dark text */
+            QComboBox, QPushButton, QToolButton { color: #0F172A; }
+            QComboBox:disabled, QPushButton:disabled, QToolButton:disabled { color: #94A3B8; }
+            QComboBox QAbstractItemView { color: #0F172A; background-color: #FFFFFF; }
             QPushButton#modePill {
                 background-color: #F1F5F9;
                 color: #334155;
@@ -2599,7 +2604,13 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Hairline divider + Compact Wrapping Inspector View Switcher (hidden in 4. Videos mode)
         self.bout_plot_hdr_container = QtWidgets.QWidget()
-        self.bout_plot_hdr_container.setStyleSheet("background: transparent; border: none;")
+        # an unscoped rule here would also reach the subPill buttons and override their
+        # checked background (white text on white); the pills stay borderless, as before
+        self.bout_plot_hdr_container.setObjectName("boutPlotHdr")
+        self.bout_plot_hdr_container.setStyleSheet(
+            "#boutPlotHdr { background: transparent; border: none; }"
+            "#boutPlotHdr QPushButton { border: none; }"
+        )
         plot_hdr = _FlowLayout(self.bout_plot_hdr_container, h_spacing=6, v_spacing=4)
         plot_hdr.setContentsMargins(0, 0, 0, 0)
         self.view_group = QtWidgets.QButtonGroup(self)

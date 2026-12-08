@@ -2,7 +2,7 @@
 
 from textwrap import dedent
 
-import markdown2
+import markdown
 from PySide6 import QtCore
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
@@ -116,7 +116,7 @@ class TrainingReportDialog(QDialog):
         Returns:
             HTML string with basic styling
         """
-        html_content = markdown2.markdown(markdown_text, extras=["tables", "fenced-code-blocks"])
+        html_content = markdown.markdown(markdown_text, extensions=["tables", "fenced_code"])
 
         # Wrap in basic HTML document with styling
         html = dedent(f"""

@@ -169,6 +169,31 @@ class TestGenerateMarkdownReport:
         assert "left\\_ear\\_angle" in report
         assert "0.16" in report  # importance value
 
+    def test_report_without_feature_importance(self, sample_cv_results):
+        """Test report generation when classifier exposes no native feature importances."""
+        data_no_importance = TrainingReportData(
+            behavior_name="Grooming",
+            classifier_type="HistGradientBoosting",
+            window_size=5,
+            balance_training_labels=True,
+            symmetric_behavior=False,
+            distance_unit="cm",
+            cv_results=sample_cv_results,
+            final_top_features=[],
+            frames_behavior=1250,
+            frames_not_behavior=3840,
+            bouts_behavior=42,
+            bouts_not_behavior=156,
+            training_time_ms=12345,
+            timestamp=datetime(2026, 1, 3, 14, 30, 45),
+            cv_grouping_strategy=CrossValidationGroupingStrategy.INDIVIDUAL,
+        )
+
+        report = generate_markdown_report(data_no_importance)
+
+        assert "## Feature Importance" in report
+        assert "not natively exposed by HistGradientBoosting" in report
+
     def test_report_without_cv_results(self, sample_training_data):
         """Test report generation when no cross-validation was performed."""
         # Create data with empty CV results

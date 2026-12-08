@@ -143,6 +143,25 @@ def test_multiclass_cross_validation_uses_multiclass_features(
         assert class_name in text
 
 
+def test_cross_validation_trains_with_the_given_n_jobs(
+    tmp_path: Path, patch_project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``n_jobs`` reaches the classifier that cross-validation trains."""
+    patch_project(_make_project(_make_features(n_groups=3)))
+    built_with: list[int] = []
+    real_init = MultiClassClassifier.__init__
+
+    def recording_init(self, *args, **kwargs) -> None:
+        built_with.append(kwargs["n_jobs"])
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(MultiClassClassifier, "__init__", recording_init)
+
+    _run(tmp_path, n_jobs=2)
+
+    assert built_with == [2]
+
+
 def test_multiclass_cross_validation_does_not_require_behavior(
     tmp_path: Path, patch_project, capsys: pytest.CaptureFixture[str]
 ) -> None:

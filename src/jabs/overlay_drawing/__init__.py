@@ -19,6 +19,10 @@ exports cannot drift apart:
 * the arena landmarks (:func:`draw_landmarks`), drawn by the on-screen
   :class:`~jabs.ui.player_widget.overlays.landmark_overlay.LandmarkOverlay` and by both
   exports.
+* the dynamic objects, such as fecal boli (:func:`draw_dynamic_object`), drawn by the
+  on-screen
+  :class:`~jabs.ui.player_widget.overlays.dynamic_object_overlay.DynamicObjectOverlay`
+  only so far.
 * the movement track (:func:`draw_identity_track`) and the marker that calls out one
   animal (:func:`draw_identity_marker`), drawn by the player only so far, though the
   exports could offer them now that the drawing is shared.
@@ -58,6 +62,13 @@ from .colors import (
     BEHAVIOR_COLOR,
     KEYPOINT_COLOR_MAP,
     NOT_BEHAVIOR_COLOR,
+)
+from .dynamic_objects import (
+    DYNAMIC_OBJECT_COLOR,
+    DYNAMIC_OBJECT_LINE_WIDTH,
+    DYNAMIC_OBJECT_RADIUS,
+    draw_dynamic_object,
+    sample_at_frame,
 )
 from .labels import (
     LABEL_MARKER_GAP,
@@ -114,6 +125,9 @@ __all__ = [
     "CLOSEST_FOV_MARKER_COLOR",
     "CLOSEST_MARKER_COLOR",
     "CLOSEST_MARKER_RADIUS",
+    "DYNAMIC_OBJECT_COLOR",
+    "DYNAMIC_OBJECT_LINE_WIDTH",
+    "DYNAMIC_OBJECT_RADIUS",
     "KEYPOINT_COLOR_MAP",
     "KEYPOINT_SIZE",
     "LABEL_MARKER_GAP",
@@ -133,6 +147,7 @@ __all__ = [
     "TRACK_LINE_WIDTH",
     "TRACK_PAST_COLOR",
     "TRACK_POINT_RADIUS",
+    "draw_dynamic_object",
     "draw_identity_bounding_box",
     "draw_identity_marker",
     "draw_identity_pose",
@@ -150,5 +165,6 @@ __all__ = [
     "native_segmentation_line_width",
     "pose_has_bounding_boxes",
     "pose_has_landmarks",
+    "sample_at_frame",
     "segmentation_prediction_color",
 ]

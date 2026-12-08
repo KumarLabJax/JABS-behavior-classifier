@@ -24,6 +24,8 @@ pytestmark = pytest.mark.skipif(SKIP_UI_TESTS, reason=SKIP_REASON)
 class _StubPose:
     """Minimal stand-in for PoseLike exposing what draw_identity_pose needs."""
 
+    num_frames = 10
+
     def __init__(self, num_keypoints: int, *, points_present: bool) -> None:
         self._n = num_keypoints
         self._present = points_present
@@ -141,6 +143,38 @@ def test_draw_identity_pose_skips_points_filtered_by_transform() -> None:
     )
 
     painter.drawEllipse.assert_not_called()
+
+
+@pytest.mark.parametrize("frame_index", [-1, 5, 6])
+def test_draw_identity_pose_skips_out_of_range_frame(frame_index: int) -> None:
+    """Out-of-range frames skip drawing before querying pose.get_points()."""
+
+    class _BoundedStubPose(_StubPose):
+        num_frames = 5
+
+        def get_points(
+            self, requested_frame: int, identity: int
+        ) -> tuple[np.ndarray | None, np.ndarray | None]:
+            if not (0 <= requested_frame < self.num_frames):
+                raise ValueError(f"frame {requested_frame} out of [0, {self.num_frames})")
+            return super().get_points(requested_frame, identity)
+
+    painter = MagicMock()
+    pose = _BoundedStubPose(len(KeypointIndex), points_present=True)
+
+    draw_identity_pose(
+        painter,
+        pose,
+        frame_index=frame_index,
+        identity=0,
+        to_output=_identity_transform,
+        keypoint_size=4,
+        line_width=2,
+        active=True,
+    )
+
+    painter.drawEllipse.assert_not_called()
+    painter.drawLine.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["legacy", "unified"])

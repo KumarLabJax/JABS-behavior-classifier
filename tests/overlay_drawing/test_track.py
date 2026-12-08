@@ -125,6 +125,14 @@ def test_a_track_at_the_start_of_the_video_does_not_run_off_the_front() -> None:
     assert _painted_columns(image).min() >= 10 - 2
 
 
+@pytest.mark.parametrize("frame_index", [-1, _FRAMES, _FRAMES + 5])
+def test_draw_identity_track_skips_out_of_range_frame(frame_index: int) -> None:
+    """Negative and past-end frame indices leave the image untouched."""
+    image = _draw(StubPose(), frame_index=frame_index)
+
+    assert _painted(image) == 0
+
+
 def _painted(image: QtGui.QImage) -> int:
     return sum(
         QtGui.QColor(image.pixel(x, y)).getRgb()[:3] != (0, 0, 0)

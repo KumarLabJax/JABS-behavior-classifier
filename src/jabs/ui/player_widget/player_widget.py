@@ -1,4 +1,5 @@
 import enum
+from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -630,6 +631,15 @@ class PlayerWidget(QtWidgets.QWidget):
         """Toggle or set the 'overlay landmarks' overlay state."""
         self._toggle_overlay("landmark_overlay_enabled", enabled)
 
+    def overlay_dynamic_objects(self, names: Set[str]) -> None:
+        """Set which of the pose file's dynamic objects are drawn.
+
+        Args:
+            names: Names of the dynamic objects to draw, e.g. ``{"fecal_boli"}``; names
+                the pose file does not record are ignored.
+        """
+        self._frame_widget.dynamic_objects_drawn = names
+
     def overlay_bounding_boxes(self, enabled: bool | None = None) -> None:
         """Toggle or set whether bounding boxes are drawn.
 
@@ -858,7 +868,11 @@ class PlayerWidget(QtWidgets.QWidget):
         that arrives after this one during playback, so the overlays would be drawn
         against the previous frame.
         """
-        self._frame_widget.update_frame(image, frame_number)
+        if frame_number < 0:
+            # a seek reached the end of the file, which comes with no image; keep
+            # showing the current frame rather than blanking it
+            return
+        self._frame_widget.update_frame(image, self._clamp_to_last_frame(frame_number))
 
     @QtCore.Slot(int)
     def _on_frame_number_changed(self, frame_number: int) -> None:
@@ -867,6 +881,12 @@ class PlayerWidget(QtWidgets.QWidget):
         Args:
             frame_number (int): The new frame number to display.
         """
+        if frame_number < 0:
+            # the player thread reports -1 when a seek reaches the end of the file;
+            # there is no frame to show, so leave the position where the seek put it
+            return
+        frame_number = self._clamp_to_last_frame(frame_number)
+
         # update the position slider and time display
         self._set_position(frame_number)
 
@@ -874,6 +894,23 @@ class PlayerWidget(QtWidgets.QWidget):
         if self._playback_range and frame_number >= self._playback_range.end_frame:
             self.stop()
             self.playback_finished.emit()
+
+    def _clamp_to_last_frame(self, frame_number: int) -> int:
+        """Clamp a frame number from the player thread to the video's last frame.
+
+        A video whose reported frame count is imprecise can decode a frame past that
+        count, but the slider, the frame label and every per-frame lookup in the rest of
+        the GUI only know frames ``0`` to ``num_frames - 1``.
+
+        Args:
+            frame_number: Frame number reported by the player thread.
+
+        Returns:
+            ``frame_number``, or the last frame of the video if it is past the end.
+        """
+        if self._video_stream is None:
+            return frame_number
+        return min(frame_number, self._video_stream.num_frames - 1)
 
     @QtCore.Slot()
     def _on_eof(self) -> None:

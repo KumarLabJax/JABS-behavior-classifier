@@ -142,3 +142,10 @@ def test_an_unusable_slot_is_no_pose(half_fov_degrees: float | None) -> None:
     pose = UnusableSubjectPose({0: (0, 0), 1: (30, 0), 2: (60, 0)}, unusable=0)
     assert closest_identity(pose, 0, 0, half_fov_degrees) is None
     assert closest_identity(pose, 1, 0, half_fov_degrees) == 2
+
+
+@pytest.mark.parametrize("bad_frame", [-1, 1, 5])
+def test_out_of_range_frame_returns_none(bad_frame: int) -> None:
+    """Out-of-range frame indices return None rather than raising IndexError."""
+    pose = StubPose({0: (0, 0), 1: (30, 0)})
+    assert closest_identity(pose, 0, bad_frame) is None

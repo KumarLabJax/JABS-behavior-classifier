@@ -183,6 +183,7 @@ class CentralWidget(QtWidgets.QWidget):
         # timeline widgets
         self._jabs_timeline = BehaviorTimelineWidget(self)
         self._jabs_timeline.identity_selected.connect(self._select_identity_by_index)
+        self._jabs_timeline.frame_seek_requested.connect(self.seek_to_frame_only)
 
         # video player
         self._player_widget = PlayerWidget(self)
@@ -1178,13 +1179,14 @@ class CentralWidget(QtWidgets.QWidget):
         self._training_thread.training_complete.connect(self._training_thread_complete)
         self._training_thread.error_callback.connect(self._training_thread_error_callback)
         self._training_thread.update_progress.connect(self._update_training_progress)
-        self._training_thread.current_status.connect(lambda m: self.status_message.emit(m, 0))
+        self._training_thread.current_status.connect(self._update_training_status)
         self._training_thread.training_report.connect(self._on_training_report)
         self._training_thread.cv_warning.connect(self._on_cv_warning)
 
         # setup progress dialog
-        # use one task for reading features from each video, plus one for training, plus one each for cross validation iterations.
-        total_steps = self._project.video_manager.num_videos + 1
+        # use one task for reading features from each video, one each for cross
+        # validation iterations, plus three final phases (train, save, report).
+        total_steps = self._project.video_manager.num_videos + 3
         if self._controls.all_kfold:
             if self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
                 behavior_names = [MULTICLASS_NONE_BEHAVIOR, *self._controls.behaviors]
@@ -1552,6 +1554,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._project.invalidate_feature_cache_status(self._classification_targets)
         self._classification_targets = None
         self.feature_cache_changed.emit()
+
+    def _update_training_status(self, message: str) -> None:
+        """Update both the status bar and the modal training progress dialog."""
+        self.status_message.emit(message, 0)
+        if self._progress_dialog is not None:
+            self._progress_dialog.set_status(message)
 
     def _update_training_progress(self, step: int) -> None:
         """update progress bar with the number of completed tasks"""
@@ -2272,7 +2280,9 @@ class CentralWidget(QtWidgets.QWidget):
         if user clicks on one of the mice, make that one active
         """
         clicked_identity = None
-        if self._pose_est is not None:
+        # a frame outside the pose data has no hulls to click on; without this check a
+        # frame past the end raises IndexError and -1 wraps around to the last frame
+        if self._pose_est is not None and 0 <= self._curr_frame_index < self._pose_est.num_frames:
             pt = Point(event["x"], event["y"])
             for i, ident in enumerate(self._pose_est.identities):
                 c_hulls = self._pose_est.get_identity_convex_hulls(ident)
@@ -2925,9 +2935,14 @@ class CentralWidget(QtWidgets.QWidget):
         num_frames = self._player_widget.num_frames
         if num_frames <= 0:
             return
+        clamped = max(0, min(int(frame_idx), num_frames - 1))
         if self._player_widget.is_playing_or_pending:
             self._player_widget.stop()
-        clamped = max(0, min(int(frame_idx), num_frames - 1))
+            # Frames the player thread queued before it stopped are still waiting in the
+            # event loop, and each one moves the slider. Seek after they have been
+            # delivered so the last of them doesn't override the seek.
+            QtCore.QTimer.singleShot(0, lambda: self._player_widget.seek_to_frame(clamped))
+            return
         self._player_widget.seek_to_frame(clamped)
 
     def sync_external_video_labels(

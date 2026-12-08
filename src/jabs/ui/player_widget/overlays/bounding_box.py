@@ -90,123 +90,124 @@ class BoundingBoxOverlay(Overlay):
 
         # save the painter state so that we can restore later
         painter.save()
-        painter.setClipRect(frame_rect)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        painter.setFont(self._label_font)
+        try:
+            painter.setClipRect(frame_rect)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            painter.setFont(self._label_font)
 
-        identity_text_height = self._font_metrics.height()
+            identity_text_height = self._font_metrics.height()
+            frame = self.parent.current_frame
 
-        for identity in identities:
-            # bbox format is [upper_left_x, upper_left_y], [lower_right_x, lower_right_y]
-            bboxes = pose.get_bounding_boxes(identity)
-            if bboxes is None:
-                continue
-            bbox = bboxes[self.parent.current_frame]
+            for identity in identities:
+                # bbox format is [upper_left_x, upper_left_y], [lower_right_x, lower_right_y]
+                bboxes = pose.get_bounding_boxes(identity)
+                if bboxes is None or frame < 0 or frame >= len(bboxes):
+                    continue
+                bbox = bboxes[frame]
 
-            top_left = self._convert_coordinates((bbox[0, 0], bbox[0, 1]), crop_rect)
-            bottom_right = self._convert_coordinates((bbox[1, 0], bbox[1, 1]), crop_rect)
+                top_left = self._convert_coordinates((bbox[0, 0], bbox[0, 1]), crop_rect)
+                bottom_right = self._convert_coordinates((bbox[1, 0], bbox[1, 1]), crop_rect)
 
-            x1, y1 = top_left.x(), top_left.y()
-            x2, y2 = bottom_right.x(), bottom_right.y()
+                x1, y1 = top_left.x(), top_left.y()
+                x2, y2 = bottom_right.x(), bottom_right.y()
 
-            # Skip degenerate or invalid boxes (zero/negative width/height)
-            if not (x2 > x1 and y2 > y1):
-                continue
+                # Skip degenerate or invalid boxes (zero/negative width/height)
+                if not (x2 > x1 and y2 > y1):
+                    continue
 
-            # Skip if the bbox is completely outside the frame
-            # this also handles missing bounding boxes, which are set to [-1, -1], [-1, -1]
-            if x2 < frame_left or x1 > frame_right or y2 < frame_top or y1 > frame_bottom:
-                continue
+                # Skip if the bbox is completely outside the frame
+                # this also handles missing bounding boxes, which are set to [-1, -1], [-1, -1]
+                if x2 < frame_left or x1 > frame_right or y2 < frame_top or y1 > frame_bottom:
+                    continue
 
-            # set up the bounding box
-            base_color = (
-                self._get_accent_color()
-                if self.parent.is_drawn_active(identity)
-                else self._get_highlight_color()
-            )
-            pen = QtGui.QPen(base_color)
-            pen.setWidth(self._line_width)
-            painter.setPen(pen)
-            painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-            bbox_rect = QtCore.QRectF(x1, y1, x2 - x1, y2 - y1)
-
-            # only draw the portion of the bbox that intersects the visible frame
-            # note: this means if the bbox is partially offscreen due to cropping the video, we resize it
-            # to fit. We could just draw the full box, which will be clipped by the painter's clip rect,
-            # but this looks better.
-            bbox_draw_rect = bbox_rect.intersected(frame_rect)
-            if bbox_draw_rect.isEmpty():
-                continue
-            painter.drawRect(bbox_draw_rect)
-
-            display_id = pose.identity_index_to_display(identity)
-
-            # draw a "tab" above the upper-left corner of the bounding box to display the identity
-            eartag_renderer = self._eartags.get_icon(display_id)
-            if eartag_renderer and eartag_renderer.isValid():
-                # make the icon height match the text height so the tab height is consistent
-                default_size = eartag_renderer.defaultSize()
-                if default_size.width() > 0 and default_size.height() > 0:
-                    icon_h = identity_text_height
-                    icon_w = int(icon_h * default_size.width() / default_size.height())
-                else:
-                    icon_w = icon_h = identity_text_height
-                has_icon = True
-            else:
-                has_icon = False
-                icon_w = 0
-                icon_h = 0
-
-            # Tab width depends on whether we draw an icon or text, height is consistent either way
-            if has_icon and icon_w > 0:
-                tab_w = icon_w + 2 * TAB_PADDING
-            else:
-                tab_w = self._font_metrics.horizontalAdvance(display_id) + 2 * TAB_PADDING
-            tab_h = identity_text_height + 2 * TAB_PADDING
-
-            # Position: prefer above the box; clamp to keep the tab fully inside frame_rect
-            # Horizontal clamp
-            tab_x = max(frame_left, min(x1, frame_right - tab_w))
-
-            # Vertical: anchor to the visible top edge of the bbox, not the offscreen y1
-            visible_top = max(y1, frame_top)
-            desired_tab_y = visible_top - tab_h  # prefer above the visible top
-            if desired_tab_y >= frame_top:
-                tab_y = desired_tab_y
-            else:
-                # place flush with the visible top edge; clamp if needed
-                tab_y = visible_top
-                if tab_y + tab_h > frame_bottom:
-                    tab_y = frame_bottom - tab_h
-
-            # If the tab is larger than the frame itself, skip drawing it
-            if tab_w > frame_rect.width() or tab_h > frame_rect.height():
-                painter.restore()
-                continue
-
-            tab_rect = QtCore.QRectF(tab_x, tab_y, tab_w, tab_h)
-
-            # Save for hit-testing in mouse handler
-            self._tab_rects.append((identity, QtCore.QRectF(tab_rect)))
-
-            painter.setBrush(QtGui.QBrush(TAB_FILL_COLOR))
-            painter.setPen(QtGui.QPen(base_color, self._line_width))
-            painter.drawRect(tab_rect)
-
-            # Draw icon or text centered within the tab
-            if has_icon and icon_w > 0 and icon_h > 0:
-                icon_rect = QtCore.QRectF(
-                    tab_rect.x() + (tab_rect.width() - icon_w) / 2.0,
-                    tab_rect.y() + (tab_rect.height() - icon_h) / 2.0,
-                    icon_w,
-                    icon_h,
+                # set up the bounding box
+                base_color = (
+                    self._get_accent_color()
+                    if self.parent.is_drawn_active(identity)
+                    else self._get_highlight_color()
                 )
-                eartag_renderer.render(painter, icon_rect)
-            else:
-                painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255)))
-                painter.drawText(tab_rect, QtCore.Qt.AlignmentFlag.AlignCenter, display_id)
+                pen = QtGui.QPen(base_color)
+                pen.setWidth(self._line_width)
+                painter.setPen(pen)
+                painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+                bbox_rect = QtCore.QRectF(x1, y1, x2 - x1, y2 - y1)
 
-        painter.restore()
+                # only draw the portion of the bbox that intersects the visible frame
+                # note: this means if the bbox is partially offscreen due to cropping the video, we resize it
+                # to fit. We could just draw the full box, which will be clipped by the painter's clip rect,
+                # but this looks better.
+                bbox_draw_rect = bbox_rect.intersected(frame_rect)
+                if bbox_draw_rect.isEmpty():
+                    continue
+                painter.drawRect(bbox_draw_rect)
+
+                display_id = pose.identity_index_to_display(identity)
+
+                # draw a "tab" above the upper-left corner of the bounding box to display the identity
+                eartag_renderer = self._eartags.get_icon(display_id)
+                if eartag_renderer and eartag_renderer.isValid():
+                    # make the icon height match the text height so the tab height is consistent
+                    default_size = eartag_renderer.defaultSize()
+                    if default_size.width() > 0 and default_size.height() > 0:
+                        icon_h = identity_text_height
+                        icon_w = int(icon_h * default_size.width() / default_size.height())
+                    else:
+                        icon_w = icon_h = identity_text_height
+                    has_icon = True
+                else:
+                    has_icon = False
+                    icon_w = 0
+                    icon_h = 0
+
+                # Tab width depends on whether we draw an icon or text, height is consistent either way
+                if has_icon and icon_w > 0:
+                    tab_w = icon_w + 2 * TAB_PADDING
+                else:
+                    tab_w = self._font_metrics.horizontalAdvance(display_id) + 2 * TAB_PADDING
+                tab_h = identity_text_height + 2 * TAB_PADDING
+
+                # Position: prefer above the box; clamp to keep the tab fully inside frame_rect
+                # Horizontal clamp
+                tab_x = max(frame_left, min(x1, frame_right - tab_w))
+
+                # Vertical: anchor to the visible top edge of the bbox, not the offscreen y1
+                visible_top = max(y1, frame_top)
+                desired_tab_y = visible_top - tab_h  # prefer above the visible top
+                if desired_tab_y >= frame_top:
+                    tab_y = desired_tab_y
+                else:
+                    # place flush with the visible top edge; clamp if needed
+                    tab_y = visible_top
+                    if tab_y + tab_h > frame_bottom:
+                        tab_y = frame_bottom - tab_h
+
+                # If the tab is larger than the frame itself, skip drawing it
+                if tab_w > frame_rect.width() or tab_h > frame_rect.height():
+                    continue
+
+                tab_rect = QtCore.QRectF(tab_x, tab_y, tab_w, tab_h)
+
+                # Save for hit-testing in mouse handler
+                self._tab_rects.append((identity, QtCore.QRectF(tab_rect)))
+
+                painter.setBrush(QtGui.QBrush(TAB_FILL_COLOR))
+                painter.setPen(QtGui.QPen(base_color, self._line_width))
+                painter.drawRect(tab_rect)
+
+                # Draw icon or text centered within the tab
+                if has_icon and icon_w > 0 and icon_h > 0:
+                    icon_rect = QtCore.QRectF(
+                        tab_rect.x() + (tab_rect.width() - icon_w) / 2.0,
+                        tab_rect.y() + (tab_rect.height() - icon_h) / 2.0,
+                        icon_w,
+                        icon_h,
+                    )
+                    eartag_renderer.render(painter, icon_rect)
+                else:
+                    painter.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255)))
+                    painter.drawText(tab_rect, QtCore.Qt.AlignmentFlag.AlignCenter, display_id)
+        finally:
+            painter.restore()
 
     def handle_mouse_press(self, event: QtGui.QMouseEvent) -> bool:
         """Handle mouse press events to detect clicks on bounding box tabs.

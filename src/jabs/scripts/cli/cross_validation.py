@@ -34,8 +34,7 @@ from jabs.core.enums import (
     ProjectDistanceUnit,
 )
 from jabs.project import Project
-
-N_JOBS = 4
+from jabs.scripts.n_jobs_option import ALL_CORES
 
 # Multi-class cross-validation covers every behavior at once, so reports and MLflow
 # runs are named for the mode rather than for a single behavior.
@@ -235,6 +234,7 @@ def run_cross_validation(
     mlflow_tags: dict[str, str] | None = None,
     mlflow_log_report: bool = True,
     mlflow_log_annotations: bool = True,
+    n_jobs: int = ALL_CORES,
 ) -> None:
     """Run cross-validation for a JABS project from the command line.
 
@@ -275,6 +275,8 @@ def run_cross_validation(
         mlflow_log_annotations (bool): Whether to upload a zip of the project's
           ``jabs/annotations`` directory as an MLflow artifact, capturing the labels
           the run was computed from. Only used when ``mlflow_enabled`` is True.
+        n_jobs (int): Number of CPU threads to train and predict with; -1 uses all
+          available cores.
 
     Raises:
         MlflowLoggingError: If MLflow logging is requested but fails. The
@@ -320,7 +322,7 @@ def run_cross_validation(
         evaluate_postprocessing = False
         report_name = MULTICLASS_REPORT_NAME
         classifier = MultiClassClassifier(
-            behavior_names, classifier_type=classifier_type, n_jobs=N_JOBS
+            behavior_names, classifier_type=classifier_type, n_jobs=n_jobs
         )
         settings = classifier.project_settings or project.get_project_defaults()
     else:
@@ -330,7 +332,7 @@ def run_cross_validation(
         if behavior not in project.settings_manager.behavior_names:
             raise ValueError(f"The specified behavior '{behavior}' is not found in the project.")
         report_name = behavior
-        classifier = Classifier(classifier=classifier_type, n_jobs=N_JOBS)
+        classifier = Classifier(classifier=classifier_type, n_jobs=n_jobs)
         settings = project.settings_manager.get_behavior(behavior)
 
         # None means "use the behavior's saved setting", matching how the grouping
@@ -461,40 +463,52 @@ def run_cross_validation(
                 "metrics (no enabled stages, or no scorable held-out frames).[/yellow]"
             )
 
-    # train final model on all data
-    with console.status(
-        "Training final model on all labeled data for feature importance...", spinner="dots"
-    ):
-        if is_multiclass:
-            # the features collected for cross-validation already cover every behavior
-            final_top_features = _train_final_multiclass(classifier, features, settings)
-        else:
-            features, _ = project.get_labeled_features(behavior)
-            full_dataset = classifier.combine_data(features["per_frame"], features["window"])
-            feature_names = full_dataset.columns.to_list()
-            # cross-validation folds set these as a side effect, but a run with no
-            # valid splits reaches the final fit without them
-            classifier.behavior_name = behavior
-            classifier.set_project_settings(project, behavior)
-            classifier.train(
-                {
-                    "training_data": full_dataset,
-                    "training_labels": features["labels"],
-                    "feature_names": feature_names,
-                },
-                random_seed=FINAL_TRAIN_SEED,
-            )
-            final_top_features = classifier.get_feature_importance(limit=10)
+    # train final model on all data for classifiers that expose feature importances
+    if not classifier.supports_feature_importance:
+        final_top_features: list[tuple[str, float]] = []
+        console.print(
+            f"\n[dim]Feature importances are not natively exposed by {classifier_type.value}; "
+            "skipping final full-data fit.[/dim]"
+        )
+    else:
+        with console.status(
+            "Training final model on all labeled data for feature importance...", spinner="dots"
+        ):
+            if is_multiclass:
+                # the features collected for cross-validation already cover every behavior
+                final_top_features = _train_final_multiclass(classifier, features, settings)
+            else:
+                features, _ = project.get_labeled_features(behavior)
+                full_dataset = classifier.combine_data(features["per_frame"], features["window"])
+                feature_names = full_dataset.columns.to_list()
+                # cross-validation folds set these as a side effect, but a run with no
+                # valid splits reaches the final fit without them
+                classifier.behavior_name = behavior
+                classifier.set_project_settings(project, behavior)
+                classifier.train(
+                    {
+                        "training_data": full_dataset,
+                        "training_labels": features["labels"],
+                        "feature_names": feature_names,
+                    },
+                    random_seed=FINAL_TRAIN_SEED,
+                )
+                final_top_features = classifier.get_feature_importance(limit=10)
 
-    # output final top features
-    console.print("\nTop 10 Features from Final Model Trained on All Data:")
-    feature_table = Table(title="Final Model Feature Importance")
-    feature_table.add_column("Rank", justify="right")
-    feature_table.add_column("Feature Name", justify="left")
-    feature_table.add_column("Importance", justify="right")
-    for rank, (feature, importance) in enumerate(final_top_features, start=1):
-        feature_table.add_row(str(rank), feature, f"{importance:.2f}")
-    console.print(feature_table)
+        # output final top features
+        console.print("\nTop 10 Features from Final Model Trained on All Data:")
+        if final_top_features:
+            feature_table = Table(title="Final Model Feature Importance")
+            feature_table.add_column("Rank", justify="right")
+            feature_table.add_column("Feature Name", justify="left")
+            feature_table.add_column("Importance", justify="right")
+            for rank, (feature, importance) in enumerate(final_top_features, start=1):
+                feature_table.add_row(str(rank), feature, f"{importance:.2f}")
+            console.print(feature_table)
+        else:
+            console.print(
+                f"[dim]Feature importances are not natively exposed by {classifier_type.value}.[/dim]"
+            )
 
     # Prepare training report
     elapsed_ms = int((time.perf_counter_ns() - t0_ns) // 1_000_000)

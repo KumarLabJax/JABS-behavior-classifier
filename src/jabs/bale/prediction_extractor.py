@@ -20,6 +20,7 @@ import numpy as np
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.core.utils import contiguous_true_runs
 from jabs.io.annotations import read_document
 from jabs.project.track_labels import TrackLabels
 
@@ -30,20 +31,6 @@ if TYPE_CHECKING:
     from jabs.project import Project
 
 logger = logging.getLogger(__name__)
-
-
-def _contiguous_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    """Return inclusive `(start, end)` frame intervals for contiguous True runs in `mask`."""
-    if mask.size == 0 or not np.any(mask):
-        return []
-    padded = np.empty(mask.size + 2, dtype=np.int8)
-    padded[0] = 0
-    padded[1:-1] = mask.astype(np.int8, copy=False)
-    padded[-1] = 0
-    diff = np.diff(padded)
-    starts = np.flatnonzero(diff == 1)
-    ends = np.flatnonzero(diff == -1) - 1
-    return [(int(s), int(e)) for s, e in zip(starts, ends, strict=True)]
 
 
 def _lookup_identity_arr(d: dict[Any, Any] | None, ident: Any) -> Any:
@@ -357,7 +344,7 @@ def collect_predicted_bout_records(
                         unlabeled_mask[max(0, s_a) : min(n_frames, e_a + 1)] = False
 
                     pos_mask = (active_arr[:n_frames] == cls_idx) & unlabeled_mask
-                    for s, e in _contiguous_true_runs(pos_mask):
+                    for s, e in contiguous_true_runs(pos_mask):
                         dur = e - s + 1
                         if dur < min_bout_frames:
                             continue
@@ -427,7 +414,7 @@ def collect_predicted_bout_records(
                 pos_mask = (
                     active_arr[:n_frames] == TrackLabels.Label.BEHAVIOR.value
                 ) & unlabeled_mask
-                for s, e in _contiguous_true_runs(pos_mask):
+                for s, e in contiguous_true_runs(pos_mask):
                     dur = e - s + 1
                     if dur < min_bout_frames:
                         continue
@@ -633,7 +620,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
             p_raw = probs_all[:, c_idx]
             p_smooth = smooth_probs[:, c_idx]
             pos_mask = (smooth_top == c_idx) & (p_smooth >= 0.42) & unlabeled_mask
-            for s, e in _contiguous_true_runs(pos_mask):
+            for s, e in contiguous_true_runs(pos_mask):
                 dur = e - s + 1
                 if dur < min_bout_frames:
                     continue

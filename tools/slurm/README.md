@@ -60,6 +60,13 @@ Common adjustments:
     --extra-arg --skip-window-cache
 ```
 
+`--cpus N` (default 1) requests `N` CPUs per task with `--cpus-per-task`. Each task passes
+its actual allocation, `SLURM_CPUS_PER_TASK`, to `jabs-classify` as `-j`, so a
+`--sbatch-arg --cpus-per-task` override applies too, and classifier training and
+prediction stay within the allocation. Feature computation is not parallelized, so extra CPUs mostly
+help with `--training`, where each task trains its own classifier. JABS 0.52.1 and
+earlier have no `-j` option; with those the worker detects that and leaves it off.
+
 ## Postprocessing
 
 ```bash

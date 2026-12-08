@@ -22,6 +22,8 @@ jobs:
           version: "latest"
       - name: Install dependencies with uv
         run: uv sync --only-group docs
+      - name: Copy user guide into docs
+        run: ./dev/docs.sh copy
       - name: Build docs
         run: |
           set -o pipefail

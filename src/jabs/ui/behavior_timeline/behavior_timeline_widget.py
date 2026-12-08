@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from contextlib import suppress
 from enum import IntEnum
 
@@ -36,9 +37,14 @@ from ..colors import (
 )
 from .frame_ruler_widget import FrameRulerWidget
 from .track_widgets import LabelTrackWidget, PredictionTrackWidget
+from .track_widgets.label_detail_bar import LabelDetailBar
+from .track_widgets.label_overview_bar import LabelOverviewBar
 from .track_widgets.per_class_prediction_track_widget import (
     PerClassPredictionTrackWidget,
 )
+
+# Timeline bars that map a double-click to a frame to seek to.
+_SEEK_BARS = (LabelOverviewBar, LabelDetailBar)
 
 
 class _BehaviorLegendWidget(QWidget):
@@ -193,6 +199,7 @@ class BehaviorTimelineWidget(QWidget):
         ACTIVE = 1
 
     identity_selected = Signal(int)
+    frame_seek_requested = Signal(int)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -213,8 +220,11 @@ class BehaviorTimelineWidget(QWidget):
         self._per_class_separators: list[QFrame | None] = []
         self._identity_frames: list[QFrame] = []
         self._widget_to_identity_index: dict[QObject, int] = {}
+        # (frame, time.monotonic()) under a press that made another animal active
+        self._switch_press: tuple[int, float] | None = None
         self._identity_selector_widget: _IdentitySelectorWidget | None = None
         self._frame_labels = FrameRulerWidget(self)
+        self._frame_labels.frame_seek_requested.connect(self._on_seek_requested)
         self._pose: PoseLike | None = None
 
         self._classifier_mode: ClassifierMode = ClassifierMode.BINARY
@@ -241,6 +251,7 @@ class BehaviorTimelineWidget(QWidget):
         widget = LabelTrackWidget(parent, compact=self._identity_mode == self.IdentityMode.ALL)
         widget.num_frames = self.num_frames
         widget.framerate = self.framerate
+        widget.frame_seek_requested.connect(self._on_seek_requested)
         return widget
 
     def _prediction_overview_widget_factory(self, parent) -> PredictionTrackWidget:
@@ -250,6 +261,7 @@ class BehaviorTimelineWidget(QWidget):
         )
         widget.num_frames = self.num_frames
         widget.framerate = self.framerate
+        widget.frame_seek_requested.connect(self._on_seek_requested)
         return widget
 
     @property
@@ -504,6 +516,7 @@ class BehaviorTimelineWidget(QWidget):
                 none_pw.framerate = self.framerate
                 none_pw.set_color_lut(self._build_none_lut())
                 none_pw.setVisible(False)
+                none_pw.frame_seek_requested.connect(self._on_seek_requested)
                 prediction_widgets.append(none_pw)
                 for behavior_name in self._behavior_names:
                     pw = PerClassPredictionTrackWidget(frame, compact=True)
@@ -511,6 +524,7 @@ class BehaviorTimelineWidget(QWidget):
                     pw.framerate = self.framerate
                     pw.set_color_lut(self._build_class_lut(behavior_name))
                     pw.setVisible(False)
+                    pw.frame_seek_requested.connect(self._on_seek_requested)
                     prediction_widgets.append(pw)
             else:
                 combined_pw = None
@@ -570,6 +584,7 @@ class BehaviorTimelineWidget(QWidget):
             self._active_identity_index = None
         self._update_frame_border()
 
+        self._frame_labels.set_num_frames(self._num_frames)
         self._layout.addWidget(self._frame_labels)
         if identity_display_names:
             self._identity_selector_widget = _IdentitySelectorWidget(
@@ -699,6 +714,10 @@ class BehaviorTimelineWidget(QWidget):
 
         Ignored while a label selection is in progress so a click on another
         animal's row does not transfer the active selection to that animal.
+
+        A left double-click that reaches the row, because no timeline bar under the second
+        press handled it, seeks to the frame under the first press if that press made
+        another animal active (see :meth:`_remember_switch_press`).
         """
         if (
             event.type() == QEvent.Type.MouseButtonPress
@@ -709,8 +728,71 @@ class BehaviorTimelineWidget(QWidget):
         ):
             ident_idx = self._widget_to_identity_index.get(watched)
             if ident_idx is not None:
+                if ident_idx != self._active_identity_index:
+                    self._remember_switch_press(watched, event)
                 self.identity_selected.emit(ident_idx)
+        elif (
+            event.type() == QEvent.Type.MouseButtonDblClick
+            and isinstance(event, QMouseEvent)
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            frame = self._take_switch_press_frame()
+            if frame is not None:
+                self.frame_seek_requested.emit(frame)
         return super().eventFilter(watched, event)
+
+    def _remember_switch_press(self, root: QObject, event: QMouseEvent) -> None:
+        """Record the frame under a press that is about to make another animal active.
+
+        Making an animal active can expand its bars, which moves different widgets under
+        the cursor before the second press of a double-click arrives. That press can then
+        land on a bar with a different frame mapping, so a double-click seeks to the frame
+        the first press was aimed at instead.
+
+        Args:
+            root: The animal's row widget, which the press propagated to.
+            event: The press, with its position in ``root``'s coordinates.
+        """
+        self._switch_press = None
+        if not isinstance(root, QWidget):
+            return
+        position = event.position()
+        bar = root.childAt(position.toPoint())
+        while bar is not None and bar is not root and not isinstance(bar, _SEEK_BARS):
+            bar = bar.parentWidget()
+        if not isinstance(bar, _SEEK_BARS):
+            return
+        frame = bar.frame_at_x(bar.mapFrom(root, position).x())
+        if frame is not None:
+            self._switch_press = (frame, time.monotonic())
+
+    def _take_switch_press_frame(self) -> int | None:
+        """Return and clear the frame from :meth:`_remember_switch_press`.
+
+        Returns:
+            The recorded frame, or None if there is none or the press was longer ago than
+            the double-click interval.
+        """
+        pressed, self._switch_press = self._switch_press, None
+        if pressed is None:
+            return None
+        frame, pressed_at = pressed
+        if time.monotonic() - pressed_at > QApplication.doubleClickInterval() / 1000:
+            return None
+        return frame
+
+    @Slot(int)
+    def _on_seek_requested(self, frame: int) -> None:
+        """Forward a double-click seek from a timeline bar or the frame ruler.
+
+        If the double-click's first press made another animal active, the seek uses the
+        frame under that press rather than ``frame`` (see :meth:`_remember_switch_press`).
+
+        Args:
+            frame: The frame the double-clicked widget mapped the click to.
+        """
+        pressed_frame = self._take_switch_press_frame()
+        self.frame_seek_requested.emit(frame if pressed_frame is None else pressed_frame)
 
     def _update_frame_border(self):
         """Update the frame border for the active identity."""

@@ -68,10 +68,12 @@ class VideoPlayerSettingsGroup(SettingsGroup):
             <p>Disable this option to reset the viewport back to the full uncropped frame
             every time a new video is loaded.</p>
 
-            <p>While zoomed/cropped on a video, you can click and drag to pan the viewport,
-            use the mouse scroll wheel or trackpad to zoom in or out at the cursor, or click
-            the <b>Follow active animal</b> crosshair badge to automatically keep the selected
-            mouse centered.</p>
+            <p>You can zoom directly with the mouse scroll wheel, two-finger scroll, or
+            trackpad pinch, and click and drag to pan the viewport even while the video is
+            playing. When zoomed, click the <b>Follow active animal</b> crosshair badge to
+            follow the selected mouse automatically (smoothing pose jitter, holding steady on
+            small in-place movements, and re-centering immediately on timeline seeks or animal
+            switches).</p>
             """
         )
         help_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import numpy as np
 import numpy.typing as npt
-from PySide6.QtCore import QSize, Qt, Slot
+from PySide6.QtCore import QSize, Qt, Signal, Slot
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QMouseEvent,
     QPainter,
     QPaintEvent,
     QPen,
@@ -23,6 +24,7 @@ from ...colors import (
 )
 from .timeline_util import (
     DETAIL_WINDOW_SIZE,
+    detail_x_to_frame,
     draw_frame_colors,
     frame_edge_x,
     render_search_hits,
@@ -42,6 +44,9 @@ class LabelDetailBar(QWidget):
         *args: Additional positional arguments for QWidget.
         **kwargs: Additional keyword arguments for QWidget.
     """
+
+    #: Emitted with the target frame index when the user double-clicks the bar.
+    frame_seek_requested = Signal(int)
 
     _BORDER_COLOR = QColor(212, 212, 212)
 
@@ -155,6 +160,29 @@ class LabelDetailBar(QWidget):
         super().resizeEvent(event)
         w = self.size().width()
         self._frame_width = w / self._window_frames_total if w > 0 else 0.0
+
+    def frame_at_x(self, x: float) -> int | None:
+        """Return the frame at widget x-coordinate ``x``, or None if there is none.
+
+        Args:
+            x: Horizontal position in this widget's coordinates.
+
+        Returns:
+            The frame a double-click at ``x`` seeks to.
+        """
+        return detail_x_to_frame(
+            x, self.width(), self._current_frame, self._window_size, self._num_frames
+        )
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        """Seek to the clicked frame when double-clicking with the left mouse button."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            frame = self.frame_at_x(event.position().x())
+            if frame is not None:
+                self.frame_seek_requested.emit(frame)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         """Handle widget paint events.

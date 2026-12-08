@@ -44,6 +44,11 @@ Sizing note:
   --files-per-task times the worst case time per file must fit inside --time.
   The defaults (16 files, 4 hours) assume 15 minutes per file.
 
+CPU note:
+  Each task passes its Slurm CPU allocation (SLURM_CPUS_PER_TASK: --cpus, or
+  a --sbatch-arg --cpus-per-task override) to jabs-classify as -j, capping
+  classifier training and prediction at it.
+
 USAGE
     jabs_common_usage
 }

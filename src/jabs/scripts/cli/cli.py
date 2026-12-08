@@ -8,6 +8,7 @@ functionality from existing JABS scripts such as `jabs-init` or `jabs-merge`).
 """
 
 import json
+from collections.abc import Container
 from pathlib import Path
 
 import click
@@ -22,6 +23,7 @@ from jabs.project import (
     export_training_data_multiclass,
     get_videos_to_prune,
 )
+from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from .compute_features import compute_features_command
 from .convert_parquet import convert_parquet_command
@@ -40,11 +42,32 @@ from .update_pose import update_pose_command
 
 # find out which classifiers are supported in this environment
 CLASSIFIER_CHOICES = Classifier().classifier_choices()
-DEFAULT_CLASSIFIER: str = (
-    ClassifierType.XGBOOST.value.lower()
-    if ClassifierType.XGBOOST in CLASSIFIER_CHOICES
-    else ClassifierType.RANDOM_FOREST.value.lower()
-)
+
+
+def default_classifier_name(choices: Container[ClassifierType]) -> str:
+    """Return the default value for a ``--classifier`` option.
+
+    The ``--classifier`` options below accept ``ClassifierType`` *names* (see their
+    ``click.Choice``), so the default has to be a name as well: the enum's ``value`` is
+    a display string, and ``ClassifierType.RANDOM_FOREST.value`` ("Random Forest") is
+    not a valid choice.
+
+    Args:
+        choices: Classifier types available in this environment.
+
+    Returns:
+        A lowercased ``ClassifierType`` name: XGBoost when it is available, otherwise
+        RandomForest, which is always available.
+    """
+    preferred = (
+        ClassifierType.XGBOOST
+        if ClassifierType.XGBOOST in choices
+        else ClassifierType.RANDOM_FOREST
+    )
+    return preferred.name.lower()
+
+
+DEFAULT_CLASSIFIER: str = default_classifier_name(CLASSIFIER_CHOICES)
 
 
 @click.group(context_settings={"max_content_width": 120})
@@ -89,11 +112,9 @@ cli.add_command(link_nwb_video_command)
 @click.option(
     "--classifier",
     "classifier",
-    default="xgboost"
-    if ClassifierType.XGBOOST in CLASSIFIER_CHOICES
-    else ClassifierType.RANDOM_FOREST.name.lower(),
+    default=DEFAULT_CLASSIFIER,
     type=click.Choice([c.name for c in CLASSIFIER_CHOICES], case_sensitive=False),
-    help="Default classifier set in the training file. Default is 'xgboost'.",
+    help=f"Default classifier set in the training file. Default is '{DEFAULT_CLASSIFIER}'.",
 )
 @click.option(
     "--outfile",
@@ -428,6 +449,7 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
     help="With --mlflow, skip uploading the zipped jabs/annotations directory. "
     "No-op without --mlflow.",
 )
+@n_jobs_option
 @click.pass_context
 def cross_validation(
     ctx: click.Context,
@@ -444,6 +466,7 @@ def cross_validation(
     mlflow_tags: tuple[str, ...],
     mlflow_no_report: bool,
     mlflow_no_annotations: bool,
+    n_jobs: int | None,
 ):
     """Run leave-one-group-out cross-validation for a JABS project."""
     if report_file is not None and report_file.suffix.lower() not in {".md", ".json"}:
@@ -508,6 +531,7 @@ def cross_validation(
             mlflow_tags=parsed_mlflow_tags,
             mlflow_log_report=not mlflow_no_report,
             mlflow_log_annotations=not mlflow_no_annotations,
+            n_jobs=resolve_n_jobs(n_jobs),
         )
     except MlflowLoggingError:
         # Cross-validation and the report succeeded; only the optional MLflow

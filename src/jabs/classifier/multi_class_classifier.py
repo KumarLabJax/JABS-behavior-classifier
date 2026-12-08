@@ -222,7 +222,7 @@ class MultiClassClassifier(BaseClassifier):
 
         clf = self._create_classifier(random_seed=random_seed)
         cleaned = self._clean_features(features)
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             self._classifier = clf.fit(cleaned, multiclass_labels)
 
@@ -247,10 +247,12 @@ class MultiClassClassifier(BaseClassifier):
             or -1 for frames with no pose data.
         """
         cleaned = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             # ravel() normalizes CatBoost MultiClass, which returns (n, 1).
-            result = np.ravel(self._classifier.predict(cleaned)).astype(np.int8)
+            result = np.ravel(self._classifier.predict(cleaned, **self._predict_kwargs())).astype(
+                np.int8
+            )
 
         if frame_indexes is not None:
             result_adjusted = np.full(result.shape, -1, dtype=np.int8)
@@ -277,9 +279,11 @@ class MultiClassClassifier(BaseClassifier):
             behaviors. Column 0 is the ``MULTICLASS_NONE_BEHAVIOR`` class.
         """
         cleaned = self._get_features_to_classify(self._clean_features(features))
-        with warnings.catch_warnings():
+        with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            result = self._classifier.predict_proba(cleaned).astype(np.float32)
+            result = self._classifier.predict_proba(cleaned, **self._predict_kwargs()).astype(
+                np.float32
+            )
 
         if frame_indexes is not None:
             result_adjusted = np.zeros(result.shape, dtype=np.float32)
@@ -311,7 +315,7 @@ class MultiClassClassifier(BaseClassifier):
 
     @classmethod
     def from_training_file(
-        cls, path: Path, classifier_type: ClassifierType | None = None
+        cls, path: Path, classifier_type: ClassifierType | None = None, n_jobs: int = -1
     ) -> MultiClassClassifier:
         """Train a new MultiClassClassifier from an exported training file.
 
@@ -320,6 +324,7 @@ class MultiClassClassifier(BaseClassifier):
                 ``export_training_data_multiclass()``.
             classifier_type: Override the classifier algorithm stored in the training
                 file. If ``None``, the type recorded in the file is used.
+            n_jobs: Number of CPU threads to train with; -1 uses all available cores.
 
         Returns:
             A freshly trained ``MultiClassClassifier`` instance.
@@ -329,7 +334,7 @@ class MultiClassClassifier(BaseClassifier):
         """
         loaded, _ = load_multiclass_training_data(path)
 
-        classifier = cls(behavior_names=loaded["behavior_names"])
+        classifier = cls(behavior_names=loaded["behavior_names"], n_jobs=n_jobs)
         classifier._apply_training_file_classifier_type(loaded["classifier_type"], classifier_type)
         classifier.set_dict_settings(loaded["settings"])
         classifier.train(

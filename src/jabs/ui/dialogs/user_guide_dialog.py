@@ -1,6 +1,5 @@
 from typing import Any
 
-import markdown2
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -17,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from jabs.resources import DOCS_DIR
+from jabs.resources.user_guide import render_markdown
 
 
 class UserGuidePage(QWebEnginePage):
@@ -425,9 +425,7 @@ class UserGuideDialog(QDialog):
             """
 
         try:
-            html = markdown2.markdown_path(
-                str(user_guide_path), extras=["fenced-code-blocks", "header-ids", "tables"]
-            )
+            html = render_markdown(user_guide_path.read_text(encoding="utf-8"))
 
             # Wrap content with basic styling and anchor scrolling
             scroll_script = ""
@@ -505,6 +503,29 @@ class UserGuideDialog(QDialog):
                         p + ul {{
                             margin-top: 0.25em;
                         }}
+                        .admonition {{
+                            border-left: 4px solid #3498db;
+                            background: #eef6fc;
+                            border-radius: 3px;
+                            padding: 4px 16px;
+                            margin: 20px 0;
+                        }}
+                        .admonition-title {{
+                            font-weight: bold;
+                            margin-bottom: 0;
+                        }}
+                        .admonition.tip, .admonition.hint, .admonition.success {{
+                            border-left-color: #27ae60;
+                            background: #eaf7ef;
+                        }}
+                        .admonition.warning, .admonition.caution, .admonition.attention {{
+                            border-left-color: #e67e22;
+                            background: #fdf2e6;
+                        }}
+                        .admonition.danger, .admonition.error {{
+                            border-left-color: #c0392b;
+                            background: #fbeceb;
+                        }}
                     </style>
                 </head>
                 <body>
@@ -520,7 +541,5 @@ class UserGuideDialog(QDialog):
             )
         except UnicodeDecodeError:
             html = error_html("<h2>Unable to decode file (invalid encoding).</h2>")
-        except markdown2.MarkdownError as e:
-            html = error_html(f"<h2>Markdown parsing error.</h2><p><small>{e}</small></p>")
 
         self._web_engine_view.setHtml(html, baseUrl=base_url)

@@ -1,5 +1,6 @@
 import enum
 import math
+from collections.abc import Set
 
 import numpy as np
 import numpy.typing as npt
@@ -9,10 +10,17 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from jabs.core.pose_protocol import PoseLike
 from jabs.ui.constants import MIN_CROP_SIZE
 
+from .follow_stabilizer import (
+    MAX_CACHED_FOLLOW_TRACKS,
+    SEEK_SNAP_FRAME_GAP,
+    build_stabilized_follow_track,
+    compute_follow_camera_center,
+)
 from .overlays.annotation_overlay import AnnotationOverlay
 from .overlays.bounding_box import BoundingBoxOverlay
 from .overlays.closest_identity_overlay import ClosestIdentityOverlay
 from .overlays.control_overlay import ControlOverlay
+from .overlays.dynamic_object_overlay import DynamicObjectOverlay
 from .overlays.floating_id_overlay import FloatingIdOverlay
 from .overlays.label_overlay import LabelOverlay
 from .overlays.landmark_overlay import LandmarkOverlay
@@ -33,6 +41,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
       * an overlay for displaying segmentation contours.
       * an overlay marking the animal closest to the active identity.
       * an overlay for displaying the arena landmarks from the pose file.
+      * an overlay for displaying dynamic objects, such as fecal boli, from the pose file.
       * an overlay for displaying pose estimation keypoints and skeletons.
       * an overlay for displaying identity labels, which can be in different modes.
       * an overlay for displaying labels next to each mouse, which can be manual labels,
@@ -101,6 +110,9 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._crop_rect: QtCore.QRect | None = None
         self._keep_crop_on_video_change: bool = True
         self._follow_active_animal: bool = False
+        self._follow_track_cache: dict[int, npt.NDArray[np.float64]] = {}
+        self._follow_cam_center: tuple[float, float] | None = None
+        self._last_follow_frame: int | None = None
         self._pan_press_pos: QtCore.QPoint | None = None
         self._pan_start_rect: QtCore.QRect | None = None
         self._is_panning: bool = False
@@ -129,6 +141,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._segmentation_overlay = SegmentationOverlay(self)
         self._closest_identity_overlay = ClosestIdentityOverlay(self)
         self._landmark_overlay = LandmarkOverlay(self)
+        self._dynamic_object_overlay = DynamicObjectOverlay(self)
         floating_id_overlay = FloatingIdOverlay(self)
         floating_id_overlay.id_label_clicked.connect(self.id_label_clicked)
         self._bbox_overlay = BoundingBoxOverlay(self)
@@ -144,6 +157,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             self._segmentation_overlay,
             self._closest_identity_overlay,
             self._landmark_overlay,
+            self._dynamic_object_overlay,
             PoseOverlay(self),
             LabelOverlay(self),
             self._bbox_overlay,
@@ -198,6 +212,18 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         """Set whether the arena landmark overlay is enabled."""
         if self._landmark_overlay.enabled != enabled:
             self._landmark_overlay.enabled = enabled
+            self.update()
+
+    @property
+    def dynamic_objects_drawn(self) -> frozenset[str]:
+        """Get the names of the pose file's dynamic objects being drawn."""
+        return self._dynamic_object_overlay.names
+
+    @dynamic_objects_drawn.setter
+    def dynamic_objects_drawn(self, names: Set[str]) -> None:
+        """Set the names of the pose file's dynamic objects to draw, e.g. ``"fecal_boli"``."""
+        if self._dynamic_object_overlay.names != names:
+            self._dynamic_object_overlay.names = names
             self.update()
 
     @property
@@ -386,7 +412,12 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
     @property
     def can_follow_active_animal(self) -> bool:
         """Return whether auto-following the active animal is available in this view."""
-        return self.is_cropped and self._pose is not None and self._emphasize_active_identity
+        return (
+            self.is_cropped
+            and self._pose is not None
+            and bool(self._pose.identities)
+            and self._emphasize_active_identity
+        )
 
     @property
     def follow_active_animal(self) -> bool:
@@ -401,7 +432,9 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             return
         self._follow_active_animal = new_state
         if self._follow_active_animal:
-            self._center_crop_on_active_animal()
+            self._center_crop_on_active_animal(snap=True)
+        else:
+            self._clear_follow_camera_state()
         self.follow_active_animal_changed.emit(self._follow_active_animal)
         self.update()
 
@@ -436,6 +469,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             rect: Target crop region in image coordinates, or None to reset to full frame.
         """
         self._control_overlay.cancel_crop_selection()
+        self._clear_follow_camera_state()
         if rect is None:
             self._crop_rect = None
             self._pan_press_pos = None
@@ -473,6 +507,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
                 state across the reset (e.g. when switching videos).
         """
         self._control_overlay.cancel_crop_selection()
+        self._clear_follow_cache()
         self._scaled_pix_x = 0
         self._scaled_pix_y = 0
         self._scaled_pix_width = 0
@@ -510,6 +545,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         a new video is loaded.
         """
         self._pose = pose
+        self._clear_follow_cache()
         if self._follow_active_animal and not self.can_follow_active_animal:
             self.follow_active_animal = False
 
@@ -552,12 +588,14 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         if not identity_changed and not self._follow_active_animal:
             return
         self._active_identity = identity
+        if identity_changed:
+            self._clear_follow_camera_state()
         if (
             self._crop_rect is not None
             and self._emphasize_active_identity
             and (identity_changed or self._follow_active_animal)
         ):
-            self._center_crop_on_active_animal()
+            self._center_crop_on_active_animal(snap=identity_changed)
         self.update()
 
     @property
@@ -603,27 +641,48 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._manual_labels = manual_labels
         self._predicted_labels = predicted_labels
 
+    def _clear_follow_camera_state(self) -> None:
+        """Reset transient Auto-Follow camera center and frame tracking state."""
+        self._follow_cam_center = None
+        self._last_follow_frame = None
+
+    def _clear_follow_cache(self) -> None:
+        """Clear cached stabilized follow tracks and reset transient camera state."""
+        self._follow_track_cache.clear()
+        self._clear_follow_camera_state()
+
+    def _get_stabilized_follow_track(self, identity: int) -> npt.NDArray[np.float64] | None:
+        """Return the cached stabilized follow track for identity, building on miss."""
+        if self._pose is None or identity not in self._pose.identities:
+            return None
+        if identity in self._follow_track_cache:
+            track = self._follow_track_cache.pop(identity)
+            self._follow_track_cache[identity] = track
+            return track
+
+        track = build_stabilized_follow_track(self._pose, identity)
+        if len(self._follow_track_cache) >= MAX_CACHED_FOLLOW_TRACKS:
+            oldest_key = next(iter(self._follow_track_cache))
+            self._follow_track_cache.pop(oldest_key)
+        self._follow_track_cache[identity] = track
+        return track
+
     def _get_active_animal_centroid(self) -> tuple[float, float] | None:
-        """Return the active animal's convex hull centroid for the current frame, or None."""
-        if self._pose is None or self._active_identity is None:
+        """Return the active animal's stabilized center for the current frame, or None."""
+        if self._active_identity is None:
             return None
-        if self._active_identity not in self._pose.identities:
+        track = self._get_stabilized_follow_track(self._active_identity)
+        if track is None or self._frame_number < 0 or self._frame_number >= len(track):
             return None
-        hulls = self._pose.get_identity_convex_hulls(self._active_identity)
-        if self._frame_number < 0 or self._frame_number >= len(hulls):
+        x, y = track[self._frame_number]
+        if not (math.isfinite(x) and math.isfinite(y)):
             return None
-        hull = hulls[self._frame_number]
-        if hull is None:
-            return None
-        centroid = hull.centroid
-        if not (np.isfinite(centroid.x) and np.isfinite(centroid.y)):
-            return None
-        return float(centroid.x), float(centroid.y)
+        return float(x), float(y)
 
     def _center_crop_on_active_animal(
-        self, img_w: int | None = None, img_h: int | None = None
+        self, img_w: int | None = None, img_h: int | None = None, *, snap: bool = True
     ) -> None:
-        """Re-center the active crop rectangle on the active animal while preserving size."""
+        """Update the active crop rectangle toward the active animal while preserving size."""
         if self._crop_rect is None:
             return
         if img_w is None or img_h is None:
@@ -633,13 +692,30 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             img_w, img_h = pix.width(), pix.height()
         if img_w <= 0 or img_h <= 0:
             return
-        centroid = self._get_active_animal_centroid()
-        if centroid is None:
+        target = self._get_active_animal_centroid()
+        if target is None:
             return
-        cx, cy = centroid
+
         w, h = self._crop_rect.width(), self._crop_rect.height()
-        new_x = max(0, min(round(cx - w / 2.0), img_w - w))
-        new_y = max(0, min(round(cy - h / 2.0), img_h - h))
+        should_snap = (
+            snap
+            or self._follow_cam_center is None
+            or self._last_follow_frame is None
+            or abs(self._frame_number - self._last_follow_frame) > SEEK_SNAP_FRAME_GAP
+        )
+        cam_x, cam_y = compute_follow_camera_center(
+            target=target,
+            current_center=self._follow_cam_center,
+            crop_width=w,
+            crop_height=h,
+            img_width=img_w,
+            img_height=img_h,
+            snap=should_snap,
+        )
+        self._follow_cam_center = (cam_x, cam_y)
+        self._last_follow_frame = self._frame_number
+        new_x = max(0, min(round(cam_x - w / 2.0), img_w - w))
+        new_y = max(0, min(round(cam_y - h / 2.0), img_h - h))
         self._crop_rect = QtCore.QRect(new_x, new_y, w, h)
 
     def setPixmap(self, pixmap: QtGui.QPixmap) -> None:
@@ -648,6 +724,7 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             clamped = self._clamp_crop_rect(self._crop_rect, pixmap.width(), pixmap.height())
             if clamped is None:
                 self._crop_rect = None
+                self._clear_follow_camera_state()
                 if self._follow_active_animal:
                     self._follow_active_animal = False
                     self.follow_active_animal_changed.emit(False)
@@ -659,12 +736,13 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         """Update the frame displayed in the widget."""
         self._frame_number = frame_number
         if self._crop_rect is not None and not frame.isNull():
-            self._crop_rect = self._clamp_crop_rect(self._crop_rect, frame.width(), frame.height())
-            if self._crop_rect is None and self._follow_active_animal:
-                self._follow_active_animal = False
-                self.follow_active_animal_changed.emit(False)
-            elif self._follow_active_animal:
-                self._center_crop_on_active_animal(frame.width(), frame.height())
+            clamped = self._clamp_crop_rect(self._crop_rect, frame.width(), frame.height())
+            if clamped is None:
+                self.set_crop_rect(None)
+            else:
+                self._crop_rect = clamped
+                if self._follow_active_animal:
+                    self._center_crop_on_active_animal(frame.width(), frame.height(), snap=False)
         self.setPixmap(QtGui.QPixmap.fromImage(frame))
 
     def _point_in_scaled_pixmap(self, point: QtCore.QPoint) -> bool:
@@ -821,15 +899,16 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
 
         # Step 3: Draw the scaled pixmap in the center of the widget
         painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
-        painter.drawPixmap(point, scaled_pix)
+        try:
+            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+            painter.drawPixmap(point, scaled_pix)
 
-        # Step 4: Draw overlays in widget coordinates, but only if inside crop_rect
-        for overlay in self.overlays:
-            overlay.paint(painter, crop_rect)
-
-        painter.end()
+            # Step 4: Draw overlays in widget coordinates, but only if inside crop_rect
+            for overlay in self.overlays:
+                overlay.paint(painter, crop_rect)
+        finally:
+            painter.end()
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
         """Handle mouse move events for viewport panning and overlay hover interaction.
@@ -1021,10 +1100,11 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
                 self._update_cursor(pos_pt)
                 return True
 
+        follow_centroid: tuple[float, float] | None = None
         if self._follow_active_animal:
-            centroid = self._get_active_animal_centroid()
-            if centroid is not None:
-                cx, cy = centroid
+            follow_centroid = self._get_active_animal_centroid()
+            if follow_centroid is not None:
+                cx, cy = follow_centroid
             else:
                 cx = src.left() + src.width() / 2.0
                 cy = src.top() + src.height() / 2.0
@@ -1034,6 +1114,21 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             new_x = max(0, min(round(anchor_x - rel_x * new_w), img_w - new_w))
             new_y = max(0, min(round(anchor_y - rel_y * new_h), img_h - new_h))
         self.set_crop_rect(QtCore.QRect(new_x, new_y, new_w, new_h))
+        if (
+            self._follow_active_animal
+            and self._crop_rect is not None
+            and follow_centroid is not None
+        ):
+            self._follow_cam_center = compute_follow_camera_center(
+                target=follow_centroid,
+                current_center=None,
+                crop_width=self._crop_rect.width(),
+                crop_height=self._crop_rect.height(),
+                img_width=img_w,
+                img_height=img_h,
+                snap=True,
+            )
+            self._last_follow_frame = self._frame_number
         self._update_cursor(pos_pt)
         return True
 
@@ -1147,6 +1242,11 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             if overlay.event_filter(obj, event):
                 return True
         return super().eventFilter(obj, event)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """Clear cached follow tracks when the widget closes."""
+        self._clear_follow_cache()
+        super().closeEvent(event)
 
     def _on_cropping_changed(self, p1: QtCore.QPoint | None, p2: QtCore.QPoint | None) -> None:
         """Handle cropping changes from the control overlay."""

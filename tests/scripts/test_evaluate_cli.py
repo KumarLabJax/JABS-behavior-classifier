@@ -535,6 +535,33 @@ def test_command_rejects_a_zero_min_overlap(wired, tmp_path: Path) -> None:
     assert "Invalid value" in result.output
 
 
+@pytest.mark.parametrize(
+    ("extra_args", "expected"), [((), -1), (("-j", "2"), 2)], ids=["default", "limited"]
+)
+def test_command_sets_n_jobs_on_the_loaded_classifier(
+    wired,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    extra_args: tuple[str, ...],
+    expected: int,
+) -> None:
+    """The pickled classifier predicts with this run's thread count, not its saved one."""
+    classifier = mock.Mock(behavior_name="Grooming")
+    monkeypatch.setattr(evaluate_module, "load_binary_classifier", lambda _p: classifier)
+
+    result = _invoke(tmp_path, *extra_args)
+
+    assert result.exit_code == 0, result.output
+    classifier.set_n_jobs.assert_called_once_with(expected)
+
+
+def test_command_rejects_a_zero_n_jobs(wired, tmp_path: Path) -> None:
+    """``-j 0`` is a Click usage error."""
+    result = _invoke(tmp_path, "-j", "0")
+    assert result.exit_code == 2, result.output
+    assert "Invalid value" in result.output
+
+
 def test_out_dir_writes_all_three_files(wired, tmp_path: Path) -> None:
     """Out dir writes all three files."""
     out = tmp_path / "results"

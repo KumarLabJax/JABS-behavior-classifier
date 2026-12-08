@@ -18,6 +18,8 @@ from sklearn.ensemble import ExtraTreesClassifier, IsolationForest
 from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
 from sklearn.neighbors import LocalOutlierFactor, NearestNeighbors
 
+from jabs.core.utils import contiguous_true_runs
+
 from .models import BoutFeatureMatrix, ConfusionAndOutlierResult
 
 logger = logging.getLogger(__name__)
@@ -265,14 +267,8 @@ def _compute_bout_transition_and_bounds(
     high_mask = p_smooth >= 0.50
 
     # Find contiguous low-probability (discordant) runs
-    padded = np.concatenate([[0], low_mask.astype(np.int8), [0]])
-    diffs = np.diff(padded)
-    low_starts = np.flatnonzero(diffs == 1)
-    low_ends = np.flatnonzero(diffs == -1) - 1
     valid_low_runs = [
-        (int(s), int(e))
-        for s, e in zip(low_starts, low_ends, strict=True)
-        if (e - s + 1) >= min_discordant_frames
+        (s, e) for s, e in contiguous_true_runs(low_mask) if (e - s + 1) >= min_discordant_frames
     ]
 
     if not valid_low_runs or int(np.count_nonzero(high_mask)) < min_core_frames:

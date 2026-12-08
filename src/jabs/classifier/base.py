@@ -13,6 +13,7 @@ subclasses satisfy structurally.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import typing
 import warnings
@@ -23,6 +24,7 @@ import joblib
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import threadpoolctl
 from sklearn.exceptions import InconsistentVersionWarning
 
 from jabs.core.enums import ClassifierType
@@ -371,10 +373,67 @@ class BaseClassifier:
         """
         return {t: t.value for t in sorted(self._supported_classifiers, key=lambda t: t.value)}
 
+    def _openmp_thread_limit(self) -> contextlib.AbstractContextManager[typing.Any]:
+        """Cap OpenMP threads for estimators that lack an ``n_jobs`` parameter."""
+        if self._classifier_type != ClassifierType.HIST_GRADIENT_BOOSTING:
+            return contextlib.nullcontext()
+        n_jobs = getattr(self, "_n_jobs", -1)
+        if n_jobs in (-1, 0):
+            return contextlib.nullcontext()
+        effective = n_jobs if n_jobs > 0 else max(1, int(joblib.effective_n_jobs(n_jobs)))
+        return threadpoolctl.threadpool_limits(limits=effective, user_api="openmp")
+
+    @property
+    def supports_feature_importance(self) -> bool:
+        """Return whether the configured algorithm exposes native feature importances.
+
+        Checks ``feature_importances_`` on a freshly constructed estimator's class
+        (and instance) rather than hardcoding classifier types. Inspecting the
+        class is required because unfitted scikit-learn, XGBoost, and LightGBM
+        estimators raise ``AttributeError`` or ``NotFittedError`` when
+        ``feature_importances_`` is accessed before fitting.
+        """
+        estimator = self._create_classifier()
+        if hasattr(type(estimator), "feature_importances_") or hasattr(
+            estimator, "feature_importances_"
+        ):
+            return True
+        return (
+            self._classifier is not None
+            and isinstance(self._classifier, type(estimator))
+            and hasattr(self._classifier, "feature_importances_")
+        )
+
     def _create_classifier(self, random_seed: int | None = None) -> typing.Any:
         """Instantiate the underlying sklearn/xgboost/catboost classifier."""
         factory = factories.get_factory(self._classifier_type, multiclass=self._MULTICLASS)
         return factory(self._n_jobs, random_seed)
+
+    def set_n_jobs(self, n_jobs: int) -> None:
+        """Set how many CPU threads the classifier trains and predicts with.
+
+        This also applies to an already-trained model, so a classifier loaded from
+        a pickle predicts with ``n_jobs`` threads rather than the count it was
+        trained with.
+
+        Args:
+            n_jobs: Number of CPU threads; -1 uses all available cores.
+        """
+        self._n_jobs = n_jobs
+        # CatBoost has no n_jobs parameter; it gets its thread count per prediction
+        # call instead (see _predict_kwargs)
+        if self._classifier is not None and "n_jobs" in self._classifier.get_params():
+            self._classifier.set_params(n_jobs=n_jobs)
+
+    def _predict_kwargs(self) -> dict[str, int]:
+        """Return extra keyword arguments for the trained model's predict methods.
+
+        CatBoost predicts with every core unless each call passes ``thread_count``,
+        whatever ``thread_count`` the model was trained with.
+        """
+        if self._classifier_type == ClassifierType.CATBOOST:
+            return {"thread_count": self._n_jobs}
+        return {}
 
     def _clean_features(self, features: pd.DataFrame) -> pd.DataFrame:
         """Replace ±inf/NaN in feature matrix per classifier type."""

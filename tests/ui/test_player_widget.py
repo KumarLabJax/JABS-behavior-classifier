@@ -3,6 +3,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+from shapely.geometry import box as shapely_box
 
 try:
     from PySide6 import QtCore, QtGui
@@ -220,6 +221,51 @@ def test_playback_moving_the_slider_does_not_seek(qapp) -> None:
     qapp.processEvents()
 
     thread.seek.assert_not_called()
+
+
+def test_frame_past_the_end_is_clamped_to_the_last_frame(qapp: "QApplication") -> None:
+    """A frame decoded past the reported frame count is shown and reported as the last one."""
+    widget, _thread = _widget_with_mock_thread(num_frames=10)
+    emitted: list[int] = []
+    widget.update_frame_number.connect(emitted.append)
+    image = QtGui.QImage(8, 8, QtGui.QImage.Format.Format_RGB888)
+
+    widget._display_image(image, 10)
+    widget._on_frame_number_changed(10)
+
+    assert widget._frame_widget.current_frame == 9
+    assert widget.current_frame == 9
+    assert emitted == [9]
+
+
+def test_end_of_file_from_a_seek_leaves_the_position_alone(qapp: "QApplication") -> None:
+    """The -1 a seek reports at end of file must not move the slider or reach the GUI."""
+    widget, _thread = _widget_with_mock_thread(num_frames=10)
+    widget._position_slider.setValue(7)
+    qapp.processEvents()
+    emitted: list[int] = []
+    widget.update_frame_number.connect(emitted.append)
+
+    widget._on_frame_number_changed(-1)
+
+    assert widget.current_frame == 7
+    assert emitted == []
+
+
+def test_end_of_file_from_a_seek_keeps_the_current_frame_displayed(qapp: "QApplication") -> None:
+    """The empty image a seek emits at end of file must not replace the displayed frame.
+
+    The player thread emits ``None`` for the image, which arrives as an empty QImage.
+    """
+    widget, _thread = _widget_with_mock_thread(num_frames=10)
+    image = QtGui.QImage(8, 8, QtGui.QImage.Format.Format_RGB888)
+    image.fill(QtGui.QColor(60, 60, 60))
+    widget._display_image(image, 7)
+
+    widget._display_image(QtGui.QImage(), -1)
+
+    assert widget._frame_widget.current_frame == 7
+    assert not widget._frame_widget.pixmap().isNull()
 
 
 def test_slider_release_seeks_immediately_and_drops_pending_seek(qapp) -> None:
@@ -470,3 +516,128 @@ def test_absolute_slider_click_during_range_delay_seeks_to_click(qapp: "QApplica
     assert widget.current_frame == 500
     assert _seek_targets(thread)[-1] == 500
     assert emitted == [True, False]
+
+
+@pytest.mark.parametrize("frame_index", [-1, 10, 11])
+def test_paint_event_survives_frame_past_pose_num_frames(
+    qapp: "QApplication", frame_index: int
+) -> None:
+    """Overlays must skip cleanly when a seek-imprecise frame index is out of range."""
+    widget = PlayerWidget()
+    frame_widget = widget._frame_widget
+    n_frames = 10
+
+    def _raise_oob(start: int, stop: int) -> None:
+        raise ValueError(f"frame range [{start}, {stop}) is not within [0, {n_frames})")
+
+    pose = mock.Mock(has_segmentation=True, has_bounding_boxes=True, identities=[0, 1])
+    pose.num_frames = n_frames
+    pose.identity_index_to_display.side_effect = str
+    pose.segmentation_window.side_effect = lambda _i, s, e: _raise_oob(s, e)
+    pose.get_points.side_effect = lambda frame, _i: (
+        _raise_oob(frame, frame + 1)
+        if not (0 <= frame < n_frames)
+        else (np.zeros((12, 2)), np.ones(12, dtype=bool))
+    )
+    pose.get_identity_poses.return_value = (
+        np.zeros((n_frames, 12, 2), dtype=float),
+        np.ones((n_frames, 12), dtype=bool),
+    )
+    pose.get_identity_convex_hulls.return_value = [
+        shapely_box(10, 10, 40, 40) for _ in range(n_frames)
+    ]
+    pose.get_bounding_boxes.return_value = np.tile(
+        np.array([[[10.0, 10.0], [40.0, 40.0]]]), (n_frames, 1, 1)
+    )
+    pose.identity_mask.return_value = np.ones(n_frames, dtype=bool)
+    pose.get_connected_segments.return_value = []
+
+    frame_widget.set_pose(pose)
+    frame_widget.set_active_identity(0)
+    frame_widget.segmentation_overlay_enabled = True
+    frame_widget.segmentation_color_mode = PlayerWidget.SegmentationColorMode.PREDICTION
+    frame_widget.set_segmentation_predictions(
+        [
+            np.ones(n_frames, dtype=np.int8),
+            np.zeros(n_frames, dtype=np.int8),
+        ]
+    )
+    frame_widget.pose_overlay_enabled = True
+    frame_widget.track_overlay_enabled = True
+    frame_widget.closest_identity_overlay_enabled = True
+    frame_widget.set_label_overlay(
+        [np.ones(n_frames, dtype=np.int8), np.zeros(n_frames, dtype=np.int8)],
+        [np.ones(n_frames, dtype=np.int8), np.zeros(n_frames, dtype=np.int8)],
+    )
+
+    image = QtGui.QImage(100, 100, QtGui.QImage.Format.Format_RGB888)
+    image.fill(QtGui.QColor(60, 60, 60))
+    frame_widget.resize(100, 100)
+
+    for mode in (
+        PlayerWidget.IdentityOverlayMode.FLOATING,
+        PlayerWidget.IdentityOverlayMode.BBOX,
+        PlayerWidget.IdentityOverlayMode.MINIMAL,
+    ):
+        frame_widget.identity_overlay_mode = mode
+        widget._display_image(image, frame_index)
+        pixmap = frame_widget.grab()
+        assert not pixmap.isNull()
+
+
+def test_bounding_box_overlay_keeps_painter_balanced_when_tab_exceeds_frame(
+    qapp: "QApplication",
+) -> None:
+    """Skipping an oversized identity tab or unwinding on error balances save/restore."""
+    widget = PlayerWidget()
+    frame_widget = widget._frame_widget
+    pose = mock.Mock(has_bounding_boxes=True, identities=[0, 1])
+    pose.get_bounding_boxes.return_value = np.array([[[0.0, 0.0], [8.0, 8.0]]], dtype=np.float32)
+    pose.identity_index_to_display.side_effect = str
+    frame_widget.set_pose(pose)
+    frame_widget.identity_overlay_mode = PlayerWidget.IdentityOverlayMode.BBOX
+    image = QtGui.QImage(8, 8, QtGui.QImage.Format.Format_RGB888)
+    image.fill(QtGui.QColor(60, 60, 60))
+    widget._display_image(image, 0)
+    frame_widget._scaled_pix_x = 0
+    frame_widget._scaled_pix_y = 0
+    frame_widget._scaled_pix_width = 8
+    frame_widget._scaled_pix_height = 8
+
+    overlay = next(o for o in frame_widget.overlays if isinstance(o, BoundingBoxOverlay))
+    painter = mock.MagicMock(spec=QtGui.QPainter)
+    overlay.paint(painter, QtCore.QRect(0, 0, 8, 8))
+
+    assert painter.save.call_count == 1
+    assert painter.restore.call_count == 1
+    assert overlay._tab_rects == []
+
+    pose.get_bounding_boxes.side_effect = RuntimeError("bbox failure")
+    painter.reset_mock()
+    with pytest.raises(RuntimeError, match="bbox failure"):
+        overlay.paint(painter, QtCore.QRect(0, 0, 8, 8))
+
+    assert painter.save.call_count == 1
+    assert painter.restore.call_count == 1
+
+
+def test_paint_event_ends_painter_when_overlay_raises(qapp: "QApplication") -> None:
+    """An exception inside an overlay must still call QPainter.end() before unwinding."""
+    widget = PlayerWidget()
+    frame_widget = widget._frame_widget
+    image = QtGui.QImage(100, 100, QtGui.QImage.Format.Format_RGB888)
+    image.fill(QtGui.QColor(60, 60, 60))
+    frame_widget.resize(100, 100)
+    widget._display_image(image, 0)
+
+    failing_overlay = mock.Mock(priority=999)
+    failing_overlay.paint.side_effect = RuntimeError("boom")
+    frame_widget.overlays.append(failing_overlay)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        frame_widget.paintEvent(QtGui.QPaintEvent(frame_widget.rect()))
+
+    # Removing the faulty overlay and repainting must succeed with no leftover active painter.
+    frame_widget.overlays.remove(failing_overlay)
+    pixmap = frame_widget.grab()
+    assert not pixmap.isNull()
