@@ -95,6 +95,7 @@ def write_single_pose(
     corners: npt.NDArray[np.float32] | None = None,
     boli: FecalBoli | None = None,
     with_confidence: bool = True,
+    coord_order: str = "xy",
 ) -> Path:
     """Write a pose file with confidence, point_valid and, optionally, corners.
 
@@ -109,6 +110,9 @@ def write_single_pose(
         corners: ``(object, point, coord)`` corners, or None for no corners component.
         boli: Fecal-boli detections, or None for no fecal-boli components.
         with_confidence: Whether to write the confidence component at all.
+        coord_order: The corners' and fecal-boli points' declared coordinate
+            order; their data is written as given, so ``"yx"`` data must be
+            passed in ``(y, x)``.
 
     Returns:
         The path.
@@ -148,7 +152,7 @@ def write_single_pose(
                 data=corners,
                 missing={"policy": "none"},
                 units="pixel",
-                coord_order="xy",
+                coord_order=coord_order,
             )
         )
     if boli is not None:
@@ -169,7 +173,7 @@ def write_single_pose(
                 data=boli.points[:, :, None, :].astype(np.float32),
                 missing={"policy": "length", "length": f"{prefix}.counts"},
                 units="pixel",
-                coord_order="xy",
+                coord_order=coord_order,
                 sparse_index=index,
             ),
             Component(

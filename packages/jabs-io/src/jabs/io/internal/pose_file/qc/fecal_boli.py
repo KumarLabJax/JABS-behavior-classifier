@@ -116,8 +116,9 @@ def fecal_boli_checks(
         The three checks, and the ``fecal_boli`` metrics: the frame interval,
         the expected and present sample counts, the frames of missing samples,
         the count per sample in frame order, the final count, the total count
-        decrease, the number of detections and of those outside the arena, and
-        the arena margin in pixels (null when the corners do not outline an
+        decrease, the number of detections and of those outside the arena (a
+        detection without finite coordinates counts as outside), and the arena
+        margin in pixels (null when the corners do not outline an
         arena).
     """
     boli = qc_input.fecal_boli
@@ -131,7 +132,7 @@ def fecal_boli_checks(
             boli.counts[order],
             boli.points[order],
         )
-    counts = np.minimum(counts, points.shape[1])
+    counts = np.clip(counts, 0, points.shape[1])
 
     expected = expected_sample_frames(qc_input.frame_count, limits.frame_interval)
     missing = np.setdiff1d(expected, frame_index)
@@ -139,12 +140,13 @@ def fecal_boli_checks(
     detections = np.concatenate(
         [points[i, : counts[i]] for i in range(len(counts))] or [np.zeros((0, 2))]
     )
-    detections = detections[np.isfinite(detections).all(axis=1)]
+    # A detection without finite coordinates is not on the arena floor.
+    placed = np.isfinite(detections).all(axis=1)
 
     arena = _arena(qc_input.corners)
     outside: int | None = None
     if arena is not None:
-        outside = int(outside_arena(detections, *arena).sum())
+        outside = int((~placed).sum() + outside_arena(detections[placed], *arena).sum())
     if len(detections) == 0:
         fraction: float | None = 0.0
     elif outside is None:

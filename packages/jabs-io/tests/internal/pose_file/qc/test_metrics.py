@@ -19,7 +19,9 @@ from jabs.io.internal.pose_file.qc.metrics import (
 def _dashboard(confidence: npt.NDArray[np.float32], frames_per_bin: int) -> dict[str, Any]:
     """pose-qc-dashboard's per-file metrics at ``02278cbc`` (``metrics.py``), loop for loop."""
 
-    def nanmean(values: np.ndarray, axis: int | None = None) -> np.ndarray:
+    def nanmean(
+        values: npt.NDArray[np.float32], axis: int | None = None
+    ) -> npt.NDArray[np.float64]:
         with np.errstate(invalid="ignore"):
             out = np.nanmean(values, axis=axis)
         return np.where(np.isfinite(out), out, 0.0)
@@ -110,3 +112,15 @@ def test_all_nan_keypoint_is_null() -> None:
     assert summary["keypoint_mean_confidence"] == [0.5, None]
     assert summary["keypoint_median_confidence"] == [0.5, None]
     assert summary["keypoint_confidence_bins"] == [[0.5, 0.5], [None, None]]
+
+
+def test_infinite_confidence_is_skipped() -> None:
+    """Infinite confidence is left out of the statistics, as NaN is."""
+    confidence = np.array([[0.5], [np.inf], [0.7], [-np.inf]], dtype=np.float32)
+
+    summary = confidence_metrics(confidence, bin_starts(4, 4))
+
+    assert summary["keypoint_mean_confidence"] == [0.6]
+    assert summary["keypoint_median_confidence"] == [0.6]
+    assert summary["mean_confidence"] == 0.6
+    assert summary["keypoint_confidence_bins"] == [[0.6]]

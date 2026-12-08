@@ -78,10 +78,21 @@ def _declares(manifest: dict, component_id: str) -> dict | None:
 def _read_ordered(
     reader: ComponentReader, spec: dict, axes: tuple[str, ...]
 ) -> npt.NDArray[np.generic]:
-    """Read a component with its axes moved into the order given."""
-    data = reader.read(spec["id"])
+    """Read a component with its axes moved into the order given.
+
+    Raises:
+        PoseFileError: If the component lacks one of the axes.
+    """
     declared = list(spec["axes"])
+    if not set(axes) <= set(declared):
+        raise PoseFileError(f"{spec['id']} has axes {declared}; QC needs {list(axes)}")
+    data = reader.read(spec["id"])
     return np.moveaxis(data, [declared.index(name) for name in axes], list(range(len(axes))))
+
+
+def _xy(points: npt.NDArray[np.generic], spec: dict) -> npt.NDArray[np.generic]:
+    """Return points, last axis ``coord``, as ``(x, y)`` whatever the component's ``coord_order``."""
+    return points[..., ::-1] if spec.get("coord_order") == "yx" else points
 
 
 def _identity_zero(reader: ComponentReader, spec: dict) -> npt.NDArray[np.generic]:
@@ -95,7 +106,7 @@ def _corners(reader: ComponentReader, spec: dict | None) -> npt.NDArray[np.float
     """Return the corners component's finite points; none when it is absent."""
     if spec is None:
         return np.empty((0, 2))
-    points = _read_ordered(reader, spec, ("object", "point", "coord")).reshape(-1, 2)
+    points = _xy(_read_ordered(reader, spec, ("object", "point", "coord")), spec).reshape(-1, 2)
     return points[np.isfinite(points).all(axis=1)].astype(np.float64)
 
 
@@ -106,7 +117,9 @@ def _fecal_boli(reader: ComponentReader, manifest: dict) -> FecalBoli | None:
     if points_spec is None or None in specs:
         return None
     frame_index, counts = (reader.read(spec["id"]).astype(np.int64) for spec in specs)
-    points = _read_ordered(reader, points_spec, ("sample", "object", "point", "coord"))
+    points = _xy(
+        _read_ordered(reader, points_spec, ("sample", "object", "point", "coord")), points_spec
+    )
     # A fecal bolus is one point.
     return FecalBoli(frame_index, counts, points[:, :, 0, :].astype(np.float64))
 
@@ -124,9 +137,9 @@ def load_qc_input(path: str | Path) -> QCInput:
     Raises:
         PoseQCError: If the file holds more than one identity. A file with no
             identity, where pose found no mouse, has no confidence.
-        PoseFileError: If the file is not a readable ``jabs.pose-file``, or its
+        PoseFileError: If the file is not a readable ``jabs.pose-file``, its
             confidence or point_valid does not have one row per frame and one
-            column per keypoint.
+            column per keypoint, or a component QC reads lacks an axis it needs.
         OSError: If the file cannot be opened.
         NotImplementedError: If a component's encoding cannot be decoded.
     """

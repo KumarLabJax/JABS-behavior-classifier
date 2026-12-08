@@ -95,6 +95,8 @@ def confidence_metrics(
         ``keypoint_confidence_bins`` (keypoint by time bin), each a mean over
         finite values only.
     """
+    # nanmean and nanmedian skip NaN but not infinity.
+    confidence = np.where(np.isfinite(confidence), confidence, np.nan)
     return {
         "mean_confidence": _rounded(_quiet(np.nanmean, confidence), 4)[0],
         "keypoint_mean_confidence": _rounded(_quiet(np.nanmean, confidence, axis=0), 4),

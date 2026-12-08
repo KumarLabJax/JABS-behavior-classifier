@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from jabs.io.internal.pose_file.qc import PoseQCError, load_qc_input
@@ -57,7 +58,9 @@ def test_no_confidence(tmp_path: Path) -> None:
     ],
     ids=["absent", "four", "two-non-finite", "two"],
 )
-def test_corner_count(tmp_path: Path, corners: np.ndarray | None, expected: int) -> None:
+def test_corner_count(
+    tmp_path: Path, corners: npt.NDArray[np.float64] | None, expected: int
+) -> None:
     """Corners count their finite points; an absent corners component counts 0."""
     path = write_single_pose(tmp_path / "pose.h5", corners=corners)
 
@@ -90,7 +93,7 @@ def test_refuses_mismatched_point_valid(tmp_path: Path, monkeypatch: pytest.Monk
 
     def short_point_valid(
         self: ComponentReader, component_id: str, frames: slice | None = None
-    ) -> np.ndarray:
+    ) -> npt.NDArray[np.generic]:
         data = read(self, component_id, frames)
         return data[:5] if component_id == "jabs.pose.point_valid" else data
 
@@ -125,3 +128,38 @@ def test_corner_points(tmp_path: Path) -> None:
     loaded = load_qc_input(write_single_pose(tmp_path / "pose.h5", corners=corners))
 
     assert loaded.corners.tolist() == [[1.0, 2.0], [4.0, 5.0]]
+
+
+def test_yx_points_are_flipped(tmp_path: Path) -> None:
+    """Corners and fecal boli declared ``coord_order: "yx"`` come back as ``(x, y)``."""
+    corners_yx = np.array([[[2, 1]], [[5, 4]]], dtype=np.float32)
+    boli_yx = fecal_boli([[(20.0, 10.0)]])
+    path = write_single_pose(
+        tmp_path / "pose.h5", frames=1800, corners=corners_yx, boli=boli_yx, coord_order="yx"
+    )
+
+    loaded = load_qc_input(path)
+
+    assert loaded.corners.tolist() == [[1.0, 2.0], [4.0, 5.0]]
+    assert loaded.fecal_boli is not None
+    assert loaded.fecal_boli.points[0, 0].tolist() == [10.0, 20.0]
+
+
+def test_refuses_a_component_without_the_axes_qc_needs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A corners component without a ``point`` axis is a PoseFileError, not a ValueError."""
+    path = write_single_pose(tmp_path / "pose.h5", corners=np.zeros((4, 1, 2), np.float32))
+    manifest_property = ComponentReader.manifest
+
+    def without_point(self: ComponentReader) -> dict:
+        manifest = manifest_property.fget(self)
+        for spec in manifest["components"]:
+            if spec["id"] == "jabs.static_objects.corners":
+                spec["axes"] = ["object", "coord"]
+        return manifest
+
+    monkeypatch.setattr(ComponentReader, "manifest", property(without_point))
+
+    with pytest.raises(PoseFileError, match="QC needs"):
+        load_qc_input(path)

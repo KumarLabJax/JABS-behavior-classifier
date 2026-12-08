@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import json
+import os
 import shutil
 from pathlib import Path
 
@@ -481,3 +482,52 @@ def test_qc_bad_corner_options_exit_2(tmp_path: Path, extra: list[str]) -> None:
         main(["qc", str(pose), "-o", str(tmp_path / "v.json"), *extra])
 
     assert excinfo.value.code == 2
+
+
+def test_qc_refuses_to_overwrite_the_pose_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``-o`` naming the pose file itself is refused; the pose file is left alone."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+    before = pose.read_bytes()
+
+    assert main(["qc", str(pose), "-o", str(tmp_path / "." / "pose.h5")]) == 1
+
+    assert capsys.readouterr().err.startswith("error:")
+    assert pose.read_bytes() == before
+
+
+def test_qc_verdict_has_the_umask_mode(tmp_path: Path) -> None:
+    """The verdict gets the mode a plain open would give it, not mkstemp's owner-only 0600."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+    out = tmp_path / "qc_verdict.json"
+    umask = os.umask(0o022)
+    try:
+        assert main(["qc", str(pose), "-o", str(out)]) == 0
+    finally:
+        os.umask(umask)
+
+    assert out.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--fecal-boli-interval", "900"], "--fecal-boli"),
+        (["--fecal-boli-max-outside", "0.1"], "--fecal-boli"),
+        (["--fecal-boli-max-decrease", "3"], "--fecal-boli"),
+        (["--corners", "--corners-max-deviation", "0.1"], "--corners-aspect-ratio"),
+    ],
+    ids=["interval", "max-outside", "max-decrease", "max-deviation"],
+)
+def test_qc_options_without_their_check_exit_2(
+    tmp_path: Path, extra: list[str], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A setting for a check that is not run is a usage error, not silently ignored."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(["qc", str(pose), "-o", str(tmp_path / "v.json"), *extra])
+
+    assert excinfo.value.code == 2
+    assert message in capsys.readouterr().err

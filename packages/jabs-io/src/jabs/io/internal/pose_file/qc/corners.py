@@ -2,7 +2,7 @@
 
 An arena floor is a rectangle filmed from above, so its four corners should
 form a rectangle of the arena's aspect ratio in the image. ``corners_present``
-checks that four were found. ``corners_shape``, when the expected aspect ratio
+checks that exactly four were found. ``corners_shape``, when the expected aspect ratio
 is given, checks that they form that rectangle, which catches a corner placed
 on the wall top or on another feature. The rectangle is fitted to the corners by
 position, rotation and size, in either orientation, so a tilted or off-center
@@ -154,7 +154,8 @@ def corner_checks(
         corners to fit.
     """
     count = qc_input.corner_count
-    checks = [make_check(CORNERS_PRESENT, count >= ARENA_CORNERS, count, ARENA_CORNERS)]
+    # Exactly four: the arena's corners. More points than that are not an arena outline.
+    checks = [make_check(CORNERS_PRESENT, count == ARENA_CORNERS, count, ARENA_CORNERS)]
     metrics: dict[str, object] = {"points": qc_input.corners.tolist()}
     if limits.aspect_ratio is None:
         logger.info("Corners: %d found", count)

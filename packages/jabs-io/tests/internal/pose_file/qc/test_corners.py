@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from jabs.io.internal.pose_file.qc import CornerLimits
@@ -21,14 +22,14 @@ STAGE1_CORNERS = np.array([[76, 57], [736, 64], [723, 717], [76, 710]], dtype=np
 RECTANGLE = np.array([[0, 0], [800, 400], [800, 0], [0, 400]], dtype=np.float64)
 
 
-def _rotated(points: np.ndarray, degrees: float) -> np.ndarray:
+def _rotated(points: npt.NDArray[np.float64], degrees: float) -> npt.NDArray[np.float64]:
     """Rotate points about the origin."""
     angle = math.radians(degrees)
     rotation = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
     return points @ rotation.T
 
 
-def _checks(corners: np.ndarray, **kwargs: float) -> dict[str, dict]:
+def _checks(corners: npt.NDArray[np.float64], **kwargs: float) -> dict[str, dict]:
     """Run the corner checks on these corners; return them by name."""
     checks, _ = corner_checks(qc_input(None, corners=corners), CornerLimits(**kwargs))
     return {check["name"]: check for check in checks}
@@ -71,17 +72,20 @@ def test_fit_rectangle_either_orientation(aspect_ratio: float, degrees: float) -
     [ARENA[:3], np.zeros((4, 2)), np.zeros((0, 2))],
     ids=["three", "coincident", "none"],
 )
-def test_fit_rectangle_needs_four_distinct(corners: np.ndarray) -> None:
+def test_fit_rectangle_needs_four_distinct(corners: npt.NDArray[np.float64]) -> None:
     """Fewer than four corners, or four at one point, fit no rectangle."""
     assert fit_rectangle(corners, 1.0) is None
 
 
 @pytest.mark.parametrize(
-    ("count", "passed"), [(4, True), (3, False), (0, False)], ids=["four", "three", "none"]
+    ("count", "passed"),
+    [(4, True), (3, False), (0, False), (5, False)],
+    ids=["four", "three", "none", "five"],
 )
 def test_corners_present_boundary(count: int, passed: bool) -> None:
-    """``corners_present`` passes with 4 corners and fails with fewer."""
-    assert _checks(ARENA[:count])["corners_present"] == {
+    """``corners_present`` passes with exactly 4 corners: fewer or more is not an arena."""
+    corners = np.vstack([ARENA, [[300.0, 300.0]]])[:count]
+    assert _checks(corners)["corners_present"] == {
         "name": "corners_present",
         "passed": passed,
         "value": count,

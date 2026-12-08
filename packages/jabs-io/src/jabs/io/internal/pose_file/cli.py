@@ -21,7 +21,8 @@ one whose estimated peak memory, from its declared shapes, is above
 ``qc`` exits 0 whenever it writes a verdict, whatever its checks found: QC
 never fails a run (jabs-hub ADR-0010). It exits 1, with one ``error:`` line
 and no verdict, only when it cannot read the file, the file holds more than
-one identity, or the verdict cannot be written.
+one identity, the output is the pose file itself, or the verdict cannot be
+written.
 """
 
 import argparse
@@ -202,7 +203,7 @@ def _parser() -> argparse.ArgumentParser:
     qc.add_argument(
         "--corners-max-deviation",
         type=_fraction,
-        default=corner_limits.max_shape_deviation,
+        default=None,
         metavar="F",
         help=(
             "fail the shape check when a corner is farther than this share of the arena's "
@@ -232,14 +233,14 @@ def _parser() -> argparse.ArgumentParser:
     qc.add_argument(
         "--fecal-boli-interval",
         type=_positive_int,
-        default=limits.frame_interval,
+        default=None,
         metavar="N",
         help=f"frames between fecal-boli samples (default: {limits.frame_interval})",
     )
     qc.add_argument(
         "--fecal-boli-max-outside",
         type=_fraction,
-        default=limits.max_outside_fraction,
+        default=None,
         metavar="F",
         help=(
             "fail when more than this share of detections are outside the arena "
@@ -249,7 +250,7 @@ def _parser() -> argparse.ArgumentParser:
     qc.add_argument(
         "--fecal-boli-max-decrease",
         type=_non_negative_int,
-        default=limits.max_count_decrease,
+        default=None,
         metavar="N",
         help=(
             "fail when the count decreases by more than this in total from one sample "
@@ -313,20 +314,36 @@ def _write_json(document: dict, path: Path) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             stream.write(text)
+        # mkstemp makes the file owner-only; give it the mode open() would.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.chmod(temporary, 0o666 & ~umask)
         os.replace(temporary, path)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
 
 
+def _given(**options: object) -> dict[str, object]:
+    """Return the options given on the command line: those not None."""
+    return {name: value for name, value in options.items() if value is not None}
+
+
 def _qc(args: argparse.Namespace) -> int:
     """Run ``qc``."""
+    output = Path(args.output)
+    # Replacing the output would replace the pose file with its own verdict.
+    if output.exists() and os.path.samefile(args.path, output):
+        print(f"error: {args.path}: the output {output} is the pose file", file=sys.stderr)
+        return 1
     try:
         fecal_boli = (
             FecalBoliLimits(
-                frame_interval=args.fecal_boli_interval,
-                max_outside_fraction=args.fecal_boli_max_outside,
-                max_count_decrease=args.fecal_boli_max_decrease,
+                **_given(
+                    frame_interval=args.fecal_boli_interval,
+                    max_outside_fraction=args.fecal_boli_max_outside,
+                    max_count_decrease=args.fecal_boli_max_decrease,
+                )
             )
             if args.fecal_boli
             else None
@@ -334,7 +351,7 @@ def _qc(args: argparse.Namespace) -> int:
         corners = (
             CornerLimits(
                 aspect_ratio=args.corners_aspect_ratio,
-                max_shape_deviation=args.corners_max_deviation,
+                **_given(max_shape_deviation=args.corners_max_deviation),
             )
             if args.corners
             else None
@@ -342,7 +359,7 @@ def _qc(args: argparse.Namespace) -> int:
         verdict = qc_pose_file(
             args.path, threshold=args.threshold, corners=corners, fecal_boli=fecal_boli
         )
-        _write_json(verdict, Path(args.output))
+        _write_json(verdict, output)
     except (PoseQCError, PoseFileError, NotImplementedError, OSError) as error:
         print(f"error: {_one_line(error)}", file=sys.stderr)
         return 1
@@ -369,8 +386,18 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.command == "qc" and args.corners_aspect_ratio is not None and not args.corners:
-        parser.error("--corners-aspect-ratio needs --corners")
+    if args.command == "qc":
+        if args.corners_aspect_ratio is not None and not args.corners:
+            parser.error("--corners-aspect-ratio needs --corners")
+        if args.corners_max_deviation is not None and args.corners_aspect_ratio is None:
+            parser.error("--corners-max-deviation needs --corners-aspect-ratio")
+        boli_options = (
+            args.fecal_boli_interval,
+            args.fecal_boli_max_outside,
+            args.fecal_boli_max_decrease,
+        )
+        if not args.fecal_boli and any(option is not None for option in boli_options):
+            parser.error("--fecal-boli-* options need --fecal-boli")
     if args.command == "convert":
         return _convert(args)
     if args.command == "qc":

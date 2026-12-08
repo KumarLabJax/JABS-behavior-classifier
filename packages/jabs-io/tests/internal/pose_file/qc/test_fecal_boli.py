@@ -255,3 +255,28 @@ def test_verdict_without_fecal_boli() -> None:
 
     assert "fecal_boli" not in verdict["metrics"]
     assert not any(check["name"].startswith("fecal_boli") for check in verdict["checks"])
+
+
+def test_detection_without_coordinates_is_outside() -> None:
+    """A counted detection with non-finite coordinates counts, and counts as outside."""
+    boli = fecal_boli([[INSIDE, (np.nan, np.nan)]])
+
+    checks, metrics = fecal_boli_checks(
+        qc_input(None, fecal_boli=boli, frame_count=1800), FecalBoliLimits()
+    )
+
+    assert (metrics["detections"], metrics["detections_outside_arena"]) == (2, 1)
+    assert (checks[1]["passed"], checks[1]["value"]) == (False, 0.5)
+
+
+def test_negative_count_is_zero() -> None:
+    """A negative count reads as no detections, not as a slice of the padding."""
+    boli = fecal_boli([[INSIDE, INSIDE], [INSIDE, INSIDE]])
+    negative = FecalBoli(boli.frame_index, np.array([2, -1]), boli.points)
+
+    _, metrics = fecal_boli_checks(
+        qc_input(None, fecal_boli=negative, frame_count=3600), FecalBoliLimits()
+    )
+
+    assert metrics["counts"] == [2, 0]
+    assert metrics["detections"] == 2

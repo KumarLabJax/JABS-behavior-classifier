@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from jabs.io.internal.pose_file.qc import build_verdict
@@ -134,7 +135,7 @@ def test_corners_check_is_opt_in() -> None:
     [None, np.zeros((0, KEYPOINTS), dtype=np.float32)],
     ids=["no-confidence", "no-frames"],
 )
-def test_no_data_is_never_good(confidence: np.ndarray | None) -> None:
+def test_no_data_is_never_good(confidence: npt.NDArray[np.float64] | None) -> None:
     """No frames or no confidence fails both keypoint checks with a null value."""
     verdict = build_verdict(qc_input(confidence))
 
