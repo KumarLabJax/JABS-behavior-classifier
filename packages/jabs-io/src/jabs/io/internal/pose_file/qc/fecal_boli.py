@@ -21,6 +21,8 @@ import logging
 import numpy as np
 import numpy.typing as npt
 
+from jabs.io.internal.pose_file.qc.checks import make_check
+from jabs.io.internal.pose_file.qc.corners import ARENA_CORNERS, convex_hull, polygon_area
 from jabs.io.internal.pose_file.qc.inputs import QCInput
 
 logger = logging.getLogger(__name__)
@@ -37,7 +39,6 @@ DEFAULT_MAX_COUNT_DECREASE = 10
 # A detection is outside the arena when it is farther outside the corners'
 # outline than this share of the arena's side (the square root of its area).
 ARENA_MARGIN_FRACTION = 0.05
-ARENA_CORNERS = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -58,11 +59,6 @@ class FecalBoliLimits:
     max_count_decrease: int = DEFAULT_MAX_COUNT_DECREASE
 
 
-def _check(name: str, passed: bool, value: float | None, threshold: float) -> dict[str, object]:
-    """Build one ``checks`` entry."""
-    return {"name": name, "passed": passed, "value": value, "threshold": threshold}
-
-
 def expected_sample_frames(frame_count: int, frame_interval: int) -> npt.NDArray[np.int64]:
     """Return the frames the fecal-boli step samples: the last of each whole interval."""
     return np.arange(1, frame_count // frame_interval + 1, dtype=np.int64) * frame_interval - 1
@@ -71,43 +67,6 @@ def expected_sample_frames(frame_count: int, frame_interval: int) -> npt.NDArray
 def count_decrease(counts: npt.NDArray[np.int64]) -> int:
     """Return the total decrease in count, summed over consecutive samples."""
     return int(np.clip(-np.diff(counts), 0, None).sum())
-
-
-def convex_hull(points: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    """Return the convex hull of 2-D points, counterclockwise, without repeating the first.
-
-    Args:
-        points: Points as ``(x, y)``, shape ``(n, 2)``.
-
-    Returns:
-        The hull's vertices, shape ``(m, 2)``; fewer than 3 when the points are
-        collinear.
-    """
-    ordered = sorted({(float(x), float(y)) for x, y in points})
-    if len(ordered) < 3:
-        return np.array(ordered, dtype=np.float64).reshape(-1, 2)
-
-    def cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
-        """Return the z component of (a - o) x (b - o): positive for a left turn."""
-        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-
-    def half(sequence: list[tuple[float, float]]) -> list[tuple[float, float]]:
-        """Return one half of the hull (Andrew's monotone chain), keeping left turns."""
-        chain: list[tuple[float, float]] = []
-        for point in sequence:
-            while len(chain) >= 2 and cross(chain[-2], chain[-1], point) <= 0:
-                chain.pop()
-            chain.append(point)
-        return chain
-
-    lower, upper = half(ordered), half(ordered[::-1])
-    return np.array(lower[:-1] + upper[:-1], dtype=np.float64)
-
-
-def _area(hull: npt.NDArray[np.float64]) -> float:
-    """Return the area of a counterclockwise polygon (shoelace formula)."""
-    x, y = hull[:, 0], hull[:, 1]
-    return float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) / 2
 
 
 def outside_arena(
@@ -138,7 +97,7 @@ def _arena(corners: npt.NDArray[np.float64]) -> tuple[npt.NDArray[np.float64], f
     hull = convex_hull(corners)
     if len(hull) < 3:
         return None
-    area = _area(hull)
+    area = polygon_area(hull)
     if area <= 0:
         return None
     return hull, ARENA_MARGIN_FRACTION * float(np.sqrt(area))
@@ -194,14 +153,14 @@ def fecal_boli_checks(
         fraction = outside / len(detections)
 
     checks = [
-        _check(FECAL_BOLI_COMPLETE, len(missing) == 0, len(missing), 0),
-        _check(
+        make_check(FECAL_BOLI_COMPLETE, len(missing) == 0, len(missing), 0),
+        make_check(
             FECAL_BOLI_IN_ARENA,
             fraction is not None and fraction <= limits.max_outside_fraction,
             fraction,
             limits.max_outside_fraction,
         ),
-        _check(
+        make_check(
             FECAL_BOLI_COUNT_DROPS,
             decrease <= limits.max_count_decrease,
             decrease,

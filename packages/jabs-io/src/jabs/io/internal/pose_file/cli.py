@@ -5,7 +5,8 @@
     jabs-pose-file convert LEGACY.h5 OUT.h5 [--width W --height H --fps F] [--block-mb N]
         [--max-memory-gb G]
     jabs-pose-file validate FILE.h5 [--deep]
-    jabs-pose-file qc FILE.h5 -o qc_verdict.json [--corners] [--threshold T]
+    jabs-pose-file qc FILE.h5 -o qc_verdict.json [--corners [--corners-max-deviation F]]
+        [--threshold T]
         [--fecal-boli [--fecal-boli-interval N] [--fecal-boli-max-outside F]
         [--fecal-boli-max-decrease N]]
 
@@ -41,6 +42,7 @@ from jabs.io.internal.pose_file.convert import (
 from jabs.io.internal.pose_file.convert.convert import DEFAULT_MAX_MEMORY
 from jabs.io.internal.pose_file.qc import (
     DEFAULT_THRESHOLD,
+    CornerLimits,
     FecalBoliLimits,
     PoseQCError,
     qc_pose_file,
@@ -185,7 +187,18 @@ def _parser() -> argparse.ArgumentParser:
     qc.add_argument(
         "--corners",
         action="store_true",
-        help="also check that the file has four arena corners",
+        help="also check that the file has four arena corners and that they form a square",
+    )
+    corner_limits = CornerLimits()
+    qc.add_argument(
+        "--corners-max-deviation",
+        type=_fraction,
+        default=corner_limits.max_square_deviation,
+        metavar="F",
+        help=(
+            "fail the squareness check when a corner is farther than this share of the side "
+            f"from the best-fitting square (default: {corner_limits.max_square_deviation})"
+        ),
     )
     qc.add_argument(
         "--threshold",
@@ -308,8 +321,11 @@ def _qc(args: argparse.Namespace) -> int:
             if args.fecal_boli
             else None
         )
+        corners = (
+            CornerLimits(max_square_deviation=args.corners_max_deviation) if args.corners else None
+        )
         verdict = qc_pose_file(
-            args.path, threshold=args.threshold, corners=args.corners, fecal_boli=fecal_boli
+            args.path, threshold=args.threshold, corners=corners, fecal_boli=fecal_boli
         )
         _write_json(verdict, Path(args.output))
     except (PoseQCError, PoseFileError, NotImplementedError, OSError) as error:

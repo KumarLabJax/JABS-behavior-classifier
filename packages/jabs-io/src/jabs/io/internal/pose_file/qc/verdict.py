@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
+from jabs.io.internal.pose_file.qc.checks import make_check
+from jabs.io.internal.pose_file.qc.corners import CornerLimits, corner_checks
 from jabs.io.internal.pose_file.qc.fecal_boli import FecalBoliLimits, fecal_boli_checks
 from jabs.io.internal.pose_file.qc.inputs import QCInput, load_qc_input
 from jabs.io.internal.pose_file.qc.metrics import (
@@ -42,16 +44,9 @@ POOR_MAJOR_LOSS = 0.30
 POOR_UNRELIABLE_KEYPOINTS = 6
 OKAY_MAJOR_LOSS = 0.02
 OKAY_UNRELIABLE_KEYPOINTS = 1
-MIN_CORNERS = 4
 
 FRAMES_MAJOR_LOSS = "frames_major_loss"
 UNRELIABLE_KEYPOINTS = "unreliable_keypoints"
-CORNERS_PRESENT = "corners_present"
-
-
-def _check(name: str, passed: bool, value: float | None, threshold: float) -> dict[str, object]:
-    """Build one ``checks`` entry."""
-    return {"name": name, "passed": passed, "value": value, "threshold": threshold}
 
 
 def _loss_summary(lost: npt.NDArray[np.bool_]) -> tuple[float, int]:
@@ -79,7 +74,7 @@ def build_verdict(
     qc_input: QCInput,
     *,
     threshold: float = DEFAULT_THRESHOLD,
-    corners: bool = False,
+    corners: CornerLimits | None = None,
     fecal_boli: FecalBoliLimits | None = None,
 ) -> dict[str, object]:
     """Grade one pose file's keypoints and, optionally, its corners and fecal boli.
@@ -87,7 +82,7 @@ def build_verdict(
     Args:
         qc_input: The file's QC input.
         threshold: The confidence threshold the checks and grade use.
-        corners: Whether to add the ``corners_present`` check.
+        corners: When given, add the corner checks with these settings.
         fecal_boli: When given, add the fecal-boli checks with these settings.
 
     Returns:
@@ -97,7 +92,8 @@ def build_verdict(
         (null when the frame rate is unknown) and ``bin_frames``; when the file
         has frames and confidence it also holds the confidence metrics, and
         ``thresholds``, the loss metrics at each of 0.50, 0.55, ..., 0.95.
-        With ``fecal_boli`` it also holds ``fecal_boli``, the fecal-boli metrics.
+        With ``corners`` it also holds ``corners``, and with ``fecal_boli``
+        ``fecal_boli``: those checks' metrics.
     """
     frames_per_bin = _frames_per_bin(qc_input.fps)
     metrics: dict[str, object] = {
@@ -113,8 +109,8 @@ def build_verdict(
     if confidence is None or qc_input.frame_count == 0:
         major, unreliable = None, None
         checks = [
-            _check(FRAMES_MAJOR_LOSS, False, None, POOR_MAJOR_LOSS),
-            _check(UNRELIABLE_KEYPOINTS, False, None, POOR_UNRELIABLE_KEYPOINTS),
+            make_check(FRAMES_MAJOR_LOSS, False, None, POOR_MAJOR_LOSS),
+            make_check(UNRELIABLE_KEYPOINTS, False, None, POOR_UNRELIABLE_KEYPOINTS),
         ]
     else:
         starts = bin_starts(qc_input.frame_count, frames_per_bin)
@@ -128,17 +124,17 @@ def build_verdict(
             for level in THRESHOLDS
         }
         checks = [
-            _check(FRAMES_MAJOR_LOSS, major <= POOR_MAJOR_LOSS, major, POOR_MAJOR_LOSS),
-            _check(
+            make_check(FRAMES_MAJOR_LOSS, major <= POOR_MAJOR_LOSS, major, POOR_MAJOR_LOSS),
+            make_check(
                 UNRELIABLE_KEYPOINTS,
                 unreliable < POOR_UNRELIABLE_KEYPOINTS,
                 unreliable,
                 POOR_UNRELIABLE_KEYPOINTS,
             ),
         ]
-    if corners:
-        count = qc_input.corner_count
-        checks.append(_check(CORNERS_PRESENT, count >= MIN_CORNERS, count, MIN_CORNERS))
+    if corners is not None:
+        corner_results, metrics["corners"] = corner_checks(qc_input, corners)
+        checks.extend(corner_results)
     if fecal_boli is not None:
         boli_checks, metrics["fecal_boli"] = fecal_boli_checks(qc_input, fecal_boli)
         checks.extend(boli_checks)
@@ -159,7 +155,7 @@ def qc_pose_file(
     path: str | Path,
     *,
     threshold: float = DEFAULT_THRESHOLD,
-    corners: bool = False,
+    corners: CornerLimits | None = None,
     fecal_boli: FecalBoliLimits | None = None,
 ) -> dict[str, object]:
     """Read a single-identity pose file and build its QC verdict.
@@ -167,14 +163,14 @@ def qc_pose_file(
     Args:
         path: The pose file.
         threshold: The confidence threshold the checks and grade use.
-        corners: Whether to add the ``corners_present`` check.
+        corners: When given, add the corner checks with these settings.
         fecal_boli: When given, add the fecal-boli checks with these settings.
 
     Returns:
         The verdict, as :func:`build_verdict` returns it.
 
     Raises:
-        PoseQCError: If the file does not hold exactly one identity.
+        PoseQCError: If the file holds more than one identity.
         PoseFileError: If the file is not a readable ``jabs.pose-file``.
         OSError: If the file cannot be opened.
         NotImplementedError: If a component's encoding cannot be decoded.

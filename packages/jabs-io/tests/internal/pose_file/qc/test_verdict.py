@@ -118,24 +118,6 @@ def test_threshold_changes_the_grade() -> None:
     assert strict["metrics"]["thresholds"] == lenient["metrics"]["thresholds"]
 
 
-@pytest.mark.parametrize(
-    ("count", "passed"), [(4, True), (3, False), (0, False)], ids=["four", "three", "none"]
-)
-def test_corners_present_boundary(count: int, passed: bool) -> None:
-    """``corners_present`` passes with 4 corners and fails with fewer."""
-    verdict = build_verdict(
-        qc_input(confidence_with_losses(10, {}), corner_count=count), corners=True
-    )
-
-    assert _check(verdict, "corners_present") == {
-        "name": "corners_present",
-        "passed": passed,
-        "value": count,
-        "threshold": 4,
-    }
-    assert verdict["pass"] is passed
-
-
 def test_corners_check_is_opt_in() -> None:
     """Without ``corners``, there is no corners check, even when the file has none."""
     verdict = build_verdict(qc_input(confidence_with_losses(10, {}), corner_count=0))

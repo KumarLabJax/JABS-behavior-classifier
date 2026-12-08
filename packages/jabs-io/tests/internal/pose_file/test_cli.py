@@ -286,7 +286,7 @@ def test_qc_writes_a_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     pose = write_single_pose(
         tmp_path / "pose.h5",
         confidence=np.full((6, 1, KEYPOINTS), 0.9, dtype=np.float32),
-        corners=np.zeros((4, 1, 2), dtype=np.float32),
+        corners=np.array([[[100, 100]], [[500, 100]], [[500, 500]], [[100, 500]]], np.float32),
     )
     out = tmp_path / "qc_verdict.json"
 
@@ -298,6 +298,7 @@ def test_qc_writes_a_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str])
         "frames_major_loss",
         "unreliable_keypoints",
         "corners_present",
+        "corners_square",
     ]
     assert verdict["metrics"]["grade"] == "Good"
     captured = capsys.readouterr()
@@ -317,7 +318,7 @@ def test_qc_failed_checks_still_exit_0(tmp_path: Path, capsys: pytest.CaptureFix
 
     verdict = json.loads(out.read_text())
     assert verdict["pass"] is False
-    assert "failed: frames_major_loss, unreliable_keypoints, corners_present" in (
+    assert "failed: frames_major_loss, unreliable_keypoints, corners_present, corners_square" in (
         capsys.readouterr().out
     )
 
@@ -447,3 +448,20 @@ def test_qc_bad_fecal_boli_options_exit_2(tmp_path: Path, extra: list[str]) -> N
         main(["qc", str(pose), "-o", str(tmp_path / "v.json"), "--fecal-boli", *extra])
 
     assert excinfo.value.code == 2
+
+
+def test_qc_corners_max_deviation(tmp_path: Path) -> None:
+    """``--corners-max-deviation`` sets the squareness limit."""
+    # One corner 20 pixels off a 400-pixel square.
+    pose = write_single_pose(
+        tmp_path / "pose.h5",
+        corners=np.array([[[100, 100]], [[520, 100]], [[500, 500]], [[100, 500]]], np.float32),
+    )
+    out = tmp_path / "qc_verdict.json"
+
+    for limit, passed in (("0.05", True), ("0.01", False)):
+        args = ["qc", str(pose), "-o", str(out), "--corners", "--corners-max-deviation", limit]
+        assert main(args) == 0
+        checks = {check["name"]: check for check in json.loads(out.read_text())["checks"]}
+        assert checks["corners_square"]["passed"] is passed
+        assert checks["corners_square"]["threshold"] == float(limit)

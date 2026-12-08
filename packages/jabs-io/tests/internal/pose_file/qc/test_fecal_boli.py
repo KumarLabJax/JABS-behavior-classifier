@@ -3,9 +3,9 @@
 import numpy as np
 import pytest
 
-from jabs.io.internal.pose_file.qc import FecalBoli, FecalBoliLimits, build_verdict
+from jabs.io.internal.pose_file.qc import CornerLimits, FecalBoli, FecalBoliLimits, build_verdict
+from jabs.io.internal.pose_file.qc.corners import convex_hull
 from jabs.io.internal.pose_file.qc.fecal_boli import (
-    convex_hull,
     count_decrease,
     expected_sample_frames,
     fecal_boli_checks,
@@ -132,18 +132,6 @@ def test_samples_are_put_in_frame_order() -> None:
     assert checks[2]["value"] == 0
 
 
-def test_convex_hull_orders_corners() -> None:
-    """Unordered corners make a counterclockwise square."""
-    hull = convex_hull(ARENA)
-
-    assert hull.tolist() == [[100, 100], [500, 100], [500, 500], [100, 500]]
-
-
-def test_convex_hull_collinear() -> None:
-    """Collinear points have no area, so no hull of three or more vertices."""
-    assert len(convex_hull(np.array([[0, 0], [1, 1], [2, 2], [3, 3]], dtype=float))) < 3
-
-
 def test_outside_arena() -> None:
     """Points inside, or outside by no more than the margin, are not outside."""
     points = np.array([INSIDE, WITHIN_MARGIN, BEYOND_MARGIN, (300.0, 50.0)])
@@ -245,7 +233,7 @@ def test_verdict_adds_fecal_boli() -> None:
     """With fecal-boli limits, the verdict carries the three checks and their metrics."""
     verdict = build_verdict(
         qc_input(confidence_with_losses(1800, {}), fecal_boli=fecal_boli([[INSIDE]])),
-        corners=True,
+        corners=CornerLimits(),
         fecal_boli=FecalBoliLimits(),
     )
 
@@ -253,6 +241,7 @@ def test_verdict_adds_fecal_boli() -> None:
         "frames_major_loss",
         "unreliable_keypoints",
         "corners_present",
+        "corners_square",
         "fecal_boli_complete",
         "fecal_boli_in_arena",
         "fecal_boli_count_drops",
