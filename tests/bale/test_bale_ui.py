@@ -6918,6 +6918,158 @@ def test_bale_auto_advance_on_external_jabs_edit_and_settings_hover_tooltips(
         QtWidgets.QApplication.processEvents()
 
 
+def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify Auto-Advance triggers on `X` clears and same-label revisits, not on comment edits."""
+    import time
+
+    from jabs.project import TimelineAnnotations, VideoLabels
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(
+        tmp_path / "ext_clear_revisit", all_multiclass=False
+    )
+    recs = report.feature_matrix.records
+    live_labels = VideoLabels("cage1.top.mp4", 220)
+    live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+        recs[0].start_frame, recs[0].end_frame
+    )
+    live_labels.get_track_labels("0", "Turn_Right").label_behavior(
+        recs[1].start_frame, recs[1].end_frame
+    )
+    live_labels.get_track_labels("0", "None").label_behavior(
+        recs[2].start_frame, recs[2].end_frame
+    )
+    proj.video_manager.load_video_labels.side_effect = lambda *_a, **_kw: live_labels
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=220)
+    cw.loaded_video = proj.dir / "cage1.top.mp4"
+    cw._labels = live_labels
+    cw._pose_est = SimpleNamespace(num_frames=220)
+    cw._controls = SimpleNamespace(current_identity_index=0)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+
+    def _wait_dwell() -> None:
+        deadline = time.monotonic() + 0.6
+        while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.005)
+        QtWidgets.QApplication.processEvents()
+
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        dlg._auto_advance_delay_ms = 40
+        dlg.auto_advance_action.setChecked(True)
+        dlg.auto_seek_action.setChecked(True)
+
+        # 1. External JABS [X] clear on a previously promoted predicted bout reverts & advances
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+            recs[3].start_frame, recs[3].end_frame
+        )
+        dlg._on_external_jabs_labels_modified()
+        _wait_dwell()
+        nxt_idx = dlg._selected_bout_idx
+        assert nxt_idx is not None and nxt_idx != 3
+
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        cw.seek_to_bout.reset_mock()
+        live_labels.get_track_labels("0", "Turn_Left").clear_labels(
+            recs[3].start_frame, recs[3].end_frame
+        )
+        dlg._on_external_jabs_labels_modified()
+        assert recs[3].source == "predicted"
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == nxt_idx
+        assert cw.seek_to_bout.call_count == 1
+
+        # 2. External JABS [X] on an already-unlabeled predicted bout marks No Label & advances
+        dlg._reviewed_bout_ids.discard(recs[3].bout_id)
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        cw.seek_to_bout.reset_mock()
+        dlg._on_external_jabs_labels_modified()
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert recs[3].bout_id in dlg._unlabeled_bout_ids
+        assert dlg._selected_bout_idx == nxt_idx
+        assert cw.seek_to_bout.call_count == 1
+
+        # 3. External JABS same-label revisit on a labeled bout confirms (first) & steps (second)
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._set_queue_filter("all", redraw=True)
+        table_order = [
+            int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            for r in range(dlg.table.rowCount())
+        ]
+        assert len(table_order) >= 2
+        first_bi, second_bi = table_order[0], table_order[1]
+        dlg.table.selectRow(0)
+        cw.seek_to_bout.reset_mock()
+        dlg._on_external_jabs_labels_modified()
+        assert recs[first_bi].bout_id in dlg._reviewed_bout_ids
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 1
+
+        dlg.table.selectRow(0)
+        cw.seek_to_bout.reset_mock()
+        dlg._on_external_jabs_labels_modified()
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 1
+
+        # 4. In-BALE [X] clear removes labeled bout and advances after the dwell
+        dlg.table.selectRow(0)
+        cw.seek_to_bout.reset_mock()
+        ev_x = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x"
+        )
+        dlg.keyPressEvent(ev_x)
+        assert recs[first_bi].bout_id in dlg._deleted_bout_ids
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 1
+
+        # 5. Adding a timeline comment/annotation does not trigger false auto-advance
+        cw.seek_to_bout.reset_mock()
+        live_labels.add_annotation(
+            TimelineAnnotations.Annotation(
+                start=recs[second_bi].start_frame,
+                end=recs[second_bi].end_frame,
+                tag="note",
+                color="#6D28D9",
+                description="Boundary check",
+                identity_index=0,
+            )
+        )
+        dlg._on_external_jabs_labels_modified()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._auto_advance_timer.isActive() is False
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 0
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
 def test_bale_audit_parity_height_clamp_shortcuts_and_sync_fixes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -2374,6 +2374,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._init_refresh_timer.start(60)
         self._auto_advance_delay_ms: int = self._AUTO_ADVANCE_DELAY_MS
         self._pending_auto_advance: tuple[int | None, int, str, int] | None = None
+        self._live_annotation_signatures: dict[str, tuple[Any, ...]] = {}
         self._auto_advance_timer = QtCore.QTimer(self)
         self._auto_advance_timer.setSingleShot(True)
         self._auto_advance_timer.timeout.connect(self._on_auto_advance_timeout)
@@ -4187,6 +4188,55 @@ class BaleDialog(QtWidgets.QDialog):
             return None
         return Path(loaded).name or None
 
+    @staticmethod
+    def _live_annotation_signature(live_labels: Any) -> tuple[Any, ...] | None:
+        """Build a comparable snapshot of `VideoLabels.timeline_annotations`."""
+        t_anns = getattr(live_labels, "timeline_annotations", None)
+        serialize_fn = getattr(t_anns, "serialize", None) if t_anns is not None else None
+        if callable(serialize_fn):
+            items = [
+                (
+                    d.get("start"),
+                    d.get("end"),
+                    d.get("tag"),
+                    d.get("description"),
+                    d.get("identity"),
+                    d.get("color"),
+                )
+                for d in serialize_fn()
+            ]
+            return tuple(sorted(items, key=str))
+        if t_anns is not None:
+            try:
+                return (len(t_anns),)
+            except TypeError:
+                return None
+        return None
+
+    def _snapshot_live_annotation_count(self) -> None:
+        """Record current timeline-annotation snapshot for the loaded JABS video."""
+        if self._central_widget is None:
+            return
+        loaded_name = self._loaded_video_name()
+        live_labels = getattr(self._central_widget, "_labels", None)
+        if loaded_name is None or live_labels is None:
+            return
+        sig = self._live_annotation_signature(live_labels)
+        if sig is not None:
+            self._live_annotation_signatures[loaded_name] = sig
+
+    def _is_external_edit_on_selected_bout(self, rec: BoutRecord, loaded_name: str) -> bool:
+        """Return whether an external JABS edit matches `rec`'s loaded video and active identity."""
+        if Path(rec.video).name != loaded_name:
+            return False
+        controls = getattr(self._central_widget, "_controls", None)
+        curr_ident = (
+            getattr(controls, "current_identity_index", None) if controls is not None else None
+        )
+        if isinstance(curr_ident, int | np.integer):
+            return int(curr_ident) == int(rec.identity)
+        return True
+
     def _sync_bouts_from_central_labels(self) -> int:
         """Reconcile in-memory bouts & table rows with edits made in the main JABS GUI (`< 1 ms`)."""
         if self._report is None or self._central_widget is None:
@@ -4195,6 +4245,14 @@ class BaleDialog(QtWidgets.QDialog):
         live_labels = getattr(self._central_widget, "_labels", None)
         if loaded_name is None or live_labels is None:
             return 0
+
+        ann_sig = self._live_annotation_signature(live_labels)
+        prev_ann_sig = self._live_annotation_signatures.get(loaded_name)
+        annotations_changed = (
+            prev_ann_sig is not None and ann_sig is not None and ann_sig != prev_ann_sig
+        )
+        if ann_sig is not None:
+            self._live_annotation_signatures[loaded_name] = ann_sig
 
         records = self._report.feature_matrix.records
         sm = self._project.settings_manager
@@ -4205,6 +4263,8 @@ class BaleDialog(QtWidgets.QDialog):
 
         changed_indices: list[int] = []
         touched_identities: set[int] = set()
+        cur_idx = self._selected_bout_idx
+        cur_new_labeled: bool | None = None
         n_frames_live = int(getattr(live_labels, "num_frames", 0) or 0)
 
         for b_idx, rec in enumerate(records):
@@ -4264,6 +4324,9 @@ class BaleDialog(QtWidgets.QDialog):
                         new_is_pos = n_pos >= n_neg
                         new_cls = beh_key if new_is_pos else f"Not-{beh_key}"
 
+            if b_idx == cur_idx:
+                cur_new_labeled = new_labeled
+
             if new_labeled:
                 was_same = (
                     rec.source == "labeled"
@@ -4314,6 +4377,43 @@ class BaleDialog(QtWidgets.QDialog):
                     changed_indices.append(b_idx)
                     touched_identities.add(int(rec.identity))
 
+        if (
+            not changed_indices
+            and not annotations_changed
+            and self._mode != "videos"
+            and cur_idx is not None
+            and 0 <= cur_idx < len(records)
+            and self._is_external_edit_on_selected_bout(records[cur_idx], loaded_name)
+        ):
+            cur_rec = records[cur_idx]
+            if cur_new_labeled is True:
+                if cur_rec.bout_id not in self._reviewed_bout_ids:
+                    self._deleted_bout_ids.discard(cur_rec.bout_id)
+                    self._unlabeled_bout_ids.discard(cur_rec.bout_id)
+                    self._examined_only_bout_ids.discard(cur_rec.bout_id)
+                    self._reviewed_bout_ids.add(cur_rec.bout_id)
+                    self._pinned_needs_review_bout_ids.add(cur_rec.bout_id)
+                    gui_note = f"✓ Confirmed {cur_rec.class_name} in JABS"
+                    self._saved_notes_by_bout[cur_rec.bout_id] = gui_note
+                    self._examined_store.mark(
+                        cur_rec, action="confirmed", note=gui_note, persist=False
+                    )
+                    changed_indices.append(cur_idx)
+                elif self.auto_advance_action.isChecked():
+                    changed_indices.append(cur_idx)
+            elif cur_new_labeled is False and self.auto_advance_action.isChecked():
+                if cur_rec.bout_id not in self._reviewed_bout_ids:
+                    self._unlabeled_bout_ids.add(cur_rec.bout_id)
+                    self._examined_only_bout_ids.discard(cur_rec.bout_id)
+                    self._reviewed_bout_ids.add(cur_rec.bout_id)
+                    self._pinned_needs_review_bout_ids.add(cur_rec.bout_id)
+                    gui_clr = "○ Cleared (No Label) in JABS"
+                    self._saved_notes_by_bout[cur_rec.bout_id] = gui_clr
+                    self._examined_store.mark(
+                        cur_rec, action="no_label", note=gui_clr, persist=False
+                    )
+                changed_indices.append(cur_idx)
+
         if not changed_indices:
             self._last_external_sync_auto_advanced = False
             return 0
@@ -4330,13 +4430,11 @@ class BaleDialog(QtWidgets.QDialog):
         self._cancel_pending_auto_advance()
 
         auto_advanced = False
-        cur_idx = self._selected_bout_idx
         if (
             self._mode != "videos"
             and self.auto_advance_action.isChecked()
             and cur_idx is not None
             and cur_idx in set(changed_indices)
-            and records[cur_idx].bout_id in self._reviewed_bout_ids
         ):
             next_b_idx = self._peek_next_bout_after_current(cur_idx)
             if next_b_idx is not None:
@@ -6306,6 +6404,7 @@ class BaleDialog(QtWidgets.QDialog):
             elif spatial_fallback_note:
                 base_msg = f"{base_msg} ({spatial_fallback_note})"
             self.status_summary_label.setText(base_msg)
+        self._snapshot_live_annotation_count()
 
     def _on_analysis_error(self, err_msg: str) -> None:
         if self._is_closing:
@@ -7749,6 +7848,7 @@ class BaleDialog(QtWidgets.QDialog):
             )
         finally:
             self._ignoring_self_seek_signal = False
+        self._snapshot_live_annotation_count()
         if mark_viewed:
             resolved_idx = b_idx if b_idx is not None else self._resolve_bout_index(rec)
             if resolved_idx is not None:
@@ -11350,7 +11450,7 @@ class BaleDialog(QtWidgets.QDialog):
             ):
                 return bi
 
-        if self._queue_filter == "all" and curr_row >= 0 and curr_row + 1 < len(b_list):
+        if curr_row >= 0 and curr_row + 1 < len(b_list):
             return b_list[curr_row + 1]
 
         if for_delete and curr_row >= 0:
