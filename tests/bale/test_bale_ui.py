@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from jabs.bale import run_bale
+from jabs.bale.models import BoutRecord, CVGroupImpact
 from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
 from jabs.core.enums import ClassifierMode
 
@@ -23,7 +24,9 @@ try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import Qt
 
+    from jabs.ui.dialogs.bale_batch_dialog import BatchLabelConfirmDialog
     from jabs.ui.dialogs.bale_dialog import BaleDialog, _short_video_name
+    from jabs.ui.dialogs.bale_menu_help import MenuHoverHelpController
     from jabs.ui.dialogs.bale_theme import (
         BALE_MPL_RC as THEME_MPL_RC,
     )
@@ -31,8 +34,18 @@ try:
         ISSUE_SEVERITY_STYLES,
         cv_badge_qss,
         diagnosis_banner_qss,
+        make_chip_button,
+        make_color_dot_icon,
         make_monochrome_svg_icon,
+        make_overlay_icon_button,
         make_sub_pill,
+    )
+    from jabs.ui.dialogs.bale_widgets import (
+        ActiveFilterChipsBar,
+        BoutInspectorCard,
+        ClosestBoutRowDisplay,
+        ClosestBoutsPanel,
+        MapOverlayToolbar,
     )
 
     sys.path.insert(0, str(Path(__file__).parent))
@@ -158,12 +171,12 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     rep_audit = run_bale(project, "Grooming", include_predictions=False, space="classifier")
     dlg._on_analysis_finished(rep_audit, included_preds=False)
 
-    # 1. Clean 7-column table (with Examined [V] tag col), exact JABS Animal display parity (`Animal 0`), & top-ranked mislabel selected
-    assert dlg.table.columnCount() == 7
+    # 1. Clean 5-column table (with Seen col), exact JABS Animal display parity (`Animal 0`), & top-ranked mislabel selected
+    assert dlg.table.columnCount() == 5
     assert dlg._mode == "audit"
     assert dlg.table.rowCount() >= 2
     assert (
-        dlg.table.item(0, 3).text() == "Animal 0"
+        "Animal 0" in dlg.table.item(0, 2).text()
     )  # Matches PoseEstimation.identity_index_to_display(0)!
     # Also verify external_identities / RFID mapping both via live pose_est AND via VideoManager.get_cached_pose_path (.h5)
     fake_pose = MagicMock()
@@ -222,7 +235,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     assert dlg._selected_bout_idx == first_b_idx
     assert dlg._selected_bout_idx != expected_next_b_idx
     assert int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole)) == first_b_idx
-    assert "Kept" in dlg.table.item(0, 5).text()
+    assert "Saved" in dlg.table.item(0, 0).text()
     assert central_mock.seek_to_bout.call_count == 0
 
     # Undo (`⌘Z`) reverts Keep sign-off immediately and stays on bout #1
@@ -307,7 +320,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     assert b490["present"] is True
 
     # 7. Persistent keyboard shortcut hint stays intact even after status toast updates
-    assert "Space Play/Pause" in dlg.shortcut_hint_label.text()
+    assert "Space Play" in dlg.shortcut_hint_label.text()
     assert "Saved as Grooming" in dlg.status_summary_label.text()
 
     # 8. Typing '1' inside search_input filters text and does NOT trigger label mutation!
@@ -474,7 +487,7 @@ def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(tmp_path: 
     )
     dlg._on_scatter_lasso_selected(poly_a, additive=False)
     assert 0 in dlg._lasso_selected_indices
-    assert dlg.clear_box_btn.isVisible()
+    assert not dlg.active_chips_bar.isHidden()
     count_a = len(dlg._lasso_selected_indices)
 
     # Pick a distant bout outside poly_a and union via additive=True (Shift+Drag)
@@ -511,7 +524,7 @@ def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(tmp_path: 
     assert dists == sorted(dists), "k-NN Similar cohort must preserve monotonic similarity order"
 
     # 3. Send to JABS pushes exact k-NN similarity-ordered cohort to SearchBarWidget
-    dlg.send_queue_btn.click()
+    dlg.send_queue_action.trigger()
     assert central_mock.load_custom_search_queue.called
     sent_hits = central_mock.load_custom_search_queue.call_args[0][0]
     assert len(sent_hits) == len(dlg._lasso_selected_indices)
@@ -548,7 +561,7 @@ def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(tmp_path: 
     )
     dlg.keyPressEvent(ev_esc)
     assert dlg._lasso_selected_indices == []
-    assert not dlg.clear_box_btn.isVisible()
+    assert dlg.active_chips_bar.isHidden()
     dlg.close()
 
 
@@ -628,12 +641,10 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
     dlg.table.selectRow(0)
     assert len(dlg.table.selectedItems()) > 0
     dlg._set_queue_filter("reviewed")
-    # Pick any unreviewed bout not in the empty "Reviewed ✓" table
+    # Pick any unreviewed bout not in the empty "Done" table (passive dot click does not mark Seen)
     dlg._on_scatter_point_clicked(0)
     assert dlg._selected_bout_idx == 0
     assert dlg.table.selectedItems() == []
-    # Unmark bout 0 (auto-marked on scatter view above) so sub-test 3 starts with 3 fresh unreviewed bouts
-    dlg._toggle_bout_examined(0)
     assert records[0].bout_id not in dlg._reviewed_bout_ids
 
     # 3. Opt-in cohort auto-advance stops cleanly on final row (never bounces N-1 <-> N-2) & order stays fixed
@@ -645,16 +656,33 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
     ]
     assert len(initial_order) == 3
 
+    assert dlg._auto_advance_delay_ms == dlg._AUTO_ADVANCE_DELAY_MS == 400
+    dlg._auto_advance_delay_ms = 25
     dlg.auto_advance_action.setChecked(True)
     ev_1 = QtGui.QKeyEvent(
         QtCore.QEvent.Type.KeyPress, Qt.Key.Key_1, Qt.KeyboardModifier.NoModifier, "1"
     )
     dlg.keyPressEvent(ev_1)
+    # Holds briefly on initial_order[0] while the dwell timer is active so the updated label is visible
+    assert dlg._selected_bout_idx == initial_order[0]
+    assert dlg._auto_advance_timer.isActive() is True
+    deadline = time.monotonic() + 0.5
+    while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+        QtWidgets.QApplication.processEvents()
+        time.sleep(0.005)
+    QtWidgets.QApplication.processEvents()
     assert dlg._selected_bout_idx == initial_order[1]
     dlg.keyPressEvent(ev_1)
+    assert dlg._selected_bout_idx == initial_order[1]
+    deadline = time.monotonic() + 0.5
+    while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+        QtWidgets.QApplication.processEvents()
+        time.sleep(0.005)
+    QtWidgets.QApplication.processEvents()
     assert dlg._selected_bout_idx == initial_order[2]
     dlg.keyPressEvent(ev_1)
     # All 3 rows are now reviewed — selection stays on initial_order[2] and never bounces to initial_order[1]!
+    assert dlg._auto_advance_timer.isActive() is False
     assert dlg._selected_bout_idx == initial_order[2]
     dlg.keyPressEvent(ev_1)
     assert dlg._selected_bout_idx == initial_order[2]
@@ -671,7 +699,10 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
     if orig_e - orig_s >= 6:
         rep.diagnostics.suggested_trim_bounds[trim_bi] = (orig_s + 2, orig_e - 2)
     dlg._apply_custom_selection([trim_bi, 4, 5], "Map Box", preserve_order=True)
-    assert dlg.clear_box_btn.text() == "✕ Map Box (3)"
+    assert any(
+        b.text() == "✕ Map Box (3)"
+        for b in dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)
+    )
     trim_order_before = [
         int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
         for r in range(dlg.table.rowCount())
@@ -706,12 +737,18 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
             QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier, ""
         )
         dlg.keyPressEvent(ev_del)
-    assert dlg.clear_box_btn.text() == "✕ Map Box (2)"
+    assert any(
+        b.text() == "✕ Map Box (2)"
+        for b in dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)
+    )
     assert dlg._selected_bout_idx is None
     assert dlg.table.selectedItems() == []
     dlg._on_undo_clicked()
     assert dlg._selected_bout_idx == 5
-    assert dlg.clear_box_btn.text() == "✕ Map Box (3)"
+    assert any(
+        b.text() == "✕ Map Box (3)"
+        for b in dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)
+    )
 
     # Cascaded Escape: (1) clears cohort -> (2) collapses expanded map -> (3) resets zoom, without closing dialog!
     ev_esc = QtGui.QKeyEvent(
@@ -855,7 +892,7 @@ def test_animal_id_sync_already_selected_row_click_prob_scrub_and_mc_queue(tmp_p
     assert central_mock.seek_to_bout.call_count == 0
 
     dlg._on_external_jabs_labels_modified()
-    assert "Updated" in dlg.recalc_btn.text()
+    assert "•" in dlg.recalc_btn.text() and "Labels changed on disk" in dlg.recalc_btn.toolTip()
     assert dlg._selected_bout_idx == sel_before
     assert central_mock.seek_to_bout.call_count == 0
     dlg.close()
@@ -1131,11 +1168,11 @@ def test_mc_prediction_separation_auto_select_assign_and_no_human_leakage(
         dlg._selected_bout_idx = 3
         idx_tl = dlg.target_pos_combo.findData("Turn_Left")
         dlg.target_pos_combo.setCurrentIndex(idx_tl)
-        assert dlg.primary_pos_btn.text() == "✓ Confirm Turn_Left [Z]"
+        assert dlg.primary_pos_btn.text() == "✓ Confirm Turn_Left (Z)"
 
         idx_tr = dlg.target_pos_combo.findData("Turn_Right")
         dlg.target_pos_combo.setCurrentIndex(idx_tr)
-        assert dlg.primary_pos_btn.text() == "⇄ Save as Turn_Right [Z]"
+        assert dlg.primary_pos_btn.text() == "⇄ Save as Turn_Right (Z)"
     finally:
         dlg.close()
 
@@ -1189,7 +1226,7 @@ def test_predict_reviewed_rendering_search_bar_all_classes_and_scatter_backdrop(
         # Single-class Turn_Left Reviewed ✓ tab shows Confirmed Turn_Left (no ● Labeled)
         dlg._set_queue_filter("reviewed", redraw=True)
         assert dlg.table.rowCount() == 1
-        assert dlg.table.item(0, 1).text() == "✓ Confirmed: Turn_Left"
+        assert dlg.table.item(0, 1).text() == "✓ Turn_Left"
         dlg._selected_bout_idx = 3
         dlg._update_inspector_card()
         assert "Reviewed Prediction: Turn_Left" in dlg.card_title_lbl.text()
@@ -1211,9 +1248,7 @@ def test_predict_reviewed_rendering_search_bar_all_classes_and_scatter_backdrop(
         dlg.behavior_combo.setCurrentIndex(idx_all)
         dlg.behavior_combo.blockSignals(False)
         dlg._set_queue_filter("all", redraw=True)
-        assert any(
-            dlg.table.item(r, 1).text() == "✗ Rejected → None" for r in range(dlg.table.rowCount())
-        )
+        assert any(dlg.table.item(r, 1).text() == "✗ None" for r in range(dlg.table.rowCount()))
         dlg._on_send_queue_to_search_bar()
         sent_all = cw.load_custom_search_queue.call_args[0][0]
         desc_all = cw.load_custom_search_queue.call_args[1]["description"]
@@ -1336,14 +1371,17 @@ def test_subtypes_tier1_controls_cluster_heatmap_click_and_mode_restore(tmp_path
         }
         dlg._sync_subtypes_bar_from_report()
         assert not dlg.cage_skew_badge.isHidden()
-        assert "Cage Skew" in dlg.cage_skew_badge.text()
+        assert "Concentrated in few cages" in dlg.cage_skew_badge.text()
 
-        # Render Cluster Profiles heatmap offscreen and simulate row 0 click -> filters C1
+        # Render Cluster Profiles heatmap offscreen and simulate row 0 click -> filters Group 1
         dlg._update_inspector_card()
         dlg.insp_canvas._render_now()
         assert dlg.insp_canvas._pixmap is not None and not dlg.insp_canvas._pixmap.isNull()
         dlg.insp_canvas.y_value_clicked.emit(0.0)
-        assert "Cluster C1" in dlg.clear_box_btn.text()
+        assert any(
+            ("Group 1" in b.text())
+            for b in dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)
+        )
         assert dlg.table.rowCount() > 0
         for r in range(dlg.table.rowCount()):
             b_i = int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
@@ -1454,8 +1492,8 @@ def test_sortable_table_columns_numeric_and_send_to_jabs_order(tmp_path: Path) -
         selected_before = dlg._selected_bout_idx
         cw.seek_to_bout.reset_mock()
 
-        # Click Col 4 ("Frames (Dur)"): defaults to Descending numeric duration (100f before 25f before 15f)
-        dlg._on_table_header_clicked(4)
+        # Click Col 3 ("Duration"): defaults to Descending numeric duration (100f before 25f before 15f)
+        dlg._on_table_header_clicked(3)
         durs_desc = [
             recs[int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))].duration_frames
             for r in range(dlg.table.rowCount())
@@ -1465,16 +1503,16 @@ def test_sortable_table_columns_numeric_and_send_to_jabs_order(tmp_path: Path) -
         assert cw.seek_to_bout.call_count == 0
         assert dlg.table.horizontalHeader().isSortIndicatorShown()
 
-        # Click Col 4 again -> toggles to Ascending numeric duration (15f before 25f before 100f)
-        dlg._on_table_header_clicked(4)
+        # Click Col 3 again -> toggles to Ascending numeric duration (15f before 25f before 100f)
+        dlg._on_table_header_clicked(3)
         durs_asc = [
             recs[int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))].duration_frames
             for r in range(dlg.table.rowCount())
         ]
         assert durs_asc == sorted(durs_asc)
 
-        # Click Col 3 ("Animal"): defaults to Ascending natural numeric order (1, 2, 10 — NOT "1", "10", "2")
-        dlg._on_table_header_clicked(3)
+        # Click Col 2 ("Clip"): defaults to Ascending natural numeric order (1, 2, 10 — NOT "1", "10", "2")
+        dlg._on_table_header_clicked(2)
         idents_asc = [
             recs[int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))].identity
             for r in range(dlg.table.rowCount())
@@ -1534,8 +1572,8 @@ def test_z_x_c_shortcuts_no_label_and_fast_inplace_triage(tmp_path: Path) -> Non
         dlg.mode_predict_btn.setChecked(True)
         dlg._on_mode_pill_clicked(1)
         assert dlg._mode == "predict"
-        assert not dlg.delete_btn.isHidden()
-        assert "[X]" in dlg.delete_btn.text()
+        assert dlg.clear_label_action.isEnabled()
+        assert "(X / Del)" in dlg.clear_label_action.text()
 
         # Select predicted bout #3 and press [X] -> marks No Label in-place (zero disk write), Undoable!
         row_b3 = dlg._find_table_row_for_bout(3)
@@ -1561,7 +1599,7 @@ def test_z_x_c_shortcuts_no_label_and_fast_inplace_triage(tmp_path: Path) -> Non
         dlg.keyPressEvent(ev_z)
         assert recs[3].source == "labeled"
         assert recs[3].class_name == "Turn_Left"
-        assert dlg.table.item(row_b3, 1).text() == "✓ Confirmed: Turn_Left"
+        assert dlg.table.item(row_b3, 1).text() == "✓ Turn_Left"
         # Live pose from CentralWidget was reused directly (zero extra HDF5 pose opens!)
         assert proj.load_pose_est.call_count == 0
 
@@ -1579,7 +1617,7 @@ def test_z_x_c_shortcuts_no_label_and_fast_inplace_triage(tmp_path: Path) -> Non
         assert recs[3].source == "labeled"
         assert recs[3].class_name == "None"
         assert not recs[3].is_positive
-        assert dlg.table.item(row_b3, 1).text() == "✗ Rejected → None"
+        assert dlg.table.item(row_b3, 1).text() == "✗ None"
 
         # In 1. Audit Labels: on a None bout, [C] keeps None while [Z] switches to Turn_Left
         dlg.mode_audit_btn.setChecked(True)
@@ -1592,7 +1630,7 @@ def test_z_x_c_shortcuts_no_label_and_fast_inplace_triage(tmp_path: Path) -> Non
         dlg.table.selectRow(row_none)
         dlg.keyPressEvent(ev_c)
         assert recs[none_idx].class_name == "None"
-        assert "Kept None" in dlg.table.item(row_none, 5).text()
+        assert "Saved" in dlg.table.item(row_none, 0).text()
         with patch("jabs.ui.dialogs.bale_dialog.MessageDialog.confirm", return_value=True):
             dlg.keyPressEvent(ev_z)
         assert recs[none_idx].class_name == "Turn_Left"
@@ -1641,9 +1679,11 @@ def test_gui_timeline_edits_reflect_live_in_explorer_table_and_inspector(tmp_pat
         dlg._on_external_jabs_labels_modified()
         assert recs[3].source == "labeled"
         assert recs[3].class_name == "Turn_Left"
-        assert dlg.table.item(row_b3, 1).text() == "✓ Confirmed: Turn_Left"
+        assert dlg.table.item(row_b3, 1).text() == "✓ Turn_Left"
         assert "Reviewed Prediction: Turn_Left" in dlg.card_title_lbl.text()
-        assert "Updated" in dlg.recalc_btn.text()
+        assert (
+            "•" in dlg.recalc_btn.text() and "Labels changed on disk" in dlg.recalc_btn.toolTip()
+        )
         assert dlg._selected_bout_idx == 3
         assert cw.seek_to_bout.call_count == 0
 
@@ -1657,7 +1697,7 @@ def test_gui_timeline_edits_reflect_live_in_explorer_table_and_inspector(tmp_pat
         dlg._on_external_jabs_labels_modified()
         assert recs[3].class_name == "None"
         assert not recs[3].is_positive
-        assert dlg.table.item(row_b3, 1).text() == "✗ Rejected → None"
+        assert dlg.table.item(row_b3, 1).text() == "✗ None"
 
         # 3. User clears that bout with [X] in the main JABS GUI -> reverts to Pred: Turn_Left
         live_labels.get_track_labels("0", "None").clear_labels(
@@ -1665,7 +1705,7 @@ def test_gui_timeline_edits_reflect_live_in_explorer_table_and_inspector(tmp_pat
         )
         dlg._on_external_jabs_labels_modified()
         assert recs[3].source == "predicted"
-        assert dlg.table.item(row_b3, 1).text() == "◆ Pred: Turn_Left"
+        assert dlg.table.item(row_b3, 1).text() == "◆ Turn_Left"
 
         # 4. In 1. Audit Labels, clearing a manual bout in the main GUI marks row ○ No Label without losing selection
         dlg.mode_audit_btn.setChecked(True)
@@ -1690,7 +1730,7 @@ def test_gui_timeline_edits_reflect_live_in_explorer_table_and_inspector(tmp_pat
         dlg._on_external_jabs_labels_modified()
         assert recs[0].source == "labeled"
         assert recs[0].class_name == "Turn_Right"
-        assert dlg.table.item(row_b0, 1).text() == "● Labeled: Turn_Right"
+        assert dlg.table.item(row_b0, 1).text() == "● Turn_Right"
     finally:
         dlg.close()
 
@@ -1709,35 +1749,30 @@ def test_label_edges_tab_and_persistent_examined_v_across_reopen(tmp_path: Path)
     dlg._init_refresh_timer.stop()
     try:
         dlg._on_analysis_finished(report, included_preds=True)
-        # In Audit mode, Label Edges pill stays hidden
-        assert dlg.qf_halos_btn.isHidden()
-
-        # Switch to 2. Review Predictions -> Label Edges pill appears and isolates halo bout #5
+        # Switch to Predictions -> To Do isolates standalone bout #3 (zero halo clutter!),
+        # and Focus -> Label Edges isolates halo bout #5 cleanly.
         dlg.mode_predict_btn.setChecked(True)
         dlg._on_mode_pill_clicked(1)
-        assert not dlg.qf_halos_btn.isHidden()
-        assert "Needs Review (1)" in dlg.qf_needs_btn.text()
-        assert "Label Edges (1)" in dlg.qf_halos_btn.text()
-        # Needs Review shows ONLY standalone bout #3 (zero halo clutter!)
+        assert "To Do (1)" in dlg.qf_needs_btn.text()
         assert dlg.table.rowCount() == 1
         assert int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole)) == 3
 
-        # Clicking Label Edges tab shows ONLY halo bout #5 with purple Label Edge (Onset) badge
-        dlg._on_queue_filter_pill_clicked(3)
-        assert dlg._queue_filter == "label_edges"
+        # Selecting Focus -> Label Edges shows ONLY halo bout #5 with Label Edge (Onset) badge
+        dlg._select_quick_slice("label_edges")
         assert dlg.table.rowCount() == 1
         assert int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole)) == 5
         assert "Label Edge (Onset)" in dlg.table.item(0, 0).text()
 
-        # Quick Select slice finds the Label Edge halo cleanly
+        # Quick Select slice helper finds the Label Edge halo cleanly
         matched_halos, _ = dlg._quick_slice_matches("label_edges")
         assert matched_halos == [5]
 
-        # Press [V] on standalone bout #3 -> marks ✓ Examined in-place (Col 6 tag + Inspector), persists to JSON, Undoable
+        # Press [V] on standalone bout #3 -> marks Seen (✓) in-place (Col 4 tag), persists to JSON, Undoable
+        dlg._on_filter_reset_all()
         dlg._on_queue_filter_pill_clicked(0)
         dlg.table.selectRow(0)
-        assert dlg.table.item(0, 6).text() == "—"
-        assert dlg.examine_btn.text() == "✓ Examined [V]"
+        assert dlg.table.item(0, 4).text() == "—"
+        assert dlg.examine_btn.text() == "✓ Seen (V)"
         ev_v = QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress, Qt.Key.Key_V, Qt.KeyboardModifier.NoModifier, "v"
         )
@@ -1745,43 +1780,42 @@ def test_label_edges_tab_and_persistent_examined_v_across_reopen(tmp_path: Path)
         assert recs[3].bout_id in dlg._reviewed_bout_ids
         assert (
             "False Pos?" in dlg.table.item(0, 0).text()
-        )  # Preserves issue diagnosis while Col 6 shows tag
-        assert dlg.table.item(0, 6).text() == "✓ Examined"
-        assert dlg.examine_btn.text() == "↺ Unmark [V]"
+        )  # Preserves issue diagnosis while Col 4 shows tag
+        assert dlg.table.item(0, 4).text() == "✓"
+        assert dlg.examine_btn.text() == "↺ Unseen (V)"
         assert dlg._examined_store.path.is_file()
 
-        # Direct mouse click on Col 6 (`Examined [V]`) toggles Examined OFF and back ON cleanly
-        dlg._on_table_cell_clicked(0, 6)
+        # Direct mouse click on Col 4 (`Seen`) toggles Seen OFF and back ON cleanly
+        dlg._on_table_cell_clicked(0, 4)
         assert recs[3].bout_id not in dlg._reviewed_bout_ids
-        assert dlg.table.item(0, 6).text() == "—"
-        dlg._on_table_cell_clicked(0, 6)
+        assert dlg.table.item(0, 4).text() == "—"
+        dlg._on_table_cell_clicked(0, 4)
         assert recs[3].bout_id in dlg._reviewed_bout_ids
-        assert dlg.table.item(0, 6).text() == "✓ Examined"
+        assert dlg.table.item(0, 4).text() == "✓"
 
-        # Undo restores unexamined state both in UI (Col 6 -> "—") and on disk
+        # Undo restores unseen state both in UI (Col 4 -> "—") and on disk
         dlg._on_undo_clicked()
         assert recs[3].bout_id not in dlg._reviewed_bout_ids
-        assert dlg.table.item(0, 6).text() == "—"
+        assert dlg.table.item(0, 4).text() == "—"
         assert dlg._examined_store.find_match(recs[3]) is None
 
         # Mark [V] again, then close & reopen a brand-new dialog (simulating JABS restart / Recalculate)
         dlg.keyPressEvent(ev_v)
+        assert recs[3].bout_id in dlg._reviewed_bout_ids
         assert dlg._examined_store.find_match(recs[3]) is not None
     finally:
         dlg.close()
 
-    # Reopen a brand-new BaleDialog on the same project -> bout #3 stays in Reviewed ✓!
+    # Reopen a brand-new BaleDialog on the same project -> bout #3 stays in Done!
     dlg2 = BaleDialog(proj, central_widget=cw)
     dlg2._init_refresh_timer.stop()
     try:
         dlg2._mode = "predict"
         dlg2.mode_predict_btn.setChecked(True)
-        dlg2.qf_halos_btn.setVisible(True)
         dlg2._on_analysis_finished(report, included_preds=True)
         assert recs[3].bout_id in dlg2._reviewed_bout_ids
-        assert "Needs Review (0)" in dlg2.qf_needs_btn.text()
-        assert "Reviewed ✓ (1)" in dlg2.qf_done_btn.text()
-        assert "Label Edges (1)" in dlg2.qf_halos_btn.text()
+        assert "To Do (0)" in dlg2.qf_needs_btn.text()
+        assert "Done (1)" in dlg2.qf_done_btn.text()
     finally:
         dlg2.close()
 
@@ -1821,58 +1855,63 @@ def test_auto_examined_on_gui_view_click_play_scrub_search_and_opt_out(tmp_path:
         row_b3 = dlg._find_table_row_for_bout(3)
         row_b5 = dlg._find_table_row_for_bout(5)
         assert row_b3 is not None and row_b5 is not None
-        assert dlg.table.item(row_b3, 6).text() == "—"
-        assert dlg.table.item(row_b5, 6).text() == "—"
+        assert dlg.table.item(row_b3, 4).text() == "—"
+        assert dlg.table.item(row_b5, 4).text() == "—"
         assert recs[3].bout_id not in dlg._reviewed_bout_ids
 
-        # 2. Clicking row_b3 (Col 2 Video) views bout #3 on JABS GUI -> auto-marks ✓ Examined in Col 6,
-        #    preserves diagnosis in Col 0/Inspector, persists to JSON, and does NOT pollute Undo stack
+        # 2. Passive row click (Col 2 Clip) seeks JABS GUI WITHOUT marking Seen (—)
         dlg._on_table_cell_clicked(row_b3, 2)
         assert cw.seek_to_bout.call_count >= 1
+        assert recs[3].bout_id not in dlg._reviewed_bout_ids
+        assert dlg.table.item(row_b3, 4).text() == "—"
+        assert dlg.examine_btn.text() == "✓ Seen (V)"
+
+        # 2b. Timeline frame scrub on prob curve auto-marks Seen (✓)
+        dlg._on_prob_curve_frame_clicked(float(recs[3].start_frame + 5))
         assert recs[3].bout_id in dlg._reviewed_bout_ids
-        assert dlg.table.item(row_b3, 6).text() == "✓ Examined"
+        assert dlg.table.item(row_b3, 4).text() == "✓"
         assert "False Pos?" in dlg.table.item(row_b3, 0).text()
-        assert "✓ Examined" in dlg.diagnosis_lbl.text()
-        assert dlg.examine_btn.text() == "↺ Unmark [V]"
+        assert "Seen" in dlg.diagnosis_lbl.text() or "✓" in dlg.diagnosis_lbl.text()
+        assert dlg.examine_btn.text() == "↺ Unseen (V)"
         assert dlg._examined_store.find_match(recs[3]) is not None
         assert len(dlg._ui_undo_history) == 0
-        assert "Needs Review (1)" in dlg.qf_needs_btn.text()
-        assert "Reviewed ✓ (1)" in dlg.qf_done_btn.text()
+        assert "To Do (1)" in dlg.qf_needs_btn.text()
+        assert "Done (1)" in dlg.qf_done_btn.text()
 
-        # 3. Clicking Col 6 on auto-examined row_b3 unmarks it back to "—" WITHOUT immediately re-marking
-        dlg._on_table_cell_clicked(row_b3, 6)
+        # 3. Clicking Col 4 on auto-seen row_b3 unmarks it back to "—" WITHOUT immediately re-marking
+        dlg._on_table_cell_clicked(row_b3, 4)
         assert recs[3].bout_id not in dlg._reviewed_bout_ids
-        assert dlg.table.item(row_b3, 6).text() == "—"
+        assert dlg.table.item(row_b3, 4).text() == "—"
         assert dlg._examined_store.find_match(recs[3]) is None
 
-        # 4. Clicking Col 6 directly on an UNSELECTED unexamined row_b5 toggles ON cleanly (no double-toggle!)
-        dlg._table_mouse_press_col = 6
+        # 4. Clicking Col 4 directly on an UNSELECTED unseen row_b5 toggles ON cleanly (no double-toggle!)
+        dlg._table_mouse_press_col = 4
         dlg._table_mouse_press_btn = Qt.MouseButton.LeftButton
         dlg.table.selectRow(row_b5)
-        dlg._on_table_cell_clicked(row_b5, 6)
+        dlg._on_table_cell_clicked(row_b5, 4)
         assert recs[5].bout_id in dlg._reviewed_bout_ids
-        assert dlg.table.item(row_b5, 6).text() == "✓ Examined"
+        assert dlg.table.item(row_b5, 4).text() == "✓"
         # Toggle row_b5 back off so we can test Play Clip & external Search Bar
-        dlg._on_table_cell_clicked(row_b5, 6)
+        dlg._on_table_cell_clicked(row_b5, 4)
         assert recs[5].bout_id not in dlg._reviewed_bout_ids
 
-        # 5. Pressing Space (Play Clip) on bout #3 auto-marks it ✓ Examined
+        # 5. Pressing Space (Play Clip) on bout #3 auto-marks it Seen (✓)
         dlg._suppress_auto_seek = True
         dlg.table.selectRow(row_b3)
         dlg._suppress_auto_seek = False
         dlg._on_play_clip_clicked()
         assert cw.play_bout_clip.call_count == 1
         assert recs[3].bout_id in dlg._reviewed_bout_ids
-        assert dlg.table.item(row_b3, 6).text() == "✓ Examined"
+        assert dlg.table.item(row_b3, 4).text() == "✓"
 
-        # 6. Labeling auto-examined bout #3 with [Z] upgrades Col 6 to ✓ Saved; viewing again never downgrades it
+        # 6. Labeling auto-seen bout #3 with [Z] keeps Col 4 as ✓; viewing again never downgrades it
         ev_z = QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Z, Qt.KeyboardModifier.NoModifier, "z"
         )
         dlg.keyPressEvent(ev_z)
-        assert dlg.table.item(row_b3, 6).text() == "✓ Saved"
+        assert dlg.table.item(row_b3, 4).text() == "✓"
         dlg._on_table_cell_clicked(row_b3, 2)
-        assert dlg.table.item(row_b3, 6).text() == "✓ Saved"
+        assert dlg.table.item(row_b3, 4).text() == "✓"
         assert recs[3].bout_id not in dlg._examined_only_bout_ids
 
         # 7. External JABS Search Bar navigation (`search_hit_loaded`) auto-marks matching bout #5
@@ -1885,15 +1924,15 @@ def test_auto_examined_on_gui_view_click_play_scrub_search_and_opt_out(tmp_path:
         )
         dlg._on_external_search_hit_loaded(hit_b5)
         assert recs[5].bout_id in dlg._reviewed_bout_ids
-        assert dlg.table.item(row_b5, 6).text() == "✓ Examined"
+        assert dlg.table.item(row_b5, 4).text() == "✓"
 
-        # 8. Unchecking `Auto-Mark Examined [V] When Viewed in JABS` disables automatic marking
-        dlg._on_table_cell_clicked(row_b5, 6)  # unmark
+        # 8. Unchecking `Auto-Mark Seen When Played or Opened in JABS` disables automatic marking
+        dlg._on_table_cell_clicked(row_b5, 4)  # unmark
         assert recs[5].bout_id not in dlg._reviewed_bout_ids
         dlg.auto_mark_viewed_action.setChecked(False)
-        dlg._on_table_cell_clicked(row_b5, 2)  # views in JABS while auto-mark is OFF
+        dlg._on_prob_curve_frame_clicked(float(recs[5].start_frame + 5))
         assert recs[5].bout_id not in dlg._reviewed_bout_ids
-        assert dlg.table.item(row_b5, 6).text() == "—"
+        assert dlg.table.item(row_b5, 4).text() == "—"
     finally:
         dlg.close()
 
@@ -1938,8 +1977,10 @@ def test_bale_resizes_freely_in_x_and_y_across_all_modes_and_stress_states(
         # 2. Stress state: Predict mode + Label Edges + active Lasso chip + huge status toast + Sub-Types summary
         dlg.mode_predict_btn.setChecked(True)
         dlg._on_mode_pill_clicked(1)
-        dlg.clear_box_btn.setText("✕ 15 Similar to #9999 (15)")
-        dlg.clear_box_btn.setVisible(True)
+        dlg._apply_custom_selection(
+            list(range(min(3, len(report.feature_matrix.records)))),
+            "15 Similar to #9999",
+        )
         long_toast = (
             "✓ Saved as Turn_Left_Very_Long_Behavior_Name (+ paired None 120-145) "
             "on study_275.cage_2155.2024-11-12.22.11.top.mp4 (Animal 1) — Undo [⌘Z]"
@@ -2135,13 +2176,15 @@ def test_mode4_videos_screener_sorting_filtering_timeline_scrub_and_jabs_handoff
         dlg.mode_videos_btn.setChecked(True)
         dlg._on_mode_pill_clicked(3)
         dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        dlg.video_todo_btn.setChecked(False)
         QtWidgets.QApplication.processEvents()
 
         # 1. Mode 4 UI stack, table schema, visibility, and strict NoFocus policy
         assert dlg._mode == "videos"
         assert dlg.bottom_table_stack.currentIndex() == 1
-        assert dlg.table.columnCount() == 7
-        assert dlg.video_table.columnCount() == 9
+        assert dlg.table.columnCount() == 5
+        assert dlg.video_table.columnCount() == 10
+        assert dlg.video_table.horizontalHeaderItem(9).text() == "Seen"
         assert dlg.video_table.rowCount() == 6
         assert dlg.videos_bar.isVisible()
         assert dlg.video_action_bar.isVisible()
@@ -2311,11 +2354,12 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         dlg.mode_videos_btn.setChecked(True)
         dlg._on_mode_pill_clicked(3)
         dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        dlg.video_todo_btn.setChecked(False)
         QtWidgets.QApplication.processEvents()
 
-        # 1. Undo button hidden, recalc_btn reads "↻ Rescan", and bout shortcuts (Z/X/C/V/1/2/Cmd+Z) are isolated
+        # 1. Undo button hidden, recalc_btn shows "↻" with Rescan tooltip, and bout shortcuts (Z/X/C/V/1/2/Cmd+Z) are isolated
         assert not dlg.undo_btn.isVisible()
-        assert "Rescan" in dlg.recalc_btn.text()
+        assert "↻" in dlg.recalc_btn.text() and "Rescan" in dlg.recalc_btn.toolTip()
         dlg._ui_undo_history.append({"disk_mutated": False})
         dlg.undo_btn.setEnabled(True)
         for key_code, mod in (
@@ -2371,7 +2415,7 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         dlg._on_analysis_finished(bout_rep, included_preds=True)
         assert dlg._scatter_view_limits == ((0.0, 5.0), (0.0, 20.0))
         assert dlg.status_summary_label.text() == "Mode 4 preserved status"
-        assert "Rescan" in dlg.recalc_btn.text()
+        assert "↻" in dlg.recalc_btn.text() and "Rescan" in dlg.recalc_btn.toolTip()
 
         # 4. Search text updates table + scatter cleanly via debounce flush
         dlg.video_search_input.setText("cage_00")
@@ -2396,17 +2440,19 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         dlg._on_clear_video_map_selection()
         assert not dlg.video_clear_sel_btn.isVisible()
 
-        # 6. Right-click suppresses auto-seek; same-row left-click on row 0 seeks JABS
+        # 6. Right-click suppresses auto-seek; same-row left-click on row 1 seeks JABS & auto-marks Seen
         central_mock.reset_mock()
         dlg._video_table_mouse_press_btn = Qt.MouseButton.RightButton
         dlg.video_table.selectRow(1)
         assert central_mock.seek_to_bout.call_count == 0
         dlg._video_table_mouse_press_btn = Qt.MouseButton.LeftButton
-        dlg._pending_video_click_already_sought_row = None
+        dlg._pending_video_click_already_sought_name = None
         dlg._on_video_table_cell_clicked(1, 0)
         assert central_mock.seek_to_bout.call_count == 1
+        assert "To Do (5)" in dlg.video_todo_btn.text()
 
         # 7. Unlabeled Only toggle (all 6 synthetic cages carry labels -> 0 unlabeled) + Source switch + CSV export
+        dlg.video_todo_btn.setChecked(False)
         dlg.videos_unlabeled_btn.setChecked(True)
         assert dlg.video_table.rowCount() == 0
         dlg.videos_unlabeled_btn.setChecked(False)
@@ -2622,15 +2668,9 @@ def test_arena_spatial_map_toggle_inverted_y_zoom_and_nan_selection(tmp_path: Pa
         dlg.show()
         QtWidgets.QApplication.processEvents()
 
-        # Toggle Arena via `[A]` shortcut
-        assert dlg._proj_method == "pca"
-        assert not dlg.arena_map_btn.isChecked()
-        ev_a = QtGui.QKeyEvent(
-            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier, "a"
-        )
-        QtWidgets.QApplication.sendEvent(dlg, ev_a)
+        # Default to Cage Map ("spatial") when spatial coordinates are mapped
         assert dlg._proj_method == "spatial"
-        assert dlg.arena_map_btn.isChecked()
+        assert dlg.map_view_cage_btn.isChecked()
         assert dlg._proj_menu_actions["spatial"].isChecked()
 
         y0, y1 = dlg.scatter_ax.get_ylim()
@@ -2651,25 +2691,31 @@ def test_arena_spatial_map_toggle_inverted_y_zoom_and_nan_selection(tmp_path: Pa
         dlg._on_scatter_lasso_selected(poly, additive=False)
         assert (n_bouts - 1) not in dlg._lasso_selected_indices
 
-        # Switch to Mode 3 (`3. Sub-Types`, unsupervised embedding recompute) while Arena is active
-        # and confirm cached `spatial` survives recompute_embedding_only (C1 UI regression)
+        # Switch to Groups -> defaults cleanly to Similarity ("pca"), preserves cached spatial!
         dlg.mode_subtypes_btn.setChecked(True)
         dlg._on_mode_pill_clicked(2)
         QtWidgets.QApplication.processEvents()
         assert dlg._report is not None
         assert dlg._report.spatial is not None
-        assert dlg._proj_method == "spatial"
+        assert dlg._proj_method == "pca"
+        assert dlg.map_view_sim_btn.isChecked()
 
-        # Pressing A again returns to previous feature projection and resets aspect
+        # Pressing A toggles to Cage Map ("spatial") inside Groups, then back to Similarity ("pca")
+        ev_a = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier, "a"
+        )
+        QtWidgets.QApplication.sendEvent(dlg, ev_a)
+        assert dlg._proj_method == "spatial"
+        assert dlg.map_view_cage_btn.isChecked()
         QtWidgets.QApplication.sendEvent(dlg, ev_a)
         assert dlg._proj_method == "pca"
-        assert not dlg.arena_map_btn.isChecked()
+        assert dlg.map_view_sim_btn.isChecked()
 
-        # Mode 4 (Videos) hides the Arena button and Map Filter button
+        # Mode 4 (Videos) hides the map view overlay and unified Filter button
         dlg.mode_videos_btn.setChecked(True)
         dlg._on_mode_pill_clicked(3)
-        assert not dlg.arena_map_btn.isVisible()
-        assert not dlg.map_filter_btn.isVisible()
+        assert not dlg.map_view_overlay.isVisible()
+        assert not dlg.table_filter_btn.isVisible()
     finally:
         dlg.close()
 
@@ -2704,8 +2750,7 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         dlg.show()
         QtWidgets.QApplication.processEvents()
 
-        # Both Filter buttons carry NoFocus so Spacebar still plays clips cleanly
-        assert dlg.map_filter_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+        # Unified Filter button carries NoFocus so Spacebar still plays clips cleanly
         assert dlg.table_filter_btn.focusPolicy() == Qt.FocusPolicy.NoFocus
 
         records = rep.feature_matrix.records
@@ -2713,24 +2758,25 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         neg_ids = {i for i, r in enumerate(records) if not r.is_positive}
         assert pos_ids and neg_ids
 
-        # Switch to All Bouts queue and capture full-cloud PCA limits
+        # Switch to All Bouts queue and Similarity Map to capture full-cloud PCA limits
         dlg.qf_all_btn.setChecked(True)
         dlg._on_queue_filter_pill_clicked(1)
+        dlg._toggle_arena_map(False)
         assert dlg._scatter_default_limits is not None
         full_pca_xlim, full_pca_ylim = dlg._scatter_default_limits
 
-        # 1. Selecting Positive Only in map_filter_btn syncs table button, table rows, AND PCA plot
-        dlg.map_filter_btn.open_popup()
+        # 1. Selecting Positive Only in table_filter_btn syncs table rows AND PCA plot
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
-        assert dlg.map_filter_btn.popup_widget().isVisible()
+        assert dlg.table_filter_btn.popup_widget().isVisible()
         assert (
-            dlg.map_filter_btn.popup_widget().height()
-            >= dlg.map_filter_btn._panel_layout.sizeHint().height()
+            dlg.table_filter_btn.popup_widget().height()
+            >= dlg.table_filter_btn._panel_layout.sizeHint().height()
         )
-        dlg.map_filter_btn._only_buttons[("class", "pos")].click()
-        dlg.map_filter_btn.popup_widget().hide()
+        dlg.table_filter_btn._only_buttons[("class", "pos")].click()
+        dlg.table_filter_btn.popup_widget().hide()
+        QtWidgets.QApplication.processEvents()
         assert dlg._selected_class_filters == {"pos"}
-        assert dlg.table_filter_btn.text() == dlg.map_filter_btn.text()
         pca_picks = set(dlg.scatter_canvas._pick_global_indices.tolist())
         assert pca_picks == pos_ids
         assert dlg.table.rowCount() == len(pos_ids)
@@ -2743,13 +2789,12 @@ def test_class_and_table_filters_sync_pca_and_arena_plots(tmp_path: Path) -> Non
         ay0, ay1 = dlg.scatter_ax.get_ylim()
         assert ay0 > ay1
 
-        # 2. Selecting Negative Only in table_filter_btn updates Arena plot & map button
+        # 2. Selecting Negative Only in table_filter_btn updates Arena plot & table rows
         dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
         assert dlg.table_filter_btn.popup_widget().isVisible()
         dlg.table_filter_btn._only_buttons[("class", "neg")].click()
         assert dlg._selected_class_filters == {"neg"}
-        assert dlg.map_filter_btn.text() == dlg.table_filter_btn.text()
         arena_picks_neg = set(dlg.scatter_canvas._pick_global_indices.tolist())
         assert arena_picks_neg == neg_ids
         assert dlg.table.rowCount() == len(neg_ids)
@@ -2805,13 +2850,13 @@ def test_perf_ui_interactive_header_o1_ring_search_debounce_and_clean_close(
         dlg.show()
         QtWidgets.QApplication.processEvents()
 
-        # C2: Header modes stay Interactive (col 5 Stretch) after populate and in-place row update
+        # C2: Header modes stay Interactive (col 2 Stretch) after populate and in-place row update
         hdr = dlg.table.horizontalHeader()
-        for col in (0, 1, 3, 4, 6):
+        for col in (0, 1, 3, 4):
             assert hdr.sectionResizeMode(col) == QtWidgets.QHeaderView.ResizeMode.Interactive
-        assert hdr.sectionResizeMode(5) == QtWidgets.QHeaderView.ResizeMode.Stretch
+        assert hdr.sectionResizeMode(2) == QtWidgets.QHeaderView.ResizeMode.Stretch
         dlg._update_table_rows_in_place({0})
-        for col in (0, 1, 3, 4, 6):
+        for col in (0, 1, 3, 4):
             assert hdr.sectionResizeMode(col) == QtWidgets.QHeaderView.ResizeMode.Interactive
 
         # C3: Row stepping moves the persistent O(1) selection ring without calling _draw_scatter
@@ -3121,10 +3166,10 @@ def test_arena_view_real_mouse_clicks_and_full_gui_connectivity(
             }
             out_of_table_labeled = [i for i in labeled_idxs if i not in table_bis]
 
-        # 1. Switch to Arena [A] via button click and flush initial Agg render
-        dlg.arena_map_btn.click()
+        # 1. Ensure Cage Map ("spatial") via overlay click and flush initial Agg render
+        dlg.map_view_cage_btn.click()
         assert dlg._proj_method == "spatial"
-        assert dlg.arena_map_btn.isChecked()
+        assert dlg.map_view_cage_btn.isChecked()
         dlg.scatter_canvas._render_now()
         QtWidgets.QApplication.processEvents()
 
@@ -3190,17 +3235,17 @@ def test_arena_view_real_mouse_clicks_and_full_gui_connectivity(
         assert dlg._selected_bout_idx == row0_gi
         assert central_mock.seek_to_bout.call_count == 1
 
-        # Also test stale Col 6 press -> Arena click & arrow step
-        col6_x = float(max(0, dlg.table.columnViewportPosition(6)) + 5)
-        ev_tbl_col6 = QtGui.QMouseEvent(
+        # Also test stale Col 4 press -> Cage Map click & arrow step
+        col4_x = float(max(0, dlg.table.columnViewportPosition(4)) + 5)
+        ev_tbl_col4 = QtGui.QMouseEvent(
             QtCore.QEvent.Type.MouseButtonPress,
-            QtCore.QPointF(col6_x, 10.0),
-            QtCore.QPointF(col6_x, 10.0),
+            QtCore.QPointF(col4_x, 10.0),
+            QtCore.QPointF(col4_x, 10.0),
             Qt.MouseButton.LeftButton,
             Qt.MouseButton.LeftButton,
             Qt.KeyboardModifier.NoModifier,
         )
-        QtWidgets.QApplication.sendEvent(dlg.table.viewport(), ev_tbl_col6)
+        QtWidgets.QApplication.sendEvent(dlg.table.viewport(), ev_tbl_col4)
         central_mock.seek_to_bout.reset_mock()
         _click_canvas_at_data(dlg.scatter_canvas, coords_xy[row1_gi])
         QtWidgets.QApplication.processEvents()
@@ -3246,10 +3291,14 @@ def test_arena_view_real_mouse_clicks_and_full_gui_connectivity(
         assert dlg._selected_bout_idx == p_gi
         assert central_mock.seek_to_bout.call_count == 1
 
-        # 8. Mode 3 (Sub-Types) + Arena real mouse click seeks JABS GUI
+        # 8. Groups + Cage Map real mouse click seeks JABS GUI (defaults to Similarity, toggle Cage Map)
         dlg.mode_subtypes_btn.setChecked(True)
         dlg._on_mode_pill_clicked(2)
         QtWidgets.QApplication.processEvents()
+        assert dlg._proj_method == "pca"
+        dlg.map_view_cage_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._proj_method == "spatial"
         dlg.scatter_canvas._render_now()
         pos_labeled = [i for i in labeled_idxs if records[i].is_positive]
         s_gi = pos_labeled[0]
@@ -3263,7 +3312,7 @@ def test_arena_view_real_mouse_clicks_and_full_gui_connectivity(
         dlg.mode_audit_btn.setChecked(True)
         dlg._on_mode_pill_clicked(0)
         QtWidgets.QApplication.processEvents()
-        dlg.arena_map_btn.click()
+        dlg.map_view_sim_btn.click()
         assert dlg._proj_method == "pca"
         dlg.scatter_canvas._render_now()
         pca_coords = rep.embedding.coords_pca_2d
@@ -3294,7 +3343,7 @@ def test_arena_view_real_mouse_clicks_and_full_gui_connectivity(
         assert central_mock.seek_to_frame_only.call_count == 1
 
         central_mock.load_custom_search_queue.reset_mock()
-        dlg.send_queue_btn.click()
+        dlg.send_queue_action.trigger()
         assert central_mock.load_custom_search_queue.call_count == 1
 
         central_mock.sync_external_video_labels.reset_mock()
@@ -3374,7 +3423,11 @@ def test_pr608_round2_ui_video_queue_cancel_spatial_race_all_mc_none_and_close_c
         # 1. All-Classes multiclass "Filter Class: None" maps to `neg` instead of resetting to `all`
         dlg._set_class_filter("class:None")
         assert dlg._selected_class_filters == {"neg"}
-        assert "None" in dlg.table_filter_btn.text()
+        assert "Filter (1)" in dlg.table_filter_btn.text()
+        assert "None" in dlg.table_filter_btn.toolTip()
+        assert not dlg.active_chips_bar.isHidden()
+        chip_texts = [b.text() for b in dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)]
+        assert any("Class: None" in t for t in chip_texts)
         dlg._set_class_filter("all")
 
         # 2. `refresh_analysis()` cancels in-flight `_spatial_worker` & bumps `_spatial_request_id`
@@ -3641,7 +3694,7 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
         assert len(raise_calls) >= 1
         assert len(activate_calls) >= 1
 
-        dlg.arena_map_btn.click()
+        dlg.map_view_cage_btn.click()
         dlg.scatter_canvas._render_now()
         raise_calls.clear()
         activate_calls.clear()
@@ -3650,7 +3703,7 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
         _flush_raise_timers()
         assert len(raise_calls) >= 1
         assert len(activate_calls) >= 1
-        dlg.arena_map_btn.click()
+        dlg.map_view_sim_btn.click()
 
         # 4. Play Clip & Probability trace scrub bring JABS main window to front
         raise_calls.clear()
@@ -3686,7 +3739,7 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
         assert len(activate_calls) == 1
         monkeypatch.setattr(main_win, "isMinimized", lambda: False)
 
-        # 6. Keyboard arrow step, Col 6 Examined toggle, and Right-Click do NOT steal focus
+        # 6. Keyboard arrow step, Col 4 Seen toggle, and Right-Click do NOT steal focus
         raise_calls.clear()
         activate_calls.clear()
         dlg._step_table_row(1)
@@ -3694,7 +3747,7 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
         assert raise_calls == []
         assert activate_calls == []
 
-        _click_table_cell(dlg.table, 0, col=6)
+        _click_table_cell(dlg.table, 0, col=4)
         _flush_raise_timers()
         assert raise_calls == []
         assert activate_calls == []
@@ -3753,6 +3806,15 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
         _flush_raise_timers()
         assert len(raise_calls) >= 1
         assert len(activate_calls) >= 1
+
+        play_calls.clear()
+        raise_calls.clear()
+        activate_calls.clear()
+        dlg.play_clip_btn.click()
+        _flush_raise_timers()
+        assert len(play_calls) >= 1
+        assert len(raise_calls) == 1
+        assert len(activate_calls) == 1
 
         # 8. Unchecking "Bring JABS Window to Front on Click" suppresses raise/activate
         dlg.mode_audit_btn.setChecked(True)
@@ -3831,7 +3893,9 @@ def test_bale_close_and_reopen_same_project_creates_fresh_dialog_without_warning
         assert dlg2._report is rep
         assert dlg2.table.rowCount() > 0
         central_stub.labels_modified.emit()
-        assert "Updated" in dlg2.recalc_btn.text()
+        assert (
+            "•" in dlg2.recalc_btn.text() and "Labels changed on disk" in dlg2.recalc_btn.toolTip()
+        )
 
         # 5. Reopen BEFORE DeferredDelete runs (closing dlg2 -> immediate open_bale_dialog)
         dlg2.close()
@@ -4247,26 +4311,25 @@ def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
         assert len(expected_pred) >= 1
 
         # 1. Popup menu stay-open toggle: combine Flagged + Reviewed in PCA & Arena
-        dlg.map_filter_btn.open_popup()
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
-        popup = dlg.map_filter_btn.popup_widget()
+        popup = dlg.table_filter_btn.popup_widget()
         assert popup.isVisible()
         assert popup.width() >= 300
         assert popup.height() >= 180
-        assert popup.height() >= dlg.map_filter_btn._panel_layout.sizeHint().height()
+        assert popup.height() >= dlg.table_filter_btn._panel_layout.sizeHint().height()
         two_sec_h = popup.height()
-        assert dlg.map_filter_btn._checkboxes[("state", "flagged")].isChecked()
-        dlg.map_filter_btn._only_buttons[("state", "flagged")].click()
+        assert dlg.table_filter_btn._checkboxes[("state", "flagged")].isChecked()
+        dlg.table_filter_btn._only_buttons[("state", "flagged")].click()
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == expected_flagged
         assert dlg.table.rowCount() == len(expected_flagged)
 
         # Toggle Reviewed ON alongside Flagged -> union {2, 3}
-        dlg.map_filter_btn._checkboxes[("state", "reviewed")].setChecked(True)
+        dlg.table_filter_btn._checkboxes[("state", "reviewed")].setChecked(True)
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (
             expected_flagged | expected_reviewed
         )
         assert dlg.table.rowCount() == len(expected_flagged | expected_reviewed)
-        assert dlg.table_filter_btn.text() == dlg.map_filter_btn.text()
         popup.hide()
 
         # Arena Spatial Map [A] shows exact same combined Reviewed + Flagged subset
@@ -4302,7 +4365,7 @@ def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
 
         # 4. Selection Cohort toggle & live schema rebuild while popup is already visible
         dlg._on_filter_reset_all()
-        dlg.map_filter_btn.open_popup()
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
         assert popup.isVisible()
         assert popup.height() == two_sec_h
@@ -4313,12 +4376,12 @@ def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == set(sel_cohort)
 
         assert popup.isVisible()
-        assert ("selection", "selected") in dlg.map_filter_btn._checkboxes
+        assert ("selection", "selected") in dlg.table_filter_btn._checkboxes
         assert popup.height() > two_sec_h
         assert popup.height() >= 180
-        assert popup.height() >= dlg.map_filter_btn._panel_layout.sizeHint().height()
-        assert all(chk.isVisible() for chk in dlg.map_filter_btn._checkboxes.values())
-        dlg.map_filter_btn._only_buttons[("selection", "unselected")].click()
+        assert popup.height() >= dlg.table_filter_btn._panel_layout.sizeHint().height()
+        assert all(chk.isVisible() for chk in dlg.table_filter_btn._checkboxes.values())
+        dlg.table_filter_btn._only_buttons[("selection", "unselected")].click()
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == (elig - set(sel_cohort))
 
         # Show Both Selected & Unselected together (Selected wears blue ring overlay)
@@ -4326,8 +4389,8 @@ def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == elig
 
         # Esc first clears custom cohort, then next Esc resets any active category filters
-        dlg.map_filter_btn._only_buttons[("state", "flagged")].click()
-        dlg.map_filter_btn.popup_widget().hide()
+        dlg.table_filter_btn._only_buttons[("state", "flagged")].click()
+        dlg.table_filter_btn.popup_widget().hide()
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == expected_flagged
         ev_esc = QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier, ""
@@ -4340,7 +4403,7 @@ def test_bale_combinable_category_state_and_selection_filters_pca_and_arena(
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == elig
 
         # Closing BaleDialog hides any open filter popup cleanly
-        dlg.map_filter_btn.open_popup()
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
         assert popup.isVisible()
     finally:
@@ -4658,18 +4721,18 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         # 4. Selection Cohort "Both" button enabled in default {"selected"} state
         sel_cohort = sorted(elig)[:2]
         dlg._apply_custom_selection(sel_cohort, "Manual Cohort")
-        dlg.map_filter_btn.open_popup()
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
-        sel_both_btn = dlg.map_filter_btn._section_all_buttons["selection"]
+        sel_both_btn = dlg.table_filter_btn._section_all_buttons["selection"]
         assert sel_both_btn.isEnabled()
         sel_both_btn.click()
         assert dlg._selected_cohort_filters == {"selected", "unselected"}
         assert not sel_both_btn.isEnabled()
         assert set(dlg.scatter_canvas._pick_global_indices.tolist()) == elig
-        dlg.map_filter_btn._only_buttons[("selection", "unselected")].click()
+        dlg.table_filter_btn._only_buttons[("selection", "unselected")].click()
         assert sel_both_btn.isEnabled()
         dlg._on_filter_reset_all()
-        dlg.map_filter_btn.popup_widget().hide()
+        dlg.table_filter_btn.popup_widget().hide()
 
         # 5. Sub-Types pos_only hides "neg" & unchecking rows keeps pos_only; explicit "neg" widens
         dlg.mode_subtypes_btn.setChecked(True)
@@ -4682,12 +4745,12 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         sub_keys = {row["key"] for row in dlg._available_class_rows(dlg._mode_eligible_indices())}
         assert "neg" not in sub_keys
 
-        dlg.map_filter_btn.open_popup()
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
-        if ("class", "class:Turn_Left") in dlg.map_filter_btn._checkboxes:
-            dlg.map_filter_btn._checkboxes[("class", "class:Turn_Left")].setChecked(False)
+        if ("class", "class:Turn_Left") in dlg.table_filter_btn._checkboxes:
+            dlg.table_filter_btn._checkboxes[("class", "class:Turn_Left")].setChecked(False)
             assert dlg._effective_subtype_scope() == "pos_only"
-        dlg.map_filter_btn.popup_widget().hide()
+        dlg.table_filter_btn.popup_widget().hide()
 
         dlg._set_class_filter("neg")
         assert dlg._effective_subtype_scope() == "all_labeled"
@@ -4697,14 +4760,14 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         dlg._on_mode_pill_clicked(1)
         dlg._on_filter_reset_all()
         dlg._on_queue_filter_pill_clicked(0)  # Needs Review
-        dlg.map_filter_btn.open_popup()
+        dlg.table_filter_btn.open_popup()
         QtWidgets.QApplication.processEvents()
         spec_nr = dlg._build_category_filter_spec()
         assert spec_nr["n_shown"] == dlg.table.rowCount()
-        assert dlg.map_filter_btn._footer_summary_label.text().startswith(
+        assert dlg.table_filter_btn._footer_summary_label.text().startswith(
             f"Showing {dlg.table.rowCount()} / "
         )
-        dlg.map_filter_btn.popup_widget().hide()
+        dlg.table_filter_btn.popup_widget().hide()
 
         dlg._on_queue_filter_pill_clicked(1)  # All
         target_vid = patched_records[2].video
@@ -4713,7 +4776,12 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         QtWidgets.QApplication.processEvents()
         spec_search = dlg._build_category_filter_spec()
         assert spec_search["n_shown"] == dlg.table.rowCount()
-        assert str(dlg.table.rowCount()) in dlg.map_filter_btn.text()
+        assert f"Showing {dlg.table.rowCount()} /" in dlg.table_filter_btn.toolTip()
+        assert not dlg.active_chips_bar.isHidden()
+        search_chip_texts = [
+            b.text() for b in dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)
+        ]
+        assert any("Search:" in t for t in search_chip_texts)
         dlg.search_input.clear()
         dlg._on_bout_search_applied()
 
@@ -4726,7 +4794,7 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         assert dlg._queue_filter == "all"
         spec_fb = dlg._build_category_filter_spec()
         assert spec_fb["n_shown"] == dlg.table.rowCount()
-        assert f"Showing {spec_fb['n_shown']} /" in dlg.map_filter_btn.toolTip()
+        assert f"Showing {spec_fb['n_shown']} /" in dlg.table_filter_btn.toolTip()
 
         # 7. Context menus: table never includes Show 2D Map Legend; empty scatter skips exec;
         # populated scatter with b_idx=None has no leading separator.
@@ -4880,6 +4948,2737 @@ def test_bale_predict_scatter_legend_matches_reviewed_state_filter(tmp_path: Pat
         QtWidgets.QApplication.processEvents()
 
 
+def test_bale_v3_default_cage_map_and_similarity_fallback(tmp_path: Path) -> None:
+    """BALE v3 defaults to Cage Map when spatial coordinates exist and falls back to Similarity when 0 are mapped."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "bale_v3_cage_default", all_multiclass=False
+    )
+    n_bouts = len(base_rep.feature_matrix.records)
+
+    # 1. With mapped spatial coordinates -> defaults to Cage Map ("spatial")
+    rep_mapped = dc_replace(
+        base_rep,
+        spatial=BoutSpatialResult(
+            coords_xy=np.linspace(120.0, 520.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            nose_xy=np.linspace(125.0, 525.0, num=n_bouts * 2, dtype=np.float32).reshape(
+                n_bouts, 2
+            ),
+            valid_mask=np.ones(n_bouts, dtype=bool),
+            frame_width=800.0,
+            frame_height=600.0,
+            normalized=False,
+            reference_frame_gray=np.full((300, 400), 120, dtype=np.uint8),
+            static_objects={},
+            elapsed_ms=1.0,
+        ),
+    )
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        assert dlg._proj_method == "spatial"
+        assert dlg.map_view_cage_btn.isChecked()
+        dlg._on_analysis_finished(rep_mapped, included_preds=True)
+        assert dlg._proj_method == "spatial"
+        assert dlg.map_view_cage_btn.isChecked()
+        assert dlg.scatter_ax.get_title().startswith("Cage Map (")
+
+        # 2. With 0 mapped coordinates -> falls back cleanly to Similarity ("pca")
+        rep_unmapped = dc_replace(
+            base_rep,
+            spatial=BoutSpatialResult(
+                coords_xy=np.full((n_bouts, 2), np.nan, dtype=np.float32),
+                nose_xy=np.full((n_bouts, 2), np.nan, dtype=np.float32),
+                valid_mask=np.zeros(n_bouts, dtype=bool),
+                frame_width=800.0,
+                frame_height=600.0,
+                normalized=False,
+                reference_frame_gray=None,
+                static_objects={},
+                elapsed_ms=1.0,
+            ),
+        )
+        dlg._on_analysis_finished(rep_unmapped, included_preds=True)
+        assert dlg._proj_method == "pca"
+        assert dlg.map_view_sim_btn.isChecked()
+
+        # 3. Direct spatial=None draw with no active spatial worker -> falls back to pickable Similarity map
+        rep_none_spatial = dc_replace(base_rep, spatial=None)
+        dlg._report = rep_none_spatial
+        dlg._proj_method = "spatial"
+        dlg._spatial_worker = None
+        dlg._draw_scatter()
+        assert dlg._proj_method == "pca"
+        assert dlg.map_view_sim_btn.isChecked()
+        assert dlg.scatter_canvas._pick_global_indices is not None
+        assert len(dlg.scatter_canvas._pick_global_indices) > 0
+    finally:
+        dlg.close()
+
+
+def test_bale_v3_floating_map_overlays_nofocus_reset_autohide_and_non_overlap(
+    tmp_path: Path,
+) -> None:
+    """Floating map overlays keep NoFocus, auto-hide Reset (0), and avoid pairwise intersection."""
+    _ensure_qapp()
+    proj, rep, cw = _build_mc_ui_test_harness(tmp_path / "bale_v3_overlays", all_multiclass=False)
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        overlays = (dlg.map_view_overlay, dlg.map_tools_overlay, dlg.map_legend_overlay)
+        for ov in overlays:
+            for btn in ov.findChildren(QtWidgets.QAbstractButton):
+                assert btn.focusPolicy() == Qt.FocusPolicy.NoFocus
+
+        # Unzoomed -> map_reset_zoom_btn stays hidden; Zooming reveals it cleanly
+        assert dlg.map_reset_zoom_btn.isHidden()
+        dlg._on_scatter_zoom_box(-1.0, 1.0, -1.0, 1.0)
+        QtWidgets.QApplication.processEvents()
+        assert not dlg.map_reset_zoom_btn.isHidden()
+        assert "0" in dlg.map_reset_zoom_btn.text()
+        dlg.map_reset_zoom_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.map_reset_zoom_btn.isHidden()
+
+        for w, h in ((1340, 820), (720, 680)):
+            dlg.resize(w, h)
+            QtWidgets.QApplication.processEvents()
+            dlg._position_scatter_overlays()
+            canvas_rect = dlg.scatter_canvas.rect()
+            vis_geoms = [ov.geometry() for ov in overlays if ov.isVisible()]
+            assert len(vis_geoms) == 3
+            for g in vis_geoms:
+                assert canvas_rect.contains(g), f"Overlay {g} outside {canvas_rect} at {w}x{h}"
+            for i, g1 in enumerate(vis_geoms):
+                for g2 in vis_geoms[i + 1 :]:
+                    assert not g1.intersects(g2), f"Overlays intersect at {w}x{h}: {g1} vs {g2}"
+    finally:
+        dlg.close()
+
+
+def test_bale_v3_collapsible_diagnosis_summary_and_details_drawer(tmp_path: Path) -> None:
+    """Diagnosis card shows 1-line summary by default and toggles full Details drawer on demand."""
+    _ensure_qapp()
+    proj, rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "bale_v3_details_drawer", all_multiclass=False
+    )
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        assert dlg._diagnosis_details_expanded is False
+        assert dlg.diagnosis_lbl.isHidden()
+        assert bool(dlg.diagnosis_summary_lbl.text().strip())
+        assert dlg.diagnosis_details_btn.text() == "Details ▾"
+
+        dlg.diagnosis_details_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._diagnosis_details_expanded is True
+        assert not dlg.diagnosis_lbl.isHidden()
+        assert dlg.diagnosis_details_btn.text() == "Hide ▴"
+
+        dlg.diagnosis_details_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._diagnosis_details_expanded is False
+        assert dlg.diagnosis_lbl.isHidden()
+        assert dlg.diagnosis_details_btn.text() == "Details ▾"
+    finally:
+        dlg.close()
+
+
+def test_bale_v3_five_column_table_seen_click_and_more_actions(tmp_path: Path) -> None:
+    """5-column table toggles Seen on Col 4 click and More menu holds secondary bout actions."""
+    _ensure_qapp()
+    proj, rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "bale_v3_table_more", all_multiclass=False
+    )
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg._on_queue_filter_pill_clicked(1)  # All
+        QtWidgets.QApplication.processEvents()
+
+        headers = [
+            dlg.table.horizontalHeaderItem(c).text() for c in range(dlg.table.columnCount())
+        ]
+        assert headers == ["Status", "Label", "Clip", "Duration", "Seen"]
+
+        b0 = int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        rec0 = rep.feature_matrix.records[b0]
+        assert dlg.table.item(0, 4).text() == "—"
+        dlg._on_table_cell_clicked(0, 4)
+        assert rec0.bout_id in dlg._reviewed_bout_ids
+        assert dlg.table.item(0, 4).text() == "✓"
+        dlg._on_table_cell_clicked(0, 4)
+        assert rec0.bout_id not in dlg._reviewed_bout_ids
+        assert dlg.table.item(0, 4).text() == "—"
+
+        more_acts = dlg.more_actions_menu.actions()
+        assert dlg.clear_label_action in more_acts
+        assert dlg.split_bout_action in more_acts
+        assert dlg.similar_bouts_action in more_acts
+        assert dlg.send_queue_action in more_acts
+    finally:
+        dlg.close()
+
+
+def test_bale_v3_queue_bar_focus_menu_and_dismissible_filter_chips(tmp_path: Path) -> None:
+    """Queue bar shows To Do/Done/All, Focus menu has More slices submenu, and chips + Reset all work."""
+    _ensure_qapp()
+    proj, rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "bale_v3_queue_chips", all_multiclass=True
+    )
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        assert "To Do (" in dlg.qf_needs_btn.text()
+        assert "Done (" in dlg.qf_done_btn.text()
+        assert "All (" in dlg.qf_all_btn.text()
+        assert dlg.active_chips_bar.isHidden()
+
+        dlg._populate_quick_select_menu()
+        top_texts = [
+            act.text() for act in dlg.quick_select_menu.actions() if not act.isSeparator()
+        ]
+        assert any("More slices" in t for t in top_texts)
+
+        dlg._on_queue_filter_pill_clicked(1)  # All
+        dlg.search_input.setText("Turn_Left")
+        dlg._on_bout_search_applied()
+        dlg._set_category_filters(states={"flagged"}, redraw=True)
+        QtWidgets.QApplication.processEvents()
+
+        assert not dlg.active_chips_bar.isHidden()
+        chip_btns = dlg.active_chips_bar.findChildren(QtWidgets.QPushButton)
+        assert len(chip_btns) >= 3  # Search chip + Status chip + Reset all
+        for cb in chip_btns:
+            assert cb.focusPolicy() == Qt.FocusPolicy.NoFocus
+        assert any(cb.text() == "Reset all" for cb in chip_btns)
+
+        reset_btn = next(cb for cb in chip_btns if cb.text() == "Reset all")
+        reset_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.search_input.text() == ""
+        assert dlg._selected_state_filters is None
+        assert dlg.active_chips_bar.isHidden()
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_v3_top_bar_settings_label_and_active_busy_spinner(tmp_path: Path) -> None:
+    """Top bar shows 'Settings ▾' and an active rotating spinner on busy Computing/Mapping/Scanning."""
+    _ensure_qapp()
+    proj, rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "bale_v3_top_bar_busy", all_multiclass=False
+    )
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        assert dlg.options_btn.text() == "Settings ▾"
+        assert dlg.recalc_btn.icon().isNull()
+        assert not dlg._busy_spinner_timer.isActive()
+
+        # 1. Main analysis worker -> "Computing..." + rotating blue spinner
+        dlg._active_worker = object()  # type: ignore[assignment]
+        dlg._update_recalc_button_badge()
+        assert dlg.recalc_btn.text() == "Computing…"
+        assert not dlg.recalc_btn.isEnabled()
+        assert not dlg.recalc_btn.icon().isNull()
+        assert dlg._busy_spinner_timer.isActive()
+
+        prev_frame = dlg._busy_spinner_frame
+        dlg._on_busy_spinner_tick()
+        assert dlg._busy_spinner_frame == (prev_frame + 1) % 12
+
+        # Clearing worker restores idle button and stops spinner
+        dlg._active_worker = None
+        dlg._update_recalc_button_badge()
+        assert not dlg._busy_spinner_timer.isActive()
+        assert dlg.recalc_btn.icon().isNull()
+        assert dlg.recalc_btn.isEnabled()
+
+        # 2. Spatial worker -> "Mapping..." + active spinner
+        dlg._proj_method = "spatial"
+        dlg._spatial_worker = object()  # type: ignore[assignment]
+        dlg._update_recalc_button_badge()
+        assert dlg.recalc_btn.text() == "Mapping…"
+        assert not dlg.recalc_btn.icon().isNull()
+        assert dlg._busy_spinner_timer.isActive()
+        dlg._spatial_worker = None
+
+        # 3. Videos tab worker -> "Scanning..." + active spinner
+        dlg._mode = "videos"
+        dlg._video_worker = object()  # type: ignore[assignment]
+        dlg._update_recalc_button_badge()
+        assert dlg.recalc_btn.text() == "Scanning…"
+        assert not dlg.recalc_btn.icon().isNull()
+        assert dlg._busy_spinner_timer.isActive()
+    finally:
+        dlg.close()
+        assert not dlg._busy_spinner_timer.isActive()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_v3_videos_table_seen_column_toggle_shortcut_and_persistence(tmp_path: Path) -> None:
+    """Videos tab shows a persistent, clickable, sortable Seen (✓) column with V shortcut & auto-mark."""
+    from jabs.bale import summarize_project_videos
+
+    _ensure_qapp()
+    proj, vid_dir = _build_synthetic_explorer_project(tmp_path / "bale_v3_videos_seen")
+    vid_rep = summarize_project_videos(proj, "Grooming", include_all_multiclass=False)
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1280, 760)
+        dlg.show()
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        dlg.video_todo_btn.setChecked(False)
+        QtWidgets.QApplication.processEvents()
+
+        assert dlg.video_table.columnCount() == 10
+        assert dlg.video_table.horizontalHeaderItem(9).text() == "Seen"
+        assert dlg.video_table.rowCount() >= 2
+        for r in range(dlg.video_table.rowCount()):
+            assert dlg.video_table.item(r, 9).text() == "—"
+
+        # 1. Real mouse click on Col 9 of an unselected row (row 1) must NOT auto-seek or double-toggle
+        def _click_table_cell(tbl: QtWidgets.QTableWidget, row: int, col: int = 0) -> None:
+            it = tbl.item(row, col)
+            assert it is not None
+            tbl.scrollToItem(it)
+            rect = tbl.visualItemRect(it)
+            pos = QtCore.QPointF(rect.center())
+            press = QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                pos,
+                pos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            release = QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                pos,
+                pos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QtWidgets.QApplication.sendEvent(tbl.viewport(), press)
+            QtWidgets.QApplication.sendEvent(tbl.viewport(), release)
+
+        v1 = str(dlg.video_table.item(1, 0).data(Qt.ItemDataRole.UserRole))
+        cw.seek_to_bout.reset_mock()
+        _click_table_cell(dlg.video_table, 1, col=9)
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg.video_table.item(1, 9).text() == "✓"
+        assert dlg.video_seen_btn.text() == "↺ Unseen (V)"
+        assert dlg._examined_store.is_video_seen(v1, "Grooming")
+
+        # Clicking Col 9 again unmarks Seen cleanly
+        _click_table_cell(dlg.video_table, 1, col=9)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_table.item(1, 9).text() == "—"
+        assert dlg.video_seen_btn.text() == "✓ Seen (V)"
+        assert not dlg._examined_store.is_video_seen(v1, "Grooming")
+
+        # 2. Pressing 'V' in Videos mode toggles Seen without mutating bout undo history
+        assert len(dlg._ui_undo_history) == 0
+        ev_v = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_V, Qt.KeyboardModifier.NoModifier, "v"
+        )
+        dlg._dispatch_shortcut_key(ev_v)
+        QtWidgets.QApplication.processEvents()
+        assert len(dlg._ui_undo_history) == 0
+        assert dlg.video_table.item(1, 9).text() == "✓"
+
+        # 3. Clicking Col 9 header sorts Seen (✓) to top row
+        dlg._on_video_table_header_clicked(9)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_table.item(0, 0).data(Qt.ItemDataRole.UserRole) == v1
+        assert dlg.video_table.item(0, 9).text() == "✓"
+
+        # 4. Opening an unseen row in JABS auto-marks it Seen (✓) when auto_mark_viewed_action is on
+        unseen_row = next(
+            r
+            for r in range(dlg.video_table.rowCount())
+            if dlg.video_table.item(r, 9).text() == "—"
+        )
+        v_other = str(dlg.video_table.item(unseen_row, 0).data(Qt.ItemDataRole.UserRole))
+        dlg.auto_mark_viewed_action.setChecked(True)
+        dlg._select_video_by_name(v_other, seek_in_jabs=False)
+        dlg._on_video_open_clicked()
+        QtWidgets.QApplication.processEvents()
+        row_other = dlg._find_video_table_row(v_other)
+        assert row_other is not None
+        assert dlg.video_table.item(row_other, 9).text() == "✓"
+
+        # 5. Re-loading video summary restores persisted Seen checkmarks from disk
+        saved_json = vid_dir / "jabs" / "session" / "bale_reviewed.json"
+        assert saved_json.is_file()
+        dlg._examined_store._videos.clear()
+        dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        for v_chk in (v1, v_other):
+            r_chk = dlg._find_video_table_row(v_chk)
+            assert r_chk is not None
+            assert dlg.video_table.item(r_chk, 9).text() == "✓"
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_v3_ui_polish_video_map_aspect_groups_default_and_plain_labels(
+    tmp_path: Path,
+) -> None:
+    """Verify Video Map resets equal aspect, Groups defaults to Similarity, Cage Map count & plain labels."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale import summarize_project_videos
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    proj, base_rep, cw = _build_mc_ui_test_harness(
+        tmp_path / "bale_v3_ui_polish", all_multiclass=False
+    )
+    n_tot = len(base_rep.feature_matrix.records)
+    coords = np.column_stack(
+        [
+            np.linspace(100.0, 700.0, n_tot, dtype=np.float32),
+            np.linspace(80.0, 520.0, n_tot, dtype=np.float32),
+        ]
+    )
+    sp = BoutSpatialResult(
+        coords_xy=coords,
+        nose_xy=coords.copy(),
+        valid_mask=np.ones(n_tot, dtype=bool),
+        frame_width=800.0,
+        frame_height=600.0,
+        normalized=False,
+        elapsed_ms=4.0,
+    )
+    rep = dc_replace(base_rep, spatial=sp)
+    vid_rep = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1340, 820)
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        # Labels tab starts on Cage Map (equal aspect) with full-width card metadata below header row
+        assert dlg._proj_method == "spatial"
+        assert dlg.scatter_ax.get_aspect() in (1.0, "equal")
+        assert dlg.card_meta_lbl.geometry().y() > dlg.play_clip_btn.geometry().y()
+
+        # Switching to Groups defaults to Similarity (pca), Group naming, and Groups-specific footer
+        dlg.mode_subtypes_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(2)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._proj_method == "pca"
+        assert "Z Keep" not in dlg.shortcut_hint_label.text()
+        assert "Group " in dlg.insp_ax.get_title()
+
+        # Toggling Cage Map inside Groups shows ONLY the Groups eligible pool count in the title
+        n_groups_elig = len(dlg._mode_eligible_indices())
+        dlg.map_view_cage_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert f"({n_groups_elig}/{n_groups_elig} mapped)" in dlg.scatter_ax.get_title()
+
+        # Switching from Cage Map -> Videos resets scatter_ax aspect to 'auto' and shows plain labels
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        dlg.video_todo_btn.setChecked(False)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.scatter_ax.get_aspect() == "auto"
+        assert "Unusual Videos" in dlg.vf_outliers_btn.text()
+        for r in range(dlg.video_table.rowCount()):
+            scr_txt = dlg.video_table.item(r, 1).text()
+            lbl_txt = dlg.video_table.item(r, 8).text()
+            assert not scr_txt.startswith(("E1 ", "E2 ", "E3a", "E3b", "E4 ", "E5 "))
+            assert "✓" not in lbl_txt
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_hashtag_and_comment_filtering_across_videos_and_bouts(tmp_path: Path) -> None:
+    """Verify `#hashtag` & comment filtering, chips, inspector display, and hidden empty state."""
+    from jabs.bale import UNTAGGED_FILTER_KEY, summarize_project_videos
+
+    _ensure_qapp()
+
+    # 1. Project WITHOUT annotations hides `Tags ▾` and keeps bout Filter popup unchanged
+    proj_clean, _ = _build_synthetic_explorer_project(tmp_path / "no_tags")
+    rep_clean = run_bale(proj_clean, "Grooming", include_predictions=True, compute_mds=False)
+    vrep_clean = summarize_project_videos(proj_clean, "Grooming")
+    cw_clean = MagicMock()
+    cw_clean.behavior = "Grooming"
+
+    dlg_clean = BaleDialog(proj_clean, central_widget=cw_clean)
+    dlg_clean._init_refresh_timer.stop()
+    try:
+        dlg_clean._on_analysis_finished(rep_clean, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+        clean_spec = dlg_clean._build_category_filter_spec()
+        assert all(s["group"] != "tag" for s in clean_spec["sections"])
+
+        dlg_clean.mode_videos_btn.setChecked(True)
+        dlg_clean._on_mode_pill_clicked(3)
+        dlg_clean._on_video_summary_finished(vrep_clean, dlg_clean._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        assert not dlg_clean.videos_tag_filter_btn.isVisible()
+        assert not dlg_clean.video_clear_tags_btn.isVisible()
+    finally:
+        dlg_clean.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+    # 2. Project WITH timeline annotations on labeled & unlabeled videos
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "with_tags")
+    anno_dir = proj_dir / "jabs" / "annotations"
+
+    d0 = json.loads((anno_dir / "cage_00.json").read_text())
+    d0["annotations"] = [
+        {
+            "start": 52,
+            "end": 88,
+            "tag": "s1_huddle_sleep_fp",
+            "color": "#B91C1C",
+            "description": "Sleeping huddle overlap check",
+            "identity": 0,
+            "hashtags": ["s1_huddle_sleep_fp"],
+        }
+    ]
+    (anno_dir / "cage_00.json").write_text(json.dumps(d0))
+
+    d1 = json.loads((anno_dir / "cage_01.json").read_text())
+    d1["annotations"] = [
+        {
+            "start": 405,
+            "end": 455,
+            "tag": "note",
+            "color": "#6D28D9",
+            "description": "Dyad ambiguity #s5_role_ambiguity",
+            "identity": 0,
+        }
+    ]
+    (anno_dir / "cage_01.json").write_text(json.dumps(d1))
+
+    (anno_dir / "cage_unlabeled_tag.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "file": "cage_unlabeled_tag.mp4",
+                "num_frames": 600,
+                "labels": {},
+                "unfragmented_labels": {},
+                "annotations": [
+                    {
+                        "start": 120,
+                        "end": 260,
+                        "tag": "s7_cross_study_extreme",
+                        "color": "#475569",
+                        "description": "Unlabeled study 203 check",
+                        "identity": 1,
+                        "hashtags": ["s7_cross_study_extreme"],
+                    }
+                ],
+            }
+        )
+    )
+
+    rep = run_bale(proj, "Grooming", include_predictions=True, compute_mds=False)
+    vrep = summarize_project_videos(proj, "Grooming")
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1360, 820)
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        # Labels tab: Hashtags section present, overlap-scoped Any Tag / solo / untagged / search / reset work
+        dlg._set_queue_filter("all", redraw=True)
+        QtWidgets.QApplication.processEvents()
+        bout_spec = dlg._build_category_filter_spec()
+        tag_secs = [s for s in bout_spec["sections"] if s["group"] == "tag"]
+        assert len(tag_secs) == 1
+        s1_row = next(r for r in tag_secs[0]["rows"] if r["key"] == "s1_huddle_sleep_fp")
+        assert s1_row["count"] == 1
+        assert any(r["key"] == UNTAGGED_FILTER_KEY for r in tag_secs[0]["rows"])
+
+        dlg._on_filter_section_extra("tag")
+        QtWidgets.QApplication.processEvents()
+        tagged_vids = {
+            dlg._report.feature_matrix.records[
+                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            ].video
+            for r in range(dlg.table.rowCount())
+        }
+        assert tagged_vids == {"cage_00.mp4", "cage_01.mp4"}
+
+        dlg._on_filter_item_soloed("tag", "s1_huddle_sleep_fp")
+        QtWidgets.QApplication.processEvents()
+        assert dlg.table.rowCount() == 1
+        solo_rec = dlg._report.feature_matrix.records[
+            int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        ]
+        assert solo_rec.video == "cage_00.mp4"
+        assert solo_rec.identity == 0
+        assert solo_rec.start_frame <= 88 and solo_rec.end_frame >= 52
+        assert dlg.card_tags_lbl.isVisible()
+        assert "#s1_huddle_sleep_fp" in dlg.card_tags_lbl.text()
+
+        # Non-overlapping bouts on the same tagged video remain eligible under UNTAGGED_FILTER_KEY
+        dlg._on_filter_item_soloed("tag", UNTAGGED_FILTER_KEY)
+        QtWidgets.QApplication.processEvents()
+        untagged_c0 = [
+            dlg._report.feature_matrix.records[
+                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            ]
+            for r in range(dlg.table.rowCount())
+            if dlg._report.feature_matrix.records[
+                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            ].video
+            == "cage_00.mp4"
+        ]
+        assert len(untagged_c0) >= 1
+        assert all(
+            not (r.identity == 0 and r.start_frame <= 88 and r.end_frame >= 52)
+            for r in untagged_c0
+        )
+
+        dlg._on_filter_reset_all()
+        QtWidgets.QApplication.processEvents()
+        dlg.search_input.setText("#s5_role_ambiguity")
+        dlg._flush_bout_search_if_pending()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.table.rowCount() == 1
+        hit_rec = dlg._report.feature_matrix.records[
+            int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        ]
+        assert hit_rec.video == "cage_01.mp4"
+        assert hit_rec.identity == 0
+        assert hit_rec.start_frame <= 455 and hit_rec.end_frame >= 405
+        dlg.search_input.clear()
+        dlg._flush_bout_search_if_pending()
+
+        # Videos tab: Tags ▾ visible, Any Tag + Unlabeled Only + solo #tag + description search
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+
+        assert dlg.videos_tag_filter_btn.isVisible()
+        assert dlg.video_table.rowCount() == 7
+
+        dlg._on_video_tag_section_extra("vtag")
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_clear_tags_btn.isVisible()
+        assert dlg.video_clear_tags_btn.text() == "✕ Any Tag"
+        assert {
+            str(dlg.video_table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            for r in range(dlg.video_table.rowCount())
+        } == {"cage_00.mp4", "cage_01.mp4", "cage_unlabeled_tag.mp4"}
+
+        # Combining Any Tag + Unlabeled Only shows ONLY cage_unlabeled_tag.mp4
+        dlg.videos_unlabeled_btn.setChecked(True)
+        QtWidgets.QApplication.processEvents()
+        assert [
+            str(dlg.video_table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            for r in range(dlg.video_table.rowCount())
+        ] == ["cage_unlabeled_tag.mp4"]
+        assert "#s7_cross_study_extreme" in dlg.video_table.item(0, 0).text()
+        assert dlg.card_tags_lbl.isVisible()
+        assert "#s7_cross_study_extreme" in dlg.card_tags_lbl.text()
+
+        # Clearing tag filter + disabling Unlabeled Only restores all 7 videos
+        dlg.videos_unlabeled_btn.setChecked(False)
+        dlg._on_video_tag_item_soloed("vtag", "s1_huddle_sleep_fp")
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_table.rowCount() == 1
+        assert dlg.video_table.item(0, 0).data(Qt.ItemDataRole.UserRole) == "cage_00.mp4"
+        assert dlg.video_clear_tags_btn.text() == "✕ #s1_huddle_sleep_fp"
+
+        dlg.video_clear_tags_btn.click()
+        QtWidgets.QApplication.processEvents()
+        assert not dlg.video_clear_tags_btn.isVisible()
+        assert dlg.video_table.rowCount() == 7
+
+        dlg.video_search_input.setText("dyad ambiguity")
+        dlg._flush_video_search_if_pending()
+        QtWidgets.QApplication.processEvents()
+        assert [
+            str(dlg.video_table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            for r in range(dlg.video_table.rowCount())
+        ] == ["cage_01.mp4"]
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_look2_layout_svg_icons_unbiased_buttons_and_closest_bouts(tmp_path: Path) -> None:
+    """Verify Look 2 two-column layout, SVG map icons, unbiased buttons, and up-to-10 Closest Bouts."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale import summarize_project_videos
+    from jabs.ui.dialogs import bale_theme
+    from jabs.ui.dialogs.bale_dialog import MAX_CLOSEST_BOUTS
+
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path)
+
+    (proj_dir / "jabs" / "predictions" / "cage_00.h5").write_bytes(b"stub")
+    preds_raw = np.zeros(600, dtype=np.int32)
+    preds_post = np.zeros(600, dtype=np.int32)
+    probs = np.full(600, 0.05, dtype=np.float32)
+    preds_raw[490:536] = 1
+    preds_post[490:536] = 1
+    probs[490:536] = 0.62
+    proj.prediction_manager.load_predictions.side_effect = lambda vid, _beh: (
+        ({0: preds_raw}, {0: probs}, {0: preds_post}) if vid == "cage_00.mp4" else ({}, {}, {})
+    )
+
+    rep = run_bale(proj, "Grooming", include_predictions=True, space="classifier")
+    vrep = summarize_project_videos(proj, "Grooming")
+
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+    cw.loaded_video = Path(proj_dir / "cage_00.mp4")
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1360, 840)
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+
+        # 1. Two-column full-height right inspection pane + Expand [M] restore
+        assert dlg._upper_splitter.orientation() == Qt.Orientation.Horizontal
+        assert dlg._upper_splitter.widget(0) is dlg._left_stone_pane
+        assert dlg._upper_splitter.widget(1) is dlg._card_panel
+        assert dlg._main_splitter.parent() is dlg._left_stone_pane
+        assert dlg._card_panel.height() > dlg._main_splitter.widget(0).height()
+
+        # 2. Monochrome SVG vector icons across all 7 map tool controls
+        tool_btns = (
+            dlg.drag_box_btn,
+            dlg.drag_lasso_btn,
+            dlg.drag_zoom_btn,
+            dlg.map_zoom_out_btn,
+            dlg.map_zoom_in_btn,
+            dlg.map_reset_zoom_btn,
+            dlg.expand_map_btn,
+        )
+        for btn in tool_btns:
+            assert not btn.icon().isNull()
+        assert dlg.drag_zoom_btn.text() == ""
+        assert dlg.expand_map_btn.text() == ""
+        assert dlg.map_reset_zoom_btn.isHidden()
+        assert "0" in dlg.map_reset_zoom_btn.text()
+
+        # 3. Unbiased equal-weight action buttons matching class dot icons
+        assert dlg.primary_pos_btn.styleSheet() == dlg.secondary_neg_btn.styleSheet()
+        assert not dlg.primary_pos_btn.icon().isNull()
+        assert not dlg.secondary_neg_btn.icon().isNull()
+
+        # 4. Closest Bouts panel displays up to MAX_CLOSEST_BOUTS (10), sorted by similarity
+        assert MAX_CLOSEST_BOUTS == 10
+        assert dlg.closest_bouts_panel.isVisible()
+        assert dlg.closest_bouts_eyebrow_lbl.text() == "CLOSEST BOUTS"
+        n_cb = dlg.closest_bouts_table.rowCount()
+        assert n_cb == 10
+        anchor_idx = dlg._selected_bout_idx
+        assert anchor_idx is not None
+        sims: list[int] = []
+        neighbor_indices: list[int] = []
+        for r in range(n_cb):
+            it_cls = dlg.closest_bouts_table.item(r, 0)
+            it_sim = dlg.closest_bouts_table.item(r, 3)
+            assert it_cls is not None and it_sim is not None
+            assert not it_cls.icon().isNull()
+            gi = int(it_cls.data(Qt.ItemDataRole.UserRole))
+            assert gi != anchor_idx
+            neighbor_indices.append(gi)
+            sims.append(int(it_sim.text().rstrip("%")))
+        assert sims == sorted(sims, reverse=True)
+        assert ("match " in dlg.closest_bouts_summary_lbl.text()) or (
+            " are " in dlg.closest_bouts_summary_lbl.text()
+        )
+
+        # Clicking a neighbor in Labels via real viewport mouse click selects it & seeks JABS
+        cw.seek_to_bout.reset_mock()
+        target_neighbor = neighbor_indices[0]
+        it_nbr = dlg.closest_bouts_table.item(0, 0)
+        assert it_nbr is not None
+        nbr_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_nbr).center())
+        QtWidgets.QApplication.sendEvent(
+            dlg.closest_bouts_table.viewport(),
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonPress,
+                nbr_pos,
+                nbr_pos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QtWidgets.QApplication.sendEvent(
+            dlg.closest_bouts_table.viewport(),
+            QtGui.QMouseEvent(
+                QtCore.QEvent.Type.MouseButtonRelease,
+                nbr_pos,
+                nbr_pos,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == target_neighbor
+        assert cw.seek_to_bout.call_count >= 1
+
+        # Relabeling updates Closest Bouts summary/panel cleanly, and Undo restores it
+        orig_cls = dlg._report.feature_matrix.records[target_neighbor].class_name
+        dlg._on_label_not_behavior_c_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg.closest_bouts_table.rowCount() <= 10
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._report.feature_matrix.records[target_neighbor].class_name == orig_cls
+
+        # rf_proximity space scoring uses precomputed proximity matrix cleanly
+        n_tot_recs = len(rep.feature_matrix.records)
+        fake_prox = np.full((n_tot_recs, n_tot_recs), 0.25, dtype=np.float32)
+        test_anchor = dlg._selected_bout_idx
+        assert test_anchor is not None
+        cand_other = next(gi for gi in dlg._mode_eligible_indices() if gi != test_anchor)
+        fake_prox[test_anchor, cand_other] = 0.91
+        orig_space_override = dlg._space_override
+        orig_rf_prox = dlg._report.diagnostics.rf_proximity_matrix
+        try:
+            dlg._space_override = "rf_proximity"
+            dlg._report = dc_replace(
+                dlg._report,
+                diagnostics=dc_replace(dlg._report.diagnostics, rf_proximity_matrix=fake_prox),
+            )
+            rf_items, _ = dlg._compute_closest_bouts(test_anchor, limit=10)
+            assert rf_items[0] == (cand_other, 91)
+        finally:
+            dlg._space_override = orig_space_override
+            dlg._report = dc_replace(
+                dlg._report,
+                diagnostics=dc_replace(dlg._report.diagnostics, rf_proximity_matrix=orig_rf_prox),
+            )
+
+        # Predictions mode shows CLOSEST LABELED BOUTS; clicking one compares in JABS without changing working bout
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._mode == "predict"
+        assert dlg.closest_bouts_eyebrow_lbl.text() == "CLOSEST LABELED BOUTS"
+        assert 1 <= dlg.closest_bouts_table.rowCount() <= 10
+        pred_working_idx = dlg._selected_bout_idx
+        assert pred_working_idx is not None
+        ref_b_idx = int(dlg.closest_bouts_table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        assert dlg._report.feature_matrix.records[ref_b_idx].source == "labeled"
+        cw.seek_to_bout.reset_mock()
+        dlg._on_closest_bout_clicked(0, 1)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == pred_working_idx
+        assert cw.seek_to_bout.call_count == 1
+        assert "working bout unchanged" in dlg.status_summary_label.text()
+
+        # 1-bout boundary disables Filter (N) and shows "No other bouts to compare"
+        all_deleted = {
+            r.bout_id
+            for i, r in enumerate(dlg._report.feature_matrix.records)
+            if i != pred_working_idx
+        }
+        orig_deleted = set(dlg._deleted_bout_ids)
+        try:
+            dlg._deleted_bout_ids.update(all_deleted)
+            dlg._update_closest_bouts_panel(pred_working_idx)
+            assert dlg.closest_bouts_table.rowCount() == 0
+            assert dlg.closest_bouts_summary_lbl.text() == "No other bouts to compare"
+            assert not dlg.closest_bouts_filter_btn.isEnabled()
+        finally:
+            dlg._deleted_bout_ids = orig_deleted
+            dlg._update_closest_bouts_panel(pred_working_idx)
+
+        # Videos mode hides Closest Bouts and eliminates the duplicate playback button
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_open_btn.parent() is dlg.video_action_bar
+        assert not dlg.closest_bouts_panel.isVisible()
+        assert dlg.video_open_btn.isHidden()
+        assert not dlg.play_clip_btn.isHidden()
+        assert "Open @ f" in dlg.play_clip_btn.text()
+        cw.play_bout_clip.reset_mock()
+        dlg.play_clip_btn.click()
+        assert cw.play_bout_clip.call_count == 1
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+        assert len(bale_theme._SVG_ICON_CACHE) == 0
+        assert len(bale_theme._DOT_ICON_CACHE) == 0
+
+
+def test_bale_context_menu_copy_bout_and_video_info(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Copy Bout Info (table, scatter, Closest Bouts, lasso) and Copy Video Name."""
+    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+    from jabs.bale import summarize_project_videos
+
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    rep = run_bale(proj, "Grooming", include_predictions=False, space="classifier")
+    vrep = summarize_project_videos(proj, "Grooming")
+
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+    cw.loaded_video = Path(proj_dir / "cage_00.mp4")
+
+    captured_actions: list[dict[str, QtGui.QAction]] = []
+    _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
+
+    class _SpyMenu(_OrigQMenu):
+        def exec(self, *_args: object, **_kwargs: object) -> None:
+            captured_actions.append(
+                {act.text(): act for act in self.actions() if not act.isSeparator()}
+            )
+            return None
+
+    monkeypatch.setattr(_bale_dialog_mod.QtWidgets, "QMenu", _SpyMenu)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1360, 840)
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=False)
+        QtWidgets.QApplication.processEvents()
+
+        clipboard = QtWidgets.QApplication.clipboard()
+        assert clipboard is not None
+        records = dlg._report.feature_matrix.records
+        assert len(records) >= 2
+
+        def _expected_tsv(b_idx: int) -> str:
+            r = records[b_idx]
+            anim_id = dlg._animal_display_text(r.video, r.identity).removeprefix("Animal ")
+            return f"{r.video}\t{anim_id}\t{int(r.start_frame)}\t{int(r.end_frame)}"
+
+        # 1. Bout table context menu copies single bout TSV info
+        assert dlg.table.rowCount() >= 1
+        row0_b_idx = int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        row0_pos = dlg.table.visualItemRect(dlg.table.item(0, 0)).center()
+        captured_actions.clear()
+        dlg._on_table_context_menu(row0_pos)
+        assert len(captured_actions) == 1
+        assert "Copy Bout Info" in captured_actions[0]
+        clipboard.setText("")
+        captured_actions[0]["Copy Bout Info"].trigger()
+        assert clipboard.text() == _expected_tsv(row0_b_idx)
+        assert "Copied bout info:" in dlg.status_summary_label.text()
+
+        # 2. 2D scatter map context menu copies hit bout TSV info
+        elig = dlg._mode_eligible_indices()
+        assert len(elig) >= 2
+        scatter_b_idx = elig[-1]
+        captured_actions.clear()
+        dlg._on_scatter_context_menu(QtCore.QPoint(20, 20), scatter_b_idx)
+        assert len(captured_actions) == 1
+        assert "Copy Bout Info" in captured_actions[0]
+        clipboard.setText("")
+        captured_actions[0]["Copy Bout Info"].trigger()
+        assert clipboard.text() == _expected_tsv(scatter_b_idx)
+
+        # 3. Closest Bouts table context menu copies neighbor info without changing working bout
+        dlg._on_scatter_point_clicked(elig[0], seek_and_mark=True)
+        QtWidgets.QApplication.processEvents()
+        working_before = dlg._selected_bout_idx
+        assert working_before is not None
+        assert dlg.closest_bouts_table.rowCount() >= 1
+        neighbor_b_idx = int(dlg.closest_bouts_table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        cb_pos = dlg.closest_bouts_table.visualItemRect(
+            dlg.closest_bouts_table.item(0, 0)
+        ).center()
+        captured_actions.clear()
+        dlg._on_closest_bouts_context_menu(cb_pos)
+        assert len(captured_actions) == 1
+        assert "Copy Bout Info" in captured_actions[0]
+        clipboard.setText("")
+        captured_actions[0]["Copy Bout Info"].trigger()
+        assert clipboard.text() == _expected_tsv(neighbor_b_idx)
+        assert dlg._selected_bout_idx == working_before
+
+        # 4. Multi-bout lasso selection excludes deleted bouts and copies TSV header + sorted rows
+        lasso_idxs = [elig[1], elig[0]]
+        if len(elig) >= 3:
+            dlg._deleted_bout_ids.add(records[elig[2]].bout_id)
+            dlg._lasso_selected_indices = {*lasso_idxs, elig[2]}
+        else:
+            dlg._lasso_selected_indices = set(lasso_idxs)
+        captured_actions.clear()
+        dlg._show_bout_context_menu(QtCore.QPoint(30, 30), elig[0], from_scatter=True)
+        assert len(captured_actions) == 1
+        assert "Copy Video Name" in captured_actions[0]
+        multi_label = f"Copy Info for {len(lasso_idxs)} Selected Bouts"
+        assert multi_label in captured_actions[0]
+        clipboard.setText("")
+        captured_actions[0][multi_label].trigger()
+        sorted_recs = sorted(
+            (records[idx] for idx in lasso_idxs),
+            key=lambda r: (
+                r.video,
+                int(r.identity),
+                int(r.start_frame),
+                int(r.end_frame),
+                int(r.bout_id),
+            ),
+        )
+        expected_lines = ["video\tanimal_id\tstart_frame\tend_frame"]
+        for r in sorted_recs:
+            anim_id = dlg._animal_display_text(r.video, r.identity).removeprefix("Animal ")
+            expected_lines.append(
+                f"{r.video}\t{anim_id}\t{int(r.start_frame)}\t{int(r.end_frame)}"
+            )
+        assert clipboard.text() == "\n".join(expected_lines)
+        dlg._deleted_bout_ids.clear()
+        dlg._lasso_selected_indices.clear()
+
+        # 4b. Inspection header & scrubbed canvas right-click menu copy bout info and frame
+        dlg._scrubbed_frame = int(records[elig[0]].start_frame) + 2
+        captured_actions.clear()
+        dlg._on_inspection_panel_context_menu(QtCore.QPoint(50, 50))
+        assert len(captured_actions) == 1
+        assert "Copy Bout Info" in captured_actions[0]
+        assert "Copy Video Name" in captured_actions[0]
+        scrub_lbl = f"Copy Scrubbed Frame (f{dlg._scrubbed_frame})"
+        assert scrub_lbl in captured_actions[0]
+        clipboard.setText("")
+        captured_actions[0][scrub_lbl].trigger()
+        r0 = records[elig[0]]
+        a0 = dlg._animal_display_text(r0.video, r0.identity).removeprefix("Animal ")
+        assert (
+            clipboard.text() == f"{r0.video}\t{a0}\t{dlg._scrubbed_frame}\t{dlg._scrubbed_frame}"
+        )
+
+        # 4c. Empty-space right-click on bout table omits per-item Copy Bout Info
+        captured_actions.clear()
+        dlg._on_table_context_menu(QtCore.QPoint(5, dlg.table.viewport().height() + 50))
+        if captured_actions:
+            assert "Copy Bout Info" not in captured_actions[0]
+            assert "Copy Video Name" not in captured_actions[0]
+
+        # 4d. Closest Bouts labeled reference row in Predictions mode keeps working bout safe
+        rep_preds = run_bale(proj, "Grooming", include_predictions=True, space="classifier")
+        dlg._on_analysis_finished(rep_preds, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+        if dlg.closest_bouts_table.rowCount() >= 1:
+            work_before = dlg._selected_bout_idx
+            ref_pos = dlg.closest_bouts_table.visualItemRect(
+                dlg.closest_bouts_table.item(0, 0)
+            ).center()
+            ref_idx = int(dlg.closest_bouts_table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+            ref_rec = dlg._report.feature_matrix.records[ref_idx]
+            captured_actions.clear()
+            dlg._on_closest_bouts_context_menu(ref_pos)
+            assert len(captured_actions) == 1
+            assert f"Jump JABS to Reference Bout #{ref_rec.bout_id}" in captured_actions[0]
+            assert "Copy Bout Info" in captured_actions[0]
+            assert "Copy Video Name" in captured_actions[0]
+            assert f"Mark Bout #{ref_rec.bout_id} as Seen (V)" not in captured_actions[0]
+            assert dlg._selected_bout_idx == work_before
+
+        # 5. Videos mode context menu: Copy Video Info, Copy All Video Bouts, Copy Video Name,
+        # Play Focal Clip, Inspect Human Labels, Multi-video copy/seen, and Show 2D Map Legend
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_table.rowCount() >= 2
+        vname = str(dlg.video_table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        vname2 = str(dlg.video_table.item(1, 0).data(Qt.ItemDataRole.UserRole))
+        vrec = dlg._get_video_record(vname)
+        assert vrec is not None
+
+        captured_actions.clear()
+        dlg._show_video_context_menu(QtCore.QPoint(40, 40), vname, from_scatter=True)
+        assert len(captured_actions) == 1
+        menu_map = captured_actions[0]
+        assert "Copy Video Name" in menu_map
+        assert "Copy Video Info" in menu_map
+        assert "Play Focal Clip (Space)" in menu_map
+        assert (
+            f"Inspect Human Labels (+{vrec.label_pos_bouts} / -{vrec.label_neg_bouts})" in menu_map
+        )
+        assert "Show 2D Map Legend" in menu_map
+
+        clipboard.setText("")
+        menu_map["Copy Video Name"].trigger()
+        assert clipboard.text() == vname
+
+        clipboard.setText("")
+        menu_map["Copy Video Info"].trigger()
+        assert clipboard.text() == dlg._video_focal_tsv_row(vrec)
+        assert "Copied video info:" in dlg.status_summary_label.text()
+
+        spans = dlg._collect_video_panel_spans(vrec)
+        if spans:
+            all_bouts_lbl = f"Copy All Video Bouts ({len(spans)})"
+            assert all_bouts_lbl in menu_map
+            clipboard.setText("")
+            menu_map[all_bouts_lbl].trigger()
+            lines = clipboard.text().splitlines()
+            assert lines[0] == "video\tanimal_id\tstart_frame\tend_frame\ttype"
+            assert len(lines) == 1 + len(spans)
+
+        # Multi-video lasso copy & batch Seen in Videos context menu
+        dlg._video_lasso_selected = {vname2, vname}
+        captured_actions.clear()
+        dlg._show_video_context_menu(QtCore.QPoint(40, 40), vname, from_scatter=False)
+        assert len(captured_actions) == 1
+        assert "Copy Info for 2 Selected Videos" in captured_actions[0]
+        assert "✓ Mark All 2 Selected Videos as Seen" in captured_actions[0]
+        clipboard.setText("")
+        captured_actions[0]["Copy Info for 2 Selected Videos"].trigger()
+        vid_lines = clipboard.text().splitlines()
+        assert vid_lines[0] == "video\tanimal_id\tstart_frame\tend_frame"
+        assert len(vid_lines) == 3
+
+        # Empty-space right-click in Videos table omits per-video Copy Video Info
+        dlg._video_lasso_selected.clear()
+        captured_actions.clear()
+        dlg._on_video_table_context_menu(
+            QtCore.QPoint(5, dlg.video_table.viewport().height() + 50)
+        )
+        if captured_actions:
+            assert "Copy Video Info" not in captured_actions[0]
+            assert "Copy Video Name" not in captured_actions[0]
+
+        # Videos inspection header right-click menu
+        dlg._video_scrubbed_frame = 42
+        captured_actions.clear()
+        dlg._on_inspection_panel_context_menu(QtCore.QPoint(55, 55))
+        assert len(captured_actions) == 1
+        assert "Copy Video Info" in captured_actions[0]
+        assert "Copy Scrubbed Frame (f42)" in captured_actions[0]
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_video_ethogram_width_stable_across_redraws_and_narrow_panel(tmp_path: Path) -> None:
+    """Verify Videos-mode ethogram keeps wide horizontal aspect across narrow panels and redraws."""
+    from jabs.bale import VideoCommentAnnotation, VideoSummaryRecord, run_bale
+    from jabs.bale.video_screener import VideoFocalEvent
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    _ensure_qapp()
+    project, _proj_dir = _build_synthetic_explorer_project(tmp_path / "ethogram_aspect")
+    central_mock = MagicMock()
+    central_mock.behavior = "Grooming"
+    central_mock.loaded_video = None
+    central_mock._pose_est = None
+
+    dlg = BaleDialog(project, central_widget=central_mock)
+    try:
+        dlg.show()
+        QtWidgets.QApplication.processEvents()
+
+        bout_rep = run_bale(project, "Grooming", include_predictions=False, space="classifier")
+        dlg._on_analysis_finished(bout_rep, included_preds=False)
+
+        rec = VideoSummaryRecord(
+            video="cage_2495.mp4",
+            cage="cage_2495",
+            n_animals=4,
+            max_track_frames=1800,
+            track_spans={
+                0: {},
+                1: {"pred_pos": [(10, 420)]},
+                2: {"pred_pos": [(500, 1020)], "label_pos": [(880, 1080)]},
+                3: {"pred_pos": [(1100, 1520)]},
+            },
+            focal_events={
+                "default": VideoFocalEvent(
+                    identity=2, start_frame=881, end_frame=1080, reason="default"
+                ),
+            },
+            comment_annotations=(
+                VideoCommentAnnotation(
+                    start=1210,
+                    end=1262,
+                    tag="#r7_mount_overlap",
+                    hashtags=("r7_mount_overlap",),
+                    description="Non-huddle active overlap",
+                    identity=3,
+                    color="#7C3AED",
+                ),
+            ),
+            pred_bout_count=3,
+            pred_pos_frames=1122,
+            has_labels=True,
+        )
+
+        # Enter Videos mode so ethogram layout mirrors real narrow and standard right-column panel sizes
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._selected_video_name = rec.video
+
+        for dlg_w, dlg_h in ((1160, 820), (960, 820)):
+            dlg.resize(dlg_w, dlg_h)
+            QtWidgets.QApplication.processEvents()
+            for _ in range(4):
+                dlg._draw_video_timeline_plot(rec)
+                dlg.insp_canvas._render_now()
+
+                ax_pos = dlg.insp_ax.get_position()
+                assert ax_pos.width >= 0.65, (
+                    f"Ethogram collapsed at dialog {dlg_w}x{dlg_h} "
+                    f"(canvas {dlg.insp_canvas.width()}x{dlg.insp_canvas.height()}): {ax_pos}"
+                )
+                assert ax_pos.x1 >= 0.90
+                leg = dlg.insp_ax.get_legend()
+                assert leg is not None
+                assert not leg.get_in_layout()
+
+                renderer = dlg.insp_canvas._agg.get_renderer()
+                leg_box = leg.get_window_extent(renderer).transformed(
+                    dlg.insp_fig.transFigure.inverted()
+                )
+                assert leg_box.x0 >= -0.02
+                assert leg_box.x1 <= 1.02
+                assert leg_box.y0 >= ax_pos.y1 - 0.01
+                assert leg_box.y1 <= 1.02
+
+                QtWidgets.QApplication.processEvents()
+                assert dlg.insp_canvas.maximumHeight() <= 320
+                assert dlg.insp_canvas.height() <= 325
+                assert not dlg.insp_ax.spines["left"].get_visible()
+                assert all(lbl.get_fontweight() != "bold" for lbl in dlg.insp_ax.get_yticklabels())
+
+        # Returning to bout inspection clears the Videos-mode legend state cleanly
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._selected_bout_idx = 0
+        dlg._draw_inspector_plot()
+        dlg.insp_canvas._render_now()
+
+        assert dlg._insp_video_legend_active is False
+        assert dlg.insp_canvas._top_pad_px == 0.0
+        assert dlg.insp_ax.get_position().width >= 0.60
+        assert dlg.insp_canvas.maximumHeight() > 1000
+        assert not dlg._video_bottom_spacer.isVisible()
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_inspector_panels_and_buttons_no_clipping_on_narrow_window(tmp_path: Path) -> None:
+    """Verify Motion, Groups, Path, Videos ethogram, and action buttons do not clip at 920x740."""
+    from jabs.bale import (
+        VideoCommentAnnotation,
+        VideoSummaryRecord,
+        run_bale,
+        summarize_project_videos,
+    )
+    from jabs.bale.video_screener import VideoFocalEvent
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    _ensure_qapp()
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path / "narrow_clip_audit")
+    n_frames = 600
+    pred_map = {}
+    for v_name in project.video_manager.videos:
+        r = np.zeros(n_frames, dtype=np.int32)
+        p = np.full(n_frames, 0.92, dtype=np.float32)
+        r[50:220] = 1
+        p[50:80] = 0.54
+        pred_map[v_name] = ({0: r}, {0: p}, {0: r.copy()})
+        (proj_dir / "jabs" / "predictions" / f"{Path(v_name).stem}.h5").write_bytes(b"stub")
+    project.prediction_manager.load_predictions.side_effect = lambda v, _b: pred_map.get(
+        v, ({}, {}, {})
+    )
+
+    central_mock = MagicMock()
+    central_mock.behavior = "Grooming"
+    central_mock.loaded_video = None
+    central_mock._pose_est = None
+
+    dlg = BaleDialog(project, central_widget=central_mock)
+    try:
+        dlg.resize(920, 740)
+        dlg.show()
+        QtWidgets.QApplication.processEvents()
+
+        bout_rep = run_bale(project, "Grooming", include_predictions=True, space="classifier")
+        dlg._on_analysis_finished(bout_rep, included_preds=True)
+        vid_rep = summarize_project_videos(project, "Grooming", include_all_multiclass=False)
+        QtWidgets.QApplication.processEvents()
+
+        # 1. Primary action buttons keep full width (never clip "(Z)" / "(C)")
+        assert dlg.primary_pos_btn.width() >= dlg.primary_pos_btn.sizeHint().width() - 2
+        assert dlg.secondary_neg_btn.width() >= dlg.secondary_neg_btn.sizeHint().width() - 2
+
+        # 2. Motion (feat) inspector plot keeps >= 0.50 axes width and unclipped xlabel
+        dlg.view_feat_btn.click()
+        QtWidgets.QApplication.processEvents()
+        dlg.insp_canvas._render_now()
+        feat_pos = dlg.insp_ax.get_position()
+        assert feat_pos.width >= 0.50
+        rend = dlg.insp_canvas._agg.get_renderer()
+        xl_box = dlg.insp_ax.xaxis.label.get_window_extent(rend).transformed(
+            dlg.insp_fig.transFigure.inverted()
+        )
+        assert xl_box.x0 >= -0.02
+        assert xl_box.x1 <= 1.02
+
+        # 3. Path unavailable fallback turns axes off instead of showing empty 0..1 grid
+        dlg.view_pose_btn.click()
+        QtWidgets.QApplication.processEvents()
+        dlg.insp_canvas._render_now()
+        assert not dlg.insp_ax.axison
+
+        # 4. Groups heatmap title stays within figure bounds at 920x740
+        dlg.mode_subtypes_btn.click()
+        QtWidgets.QApplication.processEvents()
+        dlg.insp_canvas._render_now()
+        rend = dlg.insp_canvas._agg.get_renderer()
+        title_box = dlg.insp_ax.title.get_window_extent(rend).transformed(
+            dlg.insp_fig.transFigure.inverted()
+        )
+        assert "Group " in dlg.insp_ax.get_title()
+        assert title_box.x0 >= -0.02
+        assert title_box.x1 <= 1.02
+
+        # 5. Videos mode: Open @ f881 button never clips, 7-item ethogram & xlabel never clip
+        stress_rec = VideoSummaryRecord(
+            video="cage_2495.mp4",
+            cage="cage_2495",
+            n_animals=4,
+            max_track_frames=1800,
+            track_spans={
+                0: {"low_conf_none": [(200, 350)]},
+                1: {"pred_pos": [(10, 420)], "low_conf_pos": [(300, 400)]},
+                2: {
+                    "pred_pos": [(500, 1020)],
+                    "label_pos": [(880, 1080)],
+                    "label_neg": [(50, 180)],
+                },
+                3: {"pred_pos": [(1100, 1520)]},
+            },
+            focal_events={
+                "default": VideoFocalEvent(
+                    identity=2, start_frame=881, end_frame=1080, reason="default"
+                ),
+            },
+            comment_annotations=(
+                VideoCommentAnnotation(
+                    start=1210,
+                    end=1262,
+                    tag="#r7_mount_overlap",
+                    hashtags=("r7_mount_overlap",),
+                    description="desc",
+                    identity=3,
+                    color="#7C3AED",
+                ),
+            ),
+            pred_bout_count=4,
+            pred_pos_frames=1122,
+            has_labels=True,
+        )
+        vid_rep.records.append(stress_rec)
+        dlg.mode_videos_btn.click()
+        dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        dlg._selected_video_name = stress_rec.video
+        dlg._video_scrubbed_frame = 640
+        dlg._update_video_inspector_card()
+        QtWidgets.QApplication.processEvents()
+
+        assert "Open @ f881" in dlg.play_clip_btn.text()
+        assert dlg.play_clip_btn.width() >= dlg.play_clip_btn.sizeHint().width() - 2
+
+        dlg._draw_video_timeline_plot(stress_rec)
+        dlg.insp_canvas._render_now()
+        eth_pos = dlg.insp_ax.get_position()
+        assert eth_pos.width >= 0.65
+        leg = dlg.insp_ax.get_legend()
+        assert leg is not None
+        rend = dlg.insp_canvas._agg.get_renderer()
+        leg_box = leg.get_window_extent(rend).transformed(dlg.insp_fig.transFigure.inverted())
+        xl_box = dlg.insp_ax.xaxis.label.get_window_extent(rend).transformed(
+            dlg.insp_fig.transFigure.inverted()
+        )
+        assert leg_box.x0 >= -0.02
+        assert leg_box.x1 <= 1.02
+        assert leg_box.y0 >= eth_pos.y1 - 0.01
+        assert xl_box.x0 >= -0.02
+        assert xl_box.x1 <= 1.02
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_mpl_font_stack_cross_platform_and_zero_glyph_warnings() -> None:
+    """Verify cross-platform OS font fallbacks exist without bundled fonts or glyph warnings."""
+    import warnings
+
+    import matplotlib
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    from jabs.ui.dialogs.bale_theme import BALE_MPL_RC
+
+    stack = list(BALE_MPL_RC["font.sans-serif"])  # type: ignore[arg-type]
+    assert "Helvetica Neue" in stack
+    assert "Segoe UI" in stack
+    assert "Liberation Sans" in stack
+    assert stack[-1] == "DejaVu Sans"
+
+    for rc_cfg in (
+        BALE_MPL_RC,
+        {**BALE_MPL_RC, "font.sans-serif": ["UninstalledOSFont", "DejaVu Sans"]},
+    ):
+        with warnings.catch_warnings(record=True) as caught, matplotlib.rc_context(rc_cfg):
+            warnings.simplefilter("always")
+            fig = Figure(figsize=(4.0, 2.5), dpi=100)
+            canvas = FigureCanvasAgg(fig)
+            ax = fig.add_subplot(111)
+            ax.set_title("Predictions Map (Predicted + Labeled)")
+            ax.set_xlabel("Frame (0\u20131800 = 60s \u2022 click to scrub)")
+            ax.set_yticks([0, 1])
+            ax.set_yticklabels(["\u203a Group 1 (n=12)", "Animal 0"])
+            canvas.draw()
+            bad = [
+                str(w.message)
+                for w in caught
+                if "Glyph" in str(w.message) or "findfont" in str(w.message).lower()
+            ]
+            assert bad == [], f"Unexpected Matplotlib font/glyph warnings: {bad}"
+
+
+def test_bale_v3_videos_todo_queue_auto_seen_on_click_label_and_leave_queue(
+    tmp_path: Path,
+) -> None:
+    """Verify Videos tab auto-marks Seen on click/map/label edit and removes Seen rows from To Do."""
+    from jabs.bale import summarize_project_videos
+
+    def _click_table_cell(tbl: QtWidgets.QTableWidget, row: int, col: int = 0) -> None:
+        it = tbl.item(row, col)
+        assert it is not None
+        tbl.scrollToItem(it)
+        rect = tbl.visualItemRect(it)
+        pos = QtCore.QPointF(rect.center())
+        press = QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseButtonPress,
+            pos,
+            pos,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release = QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseButtonRelease,
+            pos,
+            pos,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QtWidgets.QApplication.sendEvent(tbl.viewport(), press)
+        QtWidgets.QApplication.sendEvent(tbl.viewport(), release)
+
+    _ensure_qapp()
+    proj, vid_dir = _build_synthetic_explorer_project(tmp_path / "bale_v3_videos_todo")
+    vid_rep = summarize_project_videos(proj, "Grooming", include_all_multiclass=False)
+    n_total = len(vid_rep.records)
+    assert n_total >= 5
+
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+    cw.loaded_video = None
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1280, 760)
+        dlg.show()
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+
+        # 1. To Do defaults to ON and matches total unseen count
+        assert dlg.video_todo_btn.isChecked() is True
+        assert dlg.video_todo_btn.text() == f"To Do ({n_total})"
+        assert dlg.video_table.rowCount() == n_total
+
+        # 2. Left-clicking row 0 opens it in JABS, marks Seen, decrements To Do, and pins while active
+        v0 = str(dlg.video_table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        v1 = str(dlg.video_table.item(1, 0).data(Qt.ItemDataRole.UserRole))
+        _click_table_cell(dlg.video_table, 0, col=0)
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count >= 1
+        assert dlg._is_video_seen(v0)
+        assert dlg._examined_store.is_video_seen(v0, "Grooming")
+        assert dlg.video_table.item(0, 9).text() == "✓"
+        assert dlg.video_todo_btn.text() == f"To Do ({n_total - 1})"
+        assert dlg.video_table.rowCount() == n_total
+
+        # 3. Left-clicking row 1 opens v1, marks v1 Seen, and prunes previously pinned v0
+        _click_table_cell(dlg.video_table, 1, col=0)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._is_video_seen(v1)
+        assert dlg._find_video_table_row(v0) is None
+        row_v1 = dlg._find_video_table_row(v1)
+        assert row_v1 is not None
+        assert dlg._selected_video_name == v1
+        assert dlg.video_table.rowCount() == n_total - 1
+        assert dlg.video_todo_btn.text() == f"To Do ({n_total - 2})"
+
+        # 4. Keyboard step prunes v1 and moves to v2 WITHOUT auto-marking v2 Seen
+        cw.seek_to_bout.reset_mock()
+        dlg._step_table_row(1)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_video_table_row(v1) is None
+        assert dlg.video_table.rowCount() == n_total - 2
+        v2 = str(dlg._selected_video_name)
+        assert v2 not in (v0, v1)
+        assert not dlg._is_video_seen(v2)
+        row_v2 = dlg._find_video_table_row(v2)
+        assert row_v2 is not None
+        assert dlg.video_table.item(row_v2, 9).text() == "—"
+
+        # 5. Editing labels in JABS auto-marks currently loaded video (v2) Seen and pins until leaving
+        cw.loaded_video = vid_dir / v2
+        dlg._on_external_jabs_labels_modified()
+        for _ in range(80):
+            QtWidgets.QApplication.processEvents()
+            if dlg._video_worker is None:
+                break
+            time.sleep(0.02)
+        assert dlg._is_video_seen(v2)
+        row_v2_after = dlg._find_video_table_row(v2)
+        assert row_v2_after is not None
+        assert dlg.video_table.item(row_v2_after, 9).text() == "✓"
+        assert dlg.video_todo_btn.text() == f"To Do ({n_total - 3})"
+
+        # Step away from v2 -> v2 leaves To Do and next unseen v3 is selected (still unseen)
+        dlg._step_table_row(1)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_video_table_row(v2) is None
+        v3 = str(dlg._selected_video_name)
+        assert not dlg._is_video_seen(v3)
+        assert dlg.video_table.rowCount() == n_total - 3
+
+        # 6. Pressing 'V' explicitly removes v3 immediately without seeking/marking next row v4
+        cw.seek_to_bout.reset_mock()
+        ev_v = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_V, Qt.KeyboardModifier.NoModifier, "v"
+        )
+        dlg._dispatch_shortcut_key(ev_v)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._is_video_seen(v3)
+        assert dlg._find_video_table_row(v3) is None
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg.video_table.rowCount() == n_total - 4
+        v4 = str(dlg._selected_video_name)
+        assert not dlg._is_video_seen(v4)
+
+        # Clicking Col 9 on unseen row v4 removes it immediately and clears/advances cleanly
+        row_v4 = dlg._find_video_table_row(v4)
+        assert row_v4 is not None
+        _click_table_cell(dlg.video_table, row_v4, col=9)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._is_video_seen(v4)
+        assert dlg._find_video_table_row(v4) is None
+        assert dlg.video_table.rowCount() == n_total - 5
+
+        # 7. Map dot click auto-marks Seen when auto_mark_viewed_action is ON, and respects opt-out
+        unseen_left = [r.video for r in vid_rep.records if not dlg._is_video_seen(r.video)]
+        if unseen_left:
+            target_v = unseen_left[0]
+            s_idx = dlg._video_scatter_names.index(target_v)
+            dlg.auto_mark_viewed_action.setChecked(False)
+            dlg._on_scatter_point_clicked(s_idx, seek_and_mark=True)
+            QtWidgets.QApplication.processEvents()
+            assert not dlg._is_video_seen(target_v)
+
+            dlg.auto_mark_viewed_action.setChecked(True)
+            dlg._on_scatter_point_clicked(s_idx, seek_and_mark=True)
+            QtWidgets.QApplication.processEvents()
+            assert dlg._is_video_seen(target_v)
+
+        # 8. Unchecking To Do brings all Seen videos back; checking hides them again
+        dlg.video_todo_btn.setChecked(False)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_table.rowCount() == n_total
+        dlg.video_todo_btn.setChecked(True)
+        QtWidgets.QApplication.processEvents()
+        remaining_unseen = sum(1 for r in vid_rep.records if not dlg._is_video_seen(r.video))
+        assert dlg.video_table.rowCount() == remaining_unseen
+
+        # 8b. Clicking dimmed Seen dot on 2D Map clears table selection; V unmarks & restores row
+        dlg._on_scatter_point_clicked(dlg._video_scatter_names.index(v0), seek_and_mark=False)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_video_name == v0
+        assert len(dlg.video_table.selectedItems()) == 0
+        dlg._toggle_video_seen(v0)
+        QtWidgets.QApplication.processEvents()
+        assert not dlg._is_video_seen(v0)
+        assert dlg._find_video_table_row(v0) is not None
+        assert dlg._selected_video_name == v0
+
+        # 8c. Scrubbing Mode 4 timeline with non-Path loaded_video never raises TypeError;
+        # live JABS label edit marks Seen even when auto_mark_viewed_action is unchecked
+        cw.loaded_video = MagicMock()
+        dlg.auto_mark_viewed_action.setChecked(False)
+        dlg._on_video_timeline_frame_clicked(30.0)
+        assert not dlg._is_video_seen(v0)
+        cw.loaded_video = vid_dir / v0
+        dlg._on_external_jabs_labels_modified()
+        for _ in range(80):
+            QtWidgets.QApplication.processEvents()
+            if dlg._video_worker is None:
+                break
+            time.sleep(0.02)
+        assert dlg._is_video_seen(v0)
+        dlg.auto_mark_viewed_action.setChecked(True)
+
+        # 8d. Clicking Col 9 on last unseen row v0 while v1 is opened/pinned drops BOTH cleanly
+        dlg._toggle_video_seen(v0)
+        dlg._toggle_video_seen(v1)
+        for r in vid_rep.records:
+            if r.video not in (v0, v1):
+                dlg._examined_store.mark_video(r.video, "Grooming")
+        dlg._populate_video_table(redraw_scatter_on_change=False)
+        assert dlg.video_table.rowCount() == 2
+        row_v1_8d = dlg._find_video_table_row(v1)
+        assert row_v1_8d is not None
+        _click_table_cell(dlg.video_table, row_v1_8d, col=0)
+        QtWidgets.QApplication.processEvents()
+        row_v0_8d = dlg._find_video_table_row(v0)
+        assert row_v0_8d is not None
+        _click_table_cell(dlg.video_table, row_v0_8d, col=9)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_table.rowCount() == 0
+
+        # 9. Boxing a dimmed Seen dot on 2D Video Map while To Do is ON relaxes To Do to show it
+        rec_v0 = dlg._get_video_record(v0)
+        assert rec_v0 is not None
+        bx0 = float(rec_v0.active_bouts(dlg._video_source))
+        by0 = float(rec_v0.active_pct(dlg._video_source))
+        dlg._on_video_scatter_box_selected(bx0 - 0.1, bx0 + 0.1, by0 - 0.1, by0 + 0.1)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_todo_btn.isChecked() is False
+        assert "(included Seen videos)" in dlg.status_summary_label.text()
+        assert dlg._find_video_table_row(v0) is not None
+        dlg._on_clear_video_map_selection()
+
+        # 10. Reloading a 100%-Seen project auto-unchecks To Do instead of showing a blank table
+        for r in vid_rep.records:
+            dlg._examined_store.mark_video(r.video, "Grooming")
+        dlg._pinned_todo_video_names.clear()
+        dlg._video_unseen_only = True
+        dlg.video_todo_btn.setChecked(True)
+        dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        assert dlg.video_todo_btn.isChecked() is False
+        assert dlg.video_table.rowCount() == n_total
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_scatter_trackpad_pinch_zoom_in_and_out(tmp_path: Path) -> None:
+    """Verify trackpad pinch-to-zoom works on BALE 2D maps and ignores invalid or inspector events."""
+    from jabs.bale import run_bale
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    def _pinch_event(
+        pos: QtCore.QPoint,
+        value: float,
+        gesture_type: QtCore.Qt.NativeGestureType | None = None,
+    ) -> QtGui.QNativeGestureEvent:
+        g_type = (
+            QtCore.Qt.NativeGestureType.ZoomNativeGesture if gesture_type is None else gesture_type
+        )
+        pt = QtCore.QPointF(pos)
+        return QtGui.QNativeGestureEvent(
+            g_type,
+            QtGui.QPointingDevice.primaryPointingDevice(),
+            0,
+            pt,
+            pt,
+            pt,
+            value,
+            QtCore.QPointF(0.0, 0.0),
+            0,
+        )
+
+    _ensure_qapp()
+    project, _ = _build_synthetic_explorer_project(tmp_path / "bale_pinch")
+    dlg = BaleDialog(project)
+    dlg._init_refresh_timer.stop()
+    try:
+        rep = run_bale(project, "Grooming", include_predictions=False, space="classifier")
+        dlg._on_analysis_finished(rep, included_preds=False)
+        dlg.resize(1100, 760)
+        dlg.show()
+        dlg.map_view_sim_btn.click()
+        QtWidgets.QApplication.processEvents()
+        dlg.scatter_canvas._render_now()
+        dlg.insp_canvas._render_now()
+
+        x0_def, x1_def = dlg.scatter_ax.get_xlim()
+        y0_def, y1_def = dlg.scatter_ax.get_ylim()
+        span_x_def = abs(float(x1_def) - float(x0_def))
+        span_y_def = abs(float(y1_def) - float(y0_def))
+        center = dlg.scatter_canvas.rect().center()
+
+        # Begin + Zoom in (+0.25) shrinks axis bounds and sets _scatter_view_limits
+        ev_begin = _pinch_event(center, 0.0, QtCore.Qt.NativeGestureType.BeginNativeGesture)
+        QtWidgets.QApplication.sendEvent(dlg.scatter_canvas, ev_begin)
+        assert ev_begin.isAccepted()
+
+        ev_in = _pinch_event(center, 0.25)
+        QtWidgets.QApplication.sendEvent(dlg.scatter_canvas, ev_in)
+        assert ev_in.isAccepted()
+        assert dlg._scatter_view_limits is not None
+        x0_in, x1_in = dlg.scatter_ax.get_xlim()
+        y0_in, y1_in = dlg.scatter_ax.get_ylim()
+        assert abs(float(x1_in) - float(x0_in)) < span_x_def * 0.90
+        assert abs(float(y1_in) - float(y0_in)) < span_y_def * 0.90
+
+        # Invalid / zero / NaN / non-zoom native gestures leave zoomed limits unchanged
+        for bad_ev in (
+            _pinch_event(center, 0.0),
+            _pinch_event(center, float("nan")),
+            _pinch_event(center, 0.4, QtCore.Qt.NativeGestureType.RotateNativeGesture),
+        ):
+            QtWidgets.QApplication.sendEvent(dlg.scatter_canvas, bad_ev)
+            assert not bad_ev.isAccepted()
+            assert dlg.scatter_ax.get_xlim() == pytest.approx((x0_in, x1_in))
+
+        # Inspector canvas (_interactive_scatter=False) ignores scatter zoom gestures
+        ev_insp = _pinch_event(dlg.insp_canvas.rect().center(), 0.4)
+        QtWidgets.QApplication.sendEvent(dlg.insp_canvas, ev_insp)
+        assert dlg.scatter_ax.get_xlim() == pytest.approx((x0_in, x1_in))
+
+        # Pinching back in (-0.35) zooms out / resets back toward default limits
+        ev_out = _pinch_event(center, -0.35)
+        QtWidgets.QApplication.sendEvent(dlg.scatter_canvas, ev_out)
+        assert ev_out.isAccepted()
+        x0_out, x1_out = dlg.scatter_ax.get_xlim()
+        assert abs(float(x1_out) - float(x0_out)) > abs(float(x1_in) - float(x0_in))
+
+        ev_end = _pinch_event(center, 0.0, QtCore.Qt.NativeGestureType.EndNativeGesture)
+        QtWidgets.QApplication.sendEvent(dlg.scatter_canvas, ev_end)
+        assert ev_end.isAccepted()
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_auto_advance_on_external_jabs_edit_and_settings_hover_tooltips(
+    tmp_path: Path,
+) -> None:
+    """Verify external JABS edits honor Auto-Advance and Settings/Focus/More menus show help popovers."""
+    import time
+
+    from jabs.project import VideoLabels
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "ext_auto_adv", all_multiclass=False)
+    recs = report.feature_matrix.records
+    live_labels = VideoLabels("cage1.top.mp4", 220)
+    live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+        recs[0].start_frame, recs[0].end_frame
+    )
+    live_labels.get_track_labels("0", "Turn_Right").label_behavior(
+        recs[1].start_frame, recs[1].end_frame
+    )
+    live_labels.get_track_labels("0", "None").label_behavior(
+        recs[2].start_frame, recs[2].end_frame
+    )
+    cw.loaded_video = proj.dir / "cage1.top.mp4"
+    cw._labels = live_labels
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        assert dlg._auto_advance_delay_ms == dlg._AUTO_ADVANCE_DELAY_MS == 400
+        dlg._auto_advance_delay_ms = 60
+        dlg.auto_advance_action.setChecked(True)
+        dlg.auto_seek_action.setChecked(True)
+        cw.seek_to_bout.reset_mock()
+
+        # 1. External JABS GUI label edit on bout #3 dwells briefly so the updated ethogram is visible,
+        #    then advances to the next bout & seeks JABS player
+        live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+            recs[3].start_frame, recs[3].end_frame
+        )
+        dlg._on_external_jabs_labels_modified()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == 3
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg._auto_advance_timer.isActive() is True
+        assert "advancing to next bout" in dlg.status_summary_label.text()
+
+        deadline = time.monotonic() + 0.6
+        while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.005)
+        QtWidgets.QApplication.processEvents()
+
+        nxt_idx = dlg._selected_bout_idx
+        assert nxt_idx is not None and nxt_idx != 3
+        assert cw.seek_to_bout.call_count == 1
+        seek_args = cw.seek_to_bout.call_args[0]
+        assert seek_args[2] == recs[nxt_idx].start_frame
+        assert "advanced to next bout" in dlg.status_summary_label.text()
+
+        # 2. Turning Auto-Advance OFF keeps selection on the externally labeled bout
+        dlg.auto_advance_action.setChecked(False)
+        cw.seek_to_bout.reset_mock()
+        live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+            recs[nxt_idx].start_frame, recs[nxt_idx].end_frame
+        )
+        dlg._on_external_jabs_labels_modified()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.02)
+        assert dlg._selected_bout_idx == nxt_idx
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 3. Manual row selection during the dwell cancels a queued in-BALE auto-advance
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._set_queue_filter("all")
+        row_b0 = dlg._find_table_row_for_bout(0)
+        row_b2 = dlg._find_table_row_for_bout(2)
+        assert row_b0 is not None and row_b2 is not None
+        dlg.table.selectRow(row_b0)
+        dlg._auto_advance_delay_ms = 120
+        dlg.auto_advance_action.setChecked(True)
+        cw.seek_to_bout.reset_mock()
+        ev_1 = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_1, Qt.KeyboardModifier.NoModifier, "1"
+        )
+        dlg.keyPressEvent(ev_1)
+        assert dlg._selected_bout_idx == 0
+        assert dlg._auto_advance_timer.isActive() is True
+        dlg.table.selectRow(row_b2)
+        assert dlg._auto_advance_timer.isActive() is False
+        assert dlg._selected_bout_idx == 2
+        cw.seek_to_bout.reset_mock()
+        time.sleep(0.16)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == 2
+        assert cw.seek_to_bout.call_count == 0
+        dlg.auto_advance_action.setChecked(False)
+
+        # 3. Settings, Focus, and More menus disable native tooltips and show non-overlapping popovers
+        assert dlg._options_menu is not None
+        assert "To Do / Done" in dlg.sync_plot_to_queue_tab_action.text()
+        dlg._populate_quick_select_menu()
+        menus_to_check: list[QtWidgets.QMenu] = [
+            dlg._options_menu,
+            dlg.quick_select_menu,
+            dlg.more_actions_menu,
+        ]
+        seen_menus: set[int] = set()
+        while menus_to_check:
+            cur_menu = menus_to_check.pop(0)
+            if id(cur_menu) in seen_menus:
+                continue
+            seen_menus.add(id(cur_menu))
+            assert cur_menu.toolTipsVisible() is False
+            assert bool(cur_menu.property("_bale_help_attached")) is True
+            for act in cur_menu.actions():
+                if act.isSeparator():
+                    continue
+                sub = act.menu()
+                if sub is not None:
+                    menus_to_check.append(sub)
+                plain = act.text().replace("&", "").strip()
+                tip = act.toolTip().strip()
+                assert tip, f"Missing menu tooltip for {plain!r}"
+                assert tip != plain, f"Redundant menu tooltip for {plain!r}"
+
+        # Place menus inside screen bounds so offscreen geometry checks reflect real placement
+        dlg._options_menu.move(420, 120)
+        dlg._options_menu.resize(dlg._options_menu.sizeHint())
+        dlg._options_menu.hovered.emit(dlg.auto_advance_action)
+        assert dlg._menu_help_show_timer.isActive() is True
+
+        dlg._show_pending_menu_help()
+        QtWidgets.QApplication.processEvents()
+        pop = dlg._menu_help_popover
+        assert pop.isVisible() is True
+        assert "Auto-Advance to Next Bout After Edit" in pop.title_label.text()
+        assert "JABS window" in pop.body_label.text()
+        assert pop.width() <= 284
+        assert (
+            pop.height()
+            >= pop.title_label.heightForWidth(252) + pop.body_label.heightForWidth(252) + 20
+        )
+        assert pop.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents) is True
+
+        opt_rect = QtCore.QRect(
+            dlg._options_menu.mapToGlobal(QtCore.QPoint(0, 0)),
+            dlg._options_menu.size(),
+        )
+        assert not pop.geometry().intersects(opt_rect)
+
+        # Hovering another action while popover is already open updates immediately
+        dlg._options_menu.hovered.emit(dlg.auto_seek_action)
+        assert "Auto-Seek JABS Player on Selection" in pop.title_label.text()
+
+        # Verify Focus menu contextual help popover as well
+        long_act = next(
+            act for act in dlg.quick_select_menu.actions() if "Long Bouts (>5.0 s)" in act.text()
+        )
+        dlg.quick_select_menu.move(360, 180)
+        dlg.quick_select_menu.resize(dlg.quick_select_menu.sizeHint())
+        dlg.quick_select_menu.hovered.emit(long_act)
+        if not pop.isVisible():
+            dlg._show_pending_menu_help()
+        QtWidgets.QApplication.processEvents()
+        assert pop.isVisible() is True
+        assert "Long Bouts (>5.0 s)" in pop.title_label.text()
+        assert "5.0 seconds" in pop.body_label.text()
+        assert pop.width() <= 284
+        focus_rect = QtCore.QRect(
+            dlg.quick_select_menu.mapToGlobal(QtCore.QPoint(0, 0)),
+            dlg.quick_select_menu.size(),
+        )
+        assert not pop.geometry().intersects(focus_rect)
+
+        dlg.quick_select_menu.aboutToHide.emit()
+        assert not pop.isVisible()
+        assert not dlg._menu_help_show_timer.isActive()
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify Auto-Advance triggers on `X` clears and same-label revisits, not on comment edits."""
+    import time
+
+    from jabs.project import TimelineAnnotations, VideoLabels
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(
+        tmp_path / "ext_clear_revisit", all_multiclass=False
+    )
+    recs = report.feature_matrix.records
+    live_labels = VideoLabels("cage1.top.mp4", 220)
+    live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+        recs[0].start_frame, recs[0].end_frame
+    )
+    live_labels.get_track_labels("0", "Turn_Right").label_behavior(
+        recs[1].start_frame, recs[1].end_frame
+    )
+    live_labels.get_track_labels("0", "None").label_behavior(
+        recs[2].start_frame, recs[2].end_frame
+    )
+    proj.video_manager.load_video_labels.side_effect = lambda *_a, **_kw: live_labels
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=220)
+    cw.loaded_video = proj.dir / "cage1.top.mp4"
+    cw._labels = live_labels
+    cw._pose_est = SimpleNamespace(num_frames=220)
+    cw._controls = SimpleNamespace(current_identity_index=0)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+
+    def _wait_dwell() -> None:
+        deadline = time.monotonic() + 0.6
+        while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.005)
+        QtWidgets.QApplication.processEvents()
+
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        dlg._auto_advance_delay_ms = 40
+        dlg.auto_advance_action.setChecked(True)
+        dlg.auto_seek_action.setChecked(True)
+
+        # 1. External JABS [X] clear on a previously promoted predicted bout reverts & advances
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+            recs[3].start_frame, recs[3].end_frame
+        )
+        dlg._on_external_jabs_labels_modified()
+        _wait_dwell()
+        nxt_idx = dlg._selected_bout_idx
+        assert nxt_idx is not None and nxt_idx != 3
+
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        cw.seek_to_bout.reset_mock()
+        live_labels.get_track_labels("0", "Turn_Left").clear_labels(
+            recs[3].start_frame, recs[3].end_frame
+        )
+        dlg._on_external_jabs_labels_modified()
+        assert recs[3].source == "predicted"
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == nxt_idx
+        assert cw.seek_to_bout.call_count == 1
+
+        # 2. External JABS [X] on an already-unlabeled predicted bout marks No Label & advances
+        dlg._reviewed_bout_ids.discard(recs[3].bout_id)
+        row_b3 = dlg._find_table_row_for_bout(3)
+        assert row_b3 is not None
+        dlg.table.selectRow(row_b3)
+        cw.seek_to_bout.reset_mock()
+        dlg._on_external_jabs_labels_modified()
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert recs[3].bout_id in dlg._unlabeled_bout_ids
+        assert dlg._selected_bout_idx == nxt_idx
+        assert cw.seek_to_bout.call_count == 1
+
+        # 3. External JABS same-label revisit on a labeled bout confirms (first) & steps (second)
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._set_queue_filter("all", redraw=True)
+        table_order = [
+            int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            for r in range(dlg.table.rowCount())
+        ]
+        assert len(table_order) >= 2
+        first_bi, second_bi = table_order[0], table_order[1]
+        dlg.table.selectRow(0)
+        cw.seek_to_bout.reset_mock()
+        dlg._on_external_jabs_labels_modified()
+        assert recs[first_bi].bout_id in dlg._reviewed_bout_ids
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 1
+
+        dlg.table.selectRow(0)
+        cw.seek_to_bout.reset_mock()
+        dlg._on_external_jabs_labels_modified()
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 1
+
+        # 4. In-BALE [X] clear removes labeled bout and advances after the dwell
+        dlg.table.selectRow(0)
+        cw.seek_to_bout.reset_mock()
+        ev_x = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_X, Qt.KeyboardModifier.NoModifier, "x"
+        )
+        dlg.keyPressEvent(ev_x)
+        assert recs[first_bi].bout_id in dlg._deleted_bout_ids
+        assert dlg._auto_advance_timer.isActive() is True
+        _wait_dwell()
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 1
+
+        # 5. Adding a timeline comment/annotation does not trigger false auto-advance
+        cw.seek_to_bout.reset_mock()
+        live_labels.add_annotation(
+            TimelineAnnotations.Annotation(
+                start=recs[second_bi].start_frame,
+                end=recs[second_bi].end_frame,
+                tag="note",
+                color="#6D28D9",
+                description="Boundary check",
+                identity_index=0,
+            )
+        )
+        dlg._on_external_jabs_labels_modified()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._auto_advance_timer.isActive() is False
+        assert dlg._selected_bout_idx == second_bi
+        assert cw.seek_to_bout.call_count == 0
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_audit_parity_height_clamp_shortcuts_and_sync_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify height-clamp reset, restricted map box/lasso, Enter/Esc, legend sync, and rescan state."""
+    from jabs.bale import summarize_project_videos
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
+
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "bale_audit_fixes")
+    rep = run_bale(proj, "Grooming", include_predictions=False, space="classifier")
+    vrep = summarize_project_videos(proj, "Grooming")
+
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+    cw.loaded_video = Path(proj_dir / "cage_00.mp4")
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1340, 820)
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=False)
+        QtWidgets.QApplication.processEvents()
+
+        # 1. Box & Lasso selection with Restrict 2D Map to Active Queue Tab excludes hidden Done bouts
+        elig = dlg._mode_eligible_indices()
+        assert len(elig) >= 3
+        hidden_done_idx = elig[0]
+        hidden_rec = rep.feature_matrix.records[hidden_done_idx]
+        dlg._reviewed_bout_ids.add(hidden_rec.bout_id)
+        dlg.sync_plot_to_queue_tab_action.setChecked(True)
+        dlg._set_queue_filter("needs_review", redraw=True)
+        dlg._on_scatter_box_selected(-1e6, 1e6, -1e6, 1e6, additive=False)
+        assert hidden_done_idx not in dlg._lasso_selected_indices
+        poly_all = np.array([[-1e6, -1e6], [1e6, -1e6], [1e6, 1e6], [-1e6, 1e6]])
+        dlg._on_scatter_lasso_selected(poly_all, additive=False)
+        assert hidden_done_idx not in dlg._lasso_selected_indices
+        dlg._on_clear_box_filter()
+        dlg.sync_plot_to_queue_tab_action.setChecked(False)
+        dlg._reviewed_bout_ids.discard(hidden_rec.bout_id)
+
+        # 2. Enter in bout mode opens bout in JABS even when Auto-Seek is unchecked
+        dlg.auto_seek_action.setChecked(False)
+        dlg._set_queue_filter("all", redraw=True)
+        cw.seek_to_bout.reset_mock()
+        ev_enter = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier
+        )
+        assert dlg._dispatch_shortcut_key(ev_enter) is True
+        assert cw.seek_to_bout.call_count == 1
+        dlg.auto_seek_action.setChecked(True)
+
+        # 3. Show 2D Map Legend toggle syncs Settings checkmark
+        dlg.show_map_legend_action.setChecked(True)
+        dlg._on_show_map_legend_toggled(False)
+        assert dlg.show_map_legend_action.isChecked() is False
+        dlg._on_show_map_legend_toggled(True)
+        assert dlg.show_map_legend_action.isChecked() is True
+
+        # 4. Esc in Videos mode preserves bout-mode category filters
+        dlg._set_class_filter("pos", redraw=False)
+        assert dlg._has_active_category_filter()
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        ev_esc = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier
+        )
+        dlg._dispatch_shortcut_key(ev_esc)
+        assert dlg._has_active_category_filter()
+        assert dlg.insp_canvas.maximumHeight() < 1000
+
+        # 5. Same-key Videos rescan clears _video_labels_dirty and preserves lasso + zoom
+        v0 = vrep.records[0].video
+        dlg._video_lasso_selected = {v0}
+        dlg._scatter_view_limits = ((-0.5, 5.0), (-1.0, 20.0))
+        dlg._video_labels_dirty = True
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        assert dlg._video_labels_dirty is False
+        assert dlg._video_lasso_selected == {v0}
+        assert dlg._scatter_view_limits == ((-0.5, 5.0), (-1.0, 20.0))
+
+        # 6. Changing behavior while on Videos then inspecting bouts triggers refresh & preserves video filter
+        monkeypatch.setattr(dlg, "refresh_analysis", lambda *a, **k: None)
+        dlg._analysis_needed_on_bout_mode = True
+        dlg._pending_select_video_after_refresh = None
+        dlg._on_video_inspect_bouts_clicked("audit", v0)
+        assert dlg._pending_select_video_after_refresh == v0
+
+        # 7. Switching Videos -> Predictions while refresh is pending immediately clears height clamp
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        assert dlg.insp_canvas.maximumHeight() < 1000
+        dlg._report_includes_predictions = False
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        assert dlg._insp_video_legend_active is False
+        assert dlg.insp_canvas.maximumHeight() >= 100_000
+
+        # 8. Dialog QSS scopes controls under #baleRoot so styles never leak into child dialogs
+        from jabs.ui.dialogs.bale_theme import DIALOG_QSS, DIALOG_WINDOW_QSS
+
+        assert dlg.objectName() == "baleDialog"
+        assert dlg._bale_root.objectName() == "baleRoot"
+        assert "QDialog {" not in DIALOG_QSS
+        assert "\nQComboBox" not in DIALOG_QSS
+        assert "QDialog#baleDialog" in DIALOG_WINDOW_QSS
+
+        # 9. Multi-animal Videos ethogram click copies the clicked lane identity, not focal.identity
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        dlg._select_video_by_name(v0, seek_in_jabs=False)
+        dlg._insp_video_idents = [0, 1, 2]
+        focal_ident = (
+            dlg._get_video_record(v0)
+            .focal_event_for(
+                dlg._video_preset,
+                dlg._video_source,
+                active_tags=dlg._selected_video_tag_filters,
+            )
+            .identity
+        )
+        alt_lane = 2 if focal_ident != 2 else 1
+        dlg._on_video_timeline_frame_clicked(321.0, y_val=float(alt_lane))
+        dlg._copy_scrubbed_frame_info()
+        copied_txt = QtWidgets.QApplication.clipboard().text()
+        assert copied_txt == f"{v0}\t{dlg._insp_video_idents[alt_lane]}\t321\t321"
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_batch_labeling_safeguards_all_entrypoints_and_single_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify safeguarded batch labeling across map, table, and More menu with 1-step Undo."""
+    from types import SimpleNamespace
+
+    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+    from jabs.project import VideoLabels
+    from jabs.ui.dialogs.bale_dialog import BaleDialog, _BatchLabelConfirmDialog
+
+    captured_menus: list[list[str]] = []
+    _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
+
+    class _SpyMenu(_OrigQMenu):
+        def exec(self, *_args: object, **_kwargs: object) -> None:
+            captured_menus.append([act.text() for act in self.actions() if act.text()])
+            return None
+
+    monkeypatch.setattr(_bale_dialog_mod.QtWidgets, "QMenu", _SpyMenu)
+
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "batch_ui")
+    # Also attach predictions for two videos so mixed prediction + manual cohorts exist
+    rep = run_bale(proj, "Grooming", include_predictions=True, space="classifier")
+    from jabs.bale import BoutRecord
+
+    recs = rep.feature_matrix.records
+    n_orig = len(recs)
+    preds_extra = [
+        BoutRecord(
+            9001, "predicted", "cage_00.mp4", 0, "Grooming", "Grooming", True, 480, 510, 31
+        ),
+        BoutRecord(
+            9002, "predicted", "cage_00.mp4", 1, "Grooming", "Grooming", True, 480, 510, 31
+        ),
+        BoutRecord(
+            9003, "predicted", "cage_01.mp4", 0, "Grooming", "Grooming", True, 500, 530, 31
+        ),
+    ]
+    for p_rec in preds_extra:
+        recs.append(p_rec)
+    # Pad report arrays so indexing stays consistent across new predicted bouts
+    extra_n = len(preds_extra)
+    rep.feature_matrix.X_bout = np.vstack(
+        [
+            rep.feature_matrix.X_bout,
+            np.zeros(
+                (extra_n, rep.feature_matrix.X_bout.shape[1]),
+                dtype=rep.feature_matrix.X_bout.dtype,
+            ),
+        ]
+    )
+    rep.diagnostics.confusion_scores = np.concatenate(
+        [rep.diagnostics.confusion_scores, np.array([0.82, 0.78, 0.75])]
+    )
+    rep.diagnostics.oof_mean_probs = np.concatenate(
+        [rep.diagnostics.oof_mean_probs, np.full(extra_n, 0.5)]
+    )
+    rep.diagnostics.knn_disagreement = np.concatenate(
+        [rep.diagnostics.knn_disagreement, np.full(extra_n, 0.5)]
+    )
+    rep.diagnostics.ood_scores = np.concatenate([rep.diagnostics.ood_scores, np.zeros(extra_n)])
+    rep.diagnostics.outlier_scores = np.concatenate(
+        [rep.diagnostics.outlier_scores, np.zeros(extra_n)]
+    )
+    rep.diagnostics.outlier_votes = np.concatenate(
+        [rep.diagnostics.outlier_votes, np.zeros(extra_n, dtype=int)]
+    )
+    rep.diagnostics.lof_scores = np.concatenate([rep.diagnostics.lof_scores, np.zeros(extra_n)])
+    rep.diagnostics.isoforest_scores = np.concatenate(
+        [rep.diagnostics.isoforest_scores, np.zeros(extra_n)]
+    )
+    rep.diagnostics.transition_scores = np.concatenate(
+        [rep.diagnostics.transition_scores, np.zeros(extra_n)]
+    )
+    rep.diagnostics.suggested_trim_bounds.extend([None] * extra_n)
+    rep.diagnostics.suggested_split_frame.extend([None] * extra_n)
+    if rep.diagnostics.oof_top_class:
+        rep.diagnostics.oof_top_class.extend(["Grooming"] * extra_n)
+    if rep.diagnostics.knn_majority_class:
+        rep.diagnostics.knn_majority_class.extend(["Grooming"] * extra_n)
+    rep.embedding.coords_pca_2d = np.vstack([rep.embedding.coords_pca_2d, np.zeros((extra_n, 2))])
+    rep.embedding.cluster_labels = np.concatenate(
+        [rep.embedding.cluster_labels, np.zeros(extra_n, dtype=int)]
+    )
+    rep.embedding.top_z_diffs_per_bout.extend([[] for _ in range(extra_n)])
+    if rep.spatial is not None:
+        rep.spatial.coords_xy = np.vstack([rep.spatial.coords_xy, np.full((extra_n, 2), 100.0)])
+        rep.spatial.valid_mask = np.concatenate(
+            [rep.spatial.valid_mask, np.ones(extra_n, dtype=bool)]
+        )
+
+    labels_by_vid = {v: VideoLabels(v, 600) for v in proj.video_manager.videos}
+    for r in recs[:n_orig]:
+        if r.is_positive:
+            labels_by_vid[r.video].get_track_labels(str(r.identity), "Grooming").label_behavior(
+                r.start_frame, r.end_frame
+            )
+        else:
+            labels_by_vid[r.video].get_track_labels(
+                str(r.identity), "Grooming"
+            ).label_not_behavior(r.start_frame, r.end_frame)
+
+    save_calls: list[str] = []
+    proj.video_manager.load_video_labels.side_effect = lambda v, _p=None: labels_by_vid[v]
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=600)
+    proj.save_annotations.side_effect = lambda vl, _p=None: save_calls.append(vl.filename)
+
+    cw = SimpleNamespace(
+        behavior="Grooming",
+        loaded_video=None,
+        seek_to_bout=MagicMock(),
+        load_custom_search_queue=MagicMock(),
+        sync_external_video_labels=MagicMock(),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        assert (
+            dlg.table.selectionMode()
+            == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg._set_queue_filter("all", redraw=True)
+        QtWidgets.QApplication.processEvents()
+
+        # 1. Mixed safeguard confirmation: protects manual label by default
+        mixed_idxs = [
+            0,
+            n_orig,
+            n_orig + 1,
+            n_orig + 2,
+        ]  # 1 manual + 3 predictions across 2 videos
+        dlg._reviewed_bout_ids.add(recs[n_orig].bout_id)  # 1 spot-checked bout
+        confirm_mixed = _BatchLabelConfirmDialog(
+            dlg,
+            action="set_not_behavior",
+            target_behavior="Grooming",
+            source_label="Map Lasso",
+            records=recs,
+            candidate_indices=mixed_idxs,
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="set_not_behavior", target_behavior="Grooming"
+            ),
+        )
+        confirm_mixed.show()
+        assert confirm_mixed.include_manual_checkbox.isVisible() is True
+        assert confirm_mixed.include_manual_checkbox.isChecked() is False
+        assert confirm_mixed.effective_indices() == [n_orig, n_orig + 1, n_orig + 2]
+        assert confirm_mixed.apply_btn.isEnabled() is True
+        assert "3 bout(s) across 2 video(s)" in confirm_mixed.summary_label.text()
+        assert "Spot-checked so far: 1 of 3" in confirm_mixed.summary_label.text()
+        assert "Protected: 1 existing manual label(s)" in confirm_mixed.summary_label.text()
+        confirm_mixed.include_manual_checkbox.setChecked(True)
+        assert confirm_mixed.effective_indices() == mixed_idxs
+        confirm_mixed.close()
+
+        # 2. Spatial/Map lasso + filter narrowing + scatter context menu + once-per-video Undo
+        pred_idxs = [n_orig, n_orig + 1, n_orig + 2]
+        dlg._apply_custom_selection(pred_idxs, "Map Lasso", preserve_order=True)
+        QtWidgets.QApplication.processEvents()
+
+        resolved, res_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert resolved == pred_idxs
+        assert res_lbl == "Map Lasso"
+        chip_btns = dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
+        assert any("Batch Label (3)" in b.text() for b in chip_btns)
+
+        # Narrowing lasso via search obeys active filter in batch target resolution
+        dlg.search_input.setText(recs[n_orig].video)
+        QtWidgets.QApplication.processEvents()
+        narrowed, narrowed_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert len(narrowed) < len(pred_idxs)
+        assert all(recs[i].video == recs[n_orig].video for i in narrowed)
+        assert "Filtered" in narrowed_lbl
+        dlg.search_input.clear()
+        QtWidgets.QApplication.processEvents()
+
+        # Scatter context menu exposes Batch Label submenu for lasso targets
+        captured_menus.clear()
+        dlg._on_scatter_context_menu(QtCore.QPoint(10, 10), pred_idxs[0])
+        assert captured_menus
+        assert any("Batch Label 3 Selected Bouts" in t for t in captured_menus[-1])
+
+        dlg._refresh_more_batch_menu()
+        assert dlg.batch_label_menu.isEnabled() is True
+        assert "3 Bouts" in dlg.batch_label_menu.menuAction().text()
+
+        # Apply to the 3 predictions -> saves once per unique video (2 calls, not 3)
+        save_calls.clear()
+        cw.sync_external_video_labels.reset_mock()
+        dlg._execute_batch_label_action(pred_idxs, "set_not_behavior", target_behavior="Grooming")
+        assert save_calls == ["cage_00.mp4", "cage_01.mp4"]
+        assert cw.sync_external_video_labels.call_count == 2
+        assert all(recs[i].source == "labeled" and not recs[i].is_positive for i in pred_idxs)
+        assert recs[0].is_positive is True  # manual label remained protected!
+        assert len(dlg._ui_undo_history) == 1
+
+        # Single-step Undo reverts all 3 bouts and writes each video once
+        save_calls.clear()
+        dlg._on_undo_clicked()
+        assert save_calls == ["cage_00.mp4", "cage_01.mp4"]
+        assert all(recs[i].source == "predicted" for i in pred_idxs)
+        assert len(dlg._ui_undo_history) == 0
+
+        # 3. Labels mode: More visible fallback & multi-row table highlight + context menu
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._on_clear_box_filter()
+        dlg._set_queue_filter("all", redraw=True)
+        vis_targets, vis_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=True)
+        assert len(vis_targets) >= 2
+        assert vis_lbl == "Visible Filtered Bouts"
+        dlg._refresh_more_batch_menu()
+        assert dlg.batch_label_menu.isEnabled() is True
+        assert "Visible Filtered Bouts" in dlg.batch_label_menu.menuAction().text()
+
+        sel_model = dlg.table.selectionModel()
+        assert sel_model is not None
+        row_flags = (
+            QtCore.QItemSelectionModel.SelectionFlag.Select
+            | QtCore.QItemSelectionModel.SelectionFlag.Rows
+        )
+        sel_model.clearSelection()
+        sel_model.select(dlg.table.model().index(0, 0), row_flags)
+        sel_model.select(dlg.table.model().index(1, 0), row_flags)
+        QtWidgets.QApplication.processEvents()
+        tbl_targets, tbl_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert len(tbl_targets) == 2
+        assert "Highlighted Table Rows" in tbl_lbl
+
+        # Right-clicking inside 2-row highlight preserves multi-selection and shows Batch Label
+        row1_pos = dlg.table.visualItemRect(dlg.table.item(1, 0)).center()
+        assert dlg.table.rowAt(row1_pos.y()) in {0, 1}
+        captured_menus.clear()
+        dlg._on_table_context_menu(row1_pos)
+        assert len(dlg._selected_table_bout_indices()) == 2
+        assert captured_menus
+        assert any("Batch Label 2 Selected Bouts" in t for t in captured_menus[-1])
+
+        # 4. Clear-label safeguard: predictions disabled; manual needs opt-in + CV warning
+        pred_only_clear = _BatchLabelConfirmDialog(
+            dlg,
+            action="clear_label",
+            target_behavior="Grooming",
+            source_label="Predictions",
+            records=recs,
+            candidate_indices=[n_orig, n_orig + 1],
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="clear_label", target_behavior="Grooming"
+            ),
+        )
+        assert pred_only_clear.apply_btn.isEnabled() is False
+        assert "None of the selected bouts" in pred_only_clear.summary_label.text()
+        pred_only_clear.close()
+
+        manual_idxs = list(range(14))
+        manual_clear = _BatchLabelConfirmDialog(
+            dlg,
+            action="clear_label",
+            target_behavior="Grooming",
+            source_label="Table Highlight",
+            records=recs,
+            candidate_indices=manual_idxs,
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="clear_label", target_behavior="Grooming"
+            ),
+        )
+        manual_clear.show()
+        assert manual_clear.apply_btn.isEnabled() is False
+        assert manual_clear.cv_warning_label.isVisible() is True
+        manual_clear.include_manual_checkbox.setChecked(True)
+        assert manual_clear.apply_btn.isEnabled() is True
+        assert manual_clear.effective_indices() == manual_idxs
+        assert "overwriting" not in manual_clear.summary_label.text().lower()
+        manual_clear.close()
+
+        # Mixed clear_label wording explicitly states predictions remain unchanged
+        mixed_clear = _BatchLabelConfirmDialog(
+            dlg,
+            action="clear_label",
+            target_behavior="Grooming",
+            source_label="Mixed Selection",
+            records=recs,
+            candidate_indices=[0, n_orig],
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="clear_label", target_behavior="Grooming"
+            ),
+        )
+        mixed_clear.show()
+        mixed_clear.include_manual_checkbox.setChecked(True)
+        assert "overwriting" not in mixed_clear.summary_label.text().lower()
+        assert "prediction(s) will be left unchanged" in mixed_clear.summary_label.text()
+        mixed_clear.close()
+
+        # Multi-Class negative batch label wording uses "None (Not-Behavior)"
+        rep.is_multiclass = True
+        try:
+            assert dlg._batch_negative_label("Grooming") == "None (Not-Behavior)"
+            mc_neg_dlg = _BatchLabelConfirmDialog(
+                dlg,
+                action="set_not_behavior",
+                target_behavior="Grooming",
+                neg_label=dlg._batch_negative_label("Grooming"),
+                source_label="Predictions",
+                records=recs,
+                candidate_indices=[n_orig, n_orig + 1],
+                reviewed_bout_ids=dlg._reviewed_bout_ids,
+                unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+                deleted_bout_ids=dlg._deleted_bout_ids,
+                evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                    idxs, action="set_not_behavior", target_behavior="Grooming"
+                ),
+            )
+            assert "None (Not-Behavior)" in mc_neg_dlg.windowTitle()
+            mc_neg_dlg.close()
+        finally:
+            rep.is_multiclass = False
+
+        # Executing clear_label on two manual bouts in cage_00 writes once and undoes cleanly
+        orig_sources = (recs[0].source, recs[1].source)
+        orig_pos = (recs[0].is_positive, recs[1].is_positive)
+        save_calls.clear()
+        cw.sync_external_video_labels.reset_mock()
+        dlg._execute_batch_label_action([0, 1], "clear_label", target_behavior="Grooming")
+        assert len(save_calls) == 1
+        assert save_calls == ["cage_00.mp4"]
+        assert cw.sync_external_video_labels.call_count == 1
+        assert recs[0].bout_id in dlg._deleted_bout_ids
+        assert recs[1].bout_id in dlg._deleted_bout_ids
+        assert len(dlg._ui_undo_history) == 1
+
+        save_calls.clear()
+        dlg._on_undo_clicked()
+        assert save_calls == ["cage_00.mp4"]
+        assert recs[0].bout_id not in dlg._deleted_bout_ids
+        assert recs[1].bout_id not in dlg._deleted_bout_ids
+        assert (recs[0].source, recs[1].source) == orig_sources
+        assert (recs[0].is_positive, recs[1].is_positive) == orig_pos
+        assert len(dlg._ui_undo_history) == 0
+
+        # 5. Same-cardinality row switch (rows 0,1 -> rows 2,3) & sort-collapse chip sync
+        sel_model.clearSelection()
+        sel_model.select(dlg.table.model().index(2, 0), row_flags)
+        sel_model.select(dlg.table.model().index(3, 0), row_flags)
+        QtWidgets.QApplication.processEvents()
+        row2_bi = int(dlg.table.item(2, 0).data(Qt.ItemDataRole.UserRole))
+        row3_bi = int(dlg.table.item(3, 0).data(Qt.ItemDataRole.UserRole))
+        # Trigger dynamic Batch Label chip menu via aboutToShow to verify live targets
+        chip_tools = [
+            b
+            for b in dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
+            if "Batch Label" in b.text()
+        ]
+        assert chip_tools and chip_tools[0].menu() is not None
+        chip_tools[0].menu().aboutToShow.emit()
+        tbl_targets2, _ = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert tbl_targets2 == [row2_bi, row3_bi]
+
+        # Column sort collapses multi-row highlight and clears stale Batch Label chip
+        dlg._on_table_header_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        assert len(dlg._selected_table_bout_indices()) <= 1
+        assert not any(
+            "Batch Label" in b.text()
+            for b in dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
+        )
+
+        # 5b. Drag/multi-row selection cancels pending JABS window raise and stays on BALE
+        bring_calls: list[str] = []
+        monkeypatch.setattr(
+            dlg, "_bring_main_window_to_front", lambda: bring_calls.append("raised")
+        )
+        sel_model.clearSelection()
+        dlg._table_mouse_press_btn = Qt.MouseButton.LeftButton
+        sel_model.select(dlg.table.model().index(0, 0), row_flags)
+        assert dlg._pending_bring_main_window_to_front is True
+        sel_model.select(dlg.table.model().index(1, 0), row_flags)
+        sel_model.select(dlg.table.model().index(2, 0), row_flags)
+        assert dlg._pending_bring_main_window_to_front is False
+        dlg._flush_bring_main_window_to_front()
+        cw.seek_to_bout.reset_mock()
+        dlg._on_table_cell_clicked(2, 0)
+        assert bring_calls == []
+        assert cw.seek_to_bout.call_count == 0
+        # Single-row click still seeks and raises JABS cleanly
+        dlg._clear_table_multi_selection()
+        dlg._on_table_cell_clicked(0, 0)
+        dlg._flush_bring_main_window_to_front()
+        assert cw.seek_to_bout.call_count == 1
+        assert len(bring_calls) == 1
+
+        # 6. End-to-end _prompt_and_apply_batch_label + auto-advance cancel + Done->To Do Undo
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg._set_queue_filter("all", redraw=True)
+        dlg._reviewed_bout_ids.discard(recs[n_orig].bout_id)
+        dlg._auto_advance_timer.start(1000)
+
+        monkeypatch.setattr(
+            _BatchLabelConfirmDialog,
+            "exec",
+            lambda _s: QtWidgets.QDialog.DialogCode.Accepted,
+        )
+        save_calls.clear()
+        dlg._prompt_and_apply_batch_label(
+            [0, n_orig, n_orig + 1],
+            "set_not_behavior",
+            source_label="Focus",
+        )
+        assert dlg._auto_advance_timer.isActive() is False
+        assert recs[0].is_positive is True  # manual bout skipped by default
+        assert recs[n_orig].source == "labeled" and recs[n_orig].is_positive is False
+        assert recs[n_orig + 1].source == "labeled" and recs[n_orig + 1].is_positive is False
+        # Viewing Done tab and pressing Undo switches back to To Do so unreviewed bouts remain visible
+        dlg._set_queue_filter("reviewed", redraw=True)
+        dlg._on_undo_clicked()
+        assert dlg._queue_filter == "needs_review"
+        assert recs[n_orig].source == "predicted"
+
+        # 7. Videos mode disables batch targets and hides batch chips
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        assert dlg._resolve_batch_target_bouts(prefer_visible_fallback=True) == ([], "")
+        dlg._refresh_more_batch_menu()
+        assert dlg.batch_label_menu.isEnabled() is False
+        assert dlg.active_chips_bar.isVisible() is False
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
 def test_bale_theme_tokens_severity_styles_and_widget_factories(tmp_path: Path) -> None:
     """Verify theme parity, semantic severity lookup, and PR 2 widget helpers."""
     _ensure_qapp()
@@ -4915,5 +7714,172 @@ def test_bale_theme_tokens_severity_styles_and_widget_factories(tmp_path: Path) 
     finally:
         dlg.close()
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_extracted_modular_widgets_and_batch_confirm_dialog(tmp_path: Path) -> None:
+    """Exercise standalone BALE widget modules directly without launching the full dialog."""
+    _ensure_qapp()
+    host = QtWidgets.QWidget()
+    host.resize(520, 420)
+    host.show()
+    try:
+        overlay_btn = make_overlay_icon_button("zoom_in", tooltip="Zoom in", checkable=True)
+        assert overlay_btn.isCheckable() is True
+        assert not overlay_btn.icon().isNull()
+        chip_btn = make_chip_button("✕ Tag", tooltip="Clear tag")
+        assert chip_btn.text() == "✕ Tag"
+        assert not make_color_dot_icon("#2E6B4E", size=7).isNull()
+
+        # 1. MenuHoverHelpController attach + pending show + clear()/deleteLater() + shutdown
+        help_ctrl = MenuHoverHelpController(host)
+        menu = QtWidgets.QMenu(host)
+        act = menu.addAction("✕ Test Action")
+        act.setToolTip("Plain-English action explanation.")
+        help_ctrl.attach(menu)
+        assert menu.property("_bale_help_attached") is True
+        help_ctrl._on_action_hovered(menu, act)
+        help_ctrl.show_pending()
+        assert help_ctrl.popover.title_label.text() == "Test Action"
+        assert help_ctrl.popover.body_label.text() == "Plain-English action explanation."
+        menu.clear()
+        help_ctrl.show_pending()
+        assert help_ctrl.popover.isVisible() is False
+
+        temp_menu = QtWidgets.QMenu(host)
+        temp_act = temp_menu.addAction("↺ Temp Action")
+        temp_act.setToolTip("Transient menu explanation.")
+        help_ctrl.attach(temp_menu)
+        help_ctrl._on_action_hovered(temp_menu, temp_act)
+        temp_menu.deleteLater()
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+        help_ctrl.show_pending()
+        help_ctrl._check_hide()
+        help_ctrl.shutdown()
+        assert help_ctrl.popover.isVisible() is False
+
+        # 2. ClosestBoutsPanel signals and neighbor population
+        cb_panel = ClosestBoutsPanel(host)
+        clicked_ids: list[int] = []
+        cb_panel.bout_clicked.connect(clicked_ids.append)
+        cb_panel.set_neighbors(
+            [
+                ClosestBoutRowDisplay(
+                    bout_idx=7,
+                    class_name="Grooming",
+                    class_hex="#2E6B4E",
+                    class_tooltip="Bout #7",
+                    clip_text="cage_1 • Animal 0",
+                    clip_tooltip="v1.mp4",
+                    duration_text="1.5 s",
+                    similarity_text="91%",
+                )
+            ],
+            eyebrow="CLOSEST BOUTS",
+            summary="1 of 1 match Grooming",
+            filter_text="Filter (1)",
+            filter_tooltip="Filter to nearest",
+            filter_enabled=True,
+        )
+        assert cb_panel.table.rowCount() == 1
+        assert cb_panel.bout_idx_at_row(0) == 7
+        cb_panel._on_cell_clicked(0, 0)
+        assert clicked_ids == [7]
+        cb_panel.set_empty(summary="Cleared", filter_enabled=False)
+        assert cb_panel.table.rowCount() == 0
+
+        # 3. MapOverlayToolbar signals & geometry reposition
+        overlays = MapOverlayToolbar(host, show_legend=False, parent=host)
+        overlays.reposition(show_view_toggle=True)
+        assert overlays.view_overlay.isVisible() is True
+        assert overlays.tools_overlay.geometry().left() >= 8
+
+        # 4. ActiveFilterChipsBar chip rendering & Reset All
+        chips_bar = ActiveFilterChipsBar(host)
+        events_log: list[str] = []
+        chips_bar.set_chips(
+            [
+                ("✕ Tag", "Clear tag", lambda: events_log.append("tag")),
+                ("✕ State", "Clear state", lambda: events_log.append("state")),
+            ],
+            reset_callback=lambda: events_log.append("reset"),
+        )
+        assert chips_bar.isVisible() is True
+        assert chips_bar.flow_layout.count() == 3
+        chips_bar.set_chips([])
+        assert chips_bar.isVisible() is False
+
+        # 5. BoutInspectorCard severity styling & plot/bottom slots
+        insp_card = BoutInspectorCard(host)
+        insp_card.set_diagnosis_severity("warn")
+        assert insp_card.play_clip_btn.objectName() == ""
+        slot_w = QtWidgets.QLabel("Plot", host)
+        insp_card.set_plot_canvas(slot_w)
+        assert insp_card.card_vbox.indexOf(slot_w) >= 0
+
+        # 6. BatchLabelConfirmDialog manual safeguard & CV guard display
+        recs = [
+            BoutRecord(
+                bout_id=1,
+                video=str(tmp_path / "v1.mp4"),
+                identity=0,
+                start_frame=10,
+                end_frame=40,
+                duration_frames=30,
+                source="predicted",
+                behavior="Grooming",
+                class_name="Grooming",
+                is_positive=True,
+                mean_pred_prob=0.9,
+                postproc_fragility=0.0,
+            ),
+            BoutRecord(
+                bout_id=2,
+                video=str(tmp_path / "v1.mp4"),
+                identity=0,
+                start_frame=60,
+                end_frame=90,
+                duration_frames=30,
+                source="labeled",
+                behavior="Grooming",
+                class_name="Grooming",
+                is_positive=True,
+                mean_pred_prob=1.0,
+                postproc_fragility=0.0,
+            ),
+        ]
+        confirm_dlg = BatchLabelConfirmDialog(
+            host,
+            action="set_not_behavior",
+            target_behavior="Grooming",
+            source_label="Lasso",
+            records=recs,
+            candidate_indices=[0, 1],
+            reviewed_bout_ids=set(),
+            unlabeled_bout_ids=set(),
+            deleted_bout_ids=set(),
+            evaluate_impact_fn=lambda _idxs: CVGroupImpact(
+                before_groups=15,
+                after_groups=14,
+                jabs_threshold_met_before=True,
+                jabs_threshold_met_after=True,
+                dual_class_cv_met_before=True,
+                dual_class_cv_met_after=False,
+                safe_to_apply=False,
+                warning_message="Drops below 15 CV tracks",
+            ),
+        )
+        try:
+            confirm_dlg.show()
+            assert confirm_dlg.effective_indices() == [0]
+            assert confirm_dlg.cv_warning_label.isVisible() is True
+            confirm_dlg.include_manual_checkbox.setChecked(True)
+            assert confirm_dlg.effective_indices() == [0, 1]
+        finally:
+            confirm_dlg.close()
+    finally:
+        host.close()
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
         QtWidgets.QApplication.processEvents()
