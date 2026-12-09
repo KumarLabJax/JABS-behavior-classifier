@@ -3784,3 +3784,59 @@ def test_apply_batch_bout_edits_once_per_video_atomic_undo_and_cv_guard(tmp_path
     mc_undo.undo(mc_proj)
     assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
     assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[90]) == lbl_pos
+
+    # 4. clear_label leaves predicted items untouched on disk (matches CV guard)
+    mc_proj.save_annotations.reset_mock()
+    pred_only_snap = apply_batch_bout_edits(
+        mc_proj,
+        "Turn_Left",
+        [BatchBoutEditItem("mc.mp4", 0, "Turn_Left", 20, 40, True, source_is_predicted=True)],
+        batch_action="clear_label",
+        undo_stack=mc_undo,
+    )
+    assert pred_only_snap.snapshots == []
+    assert mc_proj.save_annotations.call_count == 0
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
+
+    # 5. Multi-Class set_not_behavior writes None track + overlapping CV deduplication
+    from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+
+    apply_batch_bout_edits(
+        mc_proj,
+        "Turn_Left",
+        [BatchBoutEditItem("mc.mp4", 0, "Turn_Left", 110, 130, True, source_is_predicted=True)],
+        batch_action="set_not_behavior",
+        target_behavior="Turn_Left",
+        undo_stack=mc_undo,
+    )
+    assert int(mc_vid.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).get_labels()[120]) == lbl_pos
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[120]) == lbl_none
+    assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[120]) == lbl_none
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
+    mc_undo.undo(mc_proj)
+    assert (
+        int(mc_vid.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).get_labels()[120]) == lbl_none
+    )
+
+    overlap_items = [
+        BatchBoutEditItem("v_00.mp4", 0, "Grooming", 10, 29, True, source_is_predicted=False),
+        BatchBoutEditItem("v_00.mp4", 0, "Grooming", 15, 29, True, source_is_predicted=False),
+    ]
+    overlap_counts = dict(track_counts)
+    overlap_counts[("v_00.mp4", 0)] = (25, 25)
+    ov_impact = evaluate_batch_cv_group_impact(
+        proj,
+        "Grooming",
+        overlap_items,
+        batch_action="clear_label",
+        precomputed_track_counts=overlap_counts,
+    )
+    # Only 20 unique positive frames deleted (25 -> 5 < 20 -> track breaks), same as 1 span
+    single_impact = evaluate_batch_cv_group_impact(
+        proj,
+        "Grooming",
+        [overlap_items[0]],
+        batch_action="clear_label",
+        precomputed_track_counts=overlap_counts,
+    )
+    assert ov_impact.after_groups == single_impact.after_groups

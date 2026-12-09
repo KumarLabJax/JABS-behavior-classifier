@@ -7562,6 +7562,69 @@ def test_bale_batch_labeling_safeguards_all_entrypoints_and_single_undo(
         assert (recs[0].source, recs[1].source) == orig_sources
         assert (recs[0].is_positive, recs[1].is_positive) == orig_pos
         assert len(dlg._ui_undo_history) == 0
+
+        # 5. Same-cardinality row switch (rows 0,1 -> rows 2,3) & sort-collapse chip sync
+        sel_model.clearSelection()
+        sel_model.select(dlg.table.model().index(2, 0), row_flags)
+        sel_model.select(dlg.table.model().index(3, 0), row_flags)
+        QtWidgets.QApplication.processEvents()
+        row2_bi = int(dlg.table.item(2, 0).data(Qt.ItemDataRole.UserRole))
+        row3_bi = int(dlg.table.item(3, 0).data(Qt.ItemDataRole.UserRole))
+        # Trigger dynamic Batch Label chip menu via aboutToShow to verify live targets
+        chip_tools = [
+            b
+            for b in dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
+            if "Batch Label" in b.text()
+        ]
+        assert chip_tools and chip_tools[0].menu() is not None
+        chip_tools[0].menu().aboutToShow.emit()
+        tbl_targets2, _ = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert tbl_targets2 == [row2_bi, row3_bi]
+
+        # Column sort collapses multi-row highlight and clears stale Batch Label chip
+        dlg._on_table_header_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        assert len(dlg._selected_table_bout_indices()) <= 1
+        assert not any(
+            "Batch Label" in b.text()
+            for b in dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
+        )
+
+        # 6. End-to-end _prompt_and_apply_batch_label + auto-advance cancel + Done->To Do Undo
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg._set_queue_filter("all", redraw=True)
+        dlg._reviewed_bout_ids.discard(recs[n_orig].bout_id)
+        dlg._auto_advance_timer.start(1000)
+
+        monkeypatch.setattr(
+            _BatchLabelConfirmDialog,
+            "exec",
+            lambda _s: QtWidgets.QDialog.DialogCode.Accepted,
+        )
+        save_calls.clear()
+        dlg._prompt_and_apply_batch_label(
+            [0, n_orig, n_orig + 1],
+            "set_not_behavior",
+            source_label="Focus",
+        )
+        assert dlg._auto_advance_timer.isActive() is False
+        assert recs[0].is_positive is True  # manual bout skipped by default
+        assert recs[n_orig].source == "labeled" and recs[n_orig].is_positive is False
+        assert recs[n_orig + 1].source == "labeled" and recs[n_orig + 1].is_positive is False
+        # Viewing Done tab and pressing Undo switches back to To Do so unreviewed bouts remain visible
+        dlg._set_queue_filter("reviewed", redraw=True)
+        dlg._on_undo_clicked()
+        assert dlg._queue_filter == "needs_review"
+        assert recs[n_orig].source == "predicted"
+
+        # 7. Videos mode disables batch targets and hides batch chips
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        assert dlg._resolve_batch_target_bouts(prefer_visible_fallback=True) == ([], "")
+        dlg._refresh_more_batch_menu()
+        assert dlg.batch_label_menu.isEnabled() is False
+        assert dlg.active_chips_bar.isVisible() is False
     finally:
         dlg.close()
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)

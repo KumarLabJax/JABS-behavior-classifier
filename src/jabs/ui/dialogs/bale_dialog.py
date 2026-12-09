@@ -74,8 +74,11 @@ from jabs.bale.comment_tags import (
     format_comment_summary,
 )
 from jabs.bale.relabel_guard import (
+    MIN_DUAL_CLASS_CV_TRACKS,
+    MIN_DUAL_CLASS_FRAMES_PER_TRACK,
     _project_cv_grouping,
     collect_multiclass_counts_by_behavior,
+    merge_frame_intervals,
     refresh_multiclass_video_counts,
     summarize_multiclass_counts_by_behavior,
 )
@@ -89,6 +92,7 @@ from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_col
 
 from .bale_theme import (
     AMBER_ACCENT,
+    AMBER_BG,
     AMBER_TEXT,
     BALE_MPL_RC,
     BORDER_CONTROL,
@@ -2317,7 +2321,8 @@ class _BatchLabelConfirmDialog(QtWidgets.QDialog):
         self.cv_warning_label.setVisible(False)
         self.cv_warning_label.setStyleSheet(
             f"padding: 8px 10px; border-radius: 6px; border: 1px solid {AMBER_ACCENT}; "
-            f"background-color: #FFFBEB; font-size: 11.5px; font-weight: 600; color: {AMBER_TEXT};"
+            f"background-color: {AMBER_BG}; font-size: 11.5px; "
+            f"font-weight: 600; color: {AMBER_TEXT};"
         )
         root.addWidget(self.cv_warning_label)
 
@@ -2512,6 +2517,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._undo_stack = BaleUndoStack(max_depth=200)
         self._ui_undo_history: list[dict[str, Any]] = []
         self._last_table_multi_sel_count: int = 0
+        self._last_table_multi_sel_rows: tuple[int, ...] = ()
         self._reviewed_bout_ids: set[int] = set()
         self._examined_only_bout_ids: set[int] = set()
         self._pinned_needs_review_bout_ids: set[int] = set()
@@ -4819,6 +4825,10 @@ class BaleDialog(QtWidgets.QDialog):
         finally:
             self._suppress_auto_seek = False
             self.table.blockSignals(False)
+        sel_rows = tuple(sorted({it.row() for it in self.table.selectedItems()}))
+        self._last_table_multi_sel_rows = sel_rows if len(sel_rows) >= 2 else ()
+        self._last_table_multi_sel_count = len(self._last_table_multi_sel_rows)
+        self._refresh_active_filter_chips()
         self._update_inspector_card(redraw_plot=True)
         self._schedule_scatter_redraw()
         if self.auto_seek_action.isChecked():
@@ -5397,10 +5407,8 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _refresh_active_filter_chips(self) -> None:
         """Render dismissible active cohort, filter, and search chips below the queue bar."""
-        bar = getattr(self, "active_chips_bar", None)
-        lay = getattr(self, "active_chips_layout", None)
-        if bar is None or lay is None:
-            return
+        bar = self.active_chips_bar
+        lay = self.active_chips_layout
         while lay.count():
             item = lay.takeAt(0)
             if item is not None:
@@ -5409,7 +5417,7 @@ class BaleDialog(QtWidgets.QDialog):
                     w.setParent(None)
                     w.deleteLater()
 
-        if getattr(self, "_mode", "audit") == "videos":
+        if self._mode == "videos":
             bar.setVisible(False)
             return
 
@@ -5559,7 +5567,17 @@ class BaleDialog(QtWidgets.QDialog):
                 "with manual-label protection and single-step Undo"
             )
             b_menu = QtWidgets.QMenu(batch_btn)
-            self._populate_batch_actions_menu(b_menu, batch_targets, batch_source_lbl)
+
+            def _sync_chip_batch_menu(m: QtWidgets.QMenu = b_menu) -> None:
+                m.clear()
+                cur_targets, cur_lbl = self._resolve_batch_target_bouts(
+                    prefer_visible_fallback=False
+                )
+                if cur_targets:
+                    self._populate_batch_actions_menu(m, cur_targets, cur_lbl)
+
+            _sync_chip_batch_menu()
+            b_menu.aboutToShow.connect(_sync_chip_batch_menu)
             self._attach_menu_hover_tooltips(b_menu)
             batch_btn.setMenu(b_menu)
             lay.addWidget(batch_btn)
@@ -6858,12 +6876,16 @@ class BaleDialog(QtWidgets.QDialog):
         self, cv_groups: int, jabs_met: bool, dual_class_cv_met: bool
     ) -> None:
         self._cv_badge_last_counts = (int(cv_groups), bool(jabs_met), bool(dual_class_cv_met))
+        min_tracks = MIN_DUAL_CLASS_CV_TRACKS
+        min_frames = MIN_DUAL_CLASS_FRAMES_PER_TRACK
         if hasattr(self, "cv_status_menu_action"):
             status_word = (
-                "Ready" if dual_class_cv_met else ("Low (<15)" if jabs_met else "Too Low (<2)")
+                "Ready"
+                if dual_class_cv_met
+                else (f"Low (<{min_tracks})" if jabs_met else "Too Low (<2)")
             )
             self.cv_status_menu_action.setText(
-                f"Dual-Class CV Tracks: {cv_groups}/15 ({status_word})"
+                f"Dual-Class CV Tracks: {cv_groups}/{min_tracks} ({status_word})"
             )
         if dual_class_cv_met:
             self.cv_badge.setText(f"✓ {cv_groups} CV Tracks")
@@ -6873,7 +6895,7 @@ class BaleDialog(QtWidgets.QDialog):
             )
             self.cv_badge.setVisible(False)
         elif jabs_met:
-            self.cv_badge.setText(f"⚠ {cv_groups}/15 CV Tracks")
+            self.cv_badge.setText(f"⚠ {cv_groups}/{min_tracks} CV Tracks")
             self.cv_badge.setStyleSheet(
                 f"padding: 3px 9px; border-radius: 5px; background-color: #F6F0DF; "
                 f"color: {AMBER_TEXT}; font-weight: 600;"
@@ -6887,8 +6909,9 @@ class BaleDialog(QtWidgets.QDialog):
             )
             self.cv_badge.setVisible(True)
         self.cv_badge.setToolTip(
-            f"{cv_groups} animal track(s) contain ≥20 labeled frames of each class.\n"
-            "JABS needs ≥20 frames per class in ≥2 tracks to Train, and ≥15 dual-class tracks for reliable CV."
+            f"{cv_groups} animal track(s) contain ≥{min_frames} labeled frames of each class.\n"
+            f"JABS needs ≥{min_frames} frames per class in ≥2 tracks to Train, "
+            f"and ≥{min_tracks} dual-class tracks for reliable CV."
         )
 
     def _skipped_cache_notice(self, report: BaleReport | None) -> str | None:
@@ -7792,6 +7815,10 @@ class BaleDialog(QtWidgets.QDialog):
         finally:
             self._suppress_auto_seek = False
             self.table.blockSignals(False)
+        sel_rows = tuple(sorted({it.row() for it in self.table.selectedItems()}))
+        self._last_table_multi_sel_rows = sel_rows if len(sel_rows) >= 2 else ()
+        self._last_table_multi_sel_count = len(self._last_table_multi_sel_rows)
+        self._refresh_active_filter_chips()
 
     def _populate_table(
         self,
@@ -7810,6 +7837,7 @@ class BaleDialog(QtWidgets.QDialog):
             if n_act == 0:
                 self._clear_custom_selection_state()
         self._last_table_multi_sel_count = 0
+        self._last_table_multi_sel_rows = ()
         self.table.blockSignals(True)
         self.table.clearSelection()
         self.table.blockSignals(False)
@@ -8086,6 +8114,7 @@ class BaleDialog(QtWidgets.QDialog):
     def _clear_table_multi_selection(self) -> None:
         """Collapse multi-row table highlight back to the active working bout."""
         self._last_table_multi_sel_count = 0
+        self._last_table_multi_sel_rows = ()
         row_cur = (
             self._find_table_row_for_bout(self._selected_bout_idx)
             if self._selected_bout_idx is not None
@@ -8156,11 +8185,9 @@ class BaleDialog(QtWidgets.QDialog):
         """Return active target behavior name for positive bout labeling."""
         if self._report is None:
             return ""
-        combo = getattr(self, "target_pos_combo", None)
-        if combo is not None:
-            data = combo.currentData()
-            if data:
-                return str(data)
+        data = self.target_pos_combo.currentData()
+        if data:
+            return str(data)
         return self._report.behavior
 
     def _batch_negative_label(self, beh: str) -> str:
@@ -8216,8 +8243,6 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _refresh_more_batch_menu(self) -> None:
         """Update `More -> Batch Label` labels and availability before menu display."""
-        if not hasattr(self, "batch_label_menu"):
-            return
         targets, source_lbl = self._resolve_batch_target_bouts(prefer_visible_fallback=True)
         n_tgt = len(targets)
         beh = self._target_behavior_label() or "Behavior"
@@ -8247,17 +8272,19 @@ class BaleDialog(QtWidgets.QDialog):
             return
         sel = self.table.selectedItems()
         if not sel:
-            if self._last_table_multi_sel_count > 0:
+            if self._last_table_multi_sel_count > 0 or self._last_table_multi_sel_rows:
                 self._last_table_multi_sel_count = 0
+                self._last_table_multi_sel_rows = ()
                 self._refresh_active_filter_chips()
             return
         self._cancel_pending_auto_advance()
         sel_rows = sorted({it.row() for it in sel})
         cur_row = self.table.currentRow()
         row = cur_row if cur_row in sel_rows else sel_rows[0]
-        multi_cnt = len(sel_rows) if len(sel_rows) >= 2 else 0
-        if multi_cnt != self._last_table_multi_sel_count:
-            self._last_table_multi_sel_count = multi_cnt
+        sel_key = tuple(sel_rows) if len(sel_rows) >= 2 else ()
+        if sel_key != self._last_table_multi_sel_rows:
+            self._last_table_multi_sel_rows = sel_key
+            self._last_table_multi_sel_count = len(sel_key)
             self._refresh_active_filter_chips()
         id_item = self.table.item(row, 0)
         if id_item is None:
@@ -11439,6 +11466,11 @@ class BaleDialog(QtWidgets.QDialog):
                 and gi not in seen_idx
                 and records[gi].bout_id not in self._deleted_bout_ids
             ):
+                if action == "clear_label" and (
+                    records[gi].source != "labeled"
+                    or records[gi].bout_id in self._unlabeled_bout_ids
+                ):
+                    continue
                 seen_idx.add(gi)
                 unique_indices.append(gi)
         if not unique_indices:
@@ -11507,12 +11539,11 @@ class BaleDialog(QtWidgets.QDialog):
             diag.suggested_trim_bounds[b_idx] = None
             diag.suggested_split_frame[b_idx] = None
             if action == "clear_label":
-                origin_src = str(getattr(rec, "origin_source", rec.source))
-                if origin_src == "predicted":
+                if rec.origin_source == "predicted":
                     rec.source = "predicted"
-                    rec.behavior = str(getattr(rec, "origin_behavior", rec.behavior))
-                    rec.class_name = str(getattr(rec, "origin_class_name", rec.class_name))
-                    rec.is_positive = bool(getattr(rec, "origin_is_positive", True))
+                    rec.behavior = rec.origin_behavior
+                    rec.class_name = rec.origin_class_name
+                    rec.is_positive = rec.origin_is_positive
                     self._unlabeled_bout_ids.add(rec.bout_id)
                     self._examined_only_bout_ids.discard(rec.bout_id)
                     self._reviewed_bout_ids.add(rec.bout_id)
@@ -11566,26 +11597,39 @@ class BaleDialog(QtWidgets.QDialog):
         # Refresh CV badge incrementally across touched videos
         if not self._report.is_multiclass and self._report.cv_track_counts is not None:
             sim_tracks = dict(self._report.cv_track_counts)
+            grouped_bin: dict[
+                tuple[str, int, EditAction, bool, bool, bool | None], list[tuple[int, int]]
+            ] = {}
             for item in items:
-                t_key = (item.video, int(item.identity))
-                pos_b, neg_b = sim_tracks.get(t_key, (0, 0))
                 edit_act: EditAction = (
                     "delete"
                     if action == "clear_label"
                     else ("promote_prediction" if item.source_is_predicted else "flip")
                 )
-                sim_tracks[t_key] = simulate_track_count_delta(
-                    pos_b,
-                    neg_b,
-                    action=edit_act,
-                    start_frame=item.start_frame,
-                    end_frame=item.end_frame,
-                    current_is_positive=item.current_is_positive,
-                    target_is_positive=(
-                        None if action == "clear_label" else (action == "set_behavior")
-                    ),
-                    source_is_predicted=item.source_is_predicted,
+                t_pos = None if action == "clear_label" else (action == "set_behavior")
+                g_k = (
+                    item.video,
+                    int(item.identity),
+                    edit_act,
+                    bool(item.source_is_predicted),
+                    bool(item.current_is_positive),
+                    t_pos,
                 )
+                grouped_bin.setdefault(g_k, []).append((item.start_frame, item.end_frame))
+            for (vid, ident_int, edit_act, src_pred, cur_pos, t_pos), spans in grouped_bin.items():
+                t_key = (vid, ident_int)
+                for sp_s, sp_e in merge_frame_intervals(spans):
+                    pos_b, neg_b = sim_tracks.get(t_key, (0, 0))
+                    sim_tracks[t_key] = simulate_track_count_delta(
+                        pos_b,
+                        neg_b,
+                        action=edit_act,
+                        start_frame=sp_s,
+                        end_frame=sp_e,
+                        current_is_positive=cur_pos,
+                        target_is_positive=t_pos,
+                        source_is_predicted=src_pred,
+                    )
             for t_key, vals in sim_tracks.items():
                 if t_key in prev_track_counts:
                     self._report.cv_track_counts[t_key] = vals
@@ -11606,6 +11650,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._update_undo_button()
 
         self._last_table_multi_sel_count = 0
+        self._last_table_multi_sel_rows = ()
         self._populate_table(redraw_scatter_on_change=False)
         self._draw_scatter()
         if (
@@ -11663,6 +11708,7 @@ class BaleDialog(QtWidgets.QDialog):
             if n_act == 0:
                 self._clear_custom_selection_state()
         self._last_table_multi_sel_count = 0
+        self._last_table_multi_sel_rows = ()
         self.table.blockSignals(True)
         self.table.clearSelection()
         self.table.blockSignals(False)
@@ -12608,6 +12654,11 @@ class BaleDialog(QtWidgets.QDialog):
             self._selected_bout_idx = int(sel_before) if sel_before is not None else None
             self._last_card_bout_idx = None
             self._last_table_multi_sel_count = 0
+            self._last_table_multi_sel_rows = ()
+            if self._queue_filter == "reviewed" and any(
+                not it_s["was_reviewed"] for it_s in item_snaps
+            ):
+                self._set_queue_filter("needs_review", redraw=False)
             self._populate_table(redraw_scatter_on_change=False)
             self._draw_scatter()
             n_undone = len(item_snaps)

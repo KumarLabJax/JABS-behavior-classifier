@@ -1034,6 +1034,21 @@ def evaluate_cv_group_impact(
     )
 
 
+def merge_frame_intervals(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent inclusive `[start, end]` frame intervals."""
+    ordered = sorted((int(s), int(e)) for s, e in spans if int(s) <= int(e))
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + 1:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
 def _map_batch_item_to_edit_action(
     item: BatchBoutEditItem,
     batch_action: BatchEditAction,
@@ -1113,25 +1128,33 @@ def evaluate_batch_cv_group_impact(
             entry["fragmented_frame_counts"] = (max(0, int(old_p) + delta), int(old_n))
             v_map[ident_int] = entry
 
+        grouped_mc: dict[tuple[str, int, EditAction, str, str], list[tuple[int, int]]] = {}
         for item in items:
             edit_act, target_pos, eff_target_beh = _map_batch_item_to_edit_action(
                 item, batch_action, target_behavior, default_behavior
             )
             if edit_act is None:
                 continue
-            ident_int = int(item.identity)
-            dur = max(0, int(item.end_frame) - int(item.start_frame) + 1)
             src_beh = item.behavior if item.current_is_positive else MULTICLASS_NONE_BEHAVIOR
-            if edit_act == "delete":
-                _delta_mc_batch(item.video, ident_int, src_beh, -dur)
-            elif edit_act == "flip":
-                dest_beh = eff_target_beh if bool(target_pos) else MULTICLASS_NONE_BEHAVIOR
-                if dest_beh != src_beh:
-                    _delta_mc_batch(item.video, ident_int, src_beh, -dur)
-                    _delta_mc_batch(item.video, ident_int, dest_beh, dur)
-            elif edit_act == "promote_prediction":
-                dest_beh = eff_target_beh if bool(target_pos) else MULTICLASS_NONE_BEHAVIOR
-                _delta_mc_batch(item.video, ident_int, dest_beh, dur)
+            dest_beh = (
+                ""
+                if edit_act == "delete"
+                else (eff_target_beh if bool(target_pos) else MULTICLASS_NONE_BEHAVIOR)
+            )
+            g_key = (item.video, int(item.identity), edit_act, src_beh, dest_beh)
+            grouped_mc.setdefault(g_key, []).append((int(item.start_frame), int(item.end_frame)))
+
+        for (vid, ident_int, edit_act, src_beh, dest_beh), spans in grouped_mc.items():
+            for sp_s, sp_e in merge_frame_intervals(spans):
+                dur = max(0, sp_e - sp_s + 1)
+                if edit_act == "delete":
+                    _delta_mc_batch(vid, ident_int, src_beh, -dur)
+                elif edit_act == "flip":
+                    if dest_beh != src_beh:
+                        _delta_mc_batch(vid, ident_int, src_beh, -dur)
+                        _delta_mc_batch(vid, ident_int, dest_beh, dur)
+                elif edit_act == "promote_prediction":
+                    _delta_mc_batch(vid, ident_int, dest_beh, dur)
 
         after_groups = MultiClassClassifier.count_label_threshold(
             counts_by_behavior=sim_counts_by_beh,
@@ -1160,24 +1183,46 @@ def evaluate_batch_cv_group_impact(
                 project, default_behavior
             )
         sim_counts = dict(track_counts)
+        grouped_bin: dict[
+            tuple[str, int, EditAction, bool, bool, bool | None], list[tuple[int, int]]
+        ] = {}
         for item in items:
             edit_act, target_pos, _eff_beh = _map_batch_item_to_edit_action(
                 item, batch_action, target_behavior, default_behavior
             )
             if edit_act is None:
                 continue
-            key = (item.video, int(item.identity))
-            pos_before, neg_before = sim_counts.get(key, (0, 0))
-            sim_counts[key] = simulate_track_count_delta(
-                pos_before,
-                neg_before,
-                action=edit_act,
-                start_frame=item.start_frame,
-                end_frame=item.end_frame,
-                current_is_positive=item.current_is_positive,
-                target_is_positive=target_pos,
-                source_is_predicted=item.source_is_predicted,
+            g_key = (
+                item.video,
+                int(item.identity),
+                edit_act,
+                bool(item.source_is_predicted),
+                bool(item.current_is_positive),
+                target_pos,
             )
+            grouped_bin.setdefault(g_key, []).append((int(item.start_frame), int(item.end_frame)))
+
+        for (
+            vid,
+            ident_int,
+            edit_act,
+            src_pred,
+            cur_pos,
+            target_pos,
+        ), spans in grouped_bin.items():
+            key = (vid, ident_int)
+            for sp_s, sp_e in merge_frame_intervals(spans):
+                pos_before, neg_before = sim_counts.get(key, (0, 0))
+                sim_counts[key] = simulate_track_count_delta(
+                    pos_before,
+                    neg_before,
+                    action=edit_act,
+                    start_frame=sp_s,
+                    end_frame=sp_e,
+                    current_is_positive=cur_pos,
+                    target_is_positive=target_pos,
+                    source_is_predicted=src_pred,
+                )
         after_groups, jabs_after, adr_after = summarize_cv_track_counts(
             sim_counts,
             cv_grouping_strategy=strategy,
@@ -1548,6 +1593,8 @@ def apply_batch_bout_edits(
         vid_mutated = False
 
         for item in vid_items:
+            if batch_action == "clear_label" and item.source_is_predicted:
+                continue
             s = max(0, int(item.start_frame))
             e = min(max_f, int(item.end_frame))
             if s > e:
