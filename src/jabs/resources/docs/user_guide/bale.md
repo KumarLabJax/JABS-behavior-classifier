@@ -36,7 +36,7 @@ Use the **Labels** tab whenever you want to clean up an annotation set before tr
     - **`T` (Trim):** Apply the suggested boundary trim (or use **More ▾ → Split Chimeric Bout** to split a merged bout at its weakest midpoint).
     - **`X` / `Delete` / `Backspace`:** Remove the labeled bout cleanly without deleting the recording.
     - **`V` (Seen):** Mark or unmark a bout as Seen without modifying annotations.
-    - **Auto-Advance (Optional):** Enable **Settings ▾ → Auto-Advance to Next Bout After Edit** so finishing an edit (either in BALE or directly in the main JABS window) automatically selects the next bout in your queue and seeks JABS to it.
+    - **Auto-Advance (Optional):** Enable **Settings ▾ → Auto-Advance to Next Bout After Edit** so finishing an edit (either in BALE or directly in the main JABS window) pauses briefly (~0.4 s) to let you see the updated label on the ethogram before automatically selecting the next bout in your queue and seeking JABS to it.
 
 - **Dual-Class CV Guard:** The header badge reports how many animal tracks currently meet JABS's dual-class cross-validation threshold (`20` frames of both classes). If a relabel or deletion would break a dual-class track, BALE warns you before applying the edit.
 

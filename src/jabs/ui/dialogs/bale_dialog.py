@@ -2185,6 +2185,8 @@ def _get_busy_spinner_icons() -> list[QtGui.QIcon]:
 class BaleDialog(QtWidgets.QDialog):
     """Simplified, fast non-modal companion window for triaging labels & predictions in JABS."""
 
+    _AUTO_ADVANCE_DELAY_MS: int = 400
+
     def __init__(
         self,
         project: Project,
@@ -2370,6 +2372,11 @@ class BaleDialog(QtWidgets.QDialog):
         self._init_refresh_timer.setSingleShot(True)
         self._init_refresh_timer.timeout.connect(self._on_initial_refresh_timeout)
         self._init_refresh_timer.start(60)
+        self._auto_advance_delay_ms: int = self._AUTO_ADVANCE_DELAY_MS
+        self._pending_auto_advance: tuple[int | None, int, str, int] | None = None
+        self._auto_advance_timer = QtCore.QTimer(self)
+        self._auto_advance_timer.setSingleShot(True)
+        self._auto_advance_timer.timeout.connect(self._on_auto_advance_timeout)
         self._busy_spinner_frame: int = 0
         self._busy_spinner_timer = QtCore.QTimer(self)
         self._busy_spinner_timer.setInterval(80)
@@ -3875,8 +3882,9 @@ class BaleDialog(QtWidgets.QDialog):
         self.auto_advance_action = menu.addAction("Auto-Advance to Next Bout After Edit")
         self.auto_advance_action.setCheckable(True)
         self.auto_advance_action.setChecked(False)
+        self.auto_advance_action.toggled.connect(self._on_auto_advance_toggled)
         self.auto_advance_action.setToolTip(
-            "After you label, confirm (Z), mark Not-Behavior (C), trim (T), split, or clear a bout in BALE or in the JABS window, automatically selects the next bout and seeks JABS to it (applies on Labels, Predictions, and Groups tabs)."
+            "After you label, confirm (Z), mark Not-Behavior (C), trim (T), split, or clear a bout in BALE or in the JABS window, pauses briefly (~0.4 s) so you see the updated label on the ethogram before automatically selecting the next bout and seeking JABS to it (applies on Labels, Predictions, and Groups tabs)."
         )
 
         self.pair_opposite_action = menu.addAction(
@@ -4109,6 +4117,8 @@ class BaleDialog(QtWidgets.QDialog):
         self._queued_video_refresh = False
         self._pending_bring_main_window_to_front = False
         self._init_refresh_timer.stop()
+        self._auto_advance_timer.stop()
+        self._pending_auto_advance = None
         self._busy_spinner_timer.stop()
         self._scatter_redraw_timer.stop()
         self._bout_search_timer.stop()
@@ -4317,6 +4327,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self._update_queue_filter_counts()
         self._update_table_rows_in_place(changed_indices)
+        self._cancel_pending_auto_advance()
 
         auto_advanced = False
         cur_idx = self._selected_bout_idx
@@ -4329,26 +4340,12 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             next_b_idx = self._peek_next_bout_after_current(cur_idx)
             if next_b_idx is not None:
-                self._selected_bout_idx = next_b_idx
-                nxt_row = self._find_table_row_for_bout(next_b_idx)
-                self.table.blockSignals(True)
-                self._suppress_auto_seek = True
-                try:
-                    if nxt_row is not None:
-                        self.table.selectRow(nxt_row)
-                        nxt_it = self.table.item(nxt_row, 0)
-                        if nxt_it is not None:
-                            self.table.scrollToItem(nxt_it)
-                finally:
-                    self._suppress_auto_seek = False
-                    self.table.blockSignals(False)
-                self._update_inspector_card(redraw_plot=True)
-                if self.auto_seek_action.isChecked():
-                    QtCore.QTimer.singleShot(
-                        0,
-                        self,
-                        lambda idx=next_b_idx: self._seek_after_external_auto_advance(idx),
-                    )
+                self._update_inspector_card(sync_mc_target=False, redraw_plot=False)
+                self._schedule_auto_advance(
+                    expected_selected=cur_idx,
+                    target_b_idx=next_b_idx,
+                    source="external",
+                )
                 auto_advanced = True
 
         self._last_external_sync_auto_advanced = auto_advanced
@@ -4359,20 +4356,77 @@ class BaleDialog(QtWidgets.QDialog):
         self._schedule_scatter_redraw()
         return len(changed_indices)
 
-    def _seek_after_external_auto_advance(self, target_b_idx: int) -> None:
-        """Seek JABS player to `target_b_idx` after an external-edit auto-advance completes."""
+    def _on_auto_advance_toggled(self, checked: bool) -> None:
+        """Cancel any queued auto-advance transition when the user disables Auto-Advance."""
+        if not checked:
+            self._cancel_pending_auto_advance()
+
+    def _cancel_pending_auto_advance(self) -> None:
+        """Stop any pending post-edit auto-advance dwell timer and clear its target."""
+        self._auto_advance_timer.stop()
+        self._pending_auto_advance = None
+
+    def _schedule_auto_advance(
+        self,
+        *,
+        expected_selected: int | None,
+        target_b_idx: int,
+        source: str,
+    ) -> None:
+        """Pause briefly after an edit so ethogram changes remain visible before advancing."""
+        self._cancel_pending_auto_advance()
         if (
             self._is_closing
             or self._report is None
             or self._mode == "videos"
-            or not self.auto_seek_action.isChecked()
-            or self._selected_bout_idx != target_b_idx
+            or not self.auto_advance_action.isChecked()
         ):
+            return
+        self._pending_auto_advance = (
+            expected_selected,
+            int(target_b_idx),
+            source,
+            id(self._report),
+        )
+        self._auto_advance_timer.start(max(0, int(self._auto_advance_delay_ms)))
+
+    def _on_auto_advance_timeout(self) -> None:
+        """Complete a queued auto-advance transition once the visual confirmation dwell elapses."""
+        pending = self._pending_auto_advance
+        self._pending_auto_advance = None
+        if (
+            pending is None
+            or self._is_closing
+            or self._report is None
+            or self._mode == "videos"
+            or not self.auto_advance_action.isChecked()
+        ):
+            return
+        expected_sel, target_b_idx, source_tag, expected_report_id = pending
+        if id(self._report) != expected_report_id or self._selected_bout_idx != expected_sel:
             return
         records = self._report.feature_matrix.records
         if not (0 <= target_b_idx < len(records)):
             return
-        self._seek_bout_in_main_window(records[target_b_idx], b_idx=target_b_idx, mark_viewed=True)
+        nxt_row = self._find_table_row_for_bout(target_b_idx)
+        if nxt_row is None:
+            return
+        self._selected_bout_idx = target_b_idx
+        self.table.blockSignals(True)
+        self._suppress_auto_seek = True
+        try:
+            self._select_and_scroll_row(self.table, nxt_row)
+        finally:
+            self._suppress_auto_seek = False
+            self.table.blockSignals(False)
+        self._update_inspector_card(redraw_plot=True)
+        self._schedule_scatter_redraw()
+        if self.auto_seek_action.isChecked():
+            self._seek_bout_in_main_window(
+                records[target_b_idx], b_idx=target_b_idx, mark_viewed=True
+            )
+        if source_tag == "external":
+            self.status_summary_label.setText("Synced label from JABS and advanced to next bout.")
 
     def _on_external_jabs_labels_modified(self) -> None:
         if self._ignoring_self_label_signal or self._is_closing:
@@ -4387,7 +4441,7 @@ class BaleDialog(QtWidgets.QDialog):
             self.refresh_video_summary(force=True)
             return
         if self._last_external_sync_auto_advanced:
-            self.status_summary_label.setText("Synced label from JABS and advanced to next bout.")
+            self.status_summary_label.setText("Synced label from JABS — advancing to next bout...")
         elif n_synced > 0:
             self.status_summary_label.setText(
                 f"Synced {n_synced} bout{'s' if n_synced != 1 else ''} from JABS timeline — "
@@ -4719,6 +4773,7 @@ class BaleDialog(QtWidgets.QDialog):
             or (new_mode != "videos" and self._report is not None)
         ):
             return
+        self._cancel_pending_auto_advance()
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
         self._pinned_todo_video_names.clear()
@@ -5252,6 +5307,7 @@ class BaleDialog(QtWidgets.QDialog):
             self.refresh_analysis()
 
     def _set_queue_filter(self, qf: QueueFilterMode, *, redraw: bool = True) -> None:
+        self._cancel_pending_auto_advance()
         if qf == "label_edges":
             qf = "all"
         self._queue_filter = qf
@@ -6079,6 +6135,7 @@ class BaleDialog(QtWidgets.QDialog):
     def _on_analysis_finished(self, report: BaleReport, included_preds: bool) -> None:
         if self._is_closing:
             return
+        self._cancel_pending_auto_advance()
         self._init_refresh_timer.stop()
         self._active_worker = None
         if self._queued_refresh:
@@ -7556,6 +7613,7 @@ class BaleDialog(QtWidgets.QDialog):
         sel = self.table.selectedItems()
         if not sel:
             return
+        self._cancel_pending_auto_advance()
         row = sel[0].row()
         id_item = self.table.item(row, 0)
         if id_item is None:
@@ -9366,6 +9424,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if self._mode == "predict" and b_idx not in set(self._mode_eligible_indices()):
             return
+        self._cancel_pending_auto_advance()
         self._selected_bout_idx = b_idx
         self._scrubbed_frame = None
         seek_epoch_before = self._bout_seek_epoch
@@ -9774,6 +9833,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Inspect a clicked neighbor row, or jump JABS to a labeled reference neighbor."""
         if self._report is None:
             return
+        self._cancel_pending_auto_advance()
         it = self.closest_bouts_table.item(row, 0)
         if it is None:
             return
@@ -10619,6 +10679,7 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         """Update table rows, inspector, and scatter in `< 5 ms` without rebuilding all rows."""
         assert self._report is not None
+        self._cancel_pending_auto_advance()
         records = self._report.feature_matrix.records
         rec = records[edited_b_idx]
         auto_adv = self.auto_advance_action.isChecked() and next_b_idx is not None
@@ -10633,33 +10694,19 @@ class BaleDialog(QtWidgets.QDialog):
         self._update_queue_filter_counts()
 
         if removed_from_table:
-            if auto_adv:
-                self._selected_bout_idx = next_b_idx
-            else:
-                self._selected_bout_idx = None
+            self._selected_bout_idx = None
             row_to_rm = self._find_table_row_for_bout(edited_b_idx)
             self.table.blockSignals(True)
             self._suppress_auto_seek = True
             try:
                 if row_to_rm is not None:
                     self.table.removeRow(row_to_rm)
-                if self._selected_bout_idx is not None:
-                    nxt_row = self._find_table_row_for_bout(self._selected_bout_idx)
-                    if nxt_row is not None:
-                        self.table.selectRow(nxt_row)
-                        nxt_it = self.table.item(nxt_row, 0)
-                        if nxt_it is not None:
-                            self.table.scrollToItem(nxt_it)
-                else:
-                    self.table.clearSelection()
-                    self.table.setCurrentCell(-1, -1)
+                self.table.clearSelection()
+                self.table.setCurrentCell(-1, -1)
             finally:
                 self._suppress_auto_seek = False
                 self.table.blockSignals(False)
-            if self._selected_bout_idx is not None:
-                self._update_inspector_card(redraw_plot=True)
-            else:
-                self._update_empty_card_state()
+            self._update_empty_card_state()
         else:
             # In "Reviewed ✓" filter (or when a flipped bout leaves the active category filters),
             # rebuild visible table rows so membership stays synchronized
@@ -10670,47 +10717,25 @@ class BaleDialog(QtWidgets.QDialog):
                 or not self._bout_matches_category_filters(edited_b_idx)
             ):
                 if auto_adv:
-                    self._selected_bout_idx = next_b_idx
-                self._populate_table(redraw_scatter_on_change=False)
-                if auto_adv and self._selected_bout_idx is not None:
-                    nxt_row = self._find_table_row_for_bout(self._selected_bout_idx)
-                    if nxt_row is not None:
-                        nxt_it = self.table.item(nxt_row, 0)
-                        if nxt_it is not None:
-                            self.table.scrollToItem(nxt_it)
+                    still_visible = edited_b_idx in set(self._filtered_bout_indices())
+                    self._selected_bout_idx = edited_b_idx if still_visible else None
+                    self._populate_table(
+                        redraw_scatter_on_change=False,
+                        preserve_none_selection=True,
+                    )
+                else:
+                    self._populate_table(redraw_scatter_on_change=False)
             else:
                 self._update_table_rows_in_place(changed_b_indices)
-                if auto_adv:
-                    self._selected_bout_idx = next_b_idx
-                    nxt_row = self._find_table_row_for_bout(next_b_idx)
-                    self.table.blockSignals(True)
-                    self._suppress_auto_seek = True
-                    try:
-                        if nxt_row is not None:
-                            self.table.selectRow(nxt_row)
-                            nxt_it = self.table.item(nxt_row, 0)
-                            if nxt_it is not None:
-                                self.table.scrollToItem(nxt_it)
-                    finally:
-                        self._suppress_auto_seek = False
-                        self.table.blockSignals(False)
-                    self._update_inspector_card(redraw_plot=True)
-                else:
-                    self._update_inspector_card(
-                        sync_mc_target=False,
-                        redraw_plot=redraw_inspector_plot,
-                    )
+                self._update_inspector_card(
+                    sync_mc_target=False,
+                    redraw_plot=redraw_inspector_plot,
+                )
 
         self._schedule_scatter_redraw()
 
         if self.auto_seek_action.isChecked():
-            if auto_adv and self._selected_bout_idx is not None:
-                self._seek_bout_in_main_window(
-                    records[self._selected_bout_idx],
-                    b_idx=self._selected_bout_idx,
-                    mark_viewed=True,
-                )
-            elif removed_from_table:
+            if removed_from_table:
                 if not self._is_main_window_on_bout_track(rec):
                     self._seek_bout_in_main_window(rec, select_span=False, mark_viewed=False)
             elif not self._is_main_window_on_bout_track(rec) or force_seek_same_track:
@@ -10719,6 +10744,13 @@ class BaleDialog(QtWidgets.QDialog):
                     select_span=select_span_on_seek,
                     mark_viewed=False,
                 )
+
+        if auto_adv and next_b_idx is not None:
+            self._schedule_auto_advance(
+                expected_selected=self._selected_bout_idx,
+                target_b_idx=next_b_idx,
+                source="inplace",
+            )
 
     def _mark_current_bout_kept(self) -> None:
         """Verify and keep an existing human label as-is (`< 2 ms`, persists Examined flag, Undoable)."""
@@ -11522,6 +11554,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._execute_guarded_edit("delete")
 
     def _on_undo_clicked(self) -> None:
+        self._cancel_pending_auto_advance()
         if not self._ui_undo_history:
             return
         ui_snap = self._ui_undo_history.pop()

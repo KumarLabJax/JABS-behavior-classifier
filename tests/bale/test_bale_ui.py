@@ -632,16 +632,33 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
     ]
     assert len(initial_order) == 3
 
+    assert dlg._auto_advance_delay_ms == dlg._AUTO_ADVANCE_DELAY_MS == 400
+    dlg._auto_advance_delay_ms = 25
     dlg.auto_advance_action.setChecked(True)
     ev_1 = QtGui.QKeyEvent(
         QtCore.QEvent.Type.KeyPress, Qt.Key.Key_1, Qt.KeyboardModifier.NoModifier, "1"
     )
     dlg.keyPressEvent(ev_1)
+    # Holds briefly on initial_order[0] while the dwell timer is active so the updated label is visible
+    assert dlg._selected_bout_idx == initial_order[0]
+    assert dlg._auto_advance_timer.isActive() is True
+    deadline = time.monotonic() + 0.5
+    while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+        QtWidgets.QApplication.processEvents()
+        time.sleep(0.005)
+    QtWidgets.QApplication.processEvents()
     assert dlg._selected_bout_idx == initial_order[1]
     dlg.keyPressEvent(ev_1)
+    assert dlg._selected_bout_idx == initial_order[1]
+    deadline = time.monotonic() + 0.5
+    while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
+        QtWidgets.QApplication.processEvents()
+        time.sleep(0.005)
+    QtWidgets.QApplication.processEvents()
     assert dlg._selected_bout_idx == initial_order[2]
     dlg.keyPressEvent(ev_1)
     # All 3 rows are now reviewed — selection stays on initial_order[2] and never bounces to initial_order[1]!
+    assert dlg._auto_advance_timer.isActive() is False
     assert dlg._selected_bout_idx == initial_order[2]
     dlg.keyPressEvent(ev_1)
     assert dlg._selected_bout_idx == initial_order[2]
@@ -6720,18 +6737,29 @@ def test_bale_auto_advance_on_external_jabs_edit_and_settings_hover_tooltips(
         row_b3 = dlg._find_table_row_for_bout(3)
         assert row_b3 is not None
         dlg.table.selectRow(row_b3)
+        assert dlg._auto_advance_delay_ms == dlg._AUTO_ADVANCE_DELAY_MS == 400
+        dlg._auto_advance_delay_ms = 60
         dlg.auto_advance_action.setChecked(True)
         dlg.auto_seek_action.setChecked(True)
         cw.seek_to_bout.reset_mock()
 
-        # 1. External JABS GUI label edit on bout #3 advances to next bout & seeks JABS player
+        # 1. External JABS GUI label edit on bout #3 dwells briefly so the updated ethogram is visible,
+        #    then advances to the next bout & seeks JABS player
         live_labels.get_track_labels("0", "Turn_Left").label_behavior(
             recs[3].start_frame, recs[3].end_frame
         )
         dlg._on_external_jabs_labels_modified()
-        for _ in range(5):
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == 3
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg._auto_advance_timer.isActive() is True
+        assert "advancing to next bout" in dlg.status_summary_label.text()
+
+        deadline = time.monotonic() + 0.6
+        while dlg._auto_advance_timer.isActive() and time.monotonic() < deadline:
             QtWidgets.QApplication.processEvents()
-            time.sleep(0.01)
+            time.sleep(0.005)
+        QtWidgets.QApplication.processEvents()
 
         nxt_idx = dlg._selected_bout_idx
         assert nxt_idx is not None and nxt_idx != 3
@@ -6749,9 +6777,37 @@ def test_bale_auto_advance_on_external_jabs_edit_and_settings_hover_tooltips(
         dlg._on_external_jabs_labels_modified()
         for _ in range(4):
             QtWidgets.QApplication.processEvents()
-            time.sleep(0.01)
+            time.sleep(0.02)
         assert dlg._selected_bout_idx == nxt_idx
         assert cw.seek_to_bout.call_count == 0
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 3. Manual row selection during the dwell cancels a queued in-BALE auto-advance
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._set_queue_filter("all")
+        row_b0 = dlg._find_table_row_for_bout(0)
+        row_b2 = dlg._find_table_row_for_bout(2)
+        assert row_b0 is not None and row_b2 is not None
+        dlg.table.selectRow(row_b0)
+        dlg._auto_advance_delay_ms = 120
+        dlg.auto_advance_action.setChecked(True)
+        cw.seek_to_bout.reset_mock()
+        ev_1 = QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress, Qt.Key.Key_1, Qt.KeyboardModifier.NoModifier, "1"
+        )
+        dlg.keyPressEvent(ev_1)
+        assert dlg._selected_bout_idx == 0
+        assert dlg._auto_advance_timer.isActive() is True
+        dlg.table.selectRow(row_b2)
+        assert dlg._auto_advance_timer.isActive() is False
+        assert dlg._selected_bout_idx == 2
+        cw.seek_to_bout.reset_mock()
+        time.sleep(0.16)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == 2
+        assert cw.seek_to_bout.call_count == 0
+        dlg.auto_advance_action.setChecked(False)
 
         # 3. Settings, Focus, and More menus disable native tooltips and show non-overlapping popovers
         assert dlg._options_menu is not None
