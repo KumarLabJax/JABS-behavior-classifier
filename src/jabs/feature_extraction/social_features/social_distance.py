@@ -26,7 +26,7 @@ from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types import SegmentationWindow
-from jabs.core.utils import signed_angle_degrees
+from jabs.core.utils import contiguous_true_runs, signed_angle_degrees
 from jabs.core.utils.pose_util import identity_centroids
 from jabs.feature_extraction.segmentation_features.moment_cache import MomentInfo
 
@@ -362,17 +362,20 @@ def _despike_contiguous_segments(
     arr: npt.NDArray[np.float32],
     kernel_size: int = _TORSO_DESPIKE_KERNEL_FRAMES,
 ) -> None:
-    """Apply a median filter independently inside each contiguous finite run of ``arr``."""
-    finite = np.isfinite(arr)
-    if not np.any(finite):
-        return
-    padded = np.empty(len(arr) + 2, dtype=bool)
-    padded[0] = False
-    padded[-1] = False
-    padded[1:-1] = finite
-    runs = np.flatnonzero(padded[1:] != padded[:-1]).reshape(-1, 2)
-    for start, stop in runs:
-        if stop - start >= kernel_size:
+    """Apply a median filter independently inside each contiguous finite run of ``arr``.
+
+    Filtering each run on its own keeps values from before a tracking gap out of the
+    window used for values after it. ``arr`` is modified in place; a run shorter than
+    ``kernel_size`` is left alone, since the filter would have nothing to smooth
+    against within it.
+
+    Args:
+        arr: Per-frame values for one identity, with NaN where there is no value.
+        kernel_size: Width (in frames) of the median filter applied inside each run.
+    """
+    for start, end in contiguous_true_runs(np.isfinite(arr)):
+        if end - start + 1 >= kernel_size:
+            stop = end + 1
             arr[start:stop] = median_filter(arr[start:stop], size=kernel_size, mode="nearest")
 
 
