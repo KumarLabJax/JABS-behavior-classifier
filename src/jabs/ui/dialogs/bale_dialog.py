@@ -8282,6 +8282,8 @@ class BaleDialog(QtWidgets.QDialog):
         cur_row = self.table.currentRow()
         row = cur_row if cur_row in sel_rows else sel_rows[0]
         sel_key = tuple(sel_rows) if len(sel_rows) >= 2 else ()
+        if len(sel_rows) >= 2:
+            self._pending_bring_main_window_to_front = False
         if sel_key != self._last_table_multi_sel_rows:
             self._last_table_multi_sel_rows = sel_key
             self._last_table_multi_sel_count = len(sel_key)
@@ -8327,6 +8329,10 @@ class BaleDialog(QtWidgets.QDialog):
             self._pending_click_already_sought_row = None
             self._selected_bout_idx = b_idx
             self._toggle_bout_examined(b_idx)
+            return
+        if len(self._selected_table_bout_indices()) >= 2:
+            self._pending_bring_main_window_to_front = False
+            self._pending_click_already_sought_row = None
             return
         if self._pending_click_already_sought_row == row:
             self._pending_click_already_sought_row = None
@@ -8377,6 +8383,9 @@ class BaleDialog(QtWidgets.QDialog):
     def _flush_bring_main_window_to_front(self) -> None:
         """Raise the main JABS window after any held left-mouse press finishes releasing."""
         if not self._pending_bring_main_window_to_front or self._is_closing:
+            return
+        if self._last_table_multi_sel_count >= 2 or len(self._selected_table_bout_indices()) >= 2:
+            self._pending_bring_main_window_to_front = False
             return
         if QtWidgets.QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
             QtCore.QTimer.singleShot(25, self, self._flush_bring_main_window_to_front)

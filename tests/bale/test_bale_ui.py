@@ -7590,6 +7590,30 @@ def test_bale_batch_labeling_safeguards_all_entrypoints_and_single_undo(
             for b in dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
         )
 
+        # 5b. Drag/multi-row selection cancels pending JABS window raise and stays on BALE
+        bring_calls: list[str] = []
+        monkeypatch.setattr(
+            dlg, "_bring_main_window_to_front", lambda: bring_calls.append("raised")
+        )
+        sel_model.clearSelection()
+        dlg._table_mouse_press_btn = Qt.MouseButton.LeftButton
+        sel_model.select(dlg.table.model().index(0, 0), row_flags)
+        assert dlg._pending_bring_main_window_to_front is True
+        sel_model.select(dlg.table.model().index(1, 0), row_flags)
+        sel_model.select(dlg.table.model().index(2, 0), row_flags)
+        assert dlg._pending_bring_main_window_to_front is False
+        dlg._flush_bring_main_window_to_front()
+        cw.seek_to_bout.reset_mock()
+        dlg._on_table_cell_clicked(2, 0)
+        assert bring_calls == []
+        assert cw.seek_to_bout.call_count == 0
+        # Single-row click still seeks and raises JABS cleanly
+        dlg._clear_table_multi_selection()
+        dlg._on_table_cell_clicked(0, 0)
+        dlg._flush_bring_main_window_to_front()
+        assert cw.seek_to_bout.call_count == 1
+        assert len(bring_calls) == 1
+
         # 6. End-to-end _prompt_and_apply_batch_label + auto-advance cancel + Done->To Do Undo
         dlg.mode_predict_btn.setChecked(True)
         dlg._on_mode_pill_clicked(1)
