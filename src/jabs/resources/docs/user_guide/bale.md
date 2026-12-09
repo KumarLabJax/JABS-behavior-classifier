@@ -55,6 +55,11 @@ Use the **Predictions** tab after running **Classify** in JABS to turn informati
 
 - **Labeled Context Backdrop:** Toggle **Settings ▾ → Show Labeled Context Backdrop in Prediction Map** to display your existing human labels faintly behind predicted bouts on the 2D map.
 - **Zero Human-Label Leakage:** Predictions mode isolates unlabeled predictions so already-labeled bouts do not clutter your active-learning review queue.
+- **Batch Labeling (With Safeguards):** Highlight multiple rows in the bout table (`Shift+Click` / `Cmd+Click`), **Box** or **Lasso** a region on **Cage Map** or **Similarity** (`PCA`, `MDS`, `t-SNE`), choose a **Focus ▾** cohort, or filter the visible queue, then choose **Batch Label** from the active chip bar, right-click menu, or **More ▾ → Batch Label Selected / Visible** (`Mark as Behavior...`, `Mark as Not-Behavior...`, or `Remove Manual Labels...`). Three safeguards protect your training set:
+
+    - **Manual Labels Protected by Default:** Batch positive/negative actions apply only to unlabeled predictions unless you explicitly check the manual-label overwrite box (removing labels always requires explicit opt-in).
+    - **Confirmation Summary & CV Check:** Displays exact bout, video, animal track, duration, spot-checked counts, a reminder to spot-check 2-3 clips first, and any cumulative Dual-Class CV impact warning.
+    - **Once-Per-Video Writes & 1-Step Undo (`⌘Z` / `Ctrl+Z`):** Writes each video's annotation file once per batch and reverts the entire batch in one **Undo** press.
 
 ---
 

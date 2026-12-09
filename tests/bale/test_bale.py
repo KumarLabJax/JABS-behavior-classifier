@@ -3653,3 +3653,134 @@ def test_recompute_preserves_comments_bout_record_origin_export_filter_and_label
     ev = vrec.focal_event_for("all", "labels")
     assert (ev.identity, ev.start_frame, ev.end_frame) == (1, 200, 260)
     assert "#edge" in ev.reason
+
+
+def test_apply_batch_bout_edits_once_per_video_atomic_undo_and_cv_guard(tmp_path: Path) -> None:
+    """Verify `apply_batch_bout_edits` writes once per video and undoes atomically."""
+    from types import SimpleNamespace
+
+    from jabs.bale import (
+        BatchBoutEditItem,
+        apply_batch_bout_edits,
+        evaluate_batch_cv_group_impact,
+    )
+    from jabs.project import TrackLabels, VideoLabels
+
+    lbl_none = int(TrackLabels.Label.NONE.value)
+    lbl_pos = int(TrackLabels.Label.BEHAVIOR.value)
+    lbl_neg = int(TrackLabels.Label.NOT_BEHAVIOR.value)
+
+    # 1. Binary batch: 2 bouts in vid_a + 1 bout in vid_b -> exactly 2 save calls per batch/undo/redo
+    labels_by_vid = {
+        "vid_a.mp4": VideoLabels("vid_a.mp4", 400),
+        "vid_b.mp4": VideoLabels("vid_b.mp4", 400),
+    }
+    labels_by_vid["vid_a.mp4"].get_track_labels("0", "Grooming").label_behavior(300, 340)
+    labels_by_vid["vid_b.mp4"].get_track_labels("1", "Grooming").label_behavior(10, 40)
+
+    proj = MagicMock()
+    proj.settings_manager.classifier_mode = ClassifierMode.BINARY
+    proj.settings_manager.behavior_names = ["Grooming"]
+    proj.settings_manager.is_video_excluded.return_value = False
+    proj.settings_manager.cv_grouping_strategy = None
+    proj.video_manager.videos = ["vid_a.mp4", "vid_b.mp4"]
+    proj.video_manager.load_video_labels.side_effect = lambda v, _p=None: labels_by_vid[v]
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=400)
+    proj.session_tracker = None
+
+    undo_stack = BaleUndoStack()
+    saved_events: list[str] = []
+
+    def _on_saved(v: str, _vl: VideoLabels) -> None:
+        saved_events.append(v)
+
+    items = [
+        BatchBoutEditItem("vid_a.mp4", 0, "Grooming", 20, 50, True, source_is_predicted=True),
+        BatchBoutEditItem("vid_a.mp4", 0, "Grooming", 100, 130, True, source_is_predicted=True),
+        BatchBoutEditItem("vid_b.mp4", 1, "Grooming", 10, 40, True, source_is_predicted=False),
+    ]
+    snap = apply_batch_bout_edits(
+        proj,
+        "Grooming",
+        items,
+        batch_action="set_not_behavior",
+        target_behavior="Grooming",
+        undo_stack=undo_stack,
+        on_video_labels_saved=_on_saved,
+    )
+    assert len(snap.snapshots) == 3
+    assert proj.save_annotations.call_count == 2
+    assert saved_events == ["vid_a.mp4", "vid_b.mp4"]
+    assert undo_stack.can_undo
+
+    arr_a = labels_by_vid["vid_a.mp4"].get_track_labels("0", "Grooming").get_labels()
+    arr_b = labels_by_vid["vid_b.mp4"].get_track_labels("1", "Grooming").get_labels()
+    assert int(arr_a[25]) == lbl_neg
+    assert int(arr_a[115]) == lbl_neg
+    assert int(arr_a[320]) == lbl_pos  # untouched positive bout outside batch
+    assert int(arr_b[20]) == lbl_neg  # flipped from positive to not-behavior
+
+    # Atomic 1-step Undo restores all 3 bouts and writes each video once
+    proj.save_annotations.reset_mock()
+    saved_events.clear()
+    undo_stack.undo(proj, on_video_labels_saved=_on_saved)
+    assert proj.save_annotations.call_count == 2
+    assert saved_events == ["vid_a.mp4", "vid_b.mp4"]
+    assert int(arr_a[25]) == lbl_none
+    assert int(arr_a[115]) == lbl_none
+    assert int(arr_a[320]) == lbl_pos
+    assert int(arr_b[20]) == lbl_pos
+
+    # Redo re-applies in 1 step
+    proj.save_annotations.reset_mock()
+    undo_stack.redo(proj, on_video_labels_saved=_on_saved)
+    assert proj.save_annotations.call_count == 2
+    assert int(arr_a[25]) == lbl_neg
+    assert int(arr_b[20]) == lbl_neg
+
+    # 2. Combined batch CV impact guard triggers when cumulative clears drop below 15 tracks
+    track_counts = {(f"v{i:02d}.mp4", 0): (25, 25) for i in range(16)}
+    drop_items = [
+        BatchBoutEditItem(f"v{i:02d}.mp4", 0, "Grooming", 10, 34, True, source_is_predicted=False)
+        for i in range(3)
+    ]
+    impact = evaluate_batch_cv_group_impact(
+        proj,
+        "Grooming",
+        drop_items,
+        batch_action="clear_label",
+        precomputed_track_counts=track_counts,
+    )
+    assert impact.before_groups == 16
+    assert impact.after_groups == 13
+    assert impact.safe_to_apply is False
+    assert "Dual-Class CV" in (impact.warning_message or "")
+
+    # 3. Multi-Class clear_label wipes all class tracks on touched spans and restores cleanly
+    mc_vid = VideoLabels("mc.mp4", 200)
+    mc_vid.get_track_labels("0", "Turn_Left").label_behavior(20, 40)
+    mc_vid.get_track_labels("0", "Turn_Right").label_behavior(80, 100)
+    mc_proj = MagicMock()
+    mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    mc_proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
+    mc_proj.video_manager.load_video_labels.return_value = mc_vid
+    mc_proj.load_pose_est.return_value = SimpleNamespace(num_frames=200)
+    mc_proj.session_tracker = None
+    mc_undo = BaleUndoStack()
+    mc_items = [
+        BatchBoutEditItem("mc.mp4", 0, "Turn_Left", 20, 40, True, source_is_predicted=False),
+        BatchBoutEditItem("mc.mp4", 0, "Turn_Right", 80, 100, True, source_is_predicted=False),
+    ]
+    apply_batch_bout_edits(
+        mc_proj,
+        "Turn_Left",
+        mc_items,
+        batch_action="clear_label",
+        undo_stack=mc_undo,
+    )
+    assert mc_proj.save_annotations.call_count == 1
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_none
+    assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[90]) == lbl_none
+    mc_undo.undo(mc_proj)
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
+    assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[90]) == lbl_pos

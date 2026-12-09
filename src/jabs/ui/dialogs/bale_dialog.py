@@ -35,8 +35,11 @@ from PySide6.QtCore import Qt
 from jabs.bale import (
     BaleReport,
     BaleUndoStack,
+    BatchBoutEditItem,
+    BatchEditAction,
     BoutRecord,
     BoutSpatialResult,
+    CVGroupImpact,
     EditAction,
     ExaminedBoutStore,
     FeatureLens,
@@ -47,9 +50,11 @@ from jabs.bale import (
     VideoScreenerReport,
     VideoScreeningPreset,
     VideoSummaryRecord,
+    apply_batch_bout_edits,
     apply_bout_edit,
     classify_video_outliers,
     draw_arena_static_landmarks,
+    evaluate_batch_cv_group_impact,
     evaluate_cv_group_impact,
     export_bale_summary_figure,
     extract_bout_spatial_locations,
@@ -89,6 +94,7 @@ from .bale_theme import (
     BORDER_CONTROL,
     BORDER_HAIRLINE,
     BORDER_INNER,
+    CARD_TINT_BG,
     CLOSEST_BOUTS_TABLE_QSS,
     DIALOG_QSS,
     DIALOG_WINDOW_QSS,
@@ -2182,6 +2188,269 @@ def _get_busy_spinner_icons() -> list[QtGui.QIcon]:
     return icons
 
 
+class _BatchLabelConfirmDialog(QtWidgets.QDialog):
+    """Safeguarded confirmation dialog for bulk-labeling or clearing selected bouts."""
+
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None,
+        *,
+        action: BatchEditAction,
+        target_behavior: str,
+        neg_label: str | None = None,
+        source_label: str,
+        records: Sequence[BoutRecord],
+        candidate_indices: Sequence[int],
+        reviewed_bout_ids: set[int],
+        unlabeled_bout_ids: set[int],
+        deleted_bout_ids: set[int],
+        evaluate_impact_fn: Callable[[list[int]], CVGroupImpact],
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("baleBatchConfirmDialog")
+        self.setModal(True)
+        self._action = action
+        self._target_behavior = target_behavior
+        self._source_label = source_label
+        self._evaluate_impact_fn = evaluate_impact_fn
+        self._reviewed_bout_ids = reviewed_bout_ids
+
+        seen: set[int] = set()
+        self._all_indices: list[int] = []
+        self._pred_indices: list[int] = []
+        self._manual_indices: list[int] = []
+        self._records_by_idx: dict[int, BoutRecord] = {}
+        for idx in candidate_indices:
+            gi = int(idx)
+            if gi in seen or not (0 <= gi < len(records)):
+                continue
+            rec = records[gi]
+            if rec.bout_id in deleted_bout_ids:
+                continue
+            seen.add(gi)
+            self._all_indices.append(gi)
+            self._records_by_idx[gi] = rec
+            is_manual = rec.source == "labeled" and rec.bout_id not in unlabeled_bout_ids
+            if is_manual:
+                self._manual_indices.append(gi)
+            else:
+                self._pred_indices.append(gi)
+
+        if action == "set_behavior":
+            action_title = f"Mark Selected Bouts as {target_behavior}"
+        elif action == "set_not_behavior":
+            neg_lbl = neg_label or f"Not-{target_behavior}"
+            action_title = f"Mark Selected Bouts as {neg_lbl}"
+        else:
+            action_title = "Remove Manual Labels from Selected Bouts"
+
+        self.setWindowTitle(action_title)
+        self.setMinimumWidth(460)
+        self.setStyleSheet(
+            f"QDialog#baleBatchConfirmDialog {{ background-color: {PAPER_BG}; color: {INK_PRIMARY}; }}"
+            f"QDialog#baleBatchConfirmDialog QLabel {{ color: {INK_PRIMARY}; }}"
+            f"QDialog#baleBatchConfirmDialog QCheckBox {{ color: {INK_PRIMARY}; font-weight: 600; }}"
+        )
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        head_lbl = QtWidgets.QLabel(action_title)
+        head_lbl.setWordWrap(True)
+        head_lbl.setStyleSheet(f"font-size: 14.5px; font-weight: 700; color: {INK_PRIMARY};")
+        root.addWidget(head_lbl)
+
+        src_lbl = QtWidgets.QLabel(f"Source: {source_label} ({len(self._all_indices)} selected)")
+        src_lbl.setWordWrap(True)
+        src_lbl.setStyleSheet(f"font-size: 12px; color: {INK_SECONDARY};")
+        root.addWidget(src_lbl)
+
+        self.summary_label = QtWidgets.QLabel("")
+        self.summary_label.setWordWrap(True)
+        self.summary_label.setStyleSheet(
+            f"padding: 9px 11px; border-radius: 6px; border: 1px solid {BORDER_HAIRLINE}; "
+            f"background-color: {CARD_TINT_BG}; font-size: 12px; color: {INK_PRIMARY};"
+        )
+        root.addWidget(self.summary_label)
+
+        tip_lbl = QtWidgets.QLabel(
+            "Tip: spot-check 2-3 clips from this group first (for example, to rule out "
+            "tracking glitches or an animal hanging from the cage lid) before applying in bulk."
+        )
+        tip_lbl.setWordWrap(True)
+        tip_lbl.setStyleSheet(
+            f"padding: 8px 10px; border-radius: 6px; border: 1px solid {BORDER_CONTROL}; "
+            f"background-color: {STONE_BG}; font-size: 11.5px; color: {INK_SECONDARY};"
+        )
+        root.addWidget(tip_lbl)
+
+        self.include_manual_checkbox = QtWidgets.QCheckBox("")
+        self.include_manual_checkbox.setChecked(False)
+        self.include_manual_checkbox.toggled.connect(self._refresh_dynamic_state)
+        root.addWidget(self.include_manual_checkbox)
+
+        n_manual = len(self._manual_indices)
+        n_pred = len(self._pred_indices)
+        if action == "clear_label":
+            if n_manual > 0:
+                extra = f" (leave {n_pred} prediction(s) unchanged)" if n_pred > 0 else ""
+                self.include_manual_checkbox.setText(
+                    f"I confirm removing {n_manual} existing manual label(s){extra}"
+                )
+            else:
+                self.include_manual_checkbox.setVisible(False)
+        else:
+            if n_manual > 0 and n_pred > 0:
+                self.include_manual_checkbox.setText(
+                    f"Also overwrite {n_manual} existing manual label(s) (skipped by default)"
+                )
+            elif n_manual > 0:
+                self.include_manual_checkbox.setText(
+                    f"I confirm overwriting {n_manual} existing manual label(s)"
+                )
+            else:
+                self.include_manual_checkbox.setVisible(False)
+
+        self.cv_warning_label = QtWidgets.QLabel("")
+        self.cv_warning_label.setWordWrap(True)
+        self.cv_warning_label.setVisible(False)
+        self.cv_warning_label.setStyleSheet(
+            f"padding: 8px 10px; border-radius: 6px; border: 1px solid {AMBER_ACCENT}; "
+            f"background-color: #FFFBEB; font-size: 11.5px; font-weight: 600; color: {AMBER_TEXT};"
+        )
+        root.addWidget(self.cv_warning_label)
+
+        undo_note = QtWidgets.QLabel(
+            "Writes each video annotation file once. "
+            "One press of Undo (Cmd+Z / Ctrl+Z) reverts the entire batch."
+        )
+        undo_note.setWordWrap(True)
+        undo_note.setStyleSheet(f"font-size: 11px; color: {INK_MUTED};")
+        root.addWidget(undo_note)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.addStretch(1)
+        self.cancel_btn = QtWidgets.QPushButton("Cancel")
+        self.cancel_btn.setStyleSheet(UTIL_BTN_QSS)
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+
+        self.apply_btn = QtWidgets.QPushButton("")
+        self.apply_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
+        self.apply_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.apply_btn)
+        root.addLayout(btn_row)
+
+        self._refresh_dynamic_state()
+
+    def effective_indices(self) -> list[int]:
+        """Return exact bout indices that will be mutated given safeguard checkbox state."""
+        if self._action == "clear_label":
+            return (
+                list(self._manual_indices)
+                if self._manual_indices and self.include_manual_checkbox.isChecked()
+                else []
+            )
+        if self.include_manual_checkbox.isChecked():
+            return list(self._all_indices)
+        return list(self._pred_indices)
+
+    def _refresh_dynamic_state(self) -> None:
+        """Update live counts, Apply enablement, and Dual-Class CV impact warning."""
+        eff = self.effective_indices()
+        n_eff = len(eff)
+        n_manual = len(self._manual_indices)
+        n_pred = len(self._pred_indices)
+        vids = {self._records_by_idx[i].video for i in eff}
+        tracks = {
+            (self._records_by_idx[i].video, int(self._records_by_idx[i].identity)) for i in eff
+        }
+        tot_s = sum(int(self._records_by_idx[i].duration_frames) for i in eff) / 30.0
+        n_seen = sum(1 for i in eff if self._records_by_idx[i].bout_id in self._reviewed_bout_ids)
+
+        if self._action == "clear_label" and n_manual == 0:
+            self.summary_label.setText(
+                "None of the selected bouts carry a manual label to remove.\n"
+                f"Selected: {len(self._all_indices)} unlabeled prediction(s)."
+            )
+            self.apply_btn.setText("Remove Labels (0)")
+            self.apply_btn.setEnabled(False)
+            self.cv_warning_label.setVisible(False)
+            return
+
+        if self._action == "clear_label" and not self.include_manual_checkbox.isChecked():
+            preview = list(self._manual_indices)
+            p_vids = {self._records_by_idx[i].video for i in preview}
+            p_tracks = {
+                (self._records_by_idx[i].video, int(self._records_by_idx[i].identity))
+                for i in preview
+            }
+            p_s = sum(int(self._records_by_idx[i].duration_frames) for i in preview) / 30.0
+            p_seen = sum(
+                1 for i in preview if self._records_by_idx[i].bout_id in self._reviewed_bout_ids
+            )
+            self.summary_label.setText(
+                f"Manual labels pending confirmation: {len(preview)} bout(s) across "
+                f"{len(p_vids)} video(s) and {len(p_tracks)} animal track(s) "
+                f"({p_s:.1f} s total)\n"
+                f"Spot-checked so far: {p_seen} of {len(preview)} bout(s)"
+            )
+            self.apply_btn.setText(f"Remove {len(preview)} Label(s)")
+            self.apply_btn.setEnabled(False)
+            impact = self._evaluate_impact_fn(preview)
+        elif self._action in ("set_behavior", "set_not_behavior") and n_pred == 0 and n_manual > 0:
+            preview = list(self._manual_indices)
+            p_vids = {self._records_by_idx[i].video for i in preview}
+            p_tracks = {
+                (self._records_by_idx[i].video, int(self._records_by_idx[i].identity))
+                for i in preview
+            }
+            p_s = sum(int(self._records_by_idx[i].duration_frames) for i in preview) / 30.0
+            p_seen = sum(
+                1 for i in preview if self._records_by_idx[i].bout_id in self._reviewed_bout_ids
+            )
+            self.summary_label.setText(
+                f"Manual labels pending overwrite confirmation: {len(preview)} bout(s) across "
+                f"{len(p_vids)} video(s) and {len(p_tracks)} animal track(s) "
+                f"({p_s:.1f} s total)\n"
+                f"Spot-checked so far: {p_seen} of {len(preview)} bout(s)"
+            )
+            self.apply_btn.setText(f"Apply to {len(preview)} Bout(s)")
+            self.apply_btn.setEnabled(self.include_manual_checkbox.isChecked())
+            impact = self._evaluate_impact_fn(eff if eff else preview)
+        else:
+            lines = [
+                f"Bouts to update: {n_eff} bout(s) across {len(vids)} video(s) and "
+                f"{len(tracks)} animal track(s) ({tot_s:.1f} s total)",
+                f"Spot-checked so far: {n_seen} of {n_eff} bout(s)",
+            ]
+            if self._action == "clear_label":
+                if n_pred > 0:
+                    lines.append(f"Protected: {n_pred} prediction(s) will be left unchanged.")
+            elif n_manual > 0 and not self.include_manual_checkbox.isChecked():
+                lines.append(
+                    f"Protected: {n_manual} existing manual label(s) will be left untouched."
+                )
+            elif n_manual > 0:
+                lines.append(
+                    f"Includes {n_pred} prediction(s) + overwriting {n_manual} manual label(s)."
+                )
+            self.summary_label.setText("\n".join(lines))
+            if self._action == "clear_label":
+                self.apply_btn.setText(f"Remove {n_eff} Label(s)")
+            else:
+                self.apply_btn.setText(f"Apply to {n_eff} Bout(s)")
+            self.apply_btn.setEnabled(n_eff > 0)
+            impact = self._evaluate_impact_fn(eff) if n_eff > 0 else None
+
+        if impact is not None and not impact.safe_to_apply and impact.warning_message:
+            self.cv_warning_label.setText(f"Dual-Class CV Guard: {impact.warning_message}")
+            self.cv_warning_label.setVisible(True)
+        else:
+            self.cv_warning_label.setVisible(False)
+
+
 class BaleDialog(QtWidgets.QDialog):
     """Simplified, fast non-modal companion window for triaging labels & predictions in JABS."""
 
@@ -2242,6 +2511,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
         self._undo_stack = BaleUndoStack(max_depth=200)
         self._ui_undo_history: list[dict[str, Any]] = []
+        self._last_table_multi_sel_count: int = 0
         self._reviewed_bout_ids: set[int] = set()
         self._examined_only_bout_ids: set[int] = set()
         self._pinned_needs_review_bout_ids: set[int] = set()
@@ -3162,7 +3432,7 @@ class BaleDialog(QtWidgets.QDialog):
             ]
         )
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(False)
@@ -3484,6 +3754,38 @@ class BaleDialog(QtWidgets.QDialog):
             "Sends the currently filtered bout list to the main JABS Search panel for playback."
         )
         self.send_queue_action.triggered.connect(self._on_send_queue_to_search_bar)
+        self.more_actions_menu.addSeparator()
+        self.batch_label_menu = self.more_actions_menu.addMenu("Batch Label Selected / Visible")
+        self.batch_label_menu.menuAction().setToolTip(
+            "Bulk-label highlighted table rows, lassoed map bouts, or visible filtered bouts "
+            "with manual-label protection, spot-check confirmation, and 1-step Undo."
+        )
+        self.batch_mark_pos_action = self.batch_label_menu.addAction("Mark as Behavior...")
+        self.batch_mark_pos_action.setToolTip(
+            "Marks eligible selected or visible bouts as Behavior (protects manual labels by "
+            "default) with confirmation and single-step Undo."
+        )
+        self.batch_mark_pos_action.triggered.connect(
+            lambda: self._trigger_batch_from_menu("set_behavior")
+        )
+        self.batch_mark_neg_action = self.batch_label_menu.addAction("Mark as Not-Behavior...")
+        self.batch_mark_neg_action.setToolTip(
+            "Marks eligible selected or visible bouts as Not-Behavior / None (protects manual "
+            "labels by default) with confirmation and single-step Undo."
+        )
+        self.batch_mark_neg_action.triggered.connect(
+            lambda: self._trigger_batch_from_menu("set_not_behavior")
+        )
+        self.batch_clear_action = self.batch_label_menu.addAction("Remove Manual Labels...")
+        self.batch_clear_action.setToolTip(
+            "Clears manual labels from selected or visible bouts (requires explicit confirmation) "
+            "with single-step Undo."
+        )
+        self.batch_clear_action.triggered.connect(
+            lambda: self._trigger_batch_from_menu("clear_label")
+        )
+        self._attach_menu_hover_tooltips(self.batch_label_menu)
+        self.more_actions_menu.aboutToShow.connect(self._refresh_more_batch_menu)
         self._attach_menu_hover_tooltips(self.more_actions_menu)
         self.more_actions_btn.setMenu(self.more_actions_menu)
         sec_act_row.addWidget(self.more_actions_btn)
@@ -5112,6 +5414,15 @@ class BaleDialog(QtWidgets.QDialog):
             return
 
         chips: list[tuple[str, str, Callable[[], None]]] = []
+        table_multi = self._selected_table_bout_indices()
+        if len(table_multi) >= 2:
+            chips.append(
+                (
+                    f"✕ {len(table_multi)} Rows Selected",
+                    "Clear multi-row highlight in table",
+                    self._clear_table_multi_selection,
+                )
+            )
         if self._lasso_selected_indices:
             eligible_set = (
                 set(self._mode_eligible_indices()) if self._report is not None else set()
@@ -5213,7 +5524,13 @@ class BaleDialog(QtWidgets.QDialog):
                 )
             )
 
-        if not chips:
+        batch_targets, batch_source_lbl = self._resolve_batch_target_bouts(
+            prefer_visible_fallback=False
+        )
+        has_batch_chip = len(batch_targets) >= 2 or (
+            len(batch_targets) >= 1 and bool(self._lasso_selected_indices)
+        )
+        if not chips and not has_batch_chip:
             bar.setVisible(False)
             return
 
@@ -5230,6 +5547,22 @@ class BaleDialog(QtWidgets.QDialog):
             btn.setToolTip(tip)
             btn.clicked.connect(lambda _c=False, fn=cb: fn())
             lay.addWidget(btn)
+
+        if has_batch_chip:
+            batch_btn = QtWidgets.QToolButton()
+            batch_btn.setText(f"Batch Label ({len(batch_targets)}) ▾")
+            batch_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            batch_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+            batch_btn.setStyleSheet(SETTINGS_BTN_QSS)
+            batch_btn.setToolTip(
+                f"Batch mark or clear {len(batch_targets)} selected bouts ({batch_source_lbl}) "
+                "with manual-label protection and single-step Undo"
+            )
+            b_menu = QtWidgets.QMenu(batch_btn)
+            self._populate_batch_actions_menu(b_menu, batch_targets, batch_source_lbl)
+            self._attach_menu_hover_tooltips(b_menu)
+            batch_btn.setMenu(b_menu)
+            lay.addWidget(batch_btn)
 
         if len(chips) > 1:
             rst_btn = QtWidgets.QPushButton("Reset all")
@@ -7476,6 +7809,10 @@ class BaleDialog(QtWidgets.QDialog):
             n_act = sum(1 for gi in self._lasso_selected_indices if gi in eligible_set)
             if n_act == 0:
                 self._clear_custom_selection_state()
+        self._last_table_multi_sel_count = 0
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.blockSignals(False)
         self._refresh_active_filter_chips()
 
         self._update_queue_filter_counts()
@@ -7718,14 +8055,210 @@ class BaleDialog(QtWidgets.QDialog):
                 bring_to_front=True,
             )
 
+    def _selected_table_bout_indices(self) -> list[int]:
+        """Return ordered, non-deleted bout indices currently highlighted in `self.table`."""
+        if self._report is None or self._mode == "videos":
+            return []
+        sel = self.table.selectedItems()
+        if not sel:
+            return []
+        records = self._report.feature_matrix.records
+        sel_rows = sorted({it.row() for it in sel})
+        out: list[int] = []
+        seen: set[int] = set()
+        for r in sel_rows:
+            it = self.table.item(r, 0)
+            if it is None:
+                continue
+            raw_idx = it.data(Qt.ItemDataRole.UserRole)
+            if raw_idx is None:
+                continue
+            b_idx = int(raw_idx)
+            if (
+                0 <= b_idx < len(records)
+                and b_idx not in seen
+                and records[b_idx].bout_id not in self._deleted_bout_ids
+            ):
+                seen.add(b_idx)
+                out.append(b_idx)
+        return out
+
+    def _clear_table_multi_selection(self) -> None:
+        """Collapse multi-row table highlight back to the active working bout."""
+        self._last_table_multi_sel_count = 0
+        row_cur = (
+            self._find_table_row_for_bout(self._selected_bout_idx)
+            if self._selected_bout_idx is not None
+            else None
+        )
+        prev_sup = self._suppress_auto_seek
+        self._suppress_auto_seek = True
+        self.table.blockSignals(True)
+        try:
+            self.table.clearSelection()
+            if row_cur is not None:
+                self.table.selectRow(row_cur)
+        finally:
+            self.table.blockSignals(False)
+            self._suppress_auto_seek = prev_sup
+        self._refresh_active_filter_chips()
+
+    def _resolve_batch_target_bouts(
+        self, *, prefer_visible_fallback: bool = False
+    ) -> tuple[list[int], str]:
+        """Resolve active multi-bout targets from table rows, lasso/cohort, or visible rows."""
+        if self._report is None or self._mode == "videos":
+            return [], ""
+        records = self._report.feature_matrix.records
+        table_sel = self._selected_table_bout_indices()
+        if len(table_sel) >= 2:
+            return table_sel, f"{len(table_sel)} Highlighted Table Rows"
+        if self._lasso_selected_indices:
+            active_set = [
+                gi
+                for gi in self._filtered_bout_indices()
+                if records[gi].bout_id not in self._deleted_bout_ids
+            ]
+            if not active_set:
+                return [], ""
+            base_lbl = self._custom_selection_label or "Selected Bouts"
+            active_cohort = (
+                self._selected_cohort_filters
+                if self._selected_cohort_filters is not None
+                else {"selected"}
+            )
+            has_narrowing = bool(
+                self._selected_class_filters
+                or self._selected_state_filters
+                or self._selected_tag_filters
+                or self.search_input.text().strip()
+            )
+            if active_cohort == {"unselected"}:
+                lbl = f"Unselected Cohort ({len(active_set)})"
+            elif active_cohort != {"selected"}:
+                lbl = f"Filtered Bouts ({len(active_set)})"
+            elif has_narrowing and len(active_set) < len(self._lasso_selected_indices):
+                lbl = f"{base_lbl} (Filtered)"
+            else:
+                lbl = base_lbl
+            return active_set, lbl
+        if prefer_visible_fallback:
+            visible = [
+                gi
+                for gi in self._filtered_bout_indices()
+                if records[gi].bout_id not in self._deleted_bout_ids
+            ]
+            if len(visible) >= 2:
+                return visible, "Visible Filtered Bouts"
+        return [], ""
+
+    def _target_behavior_label(self) -> str:
+        """Return active target behavior name for positive bout labeling."""
+        if self._report is None:
+            return ""
+        combo = getattr(self, "target_pos_combo", None)
+        if combo is not None:
+            data = combo.currentData()
+            if data:
+                return str(data)
+        return self._report.behavior
+
+    def _batch_negative_label(self, beh: str) -> str:
+        """Return display label for batch Not-Behavior edits in Binary or Multi-Class mode."""
+        if self._report is not None and self._report.is_multiclass:
+            return "None (Not-Behavior)"
+        return f"Not-{beh}"
+
+    def _populate_batch_actions_menu(
+        self,
+        menu: QtWidgets.QMenu,
+        target_indices: Sequence[int],
+        source_label: str,
+    ) -> None:
+        """Populate safeguarded batch label/clear actions onto `menu`."""
+        n_sel = len(target_indices)
+        beh = self._target_behavior_label() or "Behavior"
+        neg_beh = self._batch_negative_label(beh)
+        idxs = list(target_indices)
+
+        act_pos = menu.addAction(f"Mark Selected ({n_sel}) as {beh}...")
+        act_pos.setToolTip(
+            f"Opens confirmation to mark {n_sel} bouts ({source_label}) as {beh}. "
+            "Existing manual labels are skipped by default."
+        )
+        act_pos.triggered.connect(
+            lambda _c=False, t=idxs, s=source_label: self._prompt_and_apply_batch_label(
+                t, "set_behavior", source_label=s
+            )
+        )
+
+        act_neg = menu.addAction(f"Mark Selected ({n_sel}) as {neg_beh}...")
+        act_neg.setToolTip(
+            f"Opens confirmation to mark {n_sel} bouts ({source_label}) as {neg_beh}. "
+            "Existing manual labels are skipped by default."
+        )
+        act_neg.triggered.connect(
+            lambda _c=False, t=idxs, s=source_label: self._prompt_and_apply_batch_label(
+                t, "set_not_behavior", source_label=s
+            )
+        )
+
+        act_clr = menu.addAction(f"Remove Manual Labels ({n_sel})...")
+        act_clr.setToolTip(
+            f"Opens confirmation to remove manual labels among {n_sel} bouts ({source_label}). "
+            "Requires explicit confirmation."
+        )
+        act_clr.triggered.connect(
+            lambda _c=False, t=idxs, s=source_label: self._prompt_and_apply_batch_label(
+                t, "clear_label", source_label=s
+            )
+        )
+
+    def _refresh_more_batch_menu(self) -> None:
+        """Update `More -> Batch Label` labels and availability before menu display."""
+        if not hasattr(self, "batch_label_menu"):
+            return
+        targets, source_lbl = self._resolve_batch_target_bouts(prefer_visible_fallback=True)
+        n_tgt = len(targets)
+        beh = self._target_behavior_label() or "Behavior"
+        neg_beh = self._batch_negative_label(beh)
+        has_targets = n_tgt >= 2 or (n_tgt >= 1 and bool(self._lasso_selected_indices))
+        self.batch_label_menu.setEnabled(has_targets)
+        if has_targets:
+            self.batch_label_menu.menuAction().setText(f"Batch Label {n_tgt} Bouts ({source_lbl})")
+            self.batch_mark_pos_action.setText(f"Mark {n_tgt} as {beh}...")
+            self.batch_mark_neg_action.setText(f"Mark {n_tgt} as {neg_beh}...")
+            self.batch_clear_action.setText(f"Remove Manual Labels ({n_tgt})...")
+        else:
+            self.batch_label_menu.menuAction().setText("Batch Label Selected / Visible")
+            self.batch_mark_pos_action.setText("Mark as Behavior...")
+            self.batch_mark_neg_action.setText("Mark as Not-Behavior...")
+            self.batch_clear_action.setText("Remove Manual Labels...")
+
+    def _trigger_batch_from_menu(self, action: BatchEditAction) -> None:
+        """Launch safeguarded batch labeling from `More -> Batch Label`."""
+        targets, source_lbl = self._resolve_batch_target_bouts(prefer_visible_fallback=True)
+        if not targets:
+            return
+        self._prompt_and_apply_batch_label(targets, action, source_label=source_lbl)
+
     def _on_table_selection_changed(self) -> None:
         if self._report is None:
             return
         sel = self.table.selectedItems()
         if not sel:
+            if self._last_table_multi_sel_count > 0:
+                self._last_table_multi_sel_count = 0
+                self._refresh_active_filter_chips()
             return
         self._cancel_pending_auto_advance()
-        row = sel[0].row()
+        sel_rows = sorted({it.row() for it in sel})
+        cur_row = self.table.currentRow()
+        row = cur_row if cur_row in sel_rows else sel_rows[0]
+        multi_cnt = len(sel_rows) if len(sel_rows) >= 2 else 0
+        if multi_cnt != self._last_table_multi_sel_count:
+            self._last_table_multi_sel_count = multi_cnt
+            self._refresh_active_filter_chips()
         id_item = self.table.item(row, 0)
         if id_item is None:
             return
@@ -7737,6 +8270,7 @@ class BaleDialog(QtWidgets.QDialog):
         skip_seek_for_click = (
             self._table_mouse_press_col == 4
             or self._table_mouse_press_btn == Qt.MouseButton.RightButton
+            or len(sel_rows) >= 2
         )
         if (
             self.auto_seek_action.isChecked()
@@ -10311,11 +10845,13 @@ class BaleDialog(QtWidgets.QDialog):
             return
         row = self.table.rowAt(local_pos.y())
         b_idx: int | None = None
+        sel_rows = {it.row() for it in self.table.selectedItems()}
+        keep_multi_sel = len(sel_rows) >= 2 and row in sel_rows
         if row >= 0:
             it = self.table.item(row, 0)
             if it is not None:
                 b_idx = int(it.data(Qt.ItemDataRole.UserRole))
-                if self.table.currentRow() != row:
+                if not keep_multi_sel and self.table.currentRow() != row:
                     self._suppress_auto_seek = True
                     try:
                         self.table.selectRow(row)
@@ -10664,7 +11200,6 @@ class BaleDialog(QtWidgets.QDialog):
         records = self._report.feature_matrix.records
         emb = self._report.embedding
         eligible = self._mode_eligible_indices()
-        eligible_set = set(eligible)
 
         if b_idx is not None and 0 <= b_idx < len(records):
             rec = records[b_idx]
@@ -10721,19 +11256,24 @@ class BaleDialog(QtWidgets.QDialog):
             act_copy_vid = menu.addAction("Copy Video Name")
             act_copy_vid.triggered.connect(lambda _c=False, v=rec.video: self._copy_video_name(v))
 
-        active_lasso = [gi for gi in sorted(self._lasso_selected_indices) if gi in eligible_set]
-        if active_lasso:
+        batch_targets, batch_source_lbl = self._resolve_batch_target_bouts(
+            prefer_visible_fallback=False
+        )
+        if batch_targets:
             if menu.actions():
                 menu.addSeparator()
-            n_sel = len(active_lasso)
+            n_sel = len(batch_targets)
+            batch_sub = menu.addMenu(f"Batch Label {n_sel} Selected Bouts")
+            self._populate_batch_actions_menu(batch_sub, batch_targets, batch_source_lbl)
+
             act_ex_all = menu.addAction(f"✓ Mark All {n_sel} Selected Bouts as Seen")
             act_ex_all.triggered.connect(
-                lambda _c=False, idxs=list(active_lasso): self._mark_cohort_examined(idxs)
+                lambda _c=False, idxs=list(batch_targets): self._mark_cohort_examined(idxs)
             )
 
             act_copy_all = menu.addAction(f"Copy Info for {n_sel} Selected Bouts")
             act_copy_all.triggered.connect(
-                lambda _c=False, idxs=list(active_lasso): self._copy_bouts_info(idxs)
+                lambda _c=False, idxs=list(batch_targets): self._copy_bouts_info(idxs)
             )
 
         if menu.actions() and (
@@ -10778,6 +11318,327 @@ class BaleDialog(QtWidgets.QDialog):
             return pose_live
         return None
 
+    def _build_batch_edit_items(
+        self, indices: Sequence[int], *, target_behavior: str
+    ) -> list[BatchBoutEditItem]:
+        """Build `BatchBoutEditItem` list for `indices` using current in-memory bout state."""
+        assert self._report is not None
+        records = self._report.feature_matrix.records
+        items: list[BatchBoutEditItem] = []
+        for gi in indices:
+            if not (0 <= gi < len(records)):
+                continue
+            rec = records[gi]
+            is_unlabeled = rec.bout_id in self._unlabeled_bout_ids
+            src_is_pred = rec.source != "labeled" or is_unlabeled
+            beh = (
+                rec.behavior
+                if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+                else target_behavior
+            )
+            items.append(
+                BatchBoutEditItem(
+                    video=rec.video,
+                    identity=int(rec.identity),
+                    behavior=beh,
+                    start_frame=int(rec.start_frame),
+                    end_frame=int(rec.end_frame),
+                    current_is_positive=bool(rec.is_positive),
+                    source_is_predicted=src_is_pred,
+                )
+            )
+        return items
+
+    def _sync_central_video_labels(self, video_name: str, updated_labels: VideoLabels) -> None:
+        """Forward saved central VideoLabels back into the JABS main window when attached."""
+        if self._central_widget is not None:
+            self._central_widget.sync_external_video_labels(video_name, updated_labels)
+
+    def _evaluate_batch_cv_impact(
+        self,
+        indices: Sequence[int],
+        *,
+        action: BatchEditAction,
+        target_behavior: str,
+    ) -> CVGroupImpact:
+        """Simulate cumulative Dual-Class CV impact for a candidate batch subset."""
+        assert self._report is not None
+        pre_counts = (
+            None if self._external_labels_dirty else (self._report.cv_track_counts or None)
+        )
+        pre_mc = (
+            None
+            if (self._external_labels_dirty or not self._report.is_multiclass)
+            else self._report.mc_counts_by_behavior
+        )
+        items = self._build_batch_edit_items(indices, target_behavior=target_behavior)
+        return evaluate_batch_cv_group_impact(
+            self._project,
+            self._report.behavior,
+            items,
+            batch_action=action,
+            target_behavior=target_behavior,
+            precomputed_track_counts=pre_counts,
+            precomputed_mc_counts_by_behavior=pre_mc,
+        )
+
+    def _prompt_and_apply_batch_label(
+        self,
+        target_indices: Sequence[int],
+        action: BatchEditAction,
+        *,
+        source_label: str,
+    ) -> None:
+        """Show the 3-safeguard batch confirmation dialog and apply if accepted."""
+        if self._report is None or self._mode == "videos":
+            return
+        self._cancel_pending_auto_advance()
+        target_beh = self._target_behavior_label() or self._report.behavior
+        dlg = _BatchLabelConfirmDialog(
+            self,
+            action=action,
+            target_behavior=target_beh,
+            neg_label=self._batch_negative_label(target_beh),
+            source_label=source_label,
+            records=self._report.feature_matrix.records,
+            candidate_indices=target_indices,
+            reviewed_bout_ids=self._reviewed_bout_ids,
+            unlabeled_bout_ids=self._unlabeled_bout_ids,
+            deleted_bout_ids=self._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: self._evaluate_batch_cv_impact(
+                idxs, action=action, target_behavior=target_beh
+            ),
+        )
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        chosen = dlg.effective_indices()
+        if chosen:
+            self._execute_batch_label_action(chosen, action, target_behavior=target_beh)
+
+    def _execute_batch_label_action(
+        self,
+        target_indices: Sequence[int],
+        action: BatchEditAction,
+        *,
+        target_behavior: str | None = None,
+    ) -> None:
+        """Apply a confirmed batch label action once per video with single-step Undo."""
+        if self._report is None:
+            return
+        self._cancel_pending_auto_advance()
+        records = self._report.feature_matrix.records
+        diag = self._report.diagnostics
+        eff_target_beh = target_behavior or self._target_behavior_label() or self._report.behavior
+
+        unique_indices: list[int] = []
+        seen_idx: set[int] = set()
+        for idx in target_indices:
+            gi = int(idx)
+            if (
+                0 <= gi < len(records)
+                and gi not in seen_idx
+                and records[gi].bout_id not in self._deleted_bout_ids
+            ):
+                seen_idx.add(gi)
+                unique_indices.append(gi)
+        if not unique_indices:
+            return
+
+        item_snaps: list[dict[str, Any]] = []
+        prev_track_counts: dict[tuple[str, int], tuple[int, int] | None] = {}
+        live_poses_by_video: dict[str, Any] = {}
+        for b_idx in unique_indices:
+            rec = records[b_idx]
+            self._ensure_origin_snapshot(rec)
+            t_key = (rec.video, int(rec.identity))
+            if t_key not in prev_track_counts:
+                prev_track_counts[t_key] = (
+                    self._report.cv_track_counts.get(t_key)
+                    if self._report.cv_track_counts is not None
+                    else None
+                )
+            if rec.video not in live_poses_by_video:
+                lp = self._live_pose_for_video(rec.video)
+                if lp is not None:
+                    live_poses_by_video[rec.video] = lp
+            item_snaps.append(
+                {
+                    "b_idx": b_idx,
+                    "rec_before": replace(rec),
+                    "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
+                    "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
+                    "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
+                    "was_deleted": rec.bout_id in self._deleted_bout_ids,
+                    "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
+                    "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
+                    "prev_examined_entry": self._examined_store.find_match(rec),
+                    "prev_trim": diag.suggested_trim_bounds[b_idx],
+                    "prev_split": diag.suggested_split_frame[b_idx],
+                }
+            )
+
+        items = self._build_batch_edit_items(unique_indices, target_behavior=eff_target_beh)
+
+        self._ignoring_self_label_signal = True
+        try:
+            batch_snap = apply_batch_bout_edits(
+                self._project,
+                self._report.behavior,
+                items,
+                batch_action=action,
+                target_behavior=eff_target_beh,
+                live_poses_by_video=live_poses_by_video or None,
+                undo_stack=self._undo_stack,
+                on_video_labels_saved=self._sync_central_video_labels,
+            )
+        finally:
+            self._ignoring_self_label_signal = False
+
+        if not batch_snap.snapshots:
+            return
+
+        self._video_report_key = None
+        self._video_labels_dirty = True
+
+        touched_videos: set[str] = set()
+        for b_idx in unique_indices:
+            rec = records[b_idx]
+            touched_videos.add(rec.video)
+            diag.suggested_trim_bounds[b_idx] = None
+            diag.suggested_split_frame[b_idx] = None
+            if action == "clear_label":
+                origin_src = str(getattr(rec, "origin_source", rec.source))
+                if origin_src == "predicted":
+                    rec.source = "predicted"
+                    rec.behavior = str(getattr(rec, "origin_behavior", rec.behavior))
+                    rec.class_name = str(getattr(rec, "origin_class_name", rec.class_name))
+                    rec.is_positive = bool(getattr(rec, "origin_is_positive", True))
+                    self._unlabeled_bout_ids.add(rec.bout_id)
+                    self._examined_only_bout_ids.discard(rec.bout_id)
+                    self._reviewed_bout_ids.add(rec.bout_id)
+                    self._pinned_needs_review_bout_ids.add(rec.bout_id)
+                    note = "○ Batch cleared label"
+                    self._saved_notes_by_bout[rec.bout_id] = note
+                    self._examined_store.mark(rec, action="no_label", note=note, persist=False)
+                else:
+                    self._deleted_bout_ids.add(rec.bout_id)
+                    self._unlabeled_bout_ids.discard(rec.bout_id)
+                    self._examined_only_bout_ids.discard(rec.bout_id)
+                    self._saved_notes_by_bout[rec.bout_id] = "Batch removed label"
+                    self._examined_store.unmark(rec, persist=False)
+            else:
+                new_pos = action == "set_behavior"
+                item_beh = (
+                    rec.behavior
+                    if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+                    else self._report.behavior
+                )
+                target_b = eff_target_beh or item_beh
+                new_cls = (
+                    target_b
+                    if new_pos
+                    else (
+                        MULTICLASS_NONE_BEHAVIOR
+                        if self._report.is_multiclass
+                        else f"Not-{target_b}"
+                    )
+                )
+                rec.source = "labeled"
+                rec.is_positive = new_pos
+                rec.behavior = (
+                    target_b
+                    if (new_pos or not self._report.is_multiclass)
+                    else MULTICLASS_NONE_BEHAVIOR
+                )
+                rec.class_name = new_cls
+                self._unlabeled_bout_ids.discard(rec.bout_id)
+                self._examined_only_bout_ids.discard(rec.bout_id)
+                self._reviewed_bout_ids.add(rec.bout_id)
+                self._pinned_needs_review_bout_ids.add(rec.bout_id)
+                note = f"✓ Batch marked {new_cls}"
+                self._saved_notes_by_bout[rec.bout_id] = note
+                self._examined_store.mark(rec, action="batch", note=note, persist=False)
+
+        self._examined_store.save()
+        self._pending_recalc_count += len(unique_indices)
+        self._update_recalc_button_badge()
+
+        # Refresh CV badge incrementally across touched videos
+        if not self._report.is_multiclass and self._report.cv_track_counts is not None:
+            sim_tracks = dict(self._report.cv_track_counts)
+            for item in items:
+                t_key = (item.video, int(item.identity))
+                pos_b, neg_b = sim_tracks.get(t_key, (0, 0))
+                edit_act: EditAction = (
+                    "delete"
+                    if action == "clear_label"
+                    else ("promote_prediction" if item.source_is_predicted else "flip")
+                )
+                sim_tracks[t_key] = simulate_track_count_delta(
+                    pos_b,
+                    neg_b,
+                    action=edit_act,
+                    start_frame=item.start_frame,
+                    end_frame=item.end_frame,
+                    current_is_positive=item.current_is_positive,
+                    target_is_positive=(
+                        None if action == "clear_label" else (action == "set_behavior")
+                    ),
+                    source_is_predicted=item.source_is_predicted,
+                )
+            for t_key, vals in sim_tracks.items():
+                if t_key in prev_track_counts:
+                    self._report.cv_track_counts[t_key] = vals
+        self._refresh_cv_badge_from_project(touched_videos)
+
+        ui_entry: dict[str, Any] = {
+            "is_batch": True,
+            "disk_mutated": True,
+            "description": batch_snap.description,
+            "selected_before": self._selected_bout_idx,
+            "items": item_snaps,
+            "prev_track_counts": prev_track_counts,
+            "touched_videos": sorted(touched_videos),
+        }
+        self._ui_undo_history.append(ui_entry)
+        if len(self._ui_undo_history) > 200:
+            del self._ui_undo_history[:-200]
+        self._update_undo_button()
+
+        self._last_table_multi_sel_count = 0
+        self._populate_table(redraw_scatter_on_change=False)
+        self._draw_scatter()
+        if (
+            self._selected_bout_idx is not None
+            and records[self._selected_bout_idx].bout_id in self._deleted_bout_ids
+        ):
+            self._selected_bout_idx = None
+        if self._selected_bout_idx is not None:
+            self._update_inspector_card(sync_mc_target=False, redraw_plot=False)
+        else:
+            self._update_empty_card_state()
+
+        if action == "clear_label":
+            msg = (
+                f"Cleared manual labels on {len(unique_indices)} bout(s) across "
+                f"{len(touched_videos)} video(s) — Undo [⌘Z]"
+            )
+        else:
+            tgt_lbl = (
+                eff_target_beh
+                if action == "set_behavior"
+                else (
+                    MULTICLASS_NONE_BEHAVIOR
+                    if self._report.is_multiclass
+                    else f"Not-{eff_target_beh}"
+                )
+            )
+            msg = (
+                f"Batch marked {len(unique_indices)} bout(s) as {tgt_lbl} across "
+                f"{len(touched_videos)} video(s) — Undo [⌘Z]"
+            )
+        self.status_summary_label.setText(msg)
+
     def _finish_fast_inplace_triage_ui(
         self,
         edited_b_idx: int,
@@ -10801,6 +11662,10 @@ class BaleDialog(QtWidgets.QDialog):
             n_act = sum(1 for gi in self._lasso_selected_indices if gi in eligible_set)
             if n_act == 0:
                 self._clear_custom_selection_state()
+        self._last_table_multi_sel_count = 0
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.blockSignals(False)
         self._refresh_active_filter_chips()
 
         self._update_queue_filter_counts()
@@ -11191,10 +12056,6 @@ class BaleDialog(QtWidgets.QDialog):
             else None
         )
 
-        def _sync_cb(video_name: str, updated_labels: VideoLabels) -> None:
-            if self._central_widget is not None:
-                self._central_widget.sync_external_video_labels(video_name, updated_labels)
-
         eff_target_beh = target_behavior or behavior
         old_start, old_end = rec.start_frame, rec.end_frame
         old_is_pos = rec.is_positive
@@ -11221,7 +12082,7 @@ class BaleDialog(QtWidgets.QDialog):
                 precomputed_impact=impact,
                 pose_est=live_pose,
                 undo_stack=self._undo_stack,
-                on_video_labels_saved=_sync_cb,
+                on_video_labels_saved=self._sync_central_video_labels,
             )
         finally:
             self._ignoring_self_label_signal = False
@@ -11673,14 +12534,11 @@ class BaleDialog(QtWidgets.QDialog):
         disk_mutated = bool(ui_snap.get("disk_mutated", True))
 
         if disk_mutated:
-
-            def _sync_cb(video_name: str, updated_labels: VideoLabels) -> None:
-                if self._central_widget is not None:
-                    self._central_widget.sync_external_video_labels(video_name, updated_labels)
-
             self._ignoring_self_label_signal = True
             try:
-                snap = self._undo_stack.undo(self._project, on_video_labels_saved=_sync_cb)
+                snap = self._undo_stack.undo(
+                    self._project, on_video_labels_saved=self._sync_central_video_labels
+                )
             finally:
                 self._ignoring_self_label_signal = False
             if snap is None:
@@ -11690,6 +12548,74 @@ class BaleDialog(QtWidgets.QDialog):
             self._video_labels_dirty = True
 
         self._update_undo_button()
+
+        if self._report is not None and ui_snap.get("is_batch"):
+            item_snaps: list[dict[str, Any]] = list(ui_snap.get("items", []))
+            for item_snap in reversed(item_snaps):
+                b_idx = int(item_snap["b_idx"])
+                rec_before: BoutRecord = item_snap["rec_before"]
+                self._report.feature_matrix.records[b_idx] = rec_before
+                self._report.diagnostics.suggested_trim_bounds[b_idx] = item_snap.get("prev_trim")
+                self._report.diagnostics.suggested_split_frame[b_idx] = item_snap.get("prev_split")
+
+                if item_snap["was_reviewed"]:
+                    self._reviewed_bout_ids.add(rec_before.bout_id)
+                else:
+                    self._reviewed_bout_ids.discard(rec_before.bout_id)
+                if item_snap.get("was_examined_only", False):
+                    self._examined_only_bout_ids.add(rec_before.bout_id)
+                else:
+                    self._examined_only_bout_ids.discard(rec_before.bout_id)
+                if item_snap.get("was_pinned", False):
+                    self._pinned_needs_review_bout_ids.add(rec_before.bout_id)
+                else:
+                    self._pinned_needs_review_bout_ids.discard(rec_before.bout_id)
+                if item_snap["was_deleted"]:
+                    self._deleted_bout_ids.add(rec_before.bout_id)
+                else:
+                    self._deleted_bout_ids.discard(rec_before.bout_id)
+                if item_snap.get("was_unlabeled", False):
+                    self._unlabeled_bout_ids.add(rec_before.bout_id)
+                else:
+                    self._unlabeled_bout_ids.discard(rec_before.bout_id)
+                if item_snap["prev_note"] is not None:
+                    self._saved_notes_by_bout[rec_before.bout_id] = item_snap["prev_note"]
+                else:
+                    self._saved_notes_by_bout.pop(rec_before.bout_id, None)
+
+                self._examined_store.unmark(rec_before, persist=False)
+                prev_ex_ent = item_snap.get("prev_examined_entry")
+                if isinstance(prev_ex_ent, dict):
+                    self._examined_store.restore_entry(prev_ex_ent, persist=False)
+            self._examined_store.save()
+
+            if disk_mutated:
+                self._pending_recalc_count = max(0, self._pending_recalc_count - len(item_snaps))
+                self._update_recalc_button_badge()
+                prev_tc_map: dict[tuple[str, int], tuple[int, int] | None] = ui_snap.get(
+                    "prev_track_counts", {}
+                )
+                if self._report.cv_track_counts is not None:
+                    for t_k, prev_tc in prev_tc_map.items():
+                        if prev_tc is not None:
+                            self._report.cv_track_counts[t_k] = prev_tc
+                        else:
+                            self._report.cv_track_counts.pop(t_k, None)
+                touched_vids = set(ui_snap.get("touched_videos", []))
+                self._refresh_cv_badge_from_project(touched_vids or None)
+
+            sel_before = ui_snap.get("selected_before")
+            self._selected_bout_idx = int(sel_before) if sel_before is not None else None
+            self._last_card_bout_idx = None
+            self._last_table_multi_sel_count = 0
+            self._populate_table(redraw_scatter_on_change=False)
+            self._draw_scatter()
+            n_undone = len(item_snaps)
+            n_vids = len(ui_snap.get("touched_videos", []))
+            self.status_summary_label.setText(
+                f"Undid batch ({n_undone} bout(s) across {n_vids} video(s))"
+            )
+            return
 
         if self._report is not None:
             b_idx = int(ui_snap["b_idx"])

@@ -7205,3 +7205,365 @@ def test_bale_audit_parity_height_clamp_shortcuts_and_sync_fixes(
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
         QtWidgets.QApplication.processEvents()
+
+
+def test_bale_batch_labeling_safeguards_all_entrypoints_and_single_undo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify safeguarded batch labeling across map, table, and More menu with 1-step Undo."""
+    from types import SimpleNamespace
+
+    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+    from jabs.project import VideoLabels
+    from jabs.ui.dialogs.bale_dialog import BaleDialog, _BatchLabelConfirmDialog
+
+    captured_menus: list[list[str]] = []
+    _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
+
+    class _SpyMenu(_OrigQMenu):
+        def exec(self, *_args: object, **_kwargs: object) -> None:
+            captured_menus.append([act.text() for act in self.actions() if act.text()])
+            return None
+
+    monkeypatch.setattr(_bale_dialog_mod.QtWidgets, "QMenu", _SpyMenu)
+
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "batch_ui")
+    # Also attach predictions for two videos so mixed prediction + manual cohorts exist
+    rep = run_bale(proj, "Grooming", include_predictions=True, space="classifier")
+    from jabs.bale import BoutRecord
+
+    recs = rep.feature_matrix.records
+    n_orig = len(recs)
+    preds_extra = [
+        BoutRecord(
+            9001, "predicted", "cage_00.mp4", 0, "Grooming", "Grooming", True, 480, 510, 31
+        ),
+        BoutRecord(
+            9002, "predicted", "cage_00.mp4", 1, "Grooming", "Grooming", True, 480, 510, 31
+        ),
+        BoutRecord(
+            9003, "predicted", "cage_01.mp4", 0, "Grooming", "Grooming", True, 500, 530, 31
+        ),
+    ]
+    for p_rec in preds_extra:
+        recs.append(p_rec)
+    # Pad report arrays so indexing stays consistent across new predicted bouts
+    extra_n = len(preds_extra)
+    rep.feature_matrix.X_bout = np.vstack(
+        [
+            rep.feature_matrix.X_bout,
+            np.zeros(
+                (extra_n, rep.feature_matrix.X_bout.shape[1]),
+                dtype=rep.feature_matrix.X_bout.dtype,
+            ),
+        ]
+    )
+    rep.diagnostics.confusion_scores = np.concatenate(
+        [rep.diagnostics.confusion_scores, np.array([0.82, 0.78, 0.75])]
+    )
+    rep.diagnostics.oof_mean_probs = np.concatenate(
+        [rep.diagnostics.oof_mean_probs, np.full(extra_n, 0.5)]
+    )
+    rep.diagnostics.knn_disagreement = np.concatenate(
+        [rep.diagnostics.knn_disagreement, np.full(extra_n, 0.5)]
+    )
+    rep.diagnostics.ood_scores = np.concatenate([rep.diagnostics.ood_scores, np.zeros(extra_n)])
+    rep.diagnostics.outlier_scores = np.concatenate(
+        [rep.diagnostics.outlier_scores, np.zeros(extra_n)]
+    )
+    rep.diagnostics.outlier_votes = np.concatenate(
+        [rep.diagnostics.outlier_votes, np.zeros(extra_n, dtype=int)]
+    )
+    rep.diagnostics.lof_scores = np.concatenate([rep.diagnostics.lof_scores, np.zeros(extra_n)])
+    rep.diagnostics.isoforest_scores = np.concatenate(
+        [rep.diagnostics.isoforest_scores, np.zeros(extra_n)]
+    )
+    rep.diagnostics.transition_scores = np.concatenate(
+        [rep.diagnostics.transition_scores, np.zeros(extra_n)]
+    )
+    rep.diagnostics.suggested_trim_bounds.extend([None] * extra_n)
+    rep.diagnostics.suggested_split_frame.extend([None] * extra_n)
+    if rep.diagnostics.oof_top_class:
+        rep.diagnostics.oof_top_class.extend(["Grooming"] * extra_n)
+    if rep.diagnostics.knn_majority_class:
+        rep.diagnostics.knn_majority_class.extend(["Grooming"] * extra_n)
+    rep.embedding.coords_pca_2d = np.vstack([rep.embedding.coords_pca_2d, np.zeros((extra_n, 2))])
+    rep.embedding.cluster_labels = np.concatenate(
+        [rep.embedding.cluster_labels, np.zeros(extra_n, dtype=int)]
+    )
+    rep.embedding.top_z_diffs_per_bout.extend([[] for _ in range(extra_n)])
+    if rep.spatial is not None:
+        rep.spatial.coords_xy = np.vstack([rep.spatial.coords_xy, np.full((extra_n, 2), 100.0)])
+        rep.spatial.valid_mask = np.concatenate(
+            [rep.spatial.valid_mask, np.ones(extra_n, dtype=bool)]
+        )
+
+    labels_by_vid = {v: VideoLabels(v, 600) for v in proj.video_manager.videos}
+    for r in recs[:n_orig]:
+        if r.is_positive:
+            labels_by_vid[r.video].get_track_labels(str(r.identity), "Grooming").label_behavior(
+                r.start_frame, r.end_frame
+            )
+        else:
+            labels_by_vid[r.video].get_track_labels(
+                str(r.identity), "Grooming"
+            ).label_not_behavior(r.start_frame, r.end_frame)
+
+    save_calls: list[str] = []
+    proj.video_manager.load_video_labels.side_effect = lambda v, _p=None: labels_by_vid[v]
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=600)
+    proj.save_annotations.side_effect = lambda vl, _p=None: save_calls.append(vl.filename)
+
+    cw = SimpleNamespace(
+        behavior="Grooming",
+        loaded_video=None,
+        seek_to_bout=MagicMock(),
+        load_custom_search_queue=MagicMock(),
+        sync_external_video_labels=MagicMock(),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        assert (
+            dlg.table.selectionMode()
+            == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+        )
+        dlg._on_analysis_finished(rep, included_preds=True)
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        dlg._set_queue_filter("all", redraw=True)
+        QtWidgets.QApplication.processEvents()
+
+        # 1. Mixed safeguard confirmation: protects manual label by default
+        mixed_idxs = [
+            0,
+            n_orig,
+            n_orig + 1,
+            n_orig + 2,
+        ]  # 1 manual + 3 predictions across 2 videos
+        dlg._reviewed_bout_ids.add(recs[n_orig].bout_id)  # 1 spot-checked bout
+        confirm_mixed = _BatchLabelConfirmDialog(
+            dlg,
+            action="set_not_behavior",
+            target_behavior="Grooming",
+            source_label="Map Lasso",
+            records=recs,
+            candidate_indices=mixed_idxs,
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="set_not_behavior", target_behavior="Grooming"
+            ),
+        )
+        confirm_mixed.show()
+        assert confirm_mixed.include_manual_checkbox.isVisible() is True
+        assert confirm_mixed.include_manual_checkbox.isChecked() is False
+        assert confirm_mixed.effective_indices() == [n_orig, n_orig + 1, n_orig + 2]
+        assert confirm_mixed.apply_btn.isEnabled() is True
+        assert "3 bout(s) across 2 video(s)" in confirm_mixed.summary_label.text()
+        assert "Spot-checked so far: 1 of 3" in confirm_mixed.summary_label.text()
+        assert "Protected: 1 existing manual label(s)" in confirm_mixed.summary_label.text()
+        confirm_mixed.include_manual_checkbox.setChecked(True)
+        assert confirm_mixed.effective_indices() == mixed_idxs
+        confirm_mixed.close()
+
+        # 2. Spatial/Map lasso + filter narrowing + scatter context menu + once-per-video Undo
+        pred_idxs = [n_orig, n_orig + 1, n_orig + 2]
+        dlg._apply_custom_selection(pred_idxs, "Map Lasso", preserve_order=True)
+        QtWidgets.QApplication.processEvents()
+
+        resolved, res_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert resolved == pred_idxs
+        assert res_lbl == "Map Lasso"
+        chip_btns = dlg.active_chips_bar.findChildren(QtWidgets.QToolButton)
+        assert any("Batch Label (3)" in b.text() for b in chip_btns)
+
+        # Narrowing lasso via search obeys active filter in batch target resolution
+        dlg.search_input.setText(recs[n_orig].video)
+        QtWidgets.QApplication.processEvents()
+        narrowed, narrowed_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert len(narrowed) < len(pred_idxs)
+        assert all(recs[i].video == recs[n_orig].video for i in narrowed)
+        assert "Filtered" in narrowed_lbl
+        dlg.search_input.clear()
+        QtWidgets.QApplication.processEvents()
+
+        # Scatter context menu exposes Batch Label submenu for lasso targets
+        captured_menus.clear()
+        dlg._on_scatter_context_menu(QtCore.QPoint(10, 10), pred_idxs[0])
+        assert captured_menus
+        assert any("Batch Label 3 Selected Bouts" in t for t in captured_menus[-1])
+
+        dlg._refresh_more_batch_menu()
+        assert dlg.batch_label_menu.isEnabled() is True
+        assert "3 Bouts" in dlg.batch_label_menu.menuAction().text()
+
+        # Apply to the 3 predictions -> saves once per unique video (2 calls, not 3)
+        save_calls.clear()
+        cw.sync_external_video_labels.reset_mock()
+        dlg._execute_batch_label_action(pred_idxs, "set_not_behavior", target_behavior="Grooming")
+        assert save_calls == ["cage_00.mp4", "cage_01.mp4"]
+        assert cw.sync_external_video_labels.call_count == 2
+        assert all(recs[i].source == "labeled" and not recs[i].is_positive for i in pred_idxs)
+        assert recs[0].is_positive is True  # manual label remained protected!
+        assert len(dlg._ui_undo_history) == 1
+
+        # Single-step Undo reverts all 3 bouts and writes each video once
+        save_calls.clear()
+        dlg._on_undo_clicked()
+        assert save_calls == ["cage_00.mp4", "cage_01.mp4"]
+        assert all(recs[i].source == "predicted" for i in pred_idxs)
+        assert len(dlg._ui_undo_history) == 0
+
+        # 3. Labels mode: More visible fallback & multi-row table highlight + context menu
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._on_clear_box_filter()
+        dlg._set_queue_filter("all", redraw=True)
+        vis_targets, vis_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=True)
+        assert len(vis_targets) >= 2
+        assert vis_lbl == "Visible Filtered Bouts"
+        dlg._refresh_more_batch_menu()
+        assert dlg.batch_label_menu.isEnabled() is True
+        assert "Visible Filtered Bouts" in dlg.batch_label_menu.menuAction().text()
+
+        sel_model = dlg.table.selectionModel()
+        assert sel_model is not None
+        row_flags = (
+            QtCore.QItemSelectionModel.SelectionFlag.Select
+            | QtCore.QItemSelectionModel.SelectionFlag.Rows
+        )
+        sel_model.clearSelection()
+        sel_model.select(dlg.table.model().index(0, 0), row_flags)
+        sel_model.select(dlg.table.model().index(1, 0), row_flags)
+        QtWidgets.QApplication.processEvents()
+        tbl_targets, tbl_lbl = dlg._resolve_batch_target_bouts(prefer_visible_fallback=False)
+        assert len(tbl_targets) == 2
+        assert "Highlighted Table Rows" in tbl_lbl
+
+        # Right-clicking inside 2-row highlight preserves multi-selection and shows Batch Label
+        row1_pos = dlg.table.visualItemRect(dlg.table.item(1, 0)).center()
+        assert dlg.table.rowAt(row1_pos.y()) in {0, 1}
+        captured_menus.clear()
+        dlg._on_table_context_menu(row1_pos)
+        assert len(dlg._selected_table_bout_indices()) == 2
+        assert captured_menus
+        assert any("Batch Label 2 Selected Bouts" in t for t in captured_menus[-1])
+
+        # 4. Clear-label safeguard: predictions disabled; manual needs opt-in + CV warning
+        pred_only_clear = _BatchLabelConfirmDialog(
+            dlg,
+            action="clear_label",
+            target_behavior="Grooming",
+            source_label="Predictions",
+            records=recs,
+            candidate_indices=[n_orig, n_orig + 1],
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="clear_label", target_behavior="Grooming"
+            ),
+        )
+        assert pred_only_clear.apply_btn.isEnabled() is False
+        assert "None of the selected bouts" in pred_only_clear.summary_label.text()
+        pred_only_clear.close()
+
+        manual_idxs = list(range(14))
+        manual_clear = _BatchLabelConfirmDialog(
+            dlg,
+            action="clear_label",
+            target_behavior="Grooming",
+            source_label="Table Highlight",
+            records=recs,
+            candidate_indices=manual_idxs,
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="clear_label", target_behavior="Grooming"
+            ),
+        )
+        manual_clear.show()
+        assert manual_clear.apply_btn.isEnabled() is False
+        assert manual_clear.cv_warning_label.isVisible() is True
+        manual_clear.include_manual_checkbox.setChecked(True)
+        assert manual_clear.apply_btn.isEnabled() is True
+        assert manual_clear.effective_indices() == manual_idxs
+        assert "overwriting" not in manual_clear.summary_label.text().lower()
+        manual_clear.close()
+
+        # Mixed clear_label wording explicitly states predictions remain unchanged
+        mixed_clear = _BatchLabelConfirmDialog(
+            dlg,
+            action="clear_label",
+            target_behavior="Grooming",
+            source_label="Mixed Selection",
+            records=recs,
+            candidate_indices=[0, n_orig],
+            reviewed_bout_ids=dlg._reviewed_bout_ids,
+            unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+            deleted_bout_ids=dlg._deleted_bout_ids,
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="clear_label", target_behavior="Grooming"
+            ),
+        )
+        mixed_clear.show()
+        mixed_clear.include_manual_checkbox.setChecked(True)
+        assert "overwriting" not in mixed_clear.summary_label.text().lower()
+        assert "prediction(s) will be left unchanged" in mixed_clear.summary_label.text()
+        mixed_clear.close()
+
+        # Multi-Class negative batch label wording uses "None (Not-Behavior)"
+        rep.is_multiclass = True
+        try:
+            assert dlg._batch_negative_label("Grooming") == "None (Not-Behavior)"
+            mc_neg_dlg = _BatchLabelConfirmDialog(
+                dlg,
+                action="set_not_behavior",
+                target_behavior="Grooming",
+                neg_label=dlg._batch_negative_label("Grooming"),
+                source_label="Predictions",
+                records=recs,
+                candidate_indices=[n_orig, n_orig + 1],
+                reviewed_bout_ids=dlg._reviewed_bout_ids,
+                unlabeled_bout_ids=dlg._unlabeled_bout_ids,
+                deleted_bout_ids=dlg._deleted_bout_ids,
+                evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                    idxs, action="set_not_behavior", target_behavior="Grooming"
+                ),
+            )
+            assert "None (Not-Behavior)" in mc_neg_dlg.windowTitle()
+            mc_neg_dlg.close()
+        finally:
+            rep.is_multiclass = False
+
+        # Executing clear_label on two manual bouts in cage_00 writes once and undoes cleanly
+        orig_sources = (recs[0].source, recs[1].source)
+        orig_pos = (recs[0].is_positive, recs[1].is_positive)
+        save_calls.clear()
+        cw.sync_external_video_labels.reset_mock()
+        dlg._execute_batch_label_action([0, 1], "clear_label", target_behavior="Grooming")
+        assert len(save_calls) == 1
+        assert save_calls == ["cage_00.mp4"]
+        assert cw.sync_external_video_labels.call_count == 1
+        assert recs[0].bout_id in dlg._deleted_bout_ids
+        assert recs[1].bout_id in dlg._deleted_bout_ids
+        assert len(dlg._ui_undo_history) == 1
+
+        save_calls.clear()
+        dlg._on_undo_clicked()
+        assert save_calls == ["cage_00.mp4"]
+        assert recs[0].bout_id not in dlg._deleted_bout_ids
+        assert recs[1].bout_id not in dlg._deleted_bout_ids
+        assert (recs[0].source, recs[1].source) == orig_sources
+        assert (recs[0].is_positive, recs[1].is_positive) == orig_pos
+        assert len(dlg._ui_undo_history) == 0
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
