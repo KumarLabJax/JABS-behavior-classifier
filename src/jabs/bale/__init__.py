@@ -19,6 +19,11 @@ from .clustering_and_embedding import (
     compute_clustering_and_embedding,
     select_feature_lens_mask,
 )
+from .comment_tags import (
+    UNTAGGED_FILTER_KEY,
+    VideoCommentAnnotation,
+    load_project_comment_annotations,
+)
 from .engine import recompute_embedding_only, run_bale
 from .examined_store import ExaminedBoutStore
 from .models import (
@@ -75,6 +80,7 @@ from .video_screener import (
 
 __all__ = [
     "STAT_SUFFIXES",
+    "UNTAGGED_FILTER_KEY",
     "BaleReport",
     "BaleUndoStack",
     "BoutEditSnapshot",
@@ -92,6 +98,7 @@ __all__ = [
     "ProjectionMethod",
     "RepresentationSpace",
     "SubtypeScope",
+    "VideoCommentAnnotation",
     "VideoFocalEvent",
     "VideoMetricSource",
     "VideoScreenerReport",
@@ -117,6 +124,7 @@ __all__ = [
     "invalidate_track_cache",
     "load_bout_pose_trajectory",
     "load_pose_cached",
+    "load_project_comment_annotations",
     "recompute_embedding_only",
     "refresh_multiclass_video_counts",
     "resolve_project_video_name",

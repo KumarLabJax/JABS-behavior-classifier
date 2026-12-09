@@ -328,11 +328,12 @@ def draw_arena_static_landmarks(
         ax.plot(
             pts[:, 0],
             pts[:, 1],
-            color="#D97706",
+            color="#475569",
+            linestyle="--",
             linewidth=1.8,
             marker="s" if len(hopper) < 3 else None,
             markersize=5.0,
-            alpha=0.9,
+            alpha=0.92,
             zorder=1.5,
             label="Food Hopper",
         )
@@ -357,6 +358,7 @@ def export_bale_summary_figure(
     out_png: Path | str,
     out_svg: Path | str | None = None,
     projection: str = "pca",
+    exclude_bout_ids: set[int] | None = None,
 ) -> tuple[Path, Path]:
     """Export a publication-grade 4-panel BALE (Bout & Label Explorer) summary figure (`.png` + `.svg`).
 
@@ -392,7 +394,31 @@ def export_bale_summary_figure(
     fm = report.feature_matrix
     diag = report.diagnostics
     emb = report.embedding
-    records = fm.records
+    all_records = fm.records
+    excl_ids = exclude_bout_ids or set()
+    keep_mask = np.array([r.bout_id not in excl_ids for r in all_records], dtype=bool)
+    records = [r for r, keep in zip(all_records, keep_mask, strict=False) if keep]
+    conf_scores = (
+        diag.confusion_scores[keep_mask]
+        if len(diag.confusion_scores) == len(all_records)
+        else diag.confusion_scores
+    )
+    out_scores = (
+        diag.outlier_scores[keep_mask]
+        if len(diag.outlier_scores) == len(all_records)
+        else diag.outlier_scores
+    )
+    trans_scores = (
+        diag.transition_scores[keep_mask]
+        if len(diag.transition_scores) == len(all_records)
+        else diag.transition_scores
+    )
+    cluster_labels = (
+        emb.cluster_labels[keep_mask]
+        if len(emb.cluster_labels) == len(all_records)
+        else emb.cluster_labels
+    )
+    beh_title = "All Classes" if report.include_all_multiclass else report.behavior
 
     import matplotlib
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -407,7 +433,7 @@ def export_bale_summary_figure(
         n_labeled = sum(1 for r in records if r.source == "labeled")
         n_pred = sum(1 for r in records if r.source == "predicted")
         fig.suptitle(
-            f"BALE - Bout & Label Explorer — {report.behavior} "
+            f"BALE - Bout & Label Explorer — {beh_title} "
             f"({n_labeled} Labeled, {n_pred} Predicted | {report.cv_groups_count} CV Groups)",
             y=0.965,
             color="#0F172A",
@@ -419,7 +445,9 @@ def export_bale_summary_figure(
         if is_spatial:
             sp = report.spatial
             assert sp is not None
-            coords = sp.coords_xy
+            coords = (
+                sp.coords_xy[keep_mask] if len(sp.coords_xy) == len(all_records) else sp.coords_xy
+            )
             unit_lbl = "normalized" if sp.normalized else "px"
             xlab, ylab = f"Arena X ({unit_lbl})", f"Arena Y ({unit_lbl})"
             w_bound = sp.frame_width or 1.0
@@ -437,13 +465,25 @@ def export_bale_summary_figure(
                 )
             draw_arena_static_landmarks(ax_a, sp.static_objects)
         elif projection == "tsne" and emb.coords_tsne_2d is not None:
-            coords = emb.coords_tsne_2d
+            coords = (
+                emb.coords_tsne_2d[keep_mask]
+                if len(emb.coords_tsne_2d) == len(all_records)
+                else emb.coords_tsne_2d
+            )
             xlab, ylab = "t-SNE Dim 1", "t-SNE Dim 2"
         elif projection == "mds" and emb.coords_mds_2d is not None:
-            coords = emb.coords_mds_2d
+            coords = (
+                emb.coords_mds_2d[keep_mask]
+                if len(emb.coords_mds_2d) == len(all_records)
+                else emb.coords_mds_2d
+            )
             xlab, ylab = "MDS / PCoA Axis 1", "MDS / PCoA Axis 2"
         else:
-            coords = emb.coords_pca_2d
+            coords = (
+                emb.coords_pca_2d[keep_mask]
+                if len(emb.coords_pca_2d) == len(all_records)
+                else emb.coords_pca_2d
+            )
             v1, v2 = emb.pca_explained_variance_ratio
             xlab = f"PC1 ({v1 * 100:.1f}% var)"
             ylab = f"PC2 ({v2 * 100:.1f}% var)"
@@ -455,7 +495,7 @@ def export_bale_summary_figure(
         )
         is_pos = np.array([r.is_positive for r in records], dtype=bool)
         is_pred = np.array([r.source == "predicted" for r in records], dtype=bool)
-        is_suspect = diag.confusion_scores >= 0.70
+        is_suspect = conf_scores >= 0.70
 
         lbl_pos = finite_xy & (~is_pred) & is_pos
         lbl_neg = finite_xy & (~is_pred) & (~is_pos)
@@ -468,7 +508,7 @@ def export_bale_summary_figure(
                 alpha=0.82,
                 edgecolors="#FFFFFF",
                 linewidths=0.6,
-                label=f"Labeled {report.behavior} (n={int(np.sum(lbl_pos))})",
+                label=f"Labeled {beh_title} (n={int(np.sum(lbl_pos))})",
             )
         if np.any(lbl_neg):
             ax_a.scatter(
@@ -515,7 +555,12 @@ def export_bale_summary_figure(
             ax_a.set_xlim(0.0, w_bound)
             ax_a.set_ylim(h_bound, 0.0)
             ax_a.set_aspect("equal", adjustable="box")
-            n_mapped = int(np.sum(sp.valid_mask))
+            sp_valid = (
+                sp.valid_mask[keep_mask]
+                if len(sp.valid_mask) == len(all_records)
+                else sp.valid_mask
+            )
+            n_mapped = int(np.sum(sp_valid))
             ax_a.set_title(
                 f"A. Arena Spatial Map ({n_mapped}/{len(records)} mapped)",
                 loc="left",
@@ -547,8 +592,8 @@ def export_bale_summary_figure(
 
         if np.any(~is_pred):
             ax_b.scatter(
-                diag.confusion_scores[~is_pred],
-                diag.outlier_scores[~is_pred],
+                conf_scores[~is_pred],
+                out_scores[~is_pred],
                 c=np.where(is_pos[~is_pred], "#1E40AF", "#0F766E"),
                 s=44,
                 alpha=0.80,
@@ -558,8 +603,8 @@ def export_bale_summary_figure(
             )
         if np.any(is_pred):
             ax_b.scatter(
-                diag.confusion_scores[is_pred],
-                diag.outlier_scores[is_pred],
+                conf_scores[is_pred],
+                out_scores[is_pred],
                 facecolors="#FEE2E2",
                 edgecolors="#B91C1C",
                 marker="^",
@@ -650,7 +695,7 @@ def export_bale_summary_figure(
             )
             unique_cl = sorted(np.unique(emb.cluster_labels))
             cl_labels_y = [
-                f"C{c_id} (n={int(np.sum(emb.cluster_labels == c_id))})"
+                f"C{c_id} (n={int(np.sum(cluster_labels == c_id))})"
                 for c_id in unique_cl[: zmat.shape[0]]
             ]
             ax_d.set_yticks(range(zmat.shape[0]))
@@ -678,7 +723,7 @@ def export_bale_summary_figure(
             )
             fig.colorbar(im, ax=ax_d, fraction=0.04, pad=0.03, label="Median Z-Score")
         else:
-            ax_d.hist(diag.transition_scores, bins=15, color="#475569", edgecolor="#FFFFFF")
+            ax_d.hist(trans_scores, bins=15, color="#475569", edgecolor="#FFFFFF")
             ax_d.set_title(
                 "D. Boundary Slop / Transition Score Distribution", loc="left", color="#0F172A"
             )

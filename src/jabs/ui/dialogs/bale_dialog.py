@@ -14,14 +14,16 @@ import contextlib
 import logging
 import math
 import re
+import textwrap
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import matplotlib
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
@@ -60,6 +62,12 @@ from jabs.bale import (
     summarize_cv_track_counts,
     summarize_project_videos,
 )
+from jabs.bale.comment_tags import (
+    UNTAGGED_FILTER_KEY,
+    VideoCommentAnnotation,
+    build_comment_search_text,
+    format_comment_summary,
+)
 from jabs.bale.relabel_guard import (
     _project_cv_grouping,
     collect_multiclass_counts_by_behavior,
@@ -74,6 +82,47 @@ from jabs.core.enums import ClassifierMode
 from jabs.project import TrackLabels
 from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_color_map
 
+from .bale_theme import (
+    AMBER_ACCENT,
+    AMBER_TEXT,
+    BALE_MPL_RC,
+    BORDER_CONTROL,
+    BORDER_HAIRLINE,
+    BORDER_INNER,
+    CLOSEST_BOUTS_TABLE_QSS,
+    DIALOG_QSS,
+    DIALOG_WINDOW_QSS,
+    INK_MUTED,
+    INK_PRIMARY,
+    INK_SECONDARY,
+    INK_SUBTLE,
+    OVERLAY_CARD_QSS,
+    OVERLAY_ICON_QSS,
+    OVERLAY_SEG_QSS,
+    PAPER_BG,
+    PLAY_CLIP_QUIET_CSS,
+    PLUM_TAG_TEXT,
+    QUIET_PILL_BG,
+    SAGE_ACCENT,
+    SAGE_DARK,
+    SECONDARY_ACTION_BTN_QSS,
+    SEEN_ACTIVE_BTN_QSS,
+    SELECTED_SAGE_BG,
+    SETTINGS_BTN_QSS,
+    SLATE_STEEL_ACCENT,
+    STONE_BG,
+    SUB_BAR_QSS,
+    TABLE_QSS,
+    TERRACOTTA_ACCENT,
+    TERRACOTTA_DARK,
+    TODO_TOGGLE_BTN_QSS,
+    TOP_BAR_QSS,
+    UNBIASED_ACTION_BTN_QSS,
+    UTIL_BTN_QSS,
+    clear_icon_cache,
+    make_color_dot_icon,
+    make_monochrome_svg_icon,
+)
 from .message_dialog import MessageDialog
 from .user_guide_dialog import UserGuideDialog
 
@@ -125,6 +174,36 @@ _VIDEO_BUCKET_STYLE: dict[str, tuple[str, str, str]] = {
     "Normal": ("#F8FAFC", "#475569", "#94A3B8"),
 }
 
+_VIDEO_BUCKET_DISPLAY: dict[str, str] = {
+    "E1 High Frames & Bouts": "High Time & Bouts",
+    "E1 High Frames": "High Behavior Time",
+    "E1 High Bouts": "High Bout Count",
+    "E1 Chiral Asymmetry": "Left/Right Imbalance",
+    "E2 Long Bout": "Long Bout",
+    "E3a+E3b Uncertain": "Uncertain & Near-Miss",
+    "E3a Low-Conf Beh": "Uncertain Bouts",
+    "E3b Near-Miss None": "Possible Missed Bouts",
+    "E4 Fragile / Disagree": "Borderline Filter Shift",
+    "E5 Zero (+ Near-Miss)": "Zero (Possible Miss)",
+    "E5 Zero (High-Conf)": "Zero (High Conf)",
+    "E5 Zero Behavior": "Zero Behavior",
+    "Normal": "Normal",
+}
+
+
+def _display_video_bucket(bucket: str) -> str:
+    """Return a plain behavioral label for an internal video screening bucket."""
+    return _VIDEO_BUCKET_DISPLAY.get(str(bucket), str(bucket))
+
+
+def _format_elapsed_duration(ms: float) -> str:
+    """Format elapsed milliseconds cleanly as `12.3 s` when >= 1 second or `840 ms`."""
+    val = max(0.0, float(ms))
+    if val >= 1000.0:
+        return f"{val / 1000.0:.1f} s"
+    return f"{val:.0f} ms"
+
+
 _FEATURE_LABEL_REPLACEMENTS = (
     ("centroid_velocity_mag", "centroid speed"),
     ("angular_velocity", "ang vel"),
@@ -162,6 +241,68 @@ def _short_feature_label(name: str, max_len: int = 20) -> str:
     return f"{txt[: max(4, max_len - 1)].rstrip()}…"
 
 
+_PLAIN_BODY_PARTS: tuple[tuple[str, str], ...] = (
+    ("RIGHT_REAR_PAW", "R Rear"),
+    ("LEFT_REAR_PAW", "L Rear"),
+    ("RIGHT_FRONT_PAW", "R Front"),
+    ("LEFT_FRONT_PAW", "L Front"),
+    ("CENTER_SPINE", "Spine"),
+    ("BASE_NECK", "Neck"),
+    ("BASE_TAIL", "Tail Base"),
+    ("MID_TAIL", "Mid Tail"),
+    ("TIP_TAIL", "Tail Tip"),
+    ("LEFT_EAR", "L Ear"),
+    ("RIGHT_EAR", "R Ear"),
+    ("NOSE", "Nose"),
+)
+
+
+def _plain_feature_label(name: str, max_len: int = 16) -> str:
+    """Convert raw pose/kinematic feature names into short plain-English labels."""
+    txt = str(name)
+    for stat_suf in (
+        "_median",
+        "_mean",
+        "_mad",
+        "_iqr",
+        "_std",
+        "_q10",
+        "_q25",
+        "_q50",
+        "_q75",
+        "_q90",
+    ):
+        if txt.endswith(stat_suf):
+            txt = txt[: -len(stat_suf)]
+            break
+    for stat_word in (" median", " mean", " mad", " iqr"):
+        if txt.endswith(stat_word):
+            txt = txt[: -len(stat_word)]
+            break
+    if "ellipse_major_length" in txt:
+        return "Body Length"
+    if "ellipse_minor_length" in txt:
+        return "Body Width"
+    if "ellipse_ratio" in txt:
+        return "Body Aspect"
+    if "hole_area_ratio" in txt:
+        return "Contour Gaps"
+    for raw_part, plain_part in _PLAIN_BODY_PARTS:
+        txt = txt.replace(raw_part, plain_part)
+    txt = txt.replace("pairwise_distances", "Dist").replace("shape_descriptor", "Shape")
+    txt = txt.replace("centroid_velocity_mag", "Speed").replace("angular_velocity", "Turn Rate")
+    txt = txt.replace("point_speeds", "Speed").replace("huddle_features", "Huddle")
+    txt = txt.replace("hu_moments", "Shape Hu").replace("moments hu", "Shape Hu")
+    if txt.startswith("Dist ") and "-" in txt:
+        txt = f"{txt.removeprefix('Dist ').strip()} Dist"
+    elif txt.startswith("dist ") and "-" in txt:
+        txt = f"{txt.removeprefix('dist ').strip()} Dist"
+    txt = " ".join(txt.replace("_", " ").split())
+    if len(txt) <= max_len:
+        return txt
+    return f"{txt[: max(4, max_len - 1)].rstrip()}…"
+
+
 # High-contrast, colorblind-aware cluster palette (restrained journal tones)
 _CLUSTER_PALETTE: tuple[str, ...] = (
     "#1E40AF",
@@ -194,18 +335,9 @@ def _plural(count: int, singular: str, plural: str | None = None) -> str:
     return f"{int(count)} {form}"
 
 
-_PLAY_CLIP_PRIMARY_CSS = (
-    "QPushButton { background-color: #0F172A; color: #FFFFFF; font-weight: 700; "
-    "padding: 6px 13px; border-radius: 5px; border: none; }"
-    "QPushButton:hover { background-color: #1E293B; }"
-    "QPushButton:disabled { background-color: #CBD5E1; color: #64748B; }"
-)
-_PLAY_CLIP_SECONDARY_CSS = (
-    "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 700; "
-    "padding: 5px 11px; border-radius: 5px; border: 1.5px solid #334155; }"
-    "QPushButton:hover { background-color: #F1F5F9; }"
-    "QPushButton:disabled { background-color: #F8FAFC; color: #94A3B8; border-color: #CBD5E1; }"
-)
+_PLAY_CLIP_PRIMARY_CSS = PLAY_CLIP_QUIET_CSS
+_PLAY_CLIP_SECONDARY_CSS = PLAY_CLIP_QUIET_CSS
+MAX_CLOSEST_BOUTS = 10
 
 
 def _qcolor_to_hex(color: QtGui.QColor, darken_light: bool = True) -> str:
@@ -510,6 +642,130 @@ class _FilterPopup(QtWidgets.QFrame):
         super().hideEvent(event)
 
 
+class _MenuHelpPopover(QtWidgets.QFrame):
+    """Side-positioned wrapped explanation popover for hovered BALE menu actions."""
+
+    _FIXED_WIDTH = 276
+    _GAP_PX = 10
+    _SCREEN_MARGIN_PX = 8
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        """Initialize the non-activating frameless menu help popover."""
+        super().__init__(
+            parent,
+            Qt.WindowType.ToolTip
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self.setObjectName("baleMenuHelpPopover")
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFixedWidth(self._FIXED_WIDTH)
+        self.setStyleSheet(
+            "QFrame#baleMenuHelpPopover {"
+            " background-color: #FFFFFF;"
+            " border: 1px solid #C8C6BE;"
+            " border-radius: 6px;"
+            "}"
+        )
+
+        vbox = QtWidgets.QVBoxLayout(self)
+        vbox.setContentsMargins(12, 10, 12, 10)
+        vbox.setSpacing(4)
+
+        inner_w = self._FIXED_WIDTH - 24
+
+        self.title_label = QtWidgets.QLabel(self)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.title_label.setWordWrap(True)
+        self.title_label.setFixedWidth(inner_w)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.title_label.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #1C1C19; background: transparent; border: none;"
+        )
+        vbox.addWidget(self.title_label)
+
+        self.body_label = QtWidgets.QLabel(self)
+        self.body_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.body_label.setWordWrap(True)
+        self.body_label.setFixedWidth(inner_w)
+        self.body_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.body_label.setStyleSheet(
+            "font-size: 12px; font-weight: 400; color: #5B5A55; background: transparent; border: none;"
+        )
+        vbox.addWidget(self.body_label)
+
+    def show_for_menu_action(
+        self,
+        menu: QtWidgets.QMenu,
+        action: QtGui.QAction,
+        title: str,
+        body: str,
+    ) -> None:
+        """Measure wrapped text and position the popover beside `menu` without overlapping it."""
+        inner_w = self._FIXED_WIDTH - 24
+        self.title_label.setText(title)
+        self.body_label.setText(body)
+        t_h = max(16, self.title_label.heightForWidth(inner_w))
+        b_h = max(16, self.body_label.heightForWidth(inner_w))
+        self.title_label.setFixedHeight(t_h)
+        self.body_label.setFixedHeight(b_h)
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
+
+        pop_w = self._FIXED_WIDTH
+        pop_h = max(44, 10 + t_h + 4 + b_h + 10 + 4)
+        self.setFixedSize(pop_w, pop_h)
+
+        m_top_left = menu.mapToGlobal(QtCore.QPoint(0, 0))
+        m_size = menu.size()
+        if m_size.width() <= 0 or m_size.height() <= 0:
+            m_size = menu.sizeHint()
+        menu_left = m_top_left.x()
+        menu_right = menu_left + m_size.width()
+        act_rect = menu.actionGeometry(action)
+        anchor_y = menu.mapToGlobal(act_rect.topLeft()).y() - 4
+
+        screen = QtGui.QGuiApplication.screenAt(m_top_left) or menu.screen()
+        avail = screen.availableGeometry() if screen is not None else QtCore.QRect(0, 0, 1440, 900)
+
+        left_x = menu_left - pop_w - self._GAP_PX
+        right_x = menu_right + self._GAP_PX
+        fits_left = left_x >= avail.left() + self._SCREEN_MARGIN_PX
+        fits_right = right_x + pop_w <= avail.right() - self._SCREEN_MARGIN_PX
+
+        if action.menu() is not None:
+            if fits_left:
+                x = left_x
+            elif fits_right:
+                x = right_x
+            else:
+                x = max(
+                    avail.left() + self._SCREEN_MARGIN_PX,
+                    min(left_x, avail.right() - pop_w - self._SCREEN_MARGIN_PX),
+                )
+        else:
+            if fits_right:
+                x = right_x
+            elif fits_left:
+                x = left_x
+            else:
+                x = max(
+                    avail.left() + self._SCREEN_MARGIN_PX,
+                    min(right_x, avail.right() - pop_w - self._SCREEN_MARGIN_PX),
+                )
+
+        y = max(
+            avail.top() + self._SCREEN_MARGIN_PX,
+            min(anchor_y, avail.bottom() - pop_h - self._SCREEN_MARGIN_PX),
+        )
+        self.move(x, y)
+        self.show()
+        self.raise_()
+
+
 class _CategoryFilterButton(QtWidgets.QToolButton):
     """Stay-open multi-select category & state filter popup button shared by Map and Queue bars."""
 
@@ -521,6 +777,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         on_solo_fn: Callable[[str, str], None],
         on_section_all_fn: Callable[[str], None],
         on_reset_all_fn: Callable[[], None],
+        on_section_extra_fn: Callable[[str], None] | None = None,
         max_width: int = 235,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
@@ -530,11 +787,13 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         self._on_toggle_fn = on_toggle_fn
         self._on_solo_fn = on_solo_fn
         self._on_section_all_fn = on_section_all_fn
+        self._on_section_extra_fn = on_section_extra_fn
         self._on_reset_all_fn = on_reset_all_fn
         self._schema_sig: tuple[Any, ...] | None = None
         self._checkboxes: dict[tuple[str, str], QtWidgets.QCheckBox] = {}
         self._only_buttons: dict[tuple[str, str], QtWidgets.QPushButton] = {}
         self._section_all_buttons: dict[str, QtWidgets.QPushButton] = {}
+        self._section_extra_buttons: dict[str, QtWidgets.QPushButton] = {}
         self._footer_summary_label: QtWidgets.QLabel | None = None
         self._reset_btn: QtWidgets.QPushButton | None = None
 
@@ -615,18 +874,18 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         )
         if is_filtered:
             self.setStyleSheet(
-                "QToolButton { background-color: #DBEAFE; color: #1E40AF; "
-                "border: 1px solid #93C5FD; border-radius: 4px; font-weight: 700; "
-                "font-size: 11.5px; padding: 2px 8px; }"
-                "QToolButton:hover { background-color: #BFDBFE; }"
+                f"QToolButton {{ background-color: {SELECTED_SAGE_BG}; color: {SAGE_DARK}; "
+                f"border: 1px solid #B7D3C2; border-radius: 4px; font-weight: 700; "
+                "font-size: 11.5px; padding: 3px 9px; }"
+                "QToolButton:hover { background-color: #D8E7DD; }"
                 "QToolButton::menu-indicator { image: none; }"
             )
         else:
             self.setStyleSheet(
-                "QToolButton { background-color: #FFFFFF; color: #0F172A; "
-                "border: 1px solid #CBD5E1; border-radius: 4px; font-weight: 600; "
-                "font-size: 11.5px; padding: 2px 8px; }"
-                "QToolButton:hover { background-color: #F8FAFC; }"
+                f"QToolButton {{ background-color: {PAPER_BG}; color: {INK_PRIMARY}; "
+                f"border: 1px solid {BORDER_CONTROL}; border-radius: 4px; font-weight: 600; "
+                "font-size: 11.5px; padding: 3px 9px; }"
+                "QToolButton:hover { background-color: #F5F4F0; }"
                 "QToolButton::menu-indicator { image: none; }"
             )
 
@@ -661,6 +920,14 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
             group = sender.property("filter_group")
             if isinstance(group, str) and group:
                 self._on_section_all_fn(group)
+
+    def _on_section_extra_clicked(self) -> None:
+        """Trigger the optional secondary section header action (e.g., `Any Tag`)."""
+        sender = self.sender()
+        if isinstance(sender, QtWidgets.QPushButton) and self._on_section_extra_fn is not None:
+            group = sender.property("filter_group")
+            if isinstance(group, str) and group:
+                self._on_section_extra_fn(group)
 
     def _on_checkbox_toggled(self, checked: bool) -> None:
         """Forward row checkbox state changes to the parent dialog filter handler."""
@@ -721,6 +988,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         self._checkboxes.clear()
         self._only_buttons.clear()
         self._section_all_buttons.clear()
+        self._section_extra_buttons.clear()
         self._footer_summary_label = None
         self._reset_btn = None
         self._clear_layout_items(self._panel_layout)
@@ -742,6 +1010,22 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
                 "font-size: 10.5px; font-weight: 700; color: #64748B; letter-spacing: 0.4px;"
             )
             hdr.addWidget(title_lbl, 1)
+
+            extra_lbl = sec.get("extra_label")
+            if extra_lbl:
+                extra_btn = QtWidgets.QPushButton(str(extra_lbl), self._panel)
+                extra_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+                extra_btn.setStyleSheet(
+                    "QPushButton { padding: 1px 6px; border: 1px solid #C4B5FD; border-radius: 3px; "
+                    "background: #F5F3FF; color: #5B21B6; font-size: 10.5px; font-weight: 600; }"
+                    "QPushButton:hover { background: #EDE9FE; }"
+                    "QPushButton:disabled { color: #94A3B8; background: #F8FAFC; border-color: #E2E8F0; }"
+                )
+                extra_btn.setEnabled(bool(sec.get("extra_enabled", True)))
+                extra_btn.setProperty("filter_group", group)
+                extra_btn.clicked.connect(self._on_section_extra_clicked)
+                hdr.addWidget(extra_btn, 0)
+                self._section_extra_buttons[group] = extra_btn
 
             all_btn = QtWidgets.QPushButton(str(sec.get("all_label", "All")), self._panel)
             all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -800,8 +1084,9 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         footer = QtWidgets.QHBoxLayout()
         footer.setContentsMargins(0, 2, 0, 0)
         footer.setSpacing(8)
+        unit_lbl = str(spec.get("unit_label", "bouts"))
         summary_lbl = QtWidgets.QLabel(
-            f"Showing {spec['n_shown']} / {spec['n_eligible']} bouts",
+            f"Showing {spec['n_shown']} / {spec['n_eligible']} {unit_lbl}",
             self._panel,
         )
         summary_lbl.setStyleSheet("font-size: 11.0px; font-weight: 600; color: #475569;")
@@ -834,6 +1119,9 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         sections: list[dict[str, Any]] = spec["sections"]
         for sec in sections:
             group = str(sec["group"])
+            extra_btn = self._section_extra_buttons.get(group)
+            if extra_btn is not None:
+                extra_btn.setEnabled(bool(sec.get("extra_enabled", True)))
             all_btn = self._section_all_buttons.get(group)
             if all_btn is not None:
                 all_btn.setEnabled(not bool(sec["is_default"]))
@@ -846,8 +1134,9 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
                     chk.setChecked(bool(row["checked"]))
                     chk.blockSignals(False)
         if self._footer_summary_label is not None:
+            unit_lbl = str(spec.get("unit_label", "bouts"))
             self._footer_summary_label.setText(
-                f"Showing {spec['n_shown']} / {spec['n_eligible']} bouts"
+                f"Showing {spec['n_shown']} / {spec['n_eligible']} {unit_lbl}"
             )
         if self._reset_btn is not None:
             self._reset_btn.setEnabled(bool(spec["is_filtered"]))
@@ -1039,8 +1328,8 @@ def _place_outside_top_legend(
         ax.set_title(
             title_text,
             fontsize=title_fontsize,
-            fontweight="bold",
-            color="#0F172A",
+            fontweight="medium",
+            color=INK_PRIMARY,
             pad=8.0,
         )
         return
@@ -1054,8 +1343,8 @@ def _place_outside_top_legend(
     ax.set_title(
         title_text,
         fontsize=title_fontsize,
-        fontweight="bold",
-        color="#0F172A",
+        fontweight="medium",
+        color=INK_PRIMARY,
         pad=title_pad,
     )
     ax.legend(
@@ -1064,14 +1353,87 @@ def _place_outside_top_legend(
         loc="lower center",
         bbox_to_anchor=(0.5, 1.01),
         ncol=leg_ncol,
-        fontsize=8.0,
+        fontsize=8.2,
         frameon=False,
-        handletextpad=0.30,
-        columnspacing=0.80,
+        handletextpad=0.50,
+        columnspacing=1.00,
         borderaxespad=0.0,
         labelspacing=0.25,
+        labelcolor=INK_SECONDARY,
         markerscale=0.85,
     )
+
+
+def _video_ethogram_target_height(n_animals: int, leg_rows: int) -> int:
+    """Compute a landscape-proportioned maximum pixel height for the Videos-mode ethogram.
+
+    Args:
+        n_animals: Number of animal lanes displayed on the ethogram.
+        leg_rows: Number of wrapped legend rows above the tracks.
+
+    Returns:
+        Clamped canvas height in logical pixels (`168..320`).
+    """
+    return max(168, min(320, 68 + max(1, int(n_animals)) * 36 + 17 * max(0, int(leg_rows))))
+
+
+def _place_video_timeline_legend(ax: Any, fig_w_in: float) -> tuple[float, int]:
+    """Wrap the Videos-mode ethogram legend cleanly above `ax` without shrinking axes width.
+
+    Args:
+        ax: Target inspection Matplotlib axes.
+        fig_w_in: Available logical figure width in inches.
+
+    Returns:
+        Tuple of `(top_pad_px, legend_rows)` for reserving headroom above the tracks.
+    """
+    old_leg = ax.get_legend()
+    if old_leg is not None:
+        old_leg.remove()
+    handles, labels = ax.get_legend_handles_labels()
+    if not labels:
+        return 0.0, 0
+    n_items = len(labels)
+    max_len = max((len(lbl) for lbl in labels), default=12)
+    col_w_in = max(0.90, 0.40 + 0.056 * max_len)
+    avail_w_in = max(1.4, float(fig_w_in) - 0.24)
+    leg_ncol = max(1, min(n_items, int(avail_w_in // col_w_in)))
+    leg_rows = (n_items + leg_ncol - 1) // leg_ncol
+    leg = ax.legend(
+        handles,
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 0.992),
+        bbox_transform=ax.figure.transFigure,
+        ncol=leg_ncol,
+        fontsize=8.2,
+        frameon=False,
+        handlelength=1.4,
+        handletextpad=0.50,
+        columnspacing=1.05,
+        borderaxespad=0.0,
+        labelspacing=0.25,
+        labelcolor=INK_SECONDARY,
+    )
+    leg.set_in_layout(False)
+    return 8.0 + 16.5 * leg_rows, leg_rows
+
+
+def _apply_video_timeline_xlabel(ax: Any, max_f: int, fig_w_in: float) -> None:
+    """Set the Videos-mode ethogram x-axis label sized cleanly for `fig_w_in`.
+
+    Args:
+        ax: Target inspection Matplotlib axes.
+        max_f: Maximum frame index on the video timeline.
+        fig_w_in: Available logical figure width in inches.
+    """
+    if float(fig_w_in) < 3.4:
+        lbl = f"Frame (0\u2013{max_f}, {max_f / 30.0:.0f}s \u2022 scrub)"
+        fs = 8.5
+    else:
+        lbl = f"Frame (0\u2013{max_f} = {max_f / 30.0:.0f}s \u2022 click to scrub)"
+        fs = 8.8
+    ax.set_xlabel(lbl, fontsize=fs, fontweight="regular", color=INK_SECONDARY)
 
 
 class _InteractiveAggCanvas(QtWidgets.QWidget):
@@ -1105,6 +1467,8 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         interactive_x_scrub: bool = False,
         interactive_y_pick: bool = False,
         on_before_layout: Callable[[float], None] | None = None,
+        on_resized: Callable[[int, int], None] | None = None,
+        top_pad_px: float = 0.0,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -1115,7 +1479,10 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         self._interactive_x_scrub = interactive_x_scrub
         self._interactive_y_pick = interactive_y_pick
         self._on_before_layout = on_before_layout
+        self._on_resized = on_resized
+        self._top_pad_px = max(0.0, float(top_pad_px))
         self._drag_mode: ScatterDragMode = "box"
+        self._last_click_y: float | None = None
         self._pixmap: QtGui.QPixmap | None = None
         self._pick_coords: np.ndarray | None = None
         self._pick_global_indices: np.ndarray | None = None
@@ -1162,6 +1529,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
 
     @property
     def drag_mode(self) -> ScatterDragMode:
+        """Return active left-drag scatter interaction mode (`box`, `lasso`, or `zoom`)."""
         return self._drag_mode
 
     def set_drag_mode(self, mode: ScatterDragMode) -> None:
@@ -1177,6 +1545,14 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
     def mark_layout_dirty(self) -> None:
         """Request `tight_layout` recalculation at the exact widget geometry on next render."""
         self._layout_dirty = True
+
+    def set_top_pad_px(self, top_pad_px: float) -> None:
+        """Set top padding in logical pixels reserved above the axes for outside legends.
+
+        Args:
+            top_pad_px: Non-negative pixel reserve at the top of the figure.
+        """
+        self._top_pad_px = max(0.0, float(top_pad_px))
 
     def set_pick_points(
         self,
@@ -1199,6 +1575,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         self._is_disposed = True
         self._render_pending = False
         self._on_before_layout = None
+        self._on_resized = None
         self._idle_render_timer.stop()
         self._resize_timer.stop()
         self._viewport_timer.stop()
@@ -1243,16 +1620,27 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         self.figure.set_dpi(base_dpi * dpr)
         self.figure.set_size_inches(w_log / base_dpi, h_log / base_dpi, forward=False)
         layout_key = (w_log, h_log, round(dpr, 3))
-        if self._layout_dirty or layout_key != self._last_layout_key:
-            if self._on_before_layout is not None:
-                self._on_before_layout(w_log / base_dpi)
-            with contextlib.suppress(Exception), warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                self.figure.tight_layout(pad=0.65)
-            self._last_layout_key = layout_key
-            self._layout_dirty = False
         try:
-            self._agg.draw()
+            with matplotlib.rc_context(BALE_MPL_RC):
+                if self._layout_dirty or layout_key != self._last_layout_key:
+                    self.figure.subplots_adjust(left=0.125, right=0.95, bottom=0.12, top=0.90)
+                    if self._on_before_layout is not None:
+                        self._on_before_layout(w_log / base_dpi)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        try:
+                            if self._top_pad_px > 0.0:
+                                top_frac = max(
+                                    0.55, 1.0 - (self._top_pad_px / max(1.0, float(h_log)))
+                                )
+                                self.figure.tight_layout(pad=0.65, rect=(0.0, 0.0, 1.0, top_frac))
+                            else:
+                                self.figure.tight_layout(pad=0.65)
+                        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+                            logger.debug("Skipping transient tight_layout failure during resize")
+                    self._last_layout_key = layout_key
+                    self._layout_dirty = False
+                self._agg.draw()
             buf = self._agg.buffer_rgba()
             w_px, h_px = self._agg.get_width_height()
             qimg = QtGui.QImage(
@@ -1281,12 +1669,20 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         super().resizeEvent(event)
         if self._is_disposed:
             return
+        if self._on_resized is not None:
+            self._on_resized(self.width(), self.height())
         if self._pixmap is None or self._pixmap.isNull() or not self.isVisible():
             self.draw_idle()
         else:
             self._viewport_timer.stop()
             self._resize_timer.start()
             self.update()
+
+    def showEvent(self, event: QtGui.QShowEvent) -> None:
+        """Position any child canvas overlays as soon as initial widget geometry is ready."""
+        super().showEvent(event)
+        if not self._is_disposed and self._on_resized is not None:
+            self._on_resized(self.width(), self.height())
 
     def leaveEvent(self, event: QtCore.QEvent) -> None:
         """Clear in-canvas scatter hover callout cleanly on cursor exit (zero NSWindow tooltip moves)."""
@@ -1439,6 +1835,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
     def _emit_x_at_pos(self, pos: QtCore.QPointF) -> None:
         pt = self._screen_to_data(pos)
         if pt is not None:
+            self._last_click_y = pt[1]
             self.x_value_clicked.emit(pt[0])
 
     def _emit_y_at_pos(self, pos: QtCore.QPointF) -> None:
@@ -1516,6 +1913,41 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
             max(1.0, float(bbox.height)),
         )
 
+    def _zoom_anchor_for_screen_pos(self, pos: QtCore.QPointF) -> tuple[float, float]:
+        """Return clamped data-space zoom anchor `(xa, ya)` for widget coordinates `pos`."""
+        pt = self._screen_to_data(pos)
+        x0, x1 = self.ax.get_xlim()
+        y0, y1 = self.ax.get_ylim()
+        if pt is None:
+            return 0.5 * (float(x0) + float(x1)), 0.5 * (float(y0) + float(y1))
+        xmin, xmax = sorted((float(x0), float(x1)))
+        ymin, ymax = sorted((float(y0), float(y1)))
+        return min(max(pt[0], xmin), xmax), min(max(pt[1], ymin), ymax)
+
+    def event(self, event: QtCore.QEvent) -> bool:
+        """Handle macOS/trackpad native pinch-to-zoom gestures on interactive scatter maps."""
+        if (
+            self._interactive_scatter
+            and event.type() == QtCore.QEvent.Type.NativeGesture
+            and isinstance(event, QtGui.QNativeGestureEvent)
+        ):
+            gesture_type = event.gestureType()
+            if gesture_type in (
+                QtCore.Qt.NativeGestureType.BeginNativeGesture,
+                QtCore.Qt.NativeGestureType.EndNativeGesture,
+            ):
+                event.accept()
+                return True
+            if gesture_type == QtCore.Qt.NativeGestureType.ZoomNativeGesture:
+                value = float(event.value())
+                if math.isfinite(value) and value != 0.0:
+                    scale = float(math.exp(-max(-2.0, min(2.0, value * 1.5))))
+                    xa, ya = self._zoom_anchor_for_screen_pos(event.position())
+                    self.wheel_zoomed.emit(xa, ya, scale)
+                    event.accept()
+                    return True
+        return super().event(event)
+
     def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
         if not self._interactive_scatter:
             super().wheelEvent(event)
@@ -1528,17 +1960,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
             return
         steps = max(-3.0, min(3.0, dy / 120.0))
         scale = float(0.84**steps)
-        pt = self._screen_to_data(event.position())
-        x0, x1 = self.ax.get_xlim()
-        y0, y1 = self.ax.get_ylim()
-        if pt is None:
-            xa = 0.5 * (float(x0) + float(x1))
-            ya = 0.5 * (float(y0) + float(y1))
-        else:
-            xmin, xmax = sorted((float(x0), float(x1)))
-            ymin, ymax = sorted((float(y0), float(y1)))
-            xa = min(max(pt[0], xmin), xmax)
-            ya = min(max(pt[1], ymin), ymax)
+        xa, ya = self._zoom_anchor_for_screen_pos(event.position())
         self.wheel_zoomed.emit(xa, ya, scale)
         event.accept()
 
@@ -1650,6 +2072,11 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
             event.accept()
             return
 
+        if not self._interactive_scatter and btn == Qt.MouseButton.RightButton:
+            self.context_menu_requested.emit(event.globalPosition().toPoint(), -1)
+            event.accept()
+            return
+
         if btn == Qt.MouseButton.LeftButton:
             if self._interactive_x_scrub and self._scrubbing_x:
                 self._scrubbing_x = False
@@ -1714,6 +2141,47 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         super().mouseReleaseEvent(event)
 
 
+_BUSY_SPINNER_CACHE: tuple[int, list[QtGui.QIcon]] | None = None
+
+
+def _get_busy_spinner_icons() -> list[QtGui.QIcon]:
+    """Return cached 12-frame HiDPI spinner icons for the active background button."""
+    global _BUSY_SPINNER_CACHE
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        return []
+    app_id = id(app)
+    if _BUSY_SPINNER_CACHE is not None and _BUSY_SPINNER_CACHE[0] == app_id:
+        return _BUSY_SPINNER_CACHE[1]
+
+    icons: list[QtGui.QIcon] = []
+    arc_rect = QtCore.QRectF(2.0, 2.0, 10.0, 10.0)
+    track_pen = QtGui.QPen(QtGui.QColor("#BFDBFE"), 2.0)
+    arc_pen = QtGui.QPen(QtGui.QColor("#1D4ED8"), 2.2)
+    arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+
+    for step in range(12):
+        pm = QtGui.QPixmap(28, 28)
+        pm.fill(Qt.GlobalColor.transparent)
+        pm.setDevicePixelRatio(2.0)
+        painter = QtGui.QPainter(pm)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(track_pen)
+        painter.drawEllipse(arc_rect)
+        painter.setPen(arc_pen)
+        painter.drawArc(arc_rect, (90 - step * 30) * 16, -110 * 16)
+        painter.end()
+
+        icon = QtGui.QIcon()
+        icon.addPixmap(pm, QtGui.QIcon.Mode.Normal, QtGui.QIcon.State.Off)
+        # Keep the active blue spinner vibrant while the busy button is disabled.
+        icon.addPixmap(pm, QtGui.QIcon.Mode.Disabled, QtGui.QIcon.State.Off)
+        icons.append(icon)
+
+    _BUSY_SPINNER_CACHE = (app_id, icons)
+    return icons
+
+
 class BaleDialog(QtWidgets.QDialog):
     """Simplified, fast non-modal companion window for triaging labels & predictions in JABS."""
 
@@ -1747,6 +2215,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._queue_filter: QueueFilterMode = "needs_review"
         self._selected_class_filters: set[str] | None = None
         self._selected_state_filters: set[str] | None = None
+        self._selected_tag_filters: set[str] | None = None
         self._selected_cohort_filters: set[str] | None = None
         self._inspector_view: InspectorViewMode = "prob"
         self._subtypes_scope: SubtypeScope = "pos_only"
@@ -1769,7 +2238,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Fast in-place triage state (< 25 ms per edit without cold 5-fold CV reload)
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
-        self._undo_stack = BaleUndoStack()
+        self._undo_stack = BaleUndoStack(max_depth=200)
         self._ui_undo_history: list[dict[str, Any]] = []
         self._reviewed_bout_ids: set[int] = set()
         self._examined_only_bout_ids: set[int] = set()
@@ -1783,6 +2252,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._reselect_bout_key_on_finish: tuple[str, int, int, int] | None = None
         self._pending_recalc_count: int = 0
         self._external_labels_dirty: bool = False
+        self._video_labels_dirty: bool = False
         self._ignoring_self_label_signal: bool = False
         self._ignoring_self_seek_signal: bool = False
         self._central_widget_connections: list[tuple[Any, Any]] = []
@@ -1791,10 +2261,26 @@ class BaleDialog(QtWidgets.QDialog):
         self._bout_seek_epoch: int = 0
         self._video_seek_epoch: int = 0
 
-        # Advanced overrides (tucked inside Options menu)
-        self._proj_method: ProjectionMethod = "pca"
+        # Advanced overrides (tucked inside Settings menu)
+        self._proj_method: ProjectionMethod = "spatial"
+        self._proj_method_by_mode: dict[str, ProjectionMethod] = {
+            "audit": "spatial",
+            "predict": "spatial",
+            "subtypes": "pca",
+        }
         self._last_feature_proj: Literal["pca", "mds", "tsne"] = "pca"
+        self._diagnosis_details_expanded: bool = False
+        self._show_map_legend: bool = True
+        self._last_external_sync_auto_advanced: bool = False
+        self._options_menu: QtWidgets.QMenu | None = None
+        self._cv_badge_last_counts: tuple[int, bool, bool] | None = None
         self._proj_menu_actions: dict[str, QtGui.QAction] = {}
+        self._space_menu_actions: dict[str, QtGui.QAction] = {}
+        self._proj_menu: QtWidgets.QMenu | None = None
+        self._space_menu: QtWidgets.QMenu | None = None
+        self._color_menu: QtWidgets.QMenu | None = None
+        self._send_queue_action: QtGui.QAction | None = None
+        self._export_action: QtGui.QAction | None = None
         self._space_override: Literal["auto", "classifier", "unsupervised", "rf_proximity"] = (
             "auto"
         )
@@ -1825,9 +2311,12 @@ class BaleDialog(QtWidgets.QDialog):
         self._video_source: VideoMetricSource = "predictions"
         self._video_preset: VideoScreeningPreset = "all"
         self._video_unlabeled_only: bool = False
+        self._video_unseen_only: bool = True
+        self._selected_video_tag_filters: set[str] | None = None
         self._video_lasso_selected: set[str] = set()
         self._selected_video_name: str | None = None
         self._video_scrubbed_frame: int | None = None
+        self._video_scrubbed_identity: int | None = None
         self._video_table_sort_col: int = 2  # Default: Frames (%) descending
         self._video_table_sort_order: Qt.SortOrder = Qt.SortOrder.DescendingOrder
         self._video_scatter_coords: np.ndarray | None = None
@@ -1839,9 +2328,27 @@ class BaleDialog(QtWidgets.QDialog):
         self._scatter_legend_title: str = ""
         self._scatter_legend_title_fontsize: float = 11.5
         self._scatter_outside_legend_active: bool = False
+        self._insp_video_legend_active: bool = False
+        self._insp_video_max_frame: int = 1800
+        self._insp_video_n_animals: int = 4
+        self._insp_video_idents: list[int] = [0]
         self._video_table_mouse_press_btn: Qt.MouseButton | None = None
-        self._pending_video_click_already_sought_row: int | None = None
+        self._video_table_mouse_press_col: int | None = None
+        self._seen_video_names: set[str] = set()
+        self._pinned_todo_video_names: set[str] = set()
+        self._pending_video_click_already_sought_name: str | None = None
         self._pending_select_video_after_refresh: str | None = None
+
+        self._menu_help_popover = _MenuHelpPopover(self)
+        self._menu_help_popover.hide()
+        self._menu_help_show_timer = QtCore.QTimer(self)
+        self._menu_help_show_timer.setSingleShot(True)
+        self._menu_help_show_timer.timeout.connect(self._show_pending_menu_help)
+        self._menu_help_hide_timer = QtCore.QTimer(self)
+        self._menu_help_hide_timer.setSingleShot(True)
+        self._menu_help_hide_timer.timeout.connect(self._check_hide_menu_help)
+        self._menu_help_pending: tuple[QtWidgets.QMenu, QtGui.QAction] | None = None
+        self._menu_help_active_menu: QtWidgets.QMenu | None = None
 
         self._build_ui()
         self._apply_initial_window_geometry()
@@ -1863,6 +2370,10 @@ class BaleDialog(QtWidgets.QDialog):
         self._init_refresh_timer.setSingleShot(True)
         self._init_refresh_timer.timeout.connect(self._on_initial_refresh_timeout)
         self._init_refresh_timer.start(60)
+        self._busy_spinner_frame: int = 0
+        self._busy_spinner_timer = QtCore.QTimer(self)
+        self._busy_spinner_timer.setInterval(80)
+        self._busy_spinner_timer.timeout.connect(self._on_busy_spinner_tick)
 
     def _apply_default_splitter_sizes(
         self, total_w: int | None = None, total_h: int | None = None
@@ -1895,63 +2406,45 @@ class BaleDialog(QtWidgets.QDialog):
     # UI Construction (Clean, Minimalist, Progressive Disclosure)
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        self.setStyleSheet(
-            """
-            QDialog { background-color: #FFFFFF; color: #0F172A; }
-            /* the dialog is light in every system appearance, so controls that would
-               otherwise take the system text color (white in dark mode) get dark text */
-            QComboBox, QPushButton, QToolButton { color: #0F172A; }
-            QComboBox:disabled, QPushButton:disabled, QToolButton:disabled { color: #94A3B8; }
-            QComboBox QAbstractItemView { color: #0F172A; background-color: #FFFFFF; }
-            QPushButton#modePill {
-                background-color: #F1F5F9;
-                color: #334155;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                padding: 5px 13px;
-                font-weight: 600;
-            }
-            QPushButton#modePill:checked {
-                background-color: #1E40AF;
-                color: #FFFFFF;
-                border-color: #1E40AF;
-            }
-            QPushButton#subPill {
-                background-color: #F8FAFC;
-                color: #475569;
-                border: 1px solid #CBD5E1;
-                border-radius: 5px;
-                padding: 3px 10px;
-                font-weight: 600;
-            }
-            QPushButton#subPill:checked {
-                background-color: #0F172A;
-                color: #FFFFFF;
-                border-color: #0F172A;
-            }
-            """
-        )
+        self.setObjectName("baleDialog")
+        self.setStyleSheet(DIALOG_WINDOW_QSS)
 
-        root_layout = QtWidgets.QVBoxLayout(self)
+        outer_layout = QtWidgets.QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        self._bale_root = QtWidgets.QWidget(self)
+        self._bale_root.setObjectName("baleRoot")
+        self._bale_root.setStyleSheet(DIALOG_QSS)
+        outer_layout.addWidget(self._bale_root)
+
+        root_layout = QtWidgets.QVBoxLayout(self._bale_root)
         root_layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetDefaultConstraint)
-        root_layout.setContentsMargins(10, 8, 10, 8)
-        root_layout.setSpacing(6)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
 
-        # 1. Clean Top Bar (Responsive Wrapping FlowLayout: Behavior + 3-Mode Pills + CV + Undo/Recalc + Options)
+        # 1. Calm Editorial Top Bar (Behavior + Underline Tabs + CV + Undo/Recalc + Settings)
         top_bar = QtWidgets.QFrame()
-        top_bar.setStyleSheet(
-            "QFrame { background-color: #F8FAFC; border-bottom: 1px solid #E2E8F0; border-radius: 6px; }"
-        )
+        top_bar.setObjectName("baleTopBar")
+        top_bar.setStyleSheet(TOP_BAR_QSS)
         top_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Minimum,
         )
-        tb = _FlowLayout(top_bar, h_spacing=7, v_spacing=5)
-        tb.setContentsMargins(10, 6, 10, 6)
+        tb = _FlowLayout(top_bar, h_spacing=8, v_spacing=4)
+        tb.setContentsMargins(16, 5, 16, 5)
 
-        beh_lbl = QtWidgets.QLabel("Behavior:")
-        beh_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
-        tb.addWidget(beh_lbl)
+        self.beh_lbl = QtWidgets.QLabel("Behavior:")
+        self.beh_lbl.setStyleSheet(f"font-weight: 600; color: {INK_MUTED}; border: none;")
+        tb.addWidget(self.beh_lbl)
+
+        self.behavior_title_lbl = QtWidgets.QLabel("")
+        self.behavior_title_lbl.setStyleSheet(
+            f"font-weight: 600; color: {INK_PRIMARY}; font-size: 14px; "
+            "border: none; padding-right: 8px;"
+        )
+        self.behavior_title_lbl.setVisible(False)
+        tb.addWidget(self.behavior_title_lbl)
 
         self.behavior_combo = QtWidgets.QComboBox()
         self.behavior_combo.setMinimumWidth(110)
@@ -1966,38 +2459,35 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.mode_group = QtWidgets.QButtonGroup(self)
         self.mode_group.setExclusive(True)
-        self.mode_audit_btn = QtWidgets.QPushButton("1. Audit Labels")
+        self.mode_audit_btn = QtWidgets.QPushButton("Labels")
         self.mode_audit_btn.setObjectName("modePill")
         self.mode_audit_btn.setCheckable(True)
         self.mode_audit_btn.setChecked(True)
         self.mode_audit_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.mode_audit_btn.setToolTip(
-            "Find human labels that look mislabeled or have sloppy start/end boundaries"
+            "Review human labels that look mislabeled or need boundary trimming"
         )
 
-        self.mode_predict_btn = QtWidgets.QPushButton("2. Review Predictions")
+        self.mode_predict_btn = QtWidgets.QPushButton("Predictions")
         self.mode_predict_btn.setObjectName("modePill")
         self.mode_predict_btn.setCheckable(True)
         self.mode_predict_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.mode_predict_btn.setToolTip(
-            "Inspect classifier predictions and turn false-positives or uncertain bouts into training labels"
+            "Inspect classifier predictions and turn false-positives or uncertain clips into labels"
         )
 
-        self.mode_subtypes_btn = QtWidgets.QPushButton("3. Sub-Types")
+        self.mode_subtypes_btn = QtWidgets.QPushButton("Groups")
         self.mode_subtypes_btn.setObjectName("modePill")
         self.mode_subtypes_btn.setCheckable(True)
         self.mode_subtypes_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.mode_subtypes_btn.setToolTip(
-            "Explore unsupervised behavioral sub-clusters and kinematic outliers"
-        )
+        self.mode_subtypes_btn.setToolTip("Explore behavior sub-types and unusual motion patterns")
 
-        self.mode_videos_btn = QtWidgets.QPushButton("4. Videos")
+        self.mode_videos_btn = QtWidgets.QPushButton("Videos")
         self.mode_videos_btn.setObjectName("modePill")
         self.mode_videos_btn.setCheckable(True)
         self.mode_videos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.mode_videos_btn.setToolTip(
-            "Screen whole videos by total behavior frames, bout counts, zero-behavior videos, "
-            "and 50k-style outlier detection criteria"
+            "Screen whole videos by behavior time, clip counts, zero-behavior videos, and rare videos"
         )
 
         self.mode_group.addButton(self.mode_audit_btn, 0)
@@ -2013,46 +2503,43 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.cv_badge = QtWidgets.QLabel("CV Tracks: --")
         self.cv_badge.setStyleSheet(
-            "padding: 4px 9px; border-radius: 5px; background-color: #E2E8F0; "
-            "color: #1E293B; font-weight: 700;"
+            f"padding: 3px 9px; border-radius: 5px; background-color: #F6F0DF; "
+            f"color: {AMBER_TEXT}; font-weight: 600;"
         )
+        self.cv_badge.setVisible(False)
         tb.addWidget(self.cv_badge)
 
-        self.undo_btn = QtWidgets.QPushButton("↶ Undo")
+        self.undo_btn = QtWidgets.QPushButton("↶")
         self.undo_btn.setEnabled(False)
         self.undo_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.undo_btn.setToolTip("Undo last triage step or label change (⌘Z / Ctrl+Z)")
+        self.undo_btn.setStyleSheet(UTIL_BTN_QSS)
+        self.undo_btn.setToolTip("Undo last label change (⌘Z / Ctrl+Z)")
         self.undo_btn.clicked.connect(self._on_undo_clicked)
         tb.addWidget(self.undo_btn)
 
-        self.recalc_btn = QtWidgets.QPushButton("↻ Recalculate")
+        self.recalc_btn = QtWidgets.QPushButton("↻")
         self.recalc_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.recalc_btn.setIconSize(QtCore.QSize(14, 14))
+        self.recalc_btn.setStyleSheet(UTIL_BTN_QSS)
         self.recalc_btn.setToolTip(
-            "Re-run cross-validation diagnostic scoring & 2D map from current disk labels [R]"
+            "Re-run cross-validation scores and update the map from disk labels [R]"
         )
         self.recalc_btn.clicked.connect(self._on_recalc_btn_clicked)
         tb.addWidget(self.recalc_btn)
 
         self.options_btn = QtWidgets.QToolButton()
-        self.options_btn.setText("Options ▾")
+        self.options_btn.setText("Settings ▾")
         self.options_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.options_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.options_btn.setStyleSheet(
-            "QToolButton { padding: 4px 10px; border: 1px solid #CBD5E1; "
-            "border-radius: 5px; background-color: #FFFFFF; font-weight: 600; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
+        self.options_btn.setStyleSheet(SETTINGS_BTN_QSS)
+        self.options_btn.setToolTip("Map settings, triage preferences, CV status, and export")
         self._build_options_menu()
         tb.addWidget(self.options_btn)
 
-        self.help_btn = QtWidgets.QPushButton("? Help")
+        self.help_btn = QtWidgets.QPushButton("?")
         self.help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.help_btn.setStyleSheet(
-            "QPushButton { padding: 4px 10px; border: 1px solid #CBD5E1; "
-            "border-radius: 5px; background-color: #FFFFFF; font-weight: 600; color: #1E40AF; }"
-            "QPushButton:hover { background-color: #EFF6FF; border-color: #93C5FD; }"
-        )
-        self.help_btn.setToolTip("Open the BALE (Bout & Label Explorer) User Guide")
+        self.help_btn.setStyleSheet(UTIL_BTN_QSS)
+        self.help_btn.setToolTip("Open the BALE User Guide")
         self.help_btn.clicked.connect(self._open_help_guide)
         tb.addWidget(self.help_btn)
 
@@ -2060,18 +2547,17 @@ class BaleDialog(QtWidgets.QDialog):
 
         # 1b. Slim Progressive-Disclosure Sub-Types Bar (Visible ONLY in 3. Sub-Types mode)
         self.subtypes_bar = QtWidgets.QFrame()
-        self.subtypes_bar.setStyleSheet(
-            "QFrame { background-color: #F1F5F9; border: none; border-radius: 5px; }"
-        )
+        self.subtypes_bar.setObjectName("baleSubBar")
+        self.subtypes_bar.setStyleSheet(SUB_BAR_QSS)
         self.subtypes_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Minimum,
         )
         stb = _FlowLayout(self.subtypes_bar, h_spacing=7, v_spacing=4)
-        stb.setContentsMargins(10, 4, 10, 4)
+        stb.setContentsMargins(16, 4, 16, 4)
 
         scope_lbl = QtWidgets.QLabel("Scope:")
-        scope_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        scope_lbl.setStyleSheet(f"font-weight: 600; color: {INK_SECONDARY}; border: none;")
         stb.addWidget(scope_lbl)
 
         self.subtypes_scope_combo = QtWidgets.QComboBox()
@@ -2089,7 +2575,7 @@ class BaleDialog(QtWidgets.QDialog):
         stb.addWidget(self.subtypes_scope_combo)
 
         lens_lbl = QtWidgets.QLabel("Lens:")
-        lens_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        lens_lbl.setStyleSheet(f"font-weight: 600; color: {INK_SECONDARY}; border: none;")
         stb.addWidget(lens_lbl)
 
         self.subtypes_lens_combo = QtWidgets.QComboBox()
@@ -2098,45 +2584,47 @@ class BaleDialog(QtWidgets.QDialog):
         self.subtypes_lens_combo.setSizeAdjustPolicy(
             QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
-        self.subtypes_lens_combo.addItem("Intrinsic Kinematics", "intrinsic")
-        self.subtypes_lens_combo.addItem("Locomotion & Turn", "locomotion")
-        self.subtypes_lens_combo.addItem("Core Body Posture", "posture")
-        self.subtypes_lens_combo.addItem("Social & Huddle", "social")
-        self.subtypes_lens_combo.addItem("Classifier-Weighted", "classifier_weighted")
-        self.subtypes_lens_combo.addItem("RF Leaf Proximity", "rf_proximity")
+        self.subtypes_lens_combo.addItem("All Movement", "intrinsic")
+        self.subtypes_lens_combo.addItem("Speed & Turning", "locomotion")
+        self.subtypes_lens_combo.addItem("Body Posture", "posture")
+        self.subtypes_lens_combo.addItem("Social Distance", "social")
+        self.subtypes_lens_combo.addItem("Model-Weighted", "classifier_weighted")
+        self.subtypes_lens_combo.addItem("Model Similarity", "rf_proximity")
         self.subtypes_lens_combo.setToolTip(
-            "Choose which ethological feature lens defines behavioral sub-types"
+            "Choose which movement measurements separate bouts into groups"
         )
         self.subtypes_lens_combo.currentIndexChanged.connect(self._on_subtypes_lens_combo_changed)
         stb.addWidget(self.subtypes_lens_combo)
 
-        k_lbl = QtWidgets.QLabel("Clusters:")
-        k_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        k_lbl = QtWidgets.QLabel("Groups:")
+        k_lbl.setStyleSheet(f"font-weight: 600; color: {INK_SECONDARY}; border: none;")
         stb.addWidget(k_lbl)
 
         self.subtypes_k_combo = QtWidgets.QComboBox()
         self.subtypes_k_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.subtypes_k_combo.setMinimumContentsLength(7)
+        self.subtypes_k_combo.setMinimumContentsLength(8)
         self.subtypes_k_combo.setSizeAdjustPolicy(
             QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.subtypes_k_combo.addItem("Auto (2\u20136)", None)
         for k_val in range(2, 7):
-            self.subtypes_k_combo.addItem(f"k = {k_val}", k_val)
+            self.subtypes_k_combo.addItem(f"{k_val} groups", k_val)
         self.subtypes_k_combo.setToolTip(
-            "Override Ward.D2 sub-type cluster count k or auto-select via Silhouette + Elbow"
+            "Choose how many movement groups to form, or let BALE pick automatically"
         )
         self.subtypes_k_combo.currentIndexChanged.connect(self._on_subtypes_controls_changed)
         stb.addWidget(self.subtypes_k_combo)
 
         self.subtypes_summary_lbl = _ElidedLabel("")
-        self.subtypes_summary_lbl.setStyleSheet("color: #334155; font-size: 11.5px; border: none;")
+        self.subtypes_summary_lbl.setStyleSheet(
+            f"color: {INK_SECONDARY}; font-size: 11.5px; border: none;"
+        )
         stb.addWidget(self.subtypes_summary_lbl)
 
         self.cage_skew_badge = QtWidgets.QLabel("")
         self.cage_skew_badge.setStyleSheet(
-            "background-color: #FEF3C7; color: #92400E; border: none; "
-            "border-radius: 4px; padding: 2px 8px; font-weight: 700; font-size: 11px;"
+            f"background-color: #F6F0DF; color: {AMBER_TEXT}; border: none; "
+            "border-radius: 4px; padding: 2px 8px; font-weight: 600; font-size: 11px;"
         )
         self.cage_skew_badge.setVisible(False)
         stb.addWidget(self.cage_skew_badge)
@@ -2146,18 +2634,17 @@ class BaleDialog(QtWidgets.QDialog):
 
         # 1c. Slim Progressive-Disclosure Whole-Video Screener Bar (Visible ONLY in 4. Videos mode)
         self.videos_bar = QtWidgets.QFrame()
-        self.videos_bar.setStyleSheet(
-            "QFrame { background-color: #F1F5F9; border: none; border-radius: 5px; }"
-        )
+        self.videos_bar.setObjectName("baleSubBar")
+        self.videos_bar.setStyleSheet(SUB_BAR_QSS)
         self.videos_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Minimum,
         )
         vtb = _FlowLayout(self.videos_bar, h_spacing=7, v_spacing=4)
-        vtb.setContentsMargins(10, 4, 10, 4)
+        vtb.setContentsMargins(16, 4, 16, 4)
 
         vsrc_lbl = QtWidgets.QLabel("Source:")
-        vsrc_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        vsrc_lbl.setStyleSheet(f"font-weight: 600; color: {INK_SECONDARY}; border: none;")
         vtb.addWidget(vsrc_lbl)
 
         self.videos_source_combo = QtWidgets.QComboBox()
@@ -2169,13 +2656,13 @@ class BaleDialog(QtWidgets.QDialog):
         self.videos_source_combo.addItem("Predictions", "predictions")
         self.videos_source_combo.addItem("Human Labels", "labels")
         self.videos_source_combo.setToolTip(
-            "Choose whether whole-video counts & 50k screening use classifier predictions or human labels"
+            "Choose whether whole-video counts and screening use classifier predictions or human labels"
         )
         self.videos_source_combo.currentIndexChanged.connect(self._on_video_source_changed)
         vtb.addWidget(self.videos_source_combo)
 
         vpre_lbl = QtWidgets.QLabel("Filter:")
-        vpre_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        vpre_lbl.setStyleSheet(f"font-weight: 600; color: {INK_SECONDARY}; border: none;")
         vtb.addWidget(vpre_lbl)
 
         self.videos_preset_combo = QtWidgets.QComboBox()
@@ -2186,22 +2673,22 @@ class BaleDialog(QtWidgets.QDialog):
         self.videos_preset_combo.setMaximumWidth(210)
         for p_lbl, p_key in (
             ("All Videos", "all"),
-            ("50k Outliers (E1\u2013E4)", "any_outlier"),
-            ("E1 \u2022 Most Frames (%)", "high_frames"),
-            ("E1 \u2022 Most Bouts", "high_bouts"),
-            ("E2 \u2022 Longest Bout", "long_bout"),
-            ("E3a \u2022 Low-Conf Beh", "low_conf_pos"),
-            ("E3b \u2022 Near-Miss None", "low_conf_none"),
-            ("E4 \u2022 Fragile / Disagree", "fragile"),
-            ("E5 \u2022 Zero Behavior", "zero_all"),
-            ("E5 \u2022 Zero (High-Conf)", "zero_high_conf"),
+            ("Unusual Videos (All)", "any_outlier"),
+            ("High Behavior Time (%)", "high_frames"),
+            ("High Bout Count", "high_bouts"),
+            ("Long Bout", "long_bout"),
+            ("Uncertain Bouts", "low_conf_pos"),
+            ("Possible Missed Bouts", "low_conf_none"),
+            ("Borderline Filter Shift", "fragile"),
+            ("Zero Behavior", "zero_all"),
+            ("Zero (High Conf)", "zero_high_conf"),
             ("Unlabeled w/ Behavior", "unlabeled_with_behavior"),
             ("Labeled Only", "labeled_only"),
+            ("Has Hashtag / Comment", "has_comment"),
         ):
             self.videos_preset_combo.addItem(p_lbl, p_key)
         self.videos_preset_combo.setToolTip(
-            "Select videos using the same 50k screening outlier buckets (E1\u2013E5), "
-            "high frames/bouts, or zero-behavior filters"
+            "Filter videos by behavior amount, uncertain predictions, possible missed bouts, hashtags, or zero behavior"
         )
         self.videos_preset_combo.currentIndexChanged.connect(self._on_video_preset_changed)
         vtb.addWidget(self.videos_preset_combo)
@@ -2216,157 +2703,69 @@ class BaleDialog(QtWidgets.QDialog):
         self.videos_unlabeled_btn.toggled.connect(self._on_video_unlabeled_toggled)
         vtb.addWidget(self.videos_unlabeled_btn)
 
+        self.videos_tag_filter_btn = _CategoryFilterButton(
+            get_spec_fn=self._build_video_tag_filter_spec,
+            on_toggle_fn=self._on_video_tag_item_toggled,
+            on_solo_fn=self._on_video_tag_item_soloed,
+            on_section_all_fn=self._on_video_tag_section_all,
+            on_section_extra_fn=self._on_video_tag_section_extra,
+            on_reset_all_fn=self._on_video_tag_reset_all,
+            max_width=215,
+            parent=self,
+        )
+        self.videos_tag_filter_btn.setToolTip(
+            "Filter videos by JABS timeline #hashtags and comments"
+        )
+        self.videos_tag_filter_btn.setVisible(False)
+        vtb.addWidget(self.videos_tag_filter_btn)
+
         self.videos_summary_lbl = _ElidedLabel("")
-        self.videos_summary_lbl.setStyleSheet("color: #334155; font-size: 11.5px; border: none;")
+        self.videos_summary_lbl.setStyleSheet(
+            f"color: {INK_SECONDARY}; font-size: 11.5px; border: none;"
+        )
         vtb.addWidget(self.videos_summary_lbl)
 
         self.videos_bar.setVisible(False)
         root_layout.addWidget(self.videos_bar)
 
-        # 2. Main Vertical Splitter: [Upper: 2D Map + Selected Bout Triage Card] / [Lower: Sortable 7-Col Queue]
-        main_splitter = QtWidgets.QSplitter(Qt.Orientation.Vertical)
-        self._main_splitter = main_splitter
-
+        # 2. Full-Height Look 2 Workspace: Left Warm Stone [Map / Queue] | Right White Paper [Inspector]
         upper_splitter = QtWidgets.QSplitter(Qt.Orientation.Horizontal)
         self._upper_splitter = upper_splitter
 
-        # Left Pane: Clean 2D Map with Compact Wrapping Selection, Zoom & Expand Strip
+        self._left_stone_pane = QtWidgets.QFrame()
+        self._left_stone_pane.setObjectName("leftStonePane")
+        self._left_stone_pane.setStyleSheet(
+            f"QFrame#leftStonePane {{ background-color: {STONE_BG}; border: none; }}"
+        )
+        left_stone_lay = QtWidgets.QVBoxLayout(self._left_stone_pane)
+        left_stone_lay.setContentsMargins(16, 8, 14, 6)
+        left_stone_lay.setSpacing(0)
+
+        main_splitter = QtWidgets.QSplitter(Qt.Orientation.Vertical)
+        self._main_splitter = main_splitter
+
+        # Left Top: Clean 2D Map Canvas on Warm Stone with Monochrome Floating Overlays
         scatter_panel = QtWidgets.QFrame()
         scatter_panel.setMinimumWidth(180)
         scatter_panel.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Ignored,
             QtWidgets.QSizePolicy.Policy.Preferred,
         )
-        scatter_panel.setStyleSheet("QFrame { background-color: #FFFFFF; border: none; }")
+        scatter_panel.setStyleSheet(f"QFrame {{ background-color: {STONE_BG}; border: none; }}")
         scatter_vbox = QtWidgets.QVBoxLayout(scatter_panel)
-        scatter_vbox.setContentsMargins(0, 0, 4, 0)
-        scatter_vbox.setSpacing(3)
+        scatter_vbox.setContentsMargins(0, 0, 0, 2)
+        scatter_vbox.setSpacing(0)
 
-        map_bar_widget = QtWidgets.QWidget()
-        map_bar_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Ignored,
-            QtWidgets.QSizePolicy.Policy.Minimum,
-        )
-        map_bar = _FlowLayout(map_bar_widget, h_spacing=3, v_spacing=3)
-        map_bar.setContentsMargins(2, 0, 2, 0)
-
-        self.arena_map_btn = QtWidgets.QPushButton("🗺 Arena [A]")
-        self.arena_map_btn.setCheckable(True)
-        self.arena_map_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.arena_map_btn.setStyleSheet(
-            "QPushButton { padding: 2px 6px; border: 1px solid #CBD5E1; border-radius: 4px; "
-            "background-color: #F8FAFC; color: #0F172A; font-weight: 600; font-size: 11.0px; }"
-            "QPushButton:checked { background-color: #CCFBF1; color: #0F766E; border-color: #5EEAD4; font-weight: 700; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
-        self.arena_map_btn.setToolTip(
-            "Toggle Arena Spatial Map showing where bouts happen inside the cage [A]"
-        )
-        self.arena_map_btn.clicked.connect(self._toggle_arena_map)
-        map_bar.addWidget(self.arena_map_btn)
-
-        self.map_filter_btn = _CategoryFilterButton(
-            get_spec_fn=self._build_category_filter_spec,
-            on_toggle_fn=self._on_filter_item_toggled,
-            on_solo_fn=self._on_filter_item_soloed,
-            on_section_all_fn=self._on_filter_section_all,
-            on_reset_all_fn=self._on_filter_reset_all,
-            max_width=235,
-            parent=self,
-        )
-        map_bar.addWidget(self.map_filter_btn)
-
-        self.drag_mode_group = QtWidgets.QButtonGroup(self)
-        self.drag_mode_group.setExclusive(True)
-
-        self.drag_box_btn = QtWidgets.QPushButton("⬚ Box")
-        self.drag_box_btn.setObjectName("subPill")
-        self.drag_box_btn.setCheckable(True)
-        self.drag_box_btn.setChecked(True)
-        self.drag_box_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.drag_box_btn.setToolTip(
-            "Drag a rectangle to select bouts (hold Shift to add another pocket)"
-        )
-
-        self.drag_lasso_btn = QtWidgets.QPushButton("✎ Lasso")
-        self.drag_lasso_btn.setObjectName("subPill")
-        self.drag_lasso_btn.setCheckable(True)
-        self.drag_lasso_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.drag_lasso_btn.setToolTip(
-            "Freehand draw around curved pockets or clusters (hold Shift to add more)"
-        )
-
-        self.drag_zoom_btn = QtWidgets.QPushButton("🔍 Zoom")
-        self.drag_zoom_btn.setObjectName("subPill")
-        self.drag_zoom_btn.setCheckable(True)
-        self.drag_zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.drag_zoom_btn.setToolTip(
-            "Drag a rectangle to zoom into dense pockets (or scroll wheel / right-drag pan)"
-        )
-
-        self.drag_mode_group.addButton(self.drag_box_btn, 0)
-        self.drag_mode_group.addButton(self.drag_lasso_btn, 1)
-        self.drag_mode_group.addButton(self.drag_zoom_btn, 2)
-        self.drag_mode_group.idClicked.connect(self._on_drag_mode_pill_clicked)
-
-        map_bar.addWidget(self.drag_box_btn)
-        map_bar.addWidget(self.drag_lasso_btn)
-        map_bar.addWidget(self.drag_zoom_btn)
-
-        _zoom_btn_css = (
-            "QPushButton { padding: 2px 7px; border: 1px solid #CBD5E1; border-radius: 4px; "
-            "background-color: #FFFFFF; color: #334155; font-weight: 700; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-            "QPushButton:disabled { color: #CBD5E1; border-color: #E2E8F0; }"
-        )
-        self.map_zoom_out_btn = QtWidgets.QPushButton("\u2212")
-        self.map_zoom_out_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.map_zoom_out_btn.setStyleSheet(_zoom_btn_css)
-        self.map_zoom_out_btn.setToolTip("Zoom out on 2D map [-]")
-        self.map_zoom_out_btn.clicked.connect(lambda: self._zoom_scatter_by_step(1.28))
-
-        self.map_zoom_in_btn = QtWidgets.QPushButton("+")
-        self.map_zoom_in_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.map_zoom_in_btn.setStyleSheet(_zoom_btn_css)
-        self.map_zoom_in_btn.setToolTip("Zoom in on 2D map [+]")
-        self.map_zoom_in_btn.clicked.connect(lambda: self._zoom_scatter_by_step(0.76))
-
-        self.map_reset_zoom_btn = QtWidgets.QPushButton("⟲ Reset [0]")
-        self.map_reset_zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.map_reset_zoom_btn.setEnabled(False)
-        self.map_reset_zoom_btn.setStyleSheet(_zoom_btn_css)
-        self.map_reset_zoom_btn.setToolTip(
-            "Reset 2D map zoom to full view [0 or double-click empty background]"
-        )
-        self.map_reset_zoom_btn.clicked.connect(self._reset_scatter_zoom)
-
-        self.expand_map_btn = QtWidgets.QPushButton("⤢ Expand [M]")
-        self.expand_map_btn.setCheckable(True)
-        self.expand_map_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.expand_map_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; border: 1px solid #CBD5E1; border-radius: 4px; "
-            "background-color: #F8FAFC; color: #0F172A; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:checked { background-color: #DBEAFE; color: #1E40AF; border-color: #93C5FD; font-weight: 700; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
-        self.expand_map_btn.setToolTip(
-            "Expand or restore the 2D scatter map to inspect dense clusters [M]"
-        )
-        self.expand_map_btn.clicked.connect(self._toggle_expand_map)
-
-        map_bar.addWidget(self.map_zoom_out_btn)
-        map_bar.addWidget(self.map_zoom_in_btn)
-        map_bar.addWidget(self.map_reset_zoom_btn)
-        map_bar.addWidget(self.expand_map_btn)
-        scatter_vbox.addWidget(map_bar_widget)
-
-        self.scatter_fig = Figure(figsize=(6.4, 4.2), dpi=100, facecolor="#FFFFFF")
+        self.scatter_fig = Figure(figsize=(6.4, 4.2), dpi=100, facecolor=STONE_BG)
         self.scatter_ax = self.scatter_fig.add_subplot(111)
+        self.scatter_ax.set_facecolor(STONE_BG)
         self.scatter_canvas = _InteractiveAggCanvas(
             self.scatter_fig,
             self.scatter_ax,
             interactive_scatter=True,
             on_before_layout=self._on_scatter_before_layout,
+            on_resized=lambda _w, _h: self._position_scatter_overlays(),
+            top_pad_px=34.0,
             parent=scatter_panel,
         )
         self.scatter_canvas.point_clicked.connect(self._on_scatter_point_clicked)
@@ -2377,303 +2776,167 @@ class BaleDialog(QtWidgets.QDialog):
         self.scatter_canvas.pan_dragged.connect(self._on_scatter_pan_dragged)
         self.scatter_canvas.reset_zoom_requested.connect(self._reset_scatter_zoom)
         self.scatter_canvas.context_menu_requested.connect(self._on_scatter_context_menu)
+
+        # Top-Left Overlay: Cage Map vs. Similarity View Toggle
+        self.map_view_overlay = QtWidgets.QFrame(self.scatter_canvas)
+        self.map_view_overlay.setStyleSheet(OVERLAY_CARD_QSS)
+        view_ov_lay = QtWidgets.QHBoxLayout(self.map_view_overlay)
+        view_ov_lay.setContentsMargins(3, 2, 3, 2)
+        view_ov_lay.setSpacing(2)
+
+        self.map_view_group = QtWidgets.QButtonGroup(self)
+        self.map_view_group.setExclusive(True)
+        self.map_view_cage_btn = QtWidgets.QPushButton("Cage Map")
+        self.map_view_cage_btn.setCheckable(True)
+        self.map_view_cage_btn.setChecked(True)
+        self.map_view_cage_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.map_view_cage_btn.setStyleSheet(OVERLAY_SEG_QSS)
+        self.map_view_cage_btn.setToolTip(
+            "Plot each bout where the mouse was located inside the cage [A]"
+        )
+        self.map_view_sim_btn = QtWidgets.QPushButton("Similarity")
+        self.map_view_sim_btn.setCheckable(True)
+        self.map_view_sim_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.map_view_sim_btn.setStyleSheet(OVERLAY_SEG_QSS)
+        self.map_view_sim_btn.setToolTip(
+            "Plot bouts grouped by movement similarity across the project [A]"
+        )
+        self.map_view_group.addButton(self.map_view_cage_btn, 0)
+        self.map_view_group.addButton(self.map_view_sim_btn, 1)
+        self.map_view_group.idClicked.connect(self._on_map_view_pill_clicked)
+        view_ov_lay.addWidget(self.map_view_cage_btn)
+        view_ov_lay.addWidget(self.map_view_sim_btn)
+
+        # Top-Right Overlay: Monochrome Vector Map Tools (Box / Lasso / Zoom / - / + / Reset / Expand)
+        self.map_tools_overlay = QtWidgets.QFrame(self.scatter_canvas)
+        self.map_tools_overlay.setStyleSheet(OVERLAY_CARD_QSS)
+        tools_ov_lay = QtWidgets.QHBoxLayout(self.map_tools_overlay)
+        tools_ov_lay.setContentsMargins(4, 2, 4, 2)
+        tools_ov_lay.setSpacing(2)
+
+        self.drag_mode_group = QtWidgets.QButtonGroup(self)
+        self.drag_mode_group.setExclusive(True)
+
+        icon_sz = QtCore.QSize(14, 14)
+
+        self.drag_box_btn = QtWidgets.QPushButton("")
+        self.drag_box_btn.setCheckable(True)
+        self.drag_box_btn.setChecked(True)
+        self.drag_box_btn.setIcon(make_monochrome_svg_icon("box"))
+        self.drag_box_btn.setIconSize(icon_sz)
+        self.drag_box_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.drag_box_btn.setStyleSheet(OVERLAY_ICON_QSS)
+        self.drag_box_btn.setToolTip(
+            "Box Select: drag a rectangle to filter bouts (hold Shift to add)"
+        )
+
+        self.drag_lasso_btn = QtWidgets.QPushButton("")
+        self.drag_lasso_btn.setCheckable(True)
+        self.drag_lasso_btn.setIcon(make_monochrome_svg_icon("lasso"))
+        self.drag_lasso_btn.setIconSize(icon_sz)
+        self.drag_lasso_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.drag_lasso_btn.setStyleSheet(OVERLAY_ICON_QSS)
+        self.drag_lasso_btn.setToolTip(
+            "Lasso Select: draw freehand around a pocket of bouts (hold Shift to add)"
+        )
+
+        self.drag_zoom_btn = QtWidgets.QPushButton("")
+        self.drag_zoom_btn.setCheckable(True)
+        self.drag_zoom_btn.setIcon(make_monochrome_svg_icon("zoom"))
+        self.drag_zoom_btn.setIconSize(icon_sz)
+        self.drag_zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.drag_zoom_btn.setStyleSheet(OVERLAY_ICON_QSS)
+        self.drag_zoom_btn.setToolTip(
+            "Zoom Box: drag a rectangle to zoom in (or scroll wheel / right-drag pan)"
+        )
+
+        self.drag_mode_group.addButton(self.drag_box_btn, 0)
+        self.drag_mode_group.addButton(self.drag_lasso_btn, 1)
+        self.drag_mode_group.addButton(self.drag_zoom_btn, 2)
+        self.drag_mode_group.idClicked.connect(self._on_drag_mode_pill_clicked)
+
+        tools_ov_lay.addWidget(self.drag_box_btn)
+        tools_ov_lay.addWidget(self.drag_lasso_btn)
+        tools_ov_lay.addWidget(self.drag_zoom_btn)
+
+        sep_1 = QtWidgets.QFrame()
+        sep_1.setFixedSize(1, 13)
+        sep_1.setStyleSheet(f"background-color: {BORDER_HAIRLINE}; border: none;")
+        tools_ov_lay.addWidget(sep_1)
+
+        self.map_zoom_out_btn = QtWidgets.QPushButton("")
+        self.map_zoom_out_btn.setIcon(make_monochrome_svg_icon("zoom_out", checked_color=None))
+        self.map_zoom_out_btn.setIconSize(icon_sz)
+        self.map_zoom_out_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.map_zoom_out_btn.setStyleSheet(OVERLAY_ICON_QSS)
+        self.map_zoom_out_btn.setToolTip("Zoom out [-]")
+        self.map_zoom_out_btn.clicked.connect(lambda: self._zoom_scatter_by_step(1.28))
+
+        self.map_zoom_in_btn = QtWidgets.QPushButton("")
+        self.map_zoom_in_btn.setIcon(make_monochrome_svg_icon("zoom_in", checked_color=None))
+        self.map_zoom_in_btn.setIconSize(icon_sz)
+        self.map_zoom_in_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.map_zoom_in_btn.setStyleSheet(OVERLAY_ICON_QSS)
+        self.map_zoom_in_btn.setToolTip("Zoom in [+]")
+        self.map_zoom_in_btn.clicked.connect(lambda: self._zoom_scatter_by_step(0.76))
+
+        self.map_reset_zoom_btn = QtWidgets.QPushButton("0")
+        self.map_reset_zoom_btn.setIcon(make_monochrome_svg_icon("reset", checked_color=None))
+        self.map_reset_zoom_btn.setIconSize(icon_sz)
+        self.map_reset_zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.map_reset_zoom_btn.setEnabled(False)
+        self.map_reset_zoom_btn.setVisible(False)
+        self.map_reset_zoom_btn.setStyleSheet(OVERLAY_SEG_QSS)
+        self.map_reset_zoom_btn.setToolTip(
+            "Reset zoom to show the whole map [0 or double-click background]"
+        )
+        self.map_reset_zoom_btn.clicked.connect(self._reset_scatter_zoom)
+
+        sep_2 = QtWidgets.QFrame()
+        sep_2.setFixedSize(1, 13)
+        sep_2.setStyleSheet(f"background-color: {BORDER_HAIRLINE}; border: none;")
+
+        self.expand_map_btn = QtWidgets.QPushButton("")
+        self.expand_map_btn.setCheckable(True)
+        self.expand_map_btn.setIcon(make_monochrome_svg_icon("expand"))
+        self.expand_map_btn.setIconSize(icon_sz)
+        self.expand_map_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.expand_map_btn.setStyleSheet(OVERLAY_ICON_QSS)
+        self.expand_map_btn.setToolTip("Expand map to full width or restore split view [M]")
+        self.expand_map_btn.clicked.connect(self._toggle_expand_map)
+
+        tools_ov_lay.addWidget(self.map_zoom_out_btn)
+        tools_ov_lay.addWidget(self.map_zoom_in_btn)
+        tools_ov_lay.addWidget(self.map_reset_zoom_btn)
+        tools_ov_lay.addWidget(sep_2)
+        tools_ov_lay.addWidget(self.expand_map_btn)
+
+        # Top-Right Overlay: Subtle Legend Toggle Pill
+        self.map_legend_overlay = QtWidgets.QFrame(self.scatter_canvas)
+        self.map_legend_overlay.setStyleSheet(OVERLAY_CARD_QSS)
+        leg_ov_lay = QtWidgets.QHBoxLayout(self.map_legend_overlay)
+        leg_ov_lay.setContentsMargins(3, 2, 3, 2)
+        leg_ov_lay.setSpacing(0)
+        self.map_legend_toggle_btn = QtWidgets.QPushButton("Legend")
+        self.map_legend_toggle_btn.setCheckable(True)
+        self.map_legend_toggle_btn.setChecked(self._show_map_legend)
+        self.map_legend_toggle_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.map_legend_toggle_btn.setStyleSheet(OVERLAY_SEG_QSS)
+        self.map_legend_toggle_btn.setToolTip(
+            "Show or hide the point color & shape key above the plot"
+        )
+        self.map_legend_toggle_btn.toggled.connect(self._on_map_legend_overlay_toggled)
+        leg_ov_lay.addWidget(self.map_legend_toggle_btn)
+
         scatter_vbox.addWidget(self.scatter_canvas, 1)
-        upper_splitter.addWidget(scatter_panel)
+        main_splitter.addWidget(scatter_panel)
 
-        # Right Pane: Unified "Selected Bout Triage Card" (Zero nested bordered boxes!)
-        card_panel = QtWidgets.QFrame()
-        self._card_panel = card_panel
-        card_panel.setMinimumWidth(260)
-        card_panel.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Ignored,
-            QtWidgets.QSizePolicy.Policy.Preferred,
-        )
-        card_panel.setStyleSheet("QFrame { background-color: #F8FAFC; border-radius: 6px; }")
-        card_vbox = QtWidgets.QVBoxLayout(card_panel)
-        card_vbox.setContentsMargins(10, 8, 10, 6)
-        card_vbox.setSpacing(5)
-
-        # Card Row 1: Elided Bout Title + Metadata + Play Clip Button
-        hdr_row = QtWidgets.QHBoxLayout()
-        hdr_row.setSpacing(8)
-        hdr_text_col = QtWidgets.QVBoxLayout()
-        hdr_text_col.setSpacing(2)
-        self.card_title_lbl = _ElidedLabel("Select a bout to inspect")
-        self.card_title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
-        self.card_meta_lbl = _ElidedLabel("Click any row below or dot on the 2D map")
-        self.card_meta_lbl.setStyleSheet("font-size: 12px; color: #475569;")
-        hdr_text_col.addWidget(self.card_title_lbl)
-        hdr_text_col.addWidget(self.card_meta_lbl)
-        hdr_row.addLayout(hdr_text_col, 1)
-
-        self.play_clip_btn = QtWidgets.QPushButton("▶ Play Clip [Space]")
-        self.play_clip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.play_clip_btn.setStyleSheet(_PLAY_CLIP_PRIMARY_CSS)
-        self.play_clip_btn.setToolTip(
-            "Play or pause this bout clip (±10 context frames) in the JABS Video Player [Space]"
-        )
-        self.play_clip_btn.clicked.connect(self._on_play_clip_clicked)
-        hdr_row.addWidget(self.play_clip_btn)
-        card_vbox.addLayout(hdr_row)
-
-        # Card Row 2: Plain-English Diagnosis Callout (Flat Cool-Grey + 3.5px Left Accent Stripe)
-        self.diagnosis_frame = QtWidgets.QFrame()
-        self.diagnosis_frame.setMinimumWidth(0)
-        self.diagnosis_frame.setStyleSheet(
-            "QFrame { background-color: #F1F5F9; border-left: 4px solid #1E40AF; border-radius: 3px; }"
-        )
-        diag_lay = QtWidgets.QVBoxLayout(self.diagnosis_frame)
-        diag_lay.setContentsMargins(10, 6, 10, 6)
-        self.diagnosis_lbl = QtWidgets.QLabel("Loading bout diagnostics…")
-        self.diagnosis_lbl.setWordWrap(True)
-        self.diagnosis_lbl.setMinimumWidth(0)
-        self.diagnosis_lbl.setStyleSheet(
-            "font-size: 12px; color: #1E293B; border: none; background: transparent;"
-        )
-        diag_lay.addWidget(self.diagnosis_lbl)
-        card_vbox.addWidget(self.diagnosis_frame)
-
-        # Card Row 3: Context-Aware Wrapping 1-Click Triage Action Bar (hidden in 4. Videos mode)
-        self.bout_act_container = QtWidgets.QWidget()
-        self.bout_act_container.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Preferred,
-            QtWidgets.QSizePolicy.Policy.Minimum,
-        )
-        self.bout_act_container.setStyleSheet("background: transparent; border: none;")
-        act_row = _FlowLayout(self.bout_act_container, h_spacing=5, v_spacing=3)
-        act_row.setContentsMargins(0, 0, 0, 0)
-
-        self.mc_target_lbl = QtWidgets.QLabel("Assign:")
-        self.mc_target_lbl.setStyleSheet("font-weight: 600; color: #334155;")
-        self.mc_target_lbl.setToolTip(
-            "Target class saved when pressing [Z] / [1] Confirm or Switch on this bout "
-            "(use top 'Behavior:' dropdown to filter the bout list)"
-        )
-        self.target_pos_combo = QtWidgets.QComboBox()
-        self.target_pos_combo.setMinimumWidth(95)
-        self.target_pos_combo.setMaximumWidth(210)
-        self.target_pos_combo.setMinimumContentsLength(8)
-        self.target_pos_combo.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.target_pos_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.target_pos_combo.setToolTip(
-            "Target class saved when pressing [Z] / [1] Confirm or Switch on this bout "
-            "(use top 'Behavior:' dropdown to filter the bout list)"
-        )
-        self.target_pos_combo.currentIndexChanged.connect(self._on_target_pos_combo_changed)
-        act_row.addWidget(self.mc_target_lbl)
-        act_row.addWidget(self.target_pos_combo)
-
-        self.primary_pos_btn = QtWidgets.QPushButton("✓ Keep [Z]")
-        self.primary_pos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.primary_pos_btn.setStyleSheet(
-            "QPushButton { background-color: #15803D; color: #FFFFFF; font-weight: 700; "
-            "padding: 6px 12px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #166534; }"
-            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
-        )
-        self.primary_pos_btn.clicked.connect(self._on_primary_action_1_clicked)
-        act_row.addWidget(self.primary_pos_btn)
-
-        self.secondary_neg_btn = QtWidgets.QPushButton("✗ Not-Behavior [C]")
-        self.secondary_neg_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.secondary_neg_btn.setStyleSheet(
-            "QPushButton { background-color: #1D4ED8; color: #FFFFFF; font-weight: 700; "
-            "padding: 6px 12px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #1E40AF; }"
-            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
-        )
-        self.secondary_neg_btn.clicked.connect(self._on_secondary_action_2_clicked)
-        act_row.addWidget(self.secondary_neg_btn)
-
-        self.trim_btn = QtWidgets.QPushButton("✂ Trim Ends [T]")
-        self.trim_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.trim_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 600; "
-            "padding: 5px 10px; border-radius: 5px; border: 1px solid #94A3B8; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
-        self.trim_btn.clicked.connect(self._on_trim_clicked)
-        act_row.addWidget(self.trim_btn)
-
-        self.split_btn = QtWidgets.QPushButton("✂ Split")
-        self.split_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.split_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 600; "
-            "padding: 5px 10px; border-radius: 5px; border: 1px solid #94A3B8; }"
-        )
-        self.split_btn.clicked.connect(self._on_split_clicked)
-        act_row.addWidget(self.split_btn)
-
-        self.delete_btn = QtWidgets.QPushButton("○ No Label [X]")
-        self.delete_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.delete_btn.setStyleSheet(
-            "QPushButton { background-color: transparent; color: #B91C1C; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #FCA5A5; }"
-            "QPushButton:hover { background-color: #FEF2F2; }"
-        )
-        self.delete_btn.setToolTip("Clear label / leave unlabeled [X, Delete, or Backspace]")
-        self.delete_btn.clicked.connect(self._on_no_label_x_clicked)
-        act_row.addWidget(self.delete_btn)
-
-        self.examine_btn = QtWidgets.QPushButton("✓ Examined [V]")
-        self.examine_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.examine_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F766E; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #99F6E4; }"
-            "QPushButton:hover { background-color: #F0FDFA; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
-        self.examine_btn.setToolTip(
-            "Automatically marked when viewed in JABS — click or press [V] to toggle manually (persists across restarts)"
-        )
-        self.examine_btn.clicked.connect(self._on_toggle_examined_v_clicked)
-        act_row.addWidget(self.examine_btn)
-
-        card_vbox.addWidget(self.bout_act_container)
-
-        # Card Row 3b: Whole-Video Quick Navigation Bar (Visible ONLY in 4. Videos mode)
-        self.video_action_bar = QtWidgets.QWidget()
-        self.video_action_bar.setStyleSheet("background: transparent; border: none;")
-        vact_row = _FlowLayout(self.video_action_bar, h_spacing=5, v_spacing=4)
-        vact_row.setContentsMargins(0, 0, 0, 0)
-
-        self.video_open_btn = QtWidgets.QPushButton("▶ Open [Enter]")
-        self.video_open_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_open_btn.setStyleSheet(
-            "QPushButton { background-color: #1E40AF; color: #FFFFFF; font-weight: 700; "
-            "padding: 5px 11px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #1D4ED8; }"
-            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
-        )
-        self.video_open_btn.setToolTip(
-            "Load this video in the JABS Player at its focal event (or frame 0 if zero-behavior) [Enter]"
-        )
-        self.video_open_btn.clicked.connect(self._on_video_open_clicked)
-        vact_row.addWidget(self.video_open_btn)
-
-        self.video_open_start_btn = QtWidgets.QPushButton("⏮ f0")
-        self.video_open_start_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_open_start_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #94A3B8; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
-        self.video_open_start_btn.setToolTip(
-            "Open this video in JABS right at frame 0 to scan from the beginning"
-        )
-        self.video_open_start_btn.clicked.connect(self._on_video_open_start_clicked)
-        vact_row.addWidget(self.video_open_start_btn)
-
-        self.video_inspect_preds_btn = QtWidgets.QPushButton("🔍 Predictions")
-        self.video_inspect_preds_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_inspect_preds_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F766E; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #99F6E4; }"
-            "QPushButton:hover { background-color: #F0FDFA; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
-        self.video_inspect_preds_btn.setToolTip(
-            "Switch to 2. Review Predictions pre-filtered to this exact video"
-        )
-        self.video_inspect_preds_btn.clicked.connect(
-            lambda: self._on_video_inspect_bouts_clicked("predict")
-        )
-        vact_row.addWidget(self.video_inspect_preds_btn)
-
-        self.video_inspect_labels_btn = QtWidgets.QPushButton("🔍 Labels")
-        self.video_inspect_labels_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_inspect_labels_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #334155; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #CBD5E1; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
-        self.video_inspect_labels_btn.setToolTip(
-            "Switch to 1. Audit Labels pre-filtered to this exact video"
-        )
-        self.video_inspect_labels_btn.clicked.connect(
-            lambda: self._on_video_inspect_bouts_clicked("audit")
-        )
-        vact_row.addWidget(self.video_inspect_labels_btn)
-
-        self.video_action_bar.setVisible(False)
-        card_vbox.addWidget(self.video_action_bar)
-
-        # Hairline divider + Compact Wrapping Inspector View Switcher (hidden in 4. Videos mode)
-        self.bout_plot_hdr_container = QtWidgets.QWidget()
-        # an unscoped rule here would also reach the subPill buttons and override their
-        # checked background (white text on white); the pills stay borderless, as before
-        self.bout_plot_hdr_container.setObjectName("boutPlotHdr")
-        self.bout_plot_hdr_container.setStyleSheet(
-            "#boutPlotHdr { background: transparent; border: none; }"
-            "#boutPlotHdr QPushButton { border: none; }"
-        )
-        plot_hdr = _FlowLayout(self.bout_plot_hdr_container, h_spacing=6, v_spacing=4)
-        plot_hdr.setContentsMargins(0, 0, 0, 0)
-        self.view_group = QtWidgets.QButtonGroup(self)
-        self.view_group.setExclusive(True)
-        self.view_prob_btn = QtWidgets.QPushButton("Frame Probability (Click to Scrub)")
-        self.view_prob_btn.setObjectName("subPill")
-        self.view_prob_btn.setCheckable(True)
-        self.view_prob_btn.setChecked(True)
-        self.view_prob_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.view_feat_btn = QtWidgets.QPushButton("Key Features")
-        self.view_feat_btn.setObjectName("subPill")
-        self.view_feat_btn.setCheckable(True)
-        self.view_feat_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.view_pose_btn = QtWidgets.QPushButton("Arena Path")
-        self.view_pose_btn.setObjectName("subPill")
-        self.view_pose_btn.setCheckable(True)
-        self.view_pose_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self.view_clusters_btn = QtWidgets.QPushButton("Cluster Profiles (η²)")
-        self.view_clusters_btn.setObjectName("subPill")
-        self.view_clusters_btn.setCheckable(True)
-        self.view_clusters_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.view_clusters_btn.setVisible(False)
-        self.view_clusters_btn.setToolTip(
-            "View top ANOVA η² features per cluster; click any cluster row to select it"
-        )
-
-        self.view_group.addButton(self.view_prob_btn, 0)
-        self.view_group.addButton(self.view_feat_btn, 1)
-        self.view_group.addButton(self.view_pose_btn, 2)
-        self.view_group.addButton(self.view_clusters_btn, 3)
-        self.view_group.idClicked.connect(self._on_inspector_view_pill_clicked)
-
-        plot_hdr.addWidget(self.view_clusters_btn)
-        plot_hdr.addWidget(self.view_prob_btn)
-        plot_hdr.addWidget(self.view_feat_btn)
-        plot_hdr.addWidget(self.view_pose_btn)
-        card_vbox.addWidget(self.bout_plot_hdr_container)
-
-        # Single clean canvas inside the Triage Card
-        self.insp_fig = Figure(figsize=(5.6, 2.7), dpi=100, facecolor="#FFFFFF")
-        self.insp_ax = self.insp_fig.add_subplot(111)
-        self.insp_canvas = _InteractiveAggCanvas(
-            self.insp_fig,
-            self.insp_ax,
-            interactive_x_scrub=True,
-            parent=card_panel,
-        )
-        self.insp_canvas.setMinimumSize(140, 60)
-        self.insp_canvas.x_value_clicked.connect(self._on_prob_curve_frame_clicked)
-        self.insp_canvas.y_value_clicked.connect(self._on_cluster_heatmap_row_clicked)
-        card_vbox.addWidget(self.insp_canvas, 1)
-
-        upper_splitter.addWidget(card_panel)
-        upper_splitter.setStretchFactor(0, 2)
-        upper_splitter.setStretchFactor(1, 1)
-        main_splitter.addWidget(upper_splitter)
-
-        # 3. Bottom Triage / Whole-Video Queue (Responsive Wrapping Controls + Stacked Sortable Tables)
+        # Left Bottom: Borderless Triage / Whole-Video Queue Table
         bottom_widget = QtWidgets.QWidget()
         bottom_widget.setMinimumWidth(0)
+        bottom_widget.setStyleSheet(f"background-color: {STONE_BG};")
         bottom_vbox = QtWidgets.QVBoxLayout(bottom_widget)
-        bottom_vbox.setContentsMargins(0, 4, 0, 0)
+        bottom_vbox.setContentsMargins(0, 6, 0, 0)
         bottom_vbox.setSpacing(5)
 
         self.bout_qbar_widget = QtWidgets.QWidget()
@@ -2682,125 +2945,93 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.qfilter_group = QtWidgets.QButtonGroup(self)
         self.qfilter_group.setExclusive(True)
-        self.qf_needs_btn = QtWidgets.QPushButton("Needs Review (0)")
+        self.qf_needs_btn = QtWidgets.QPushButton("To Do (0)")
         self.qf_needs_btn.setObjectName("subPill")
         self.qf_needs_btn.setCheckable(True)
         self.qf_needs_btn.setChecked(True)
         self.qf_needs_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.qf_needs_btn.setToolTip("Bouts you have not reviewed yet in this session")
 
-        self.qf_halos_btn = QtWidgets.QPushButton("Label Edges (0)")
-        self.qf_halos_btn.setObjectName("subPill")
-        self.qf_halos_btn.setCheckable(True)
-        self.qf_halos_btn.setVisible(False)
-        self.qf_halos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.qf_halos_btn.setToolTip(
-            "Predicted boundary/halo fragments touching or within Window Size of an existing manual label "
-            "(useful for refining bout beginnings and ends)"
-        )
-
-        self.qf_all_btn = QtWidgets.QPushButton("All Bouts (0)")
-        self.qf_all_btn.setObjectName("subPill")
-        self.qf_all_btn.setCheckable(True)
-        self.qf_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self.qf_done_btn = QtWidgets.QPushButton("Reviewed ✓ (0)")
+        self.qf_done_btn = QtWidgets.QPushButton("Done (0)")
         self.qf_done_btn.setObjectName("subPill")
         self.qf_done_btn.setCheckable(True)
         self.qf_done_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.qf_done_btn.setToolTip("Bouts you have already reviewed or relabeled")
+
+        self.qf_all_btn = QtWidgets.QPushButton("All (0)")
+        self.qf_all_btn.setObjectName("subPill")
+        self.qf_all_btn.setCheckable(True)
+        self.qf_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.qf_all_btn.setToolTip("Show both unreviewed and reviewed bouts")
 
         self.qfilter_group.addButton(self.qf_needs_btn, 0)
         self.qfilter_group.addButton(self.qf_all_btn, 1)
         self.qfilter_group.addButton(self.qf_done_btn, 2)
-        self.qfilter_group.addButton(self.qf_halos_btn, 3)
         self.qfilter_group.idClicked.connect(self._on_queue_filter_pill_clicked)
 
         qbar.addWidget(self.qf_needs_btn)
-        qbar.addWidget(self.qf_halos_btn)
-        qbar.addWidget(self.qf_all_btn)
         qbar.addWidget(self.qf_done_btn)
+        qbar.addWidget(self.qf_all_btn)
 
         self.table_filter_btn = _CategoryFilterButton(
             get_spec_fn=self._build_category_filter_spec,
             on_toggle_fn=self._on_filter_item_toggled,
             on_solo_fn=self._on_filter_item_soloed,
             on_section_all_fn=self._on_filter_section_all,
+            on_section_extra_fn=self._on_filter_section_extra,
             on_reset_all_fn=self._on_filter_reset_all,
-            max_width=250,
+            max_width=230,
             parent=self,
         )
         qbar.addWidget(self.table_filter_btn)
 
         self.quick_select_btn = QtWidgets.QToolButton()
-        self.quick_select_btn.setText("⚡ Quick Select ▾")
+        self.quick_select_btn.setText("Focus ▾")
         self.quick_select_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.quick_select_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.quick_select_btn.setStyleSheet(
-            "QToolButton { padding: 4px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #FFFFFF; color: #0F172A; font-weight: 600; font-size: 11.5px; }"
-            "QToolButton:hover { background-color: #F8FAFC; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
+        self.quick_select_btn.setStyleSheet(SETTINGS_BTN_QSS)
         self.quick_select_btn.setToolTip(
-            "Select smart cohorts for review: borderline probability, short flickers, clusters, current video, or animal track"
+            "Focus on a cohort: current video, animal track, borderline predictions, short flickers, or movement groups"
         )
         self.quick_select_menu = QtWidgets.QMenu(self)
         self.quick_select_menu.aboutToShow.connect(self._populate_quick_select_menu)
+        self._attach_menu_hover_tooltips(self.quick_select_menu)
         self.quick_select_btn.setMenu(self.quick_select_menu)
         qbar.addWidget(self.quick_select_btn)
 
-        self.similar_btn = QtWidgets.QPushButton("🎯 Similar [N]")
-        self.similar_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.similar_btn.setStyleSheet(
-            "QPushButton { padding: 4px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #FFFFFF; color: #0F172A; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F8FAFC; }"
-            "QPushButton:disabled { color: #94A3B8; }"
-        )
-        self.similar_btn.setToolTip(
-            "Select the 15 bouts kinematically closest to the currently inspected bout [N]"
-        )
-        self.similar_btn.clicked.connect(lambda: self._select_nearest_similar_bouts(15))
-        qbar.addWidget(self.similar_btn)
-
-        self.clear_box_btn = QtWidgets.QPushButton("✕ Clear Selection")
-        self.clear_box_btn.setVisible(False)
-        self.clear_box_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.clear_box_btn.setStyleSheet(
-            "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-            "padding: 3px 9px; border-radius: 5px; border: 1px solid #93C5FD; }"
-        )
-        self.clear_box_btn.setToolTip("Clear active map/cohort selection [Esc]")
-        self.clear_box_btn.clicked.connect(self._on_clear_box_filter)
-        qbar.addWidget(self.clear_box_btn)
-
         self.search_input = QtWidgets.QLineEdit()
-        self.search_input.setPlaceholderText("Filter cage, video, animal, class, C1…")
+        self.search_input.setPlaceholderText("Search cage, video, #tag, comment…")
         self.search_input.setClearButtonEnabled(True)
-        self.search_input.setMinimumWidth(135)
-        self.search_input.setMaximumWidth(210)
+        self.search_input.setMinimumWidth(140)
+        self.search_input.setMaximumWidth(230)
         self.search_input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.search_input.textChanged.connect(self._on_bout_search_text_changed)
         qbar.addWidget(self.search_input)
 
-        self.send_queue_btn = QtWidgets.QPushButton("⇄ Send to JABS")
-        self.send_queue_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.send_queue_btn.setStyleSheet(
-            "QPushButton { padding: 3px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #F8FAFC; color: #1E293B; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
-        self.send_queue_btn.setToolTip(
-            "Load the active table queue into JABS's bottom < Prev | Next > Search Bar"
-        )
-        self.send_queue_btn.clicked.connect(self._on_send_queue_to_search_bar)
-        qbar.addWidget(self.send_queue_btn)
-
         bottom_vbox.addWidget(self.bout_qbar_widget)
+
+        # Active Filter / Cohort Chips Strip (hidden when nothing is narrowing the list)
+        self.active_chips_bar = QtWidgets.QWidget()
+        self.active_chips_bar.setVisible(False)
+        self.active_chips_layout = _FlowLayout(self.active_chips_bar, h_spacing=6, v_spacing=3)
+        self.active_chips_layout.setContentsMargins(0, 0, 0, 0)
+        bottom_vbox.addWidget(self.active_chips_bar)
 
         # Whole-Video Queue Filter Bar (Visible ONLY in 4. Videos mode)
         self.video_qbar_widget = QtWidgets.QWidget()
         vqbar = _FlowLayout(self.video_qbar_widget, h_spacing=6, v_spacing=4)
         vqbar.setContentsMargins(0, 0, 0, 0)
+
+        self.video_todo_btn = QtWidgets.QPushButton("To Do (0)")
+        self.video_todo_btn.setCheckable(True)
+        self.video_todo_btn.setChecked(True)
+        self.video_todo_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_todo_btn.setStyleSheet(TODO_TOGGLE_BTN_QSS)
+        self.video_todo_btn.setToolTip(
+            "Show only videos not yet marked Seen (uncheck to show all videos including Seen)"
+        )
+        self.video_todo_btn.toggled.connect(self._on_video_todo_toggled)
+        vqbar.addWidget(self.video_todo_btn)
 
         self.vfilter_group = QtWidgets.QButtonGroup(self)
         self.vfilter_group.setExclusive(True)
@@ -2816,7 +3047,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.vf_high_frames_btn.setCheckable(True)
         self.vf_high_frames_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.vf_high_frames_btn.setToolTip(
-            "Videos with the highest total behavior frames / % time across the whole video (50k E1)"
+            "Videos with the highest total behavior frames / % time across the whole video"
         )
 
         self.vf_high_bouts_btn = QtWidgets.QPushButton("Most Bouts (0)")
@@ -2824,7 +3055,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.vf_high_bouts_btn.setCheckable(True)
         self.vf_high_bouts_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.vf_high_bouts_btn.setToolTip(
-            "Videos with the highest total behavior bout count across the whole video (50k E1)"
+            "Videos with the highest total behavior bout count across the whole video"
         )
 
         self.vf_zero_btn = QtWidgets.QPushButton("Zero Beh (0)")
@@ -2832,15 +3063,15 @@ class BaleDialog(QtWidgets.QDialog):
         self.vf_zero_btn.setCheckable(True)
         self.vf_zero_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.vf_zero_btn.setToolTip(
-            "Videos with 0 behavior frames and 0 behavior bouts (50k E5 zero controls & missed-bout check)"
+            "Videos with 0 behavior frames and 0 behavior bouts (clean zero controls and missed-bout check)"
         )
 
-        self.vf_outliers_btn = QtWidgets.QPushButton("50k Outliers (0)")
+        self.vf_outliers_btn = QtWidgets.QPushButton("Unusual Videos (0)")
         self.vf_outliers_btn.setObjectName("subPill")
         self.vf_outliers_btn.setCheckable(True)
         self.vf_outliers_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.vf_outliers_btn.setToolTip(
-            "All videos flagged by any 50k screening outlier bucket (E1-E4: high rate, long bout, E3a/E3b uncertainty, fragile)"
+            "Videos flagged as unusual (high time/bouts, long bouts, uncertain bouts, or possible misses)"
         )
 
         self.vfilter_group.addButton(self.vf_all_btn, 0)
@@ -2860,15 +3091,27 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_clear_sel_btn.setVisible(False)
         self.video_clear_sel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.video_clear_sel_btn.setStyleSheet(
-            "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-            "padding: 3px 9px; border-radius: 5px; border: 1px solid #93C5FD; }"
+            f"QPushButton {{ background-color: {SELECTED_SAGE_BG}; color: {SAGE_DARK}; "
+            f"font-weight: 600; padding: 3px 9px; border-radius: 5px; border: 1px solid #B7D3C2; }}"
         )
         self.video_clear_sel_btn.setToolTip("Clear active 2D video map selection [Esc]")
         self.video_clear_sel_btn.clicked.connect(self._on_clear_video_map_selection)
         vqbar.addWidget(self.video_clear_sel_btn)
 
+        self.video_clear_tags_btn = QtWidgets.QPushButton("✕ Tags")
+        self.video_clear_tags_btn.setVisible(False)
+        self.video_clear_tags_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_clear_tags_btn.setStyleSheet(
+            f"QPushButton {{ background-color: #EFEBF1; color: {PLUM_TAG_TEXT}; "
+            "font-weight: 600; padding: 3px 9px; border-radius: 5px; border: 1px solid #D5CADB; }"
+            "QPushButton:hover { background-color: #E4DDE8; }"
+        )
+        self.video_clear_tags_btn.setToolTip("Clear active #hashtag / comment filter [Esc]")
+        self.video_clear_tags_btn.clicked.connect(self._on_video_tag_reset_all)
+        vqbar.addWidget(self.video_clear_tags_btn)
+
         self.video_search_input = QtWidgets.QLineEdit()
-        self.video_search_input.setPlaceholderText("Search video, cage, E1, E3b…")
+        self.video_search_input.setPlaceholderText("Search video, cage, #tag, comment…")
         self.video_search_input.setClearButtonEnabled(True)
         self.video_search_input.setMinimumWidth(145)
         self.video_search_input.setMaximumWidth(230)
@@ -2876,28 +3119,21 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_search_input.textChanged.connect(self._on_video_search_text_changed)
         vqbar.addWidget(self.video_search_input)
 
-        self.send_videos_btn = QtWidgets.QPushButton("⇄ Send to JABS")
+        self.send_videos_btn = QtWidgets.QPushButton("Send to JABS")
         self.send_videos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.send_videos_btn.setStyleSheet(
-            "QPushButton { padding: 3px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #F8FAFC; color: #1E293B; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.send_videos_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.send_videos_btn.setEnabled(self._central_widget is not None)
         self.send_videos_btn.setToolTip(
             "Load the currently displayed videos (in table sort order) into JABS's bottom < Prev | Next > Search Bar"
         )
         self.send_videos_btn.clicked.connect(self._on_send_videos_to_search_bar)
         vqbar.addWidget(self.send_videos_btn)
 
-        self.export_videos_btn = QtWidgets.QPushButton("⬇ Export CSV")
+        self.export_videos_btn = QtWidgets.QPushButton("Export CSV")
         self.export_videos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.export_videos_btn.setStyleSheet(
-            "QPushButton { padding: 3px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #FFFFFF; color: #1E293B; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.export_videos_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.export_videos_btn.setToolTip(
-            "Export the whole-video summary table & 50k screening buckets to CSV"
+            "Export the whole-video summary table and screening categories to CSV"
         )
         self.export_videos_btn.clicked.connect(self._on_export_videos_csv_clicked)
         vqbar.addWidget(self.export_videos_btn)
@@ -2905,33 +3141,29 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_qbar_widget.setVisible(False)
         bottom_vbox.addWidget(self.video_qbar_widget)
 
-        # Clean 7-Column Sortable Triage Table (Modes 1-3) + 9-Column Whole-Video Table (Mode 4)
+        # Clean 5-Column Sortable Triage Table (Modes 1-3) + 10-Column Whole-Video Table (Mode 4)
         self.bottom_table_stack = QtWidgets.QStackedWidget()
-        self.table = QtWidgets.QTableWidget(0, 7)
+        self.table = QtWidgets.QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
             [
-                "Priority / Issue",
-                "Current State",
-                "Video",
-                "Animal",
-                "Frames (Dur)",
-                "Suggested Fix",
-                "Examined [V]",
+                "Status",
+                "Label",
+                "Clip",
+                "Duration",
+                "Seen",
             ]
         )
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
+        self.table.setAlternatingRowColors(False)
+        self.table.setShowGrid(False)
+        self.table.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
-        self.table.setStyleSheet(
-            "QTableWidget { border: 1px solid #E2E8F0; gridline-color: #F1F5F9; font-size: 12px; }"
-            "QHeaderView::section { background-color: #F8FAFC; color: #1E293B; font-weight: 700; "
-            "border: none; border-bottom: 1.5px solid #CBD5E1; padding: 5px 8px; }"
-            "QHeaderView::section:hover { background-color: #EFF6FF; }"
-        )
+        self.table.setStyleSheet(TABLE_QSS)
         hdr = self.table.horizontalHeader()
         hdr.setStretchLastSection(False)
         hdr.setSectionsClickable(True)
@@ -2939,17 +3171,13 @@ class BaleDialog(QtWidgets.QDialog):
         hdr.sectionClicked.connect(self._on_table_header_clicked)
         hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.Interactive)
         hdr.setSectionResizeMode(4, QtWidgets.QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(5, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        hdr.setSectionResizeMode(6, QtWidgets.QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(0, 64)
-        self.table.setColumnWidth(1, 120)
-        self.table.setColumnWidth(2, 220)
-        self.table.setColumnWidth(3, 96)
-        self.table.setColumnWidth(4, 130)
-        self.table.setColumnWidth(6, 92)
+        self.table.setColumnWidth(0, 128)
+        self.table.setColumnWidth(1, 130)
+        self.table.setColumnWidth(3, 118)
+        self.table.setColumnWidth(4, 58)
         self.table.setTabKeyNavigation(False)
         self.table.installEventFilter(self)
         self.table.viewport().installEventFilter(self)
@@ -2957,8 +3185,8 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.cellClicked.connect(self._on_table_cell_clicked)
         self.bottom_table_stack.addWidget(self.table)
 
-        # Clean 9-Column Sortable Whole-Video Screening Table (Visible ONLY in 4. Videos mode)
-        self.video_table = QtWidgets.QTableWidget(0, 9)
+        # Clean 10-Column Sortable Whole-Video Screening Table (Visible ONLY in 4. Videos mode)
+        self.video_table = QtWidgets.QTableWidget(0, 10)
         self.video_table.setHorizontalHeaderLabels(
             [
                 "Video",
@@ -2970,6 +3198,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "Near-Miss",
                 "Conf",
                 "Labels",
+                "Seen",
             ]
         )
         self.video_table.setSelectionBehavior(
@@ -2979,17 +3208,14 @@ class BaleDialog(QtWidgets.QDialog):
             QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
         )
         self.video_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.video_table.setAlternatingRowColors(True)
+        self.video_table.setAlternatingRowColors(False)
+        self.video_table.setShowGrid(False)
+        self.video_table.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.video_table.verticalHeader().setVisible(False)
-        self.video_table.verticalHeader().setDefaultSectionSize(25)
+        self.video_table.verticalHeader().setDefaultSectionSize(27)
         self.video_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.video_table.customContextMenuRequested.connect(self._on_video_table_context_menu)
-        self.video_table.setStyleSheet(
-            "QTableWidget { border: 1px solid #E2E8F0; gridline-color: #F1F5F9; font-size: 12px; }"
-            "QHeaderView::section { background-color: #F8FAFC; color: #1E293B; font-weight: 700; "
-            "border: none; border-bottom: 1.5px solid #CBD5E1; padding: 4px 7px; }"
-            "QHeaderView::section:hover { background-color: #EFF6FF; }"
-        )
+        self.video_table.setStyleSheet(TABLE_QSS)
         vhdr = self.video_table.horizontalHeader()
         vhdr.setStretchLastSection(False)
         vhdr.setSectionsClickable(True)
@@ -2997,7 +3223,7 @@ class BaleDialog(QtWidgets.QDialog):
         vhdr.setSortIndicator(self._video_table_sort_col, self._video_table_sort_order)
         vhdr.sectionClicked.connect(self._on_video_table_header_clicked)
         # Keep all columns Interactive (never permanent ResizeToContents) to prevent O(N^2) Qt freezes
-        for c_i in range(9):
+        for c_i in range(10):
             vhdr.setSectionResizeMode(c_i, QtWidgets.QHeaderView.ResizeMode.Interactive)
         self.video_table.setColumnWidth(0, 195)
         self.video_table.setTabKeyNavigation(False)
@@ -3005,7 +3231,9 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_table.viewport().installEventFilter(self)
         self.video_table.itemSelectionChanged.connect(self._on_video_table_selection_changed)
         self.video_table.cellClicked.connect(self._on_video_table_cell_clicked)
-        self.video_table.cellDoubleClicked.connect(lambda _r, _c: self._on_video_open_clicked())
+        self.video_table.cellDoubleClicked.connect(
+            lambda _r, c: None if c == 9 else self._on_video_open_clicked()
+        )
         self.bottom_table_stack.addWidget(self.video_table)
 
         bottom_vbox.addWidget(self.bottom_table_stack, 1)
@@ -3013,53 +3241,554 @@ class BaleDialog(QtWidgets.QDialog):
         main_splitter.addWidget(bottom_widget)
         main_splitter.setStretchFactor(0, 58)
         main_splitter.setStretchFactor(1, 42)
-        root_layout.addWidget(main_splitter, 1)
+        left_stone_lay.addWidget(main_splitter, 1)
 
-        # 4. Slim Footer Bar (Elided Status Toast + Elided Shortcut Legend; 0 px min width!)
-        footer_bar = QtWidgets.QHBoxLayout()
-        footer_bar.setContentsMargins(2, 0, 2, 0)
+        upper_splitter.addWidget(self._left_stone_pane)
+
+        # Right Pane: Full-Height Crisp White Inspection Paper + Closest Bouts Panel
+        card_panel = QtWidgets.QFrame()
+        card_panel.setObjectName("triageCardPanel")
+        self._card_panel = card_panel
+        card_panel.setMinimumWidth(260)
+        card_panel.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Ignored,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        card_panel.setStyleSheet(
+            f"QFrame#triageCardPanel {{ background-color: {PAPER_BG}; "
+            f"border: none; border-left: 1px solid {BORDER_HAIRLINE}; border-radius: 0px; }}"
+        )
+        card_vbox = QtWidgets.QVBoxLayout(card_panel)
+        card_vbox.setContentsMargins(16, 12, 16, 10)
+        card_vbox.setSpacing(6)
+
+        self.card_eyebrow_lbl = QtWidgets.QLabel("INSPECTION")
+        self.card_eyebrow_lbl.setStyleSheet(
+            f"font-size: 10.5px; font-weight: 600; color: {INK_MUTED}; letter-spacing: 0.5px;"
+        )
+        card_vbox.addWidget(self.card_eyebrow_lbl)
+
+        # Card Row 1: Full-Width Title + Restrained Play Button, Full-Width Metadata Below
+        hdr_row = QtWidgets.QHBoxLayout()
+        hdr_row.setSpacing(8)
+        self.card_title_lbl = _ElidedLabel("Select a bout to inspect")
+        self.card_title_lbl.setStyleSheet(
+            f"font-size: 14.5px; font-weight: 600; color: {INK_PRIMARY};"
+        )
+        self.card_title_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.card_title_lbl.customContextMenuRequested.connect(
+            lambda pos, w=self.card_title_lbl: self._on_inspection_panel_context_menu(
+                w.mapToGlobal(pos)
+            )
+        )
+        hdr_row.addWidget(self.card_title_lbl, 1)
+
+        self.play_clip_btn = QtWidgets.QPushButton("▶ Play (Space)")
+        self.play_clip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.play_clip_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.play_clip_btn.setStyleSheet(PLAY_CLIP_QUIET_CSS)
+        self.play_clip_btn.setToolTip(
+            "Play or pause this clip (±10 context frames) in JABS [Space]"
+        )
+        self.play_clip_btn.clicked.connect(self._on_play_clip_clicked)
+        hdr_row.addWidget(self.play_clip_btn)
+        card_vbox.addLayout(hdr_row)
+
+        self.card_meta_lbl = _ElidedLabel("Click any row below or dot on the 2D map")
+        self.card_meta_lbl.setStyleSheet(f"font-size: 12px; color: {INK_SECONDARY};")
+        self.card_meta_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.card_meta_lbl.customContextMenuRequested.connect(
+            lambda pos, w=self.card_meta_lbl: self._on_inspection_panel_context_menu(
+                w.mapToGlobal(pos)
+            )
+        )
+        card_vbox.addWidget(self.card_meta_lbl)
+
+        self.card_tags_lbl = _ElidedLabel("")
+        self.card_tags_lbl.setStyleSheet(
+            f"font-size: 11.5px; font-weight: 500; color: {PLUM_TAG_TEXT};"
+        )
+        self.card_tags_lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.card_tags_lbl.customContextMenuRequested.connect(
+            lambda pos, w=self.card_tags_lbl: self._on_inspection_panel_context_menu(
+                w.mapToGlobal(pos)
+            )
+        )
+        self.card_tags_lbl.setVisible(False)
+        card_vbox.addWidget(self.card_tags_lbl)
+
+        # Card Row 2: Crisp 1-Line Plain-English Diagnosis + Collapsible Details
+        self.diagnosis_frame = QtWidgets.QFrame()
+        self.diagnosis_frame.setMinimumWidth(0)
+        self.diagnosis_frame.setStyleSheet(
+            f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
+        )
+        diag_lay = QtWidgets.QVBoxLayout(self.diagnosis_frame)
+        diag_lay.setContentsMargins(10, 5, 8, 5)
+        diag_lay.setSpacing(3)
+
+        diag_hdr_row = QtWidgets.QHBoxLayout()
+        diag_hdr_row.setSpacing(6)
+        self.diagnosis_summary_lbl = QtWidgets.QLabel("Select a bout to inspect.")
+        self.diagnosis_summary_lbl.setWordWrap(True)
+        self.diagnosis_summary_lbl.setMinimumWidth(0)
+        self.diagnosis_summary_lbl.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {INK_PRIMARY}; border: none; background: transparent;"
+        )
+        diag_hdr_row.addWidget(self.diagnosis_summary_lbl, 1)
+
+        self.diagnosis_details_btn = QtWidgets.QPushButton("Details ▾")
+        self.diagnosis_details_btn.setCheckable(True)
+        self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
+        self.diagnosis_details_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.diagnosis_details_btn.setStyleSheet(
+            f"QPushButton {{ padding: 1px 6px; border: 1px solid {BORDER_HAIRLINE}; border-radius: 4px; "
+            f"background-color: {PAPER_BG}; color: {INK_SECONDARY}; font-weight: 600; font-size: 11px; }}"
+            f"QPushButton:hover {{ background-color: {STONE_BG}; color: {INK_PRIMARY}; }}"
+        )
+        self.diagnosis_details_btn.setToolTip(
+            "Show or hide detailed probability and movement numbers"
+        )
+        self.diagnosis_details_btn.toggled.connect(self._toggle_diagnosis_details)
+        diag_hdr_row.addWidget(self.diagnosis_details_btn, 0, Qt.AlignmentFlag.AlignTop)
+        diag_lay.addLayout(diag_hdr_row)
+
+        self.diagnosis_lbl = QtWidgets.QLabel("Loading bout diagnostics…")
+        self.diagnosis_lbl.setWordWrap(True)
+        self.diagnosis_lbl.setMinimumWidth(0)
+        self.diagnosis_lbl.setVisible(self._diagnosis_details_expanded)
+        self.diagnosis_lbl.setStyleSheet(
+            f"font-size: 11.5px; color: {INK_SECONDARY}; border: none; background: transparent;"
+        )
+        diag_lay.addWidget(self.diagnosis_lbl)
+        card_vbox.addWidget(self.diagnosis_frame)
+
+        # Card Row 3: Unbiased Equal-Weight Action Buttons + Secondary Tools (hidden in Videos mode)
+        self.bout_act_container = QtWidgets.QWidget()
+        self.bout_act_container.setObjectName("boutActContainer")
+        self.bout_act_container.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Minimum,
+        )
+        self.bout_act_container.setStyleSheet(
+            "QWidget#boutActContainer { background: transparent; border: none; }"
+        )
+        act_vbox = QtWidgets.QVBoxLayout(self.bout_act_container)
+        act_vbox.setContentsMargins(0, 2, 0, 2)
+        act_vbox.setSpacing(6)
+
+        mc_assign_row = QtWidgets.QHBoxLayout()
+        mc_assign_row.setSpacing(6)
+        self.mc_target_lbl = QtWidgets.QLabel("Assign:")
+        self.mc_target_lbl.setStyleSheet(
+            f"font-weight: 600; color: {INK_SECONDARY}; font-size: 11.5px;"
+        )
+        self.mc_target_lbl.setToolTip(
+            "Target class saved when pressing [Z] / [1] Confirm or Switch on this bout "
+            "(use top 'Behavior:' dropdown to filter the bout list)"
+        )
+        self.target_pos_combo = QtWidgets.QComboBox()
+        self.target_pos_combo.setMinimumWidth(95)
+        self.target_pos_combo.setMaximumWidth(210)
+        self.target_pos_combo.setMinimumContentsLength(8)
+        self.target_pos_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.target_pos_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.target_pos_combo.setToolTip(
+            "Target class saved when pressing [Z] / [1] Confirm or Switch on this bout "
+            "(use top 'Behavior:' dropdown to filter the bout list)"
+        )
+        self.target_pos_combo.currentIndexChanged.connect(self._on_target_pos_combo_changed)
+        mc_assign_row.addWidget(self.mc_target_lbl)
+        mc_assign_row.addWidget(self.target_pos_combo, 1)
+        act_vbox.addLayout(mc_assign_row)
+
+        primary_pair_row = _FlowLayout(h_spacing=6, v_spacing=4)
+        primary_pair_row.setContentsMargins(0, 0, 0, 0)
+
+        self.primary_pos_btn = QtWidgets.QPushButton("✓ Keep (Z)")
+        self.primary_pos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.primary_pos_btn.setIconSize(QtCore.QSize(8, 8))
+        self.primary_pos_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
+        self.primary_pos_btn.setToolTip("Confirm or label this bout as Behavior [Z or 1]")
+        self.primary_pos_btn.clicked.connect(self._on_primary_action_1_clicked)
+        primary_pair_row.addWidget(self.primary_pos_btn)
+
+        self.secondary_neg_btn = QtWidgets.QPushButton("✗ Not-Behavior (C)")
+        self.secondary_neg_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.secondary_neg_btn.setIconSize(QtCore.QSize(8, 8))
+        self.secondary_neg_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
+        self.secondary_neg_btn.setToolTip("Mark this bout as Not-Behavior [C or 2]")
+        self.secondary_neg_btn.clicked.connect(self._on_secondary_action_2_clicked)
+        primary_pair_row.addWidget(self.secondary_neg_btn)
+        act_vbox.addLayout(primary_pair_row)
+
+        sec_act_row = _FlowLayout(h_spacing=6, v_spacing=4)
+        sec_act_row.setContentsMargins(0, 0, 0, 0)
+
+        self.trim_btn = QtWidgets.QPushButton("Trim (T)")
+        self.trim_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.trim_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.trim_btn.setToolTip("Adjust start and end frames of this bout in the video [T]")
+        self.trim_btn.clicked.connect(self._on_trim_clicked)
+        sec_act_row.addWidget(self.trim_btn)
+
+        self.examine_btn = QtWidgets.QPushButton("✓ Seen (V)")
+        self.examine_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.examine_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.examine_btn.setToolTip(
+            "Marked automatically when played in JABS - click or press [V] to toggle"
+        )
+        self.examine_btn.clicked.connect(self._on_toggle_examined_v_clicked)
+        sec_act_row.addWidget(self.examine_btn)
+
+        self.more_actions_btn = QtWidgets.QToolButton()
+        self.more_actions_btn.setText("More ▾")
+        self.more_actions_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.more_actions_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.more_actions_btn.setStyleSheet(SETTINGS_BTN_QSS)
+        self.more_actions_btn.setToolTip(
+            "Secondary actions: clear label (X), split merged bout, find similar (N), or send to JABS"
+        )
+        self.more_actions_menu = QtWidgets.QMenu(self)
+        self.clear_label_action = self.more_actions_menu.addAction("○ Clear Label (X / Del)")
+        self.clear_label_action.setToolTip(
+            "Removes the human label from this bout so it becomes unlabeled again without deleting the video."
+        )
+        self.clear_label_action.triggered.connect(self._on_no_label_x_clicked)
+        self.split_bout_action = self.more_actions_menu.addAction("✂ Split Chimeric Bout")
+        self.split_bout_action.setToolTip(
+            "Splits one long or merged bout into two separate bouts at the weakest internal dip."
+        )
+        self.split_bout_action.triggered.connect(self._on_split_clicked)
+        self.more_actions_menu.addSeparator()
+        self.similar_bouts_action = self.more_actions_menu.addAction("Find 15 Similar (N)")
+        self.similar_bouts_action.setToolTip(
+            "Filters the table and 2D map to the 15 bouts whose posture and movement best match this bout."
+        )
+        self.similar_bouts_action.triggered.connect(lambda: self._select_nearest_similar_bouts(15))
+        self.send_queue_action = self.more_actions_menu.addAction("Send List to JABS Player")
+        self.send_queue_action.setToolTip(
+            "Sends the currently filtered bout list to the main JABS Search panel for playback."
+        )
+        self.send_queue_action.triggered.connect(self._on_send_queue_to_search_bar)
+        self._attach_menu_hover_tooltips(self.more_actions_menu)
+        self.more_actions_btn.setMenu(self.more_actions_menu)
+        sec_act_row.addWidget(self.more_actions_btn)
+        act_vbox.addLayout(sec_act_row)
+
+        card_vbox.addWidget(self.bout_act_container)
+
+        # Card Row 3b: Whole-Video Quick Navigation Bar (Visible ONLY in 4. Videos mode)
+        self.video_action_bar = QtWidgets.QWidget()
+        self.video_action_bar.setObjectName("videoActionBar")
+        self.video_action_bar.setStyleSheet(
+            "QWidget#videoActionBar { background: transparent; border: none; }"
+        )
+        vact_row = _FlowLayout(self.video_action_bar, h_spacing=6, v_spacing=4)
+        vact_row.setContentsMargins(0, 2, 0, 2)
+
+        # Keep video_open_btn for backward-compatible attribute/shortcut access, hidden to avoid
+        # duplicating the top-right focal playback button in the inspector header.
+        self.video_open_btn = QtWidgets.QPushButton("Open [Enter]", self.video_action_bar)
+        self.video_open_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_open_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.video_open_btn.setToolTip(
+            "Load this video in the JABS Player at its focal event (or frame 0 if zero-behavior) [Enter]"
+        )
+        self.video_open_btn.clicked.connect(self._on_video_open_clicked)
+        self.video_open_btn.setVisible(False)
+
+        self.video_open_start_btn = QtWidgets.QPushButton("Start")
+        self.video_open_start_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_open_start_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.video_open_start_btn.setToolTip(
+            "Open this video in JABS right at frame 0 to scan from the beginning"
+        )
+        self.video_open_start_btn.clicked.connect(self._on_video_open_start_clicked)
+        vact_row.addWidget(self.video_open_start_btn)
+
+        self.video_inspect_preds_btn = QtWidgets.QPushButton("Predictions")
+        self.video_inspect_preds_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_inspect_preds_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.video_inspect_preds_btn.setToolTip(
+            "Switch to Predictions tab pre-filtered to this exact video"
+        )
+        self.video_inspect_preds_btn.clicked.connect(
+            lambda: self._on_video_inspect_bouts_clicked("predict")
+        )
+        vact_row.addWidget(self.video_inspect_preds_btn)
+
+        self.video_inspect_labels_btn = QtWidgets.QPushButton("Labels")
+        self.video_inspect_labels_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_inspect_labels_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.video_inspect_labels_btn.setToolTip(
+            "Switch to Labels tab pre-filtered to this exact video"
+        )
+        self.video_inspect_labels_btn.clicked.connect(
+            lambda: self._on_video_inspect_bouts_clicked("audit")
+        )
+        vact_row.addWidget(self.video_inspect_labels_btn)
+
+        self.video_seen_btn = QtWidgets.QPushButton("✓ Seen (V)")
+        self.video_seen_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.video_seen_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+        self.video_seen_btn.setToolTip("Mark or unmark this video as Seen (✓) [V]")
+        self.video_seen_btn.clicked.connect(self._on_toggle_video_seen_clicked)
+        vact_row.addWidget(self.video_seen_btn)
+
+        self.video_action_bar.setVisible(False)
+        card_vbox.addWidget(self.video_action_bar)
+
+        # Hairline-Underlined Inspector View Switcher (hidden in 4. Videos mode)
+        self.bout_plot_hdr_container = QtWidgets.QWidget()
+        self.bout_plot_hdr_container.setObjectName("boutPlotHdrContainer")
+        self.bout_plot_hdr_container.setStyleSheet(
+            f"QWidget#boutPlotHdrContainer {{ background: transparent; border: none; "
+            f"border-bottom: 1px solid {BORDER_INNER}; }}"
+        )
+        plot_hdr = _FlowLayout(self.bout_plot_hdr_container, h_spacing=8, v_spacing=2)
+        plot_hdr.setContentsMargins(0, 4, 0, 0)
+        self.view_group = QtWidgets.QButtonGroup(self)
+        self.view_group.setExclusive(True)
+        self.view_prob_btn = QtWidgets.QPushButton("Timeline")
+        self.view_prob_btn.setObjectName("subPill")
+        self.view_prob_btn.setCheckable(True)
+        self.view_prob_btn.setChecked(True)
+        self.view_prob_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_prob_btn.setToolTip(
+            "Frame-by-frame model confidence - click any frame on the curve to jump the JABS player"
+        )
+        self.view_feat_btn = QtWidgets.QPushButton("Motion")
+        self.view_feat_btn.setObjectName("subPill")
+        self.view_feat_btn.setCheckable(True)
+        self.view_feat_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_feat_btn.setToolTip("Top movement features driving this bout")
+        self.view_pose_btn = QtWidgets.QPushButton("Path")
+        self.view_pose_btn.setObjectName("subPill")
+        self.view_pose_btn.setCheckable(True)
+        self.view_pose_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_pose_btn.setToolTip("Mouse path inside the cage during this bout")
+
+        self.view_clusters_btn = QtWidgets.QPushButton("Groups")
+        self.view_clusters_btn.setObjectName("subPill")
+        self.view_clusters_btn.setCheckable(True)
+        self.view_clusters_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.view_clusters_btn.setVisible(False)
+        self.view_clusters_btn.setToolTip(
+            "Compare movement profiles across behavior groups; click a row to select that group"
+        )
+
+        self.view_group.addButton(self.view_prob_btn, 0)
+        self.view_group.addButton(self.view_feat_btn, 1)
+        self.view_group.addButton(self.view_pose_btn, 2)
+        self.view_group.addButton(self.view_clusters_btn, 3)
+        self.view_group.idClicked.connect(self._on_inspector_view_pill_clicked)
+
+        plot_hdr.addWidget(self.view_clusters_btn)
+        plot_hdr.addWidget(self.view_prob_btn)
+        plot_hdr.addWidget(self.view_feat_btn)
+        plot_hdr.addWidget(self.view_pose_btn)
+        card_vbox.addWidget(self.bout_plot_hdr_container)
+
+        # Single clean canvas inside the Inspection Paper
+        self.insp_fig = Figure(figsize=(5.6, 2.3), dpi=100, facecolor=PAPER_BG)
+        self.insp_ax = self.insp_fig.add_subplot(111)
+        self.insp_ax.set_facecolor(PAPER_BG)
+        self.insp_canvas = _InteractiveAggCanvas(
+            self.insp_fig,
+            self.insp_ax,
+            interactive_x_scrub=True,
+            on_before_layout=self._on_insp_before_layout,
+            parent=card_panel,
+        )
+        self.insp_canvas.setMinimumSize(140, 110)
+        self.insp_canvas.x_value_clicked.connect(self._on_prob_curve_frame_clicked)
+        self.insp_canvas.y_value_clicked.connect(self._on_cluster_heatmap_row_clicked)
+        self.insp_canvas.context_menu_requested.connect(
+            lambda pos, _hit: self._on_inspection_panel_context_menu(pos)
+        )
+        card_vbox.addWidget(self.insp_canvas, 8)
+
+        # Bottom-Right: Closest Bouts Comparison List (up to 10 closest bouts to working bout)
+        self.closest_bouts_panel = QtWidgets.QFrame()
+        self.closest_bouts_panel.setObjectName("closestBoutsPanel")
+        self.closest_bouts_panel.setStyleSheet(
+            f"QFrame#closestBoutsPanel {{ background: transparent; border: none; "
+            f"border-top: 1px solid {BORDER_INNER}; }}"
+        )
+        cb_lay = QtWidgets.QVBoxLayout(self.closest_bouts_panel)
+        cb_lay.setContentsMargins(0, 7, 0, 0)
+        cb_lay.setSpacing(4)
+
+        cb_hdr = QtWidgets.QHBoxLayout()
+        cb_hdr.setSpacing(6)
+        self.closest_bouts_eyebrow_lbl = QtWidgets.QLabel("CLOSEST BOUTS")
+        self.closest_bouts_eyebrow_lbl.setStyleSheet(
+            f"font-size: 10.5px; font-weight: 600; color: {INK_MUTED}; letter-spacing: 0.4px;"
+        )
+        cb_hdr.addWidget(self.closest_bouts_eyebrow_lbl)
+
+        self.closest_bouts_summary_lbl = _ElidedLabel("Select a bout to compare")
+        self.closest_bouts_summary_lbl.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.closest_bouts_summary_lbl.setStyleSheet(f"font-size: 11px; color: {INK_MUTED};")
+        cb_hdr.addWidget(self.closest_bouts_summary_lbl, 1)
+
+        self.closest_bouts_filter_btn = QtWidgets.QPushButton("Filter (N)")
+        self.closest_bouts_filter_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.closest_bouts_filter_btn.setStyleSheet(
+            f"QPushButton {{ border: none; background: transparent; color: {SAGE_ACCENT}; "
+            "font-size: 11px; font-weight: 600; padding: 0px 2px; }"
+            f"QPushButton:hover {{ color: {INK_PRIMARY}; text-decoration: underline; }}"
+            f"QPushButton:disabled {{ color: {INK_SUBTLE}; }}"
+        )
+        self.closest_bouts_filter_btn.setToolTip(
+            "Filter the main table and map to the nearest similar bouts [N]"
+        )
+        self.closest_bouts_filter_btn.clicked.connect(
+            lambda: self._select_nearest_similar_bouts(15)
+        )
+        cb_hdr.addWidget(self.closest_bouts_filter_btn)
+        cb_lay.addLayout(cb_hdr)
+
+        self.closest_bouts_table = QtWidgets.QTableWidget(0, 4)
+        self.closest_bouts_table.verticalHeader().setVisible(False)
+        self.closest_bouts_table.verticalHeader().setDefaultSectionSize(22)
+        self.closest_bouts_table.horizontalHeader().setVisible(False)
+        self.closest_bouts_table.setShowGrid(False)
+        self.closest_bouts_table.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.closest_bouts_table.setEditTriggers(
+            QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+        self.closest_bouts_table.setSelectionBehavior(
+            QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+        )
+        self.closest_bouts_table.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.closest_bouts_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.closest_bouts_table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.closest_bouts_table.setMinimumHeight(130)
+        self.closest_bouts_table.setStyleSheet(CLOSEST_BOUTS_TABLE_QSS)
+        cb_col_hdr = self.closest_bouts_table.horizontalHeader()
+        cb_col_hdr.setStretchLastSection(False)
+        cb_col_hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        cb_col_hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        cb_col_hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        cb_col_hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.closest_bouts_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.closest_bouts_table.customContextMenuRequested.connect(
+            self._on_closest_bouts_context_menu
+        )
+        self.closest_bouts_table.cellClicked.connect(self._on_closest_bout_clicked)
+        cb_lay.addWidget(self.closest_bouts_table, 1)
+
+        card_vbox.addWidget(self.closest_bouts_panel, 11)
+
+        self._video_bottom_spacer = QtWidgets.QWidget()
+        self._video_bottom_spacer.setStyleSheet("background: transparent; border: none;")
+        self._video_bottom_spacer.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Expanding,
+        )
+        self._video_bottom_spacer.setVisible(False)
+        card_vbox.addWidget(self._video_bottom_spacer, 10)
+
+        upper_splitter.addWidget(card_panel)
+        upper_splitter.setStretchFactor(0, 2)
+        upper_splitter.setStretchFactor(1, 1)
+        root_layout.addWidget(upper_splitter, 1)
+
+        # 4. Calm Hairline Footer Bar (Elided Status Toast + Shortcut Hint)
+        footer_frame = QtWidgets.QFrame()
+        footer_frame.setStyleSheet(
+            f"QFrame {{ background-color: {STONE_BG}; border: none; "
+            f"border-top: 1px solid {BORDER_HAIRLINE}; }}"
+        )
+        footer_bar = QtWidgets.QHBoxLayout(footer_frame)
+        footer_bar.setContentsMargins(16, 4, 16, 5)
         footer_bar.setSpacing(10)
 
         self.status_summary_label = _ElidedLabel("")
         self.status_summary_label.setStyleSheet(
-            "color: #1E40AF; font-size: 11.5px; font-weight: 600;"
+            "color: #4D6B57; font-size: 11.5px; font-weight: 400; border: none;"
         )
         footer_bar.addWidget(self.status_summary_label, 1)
 
         self.shortcut_hint_label = _ElidedLabel(
-            "Keys: ↑/↓ Bout • Space Play/Pause • Z Beh • X No Label • C Not • V Examined • N Similar • M Expand • ⌘Z Undo"
+            "Keys: ↑/↓ Bout • Space Play • Z Keep • C Not • V Seen • T Trim • N Similar • M Expand • ⌘Z Undo"
         )
         self.shortcut_hint_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        self.shortcut_hint_label.setStyleSheet("color: #475569; font-size: 11.5px;")
+        self.shortcut_hint_label.setStyleSheet(
+            f"color: {INK_MUTED}; font-size: 11.2px; border: none;"
+        )
         footer_bar.addWidget(self.shortcut_hint_label, 1)
 
-        root_layout.addLayout(footer_bar)
+        root_layout.addWidget(footer_frame)
 
     def _build_options_menu(self) -> None:
         menu = QtWidgets.QMenu(self)
+        self._options_menu = menu
+
+        self.cv_status_menu_action = menu.addAction("Dual-Class CV Tracks: --")
+        self.cv_status_menu_action.setEnabled(False)
+        self.cv_status_menu_action.setToolTip(
+            "Counts mouse tracks with both Behavior and Not-Behavior labels required for cross-validation."
+        )
+        menu.addSeparator()
 
         # 2D Projection submenu
         proj_menu = menu.addMenu("2D Map Projection")
+        self._proj_menu = proj_menu
+        proj_menu.menuAction().setToolTip(
+            "Choose how bouts are arranged on the 2D map: spatial cage coordinates or movement similarity."
+        )
         proj_grp = QtGui.QActionGroup(self)
         self._proj_menu_actions.clear()
+        proj_tips = {
+            "spatial": "Plot bouts at the mouse's physical (x, y) location inside the cage.",
+            "pca": "Plot bouts by global movement similarity using fast PCA axes.",
+            "mds": "Plot bouts by classifier Random Forest leaf proximity using MDS.",
+            "tsne": "Plot bouts in local movement neighborhoods using t-SNE (slower on large cohorts).",
+        }
         for label, key in (
-            ("PCA (Fast Linear)", "pca"),
+            ("Cage Map (Spatial Arena)", "spatial"),
+            ("Similarity (PCA)", "pca"),
             ("MDS (RF Proximity)", "mds"),
             ("t-SNE (Neighborhoods)", "tsne"),
-            ("Arena (Spatial Position)", "spatial"),
         ):
             act = proj_menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(key == self._proj_method)
+            act.setToolTip(proj_tips[key])
             act.triggered.connect(lambda _c=False, k=key: self._set_projection_method(k))
             proj_grp.addAction(act)
             self._proj_menu_actions[key] = act
 
         # Feature Space submenu
         space_menu = menu.addMenu("Feature Geometry")
+        self._space_menu = space_menu
+        self._space_menu_actions.clear()
+        space_menu.menuAction().setToolTip(
+            "Choose which movement features drive 2D map positions and Closest Bouts matching."
+        )
         space_grp = QtGui.QActionGroup(self)
+        space_tips = {
+            "auto": "Uses classifier-weighted features in Labels/Predictions and all movement features in Groups.",
+            "classifier": "Weights pose features by their importance in the trained JABS classifier.",
+            "unsupervised": "Weights standardized movement features equally regardless of classifier importance.",
+            "rf_proximity": "Measures distance by how often bouts land in the same Random Forest leaves.",
+        }
         for label, key in (
             ("Auto (Match Active Mode)", "auto"),
             ("Classifier-Weighted", "classifier"),
@@ -3069,33 +3798,52 @@ class BaleDialog(QtWidgets.QDialog):
             act = space_menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(key == self._space_override)
+            act.setToolTip(space_tips[key])
             act.triggered.connect(lambda _c=False, k=key: self._set_space_override(k))
             space_grp.addAction(act)
+            self._space_menu_actions[key] = act
 
         # Color By submenu
         color_menu = menu.addMenu("Color 2D Map By")
+        self._color_menu = color_menu
+        color_menu.menuAction().setToolTip("Override how dots are colored on the 2D map.")
         color_grp = QtGui.QActionGroup(self)
+        color_tips = {
+            "auto": "Colors dots to match the active tab (labels, predictions, or groups).",
+            "class": "Colors each dot by its behavior class (Behavior vs. Not-Behavior).",
+            "confusion": "Highlights suspected mislabels, trim candidates, and uncertain predictions.",
+            "cluster": "Colors each dot by its movement sub-type group (G1..Gk).",
+            "identity": "Colors dots by Animal ID (0..3) to spot mouse-specific patterns.",
+            "video": "Colors dots by recording/cage to check for batch or camera effects.",
+        }
         for label, key in (
             ("Auto (Match Active Mode)", "auto"),
             ("Behavior Class", "class"),
             ("Issue Severity", "confusion"),
-            ("Sub-Type Cluster (C1..Ck)", "cluster"),
+            ("Group (G1..Gk)", "cluster"),
             ("Animal ID", "identity"),
             ("Video / Cage", "video"),
         ):
             act = color_menu.addAction(label)
             act.setCheckable(True)
             act.setChecked(key == self._color_override)
+            act.setToolTip(color_tips[key])
             act.triggered.connect(lambda _c=False, k=key: self._set_color_override(k))
             color_grp.addAction(act)
 
         # Prediction sample cap submenu
         cap_menu = menu.addMenu("Max Sampled Predictions")
+        cap_menu.menuAction().setToolTip(
+            "Caps how many predicted bouts BALE loads on the Predictions tab to keep scanning fast."
+        )
         cap_grp = QtGui.QActionGroup(self)
         for n_cap in (300, 500, 1000, 2000):
             act = cap_menu.addAction(f"{n_cap} bouts")
             act.setCheckable(True)
             act.setChecked(n_cap == self._max_pred_bouts)
+            act.setToolTip(
+                f"Load up to {n_cap} predicted bouts when screening predictions (higher shows more bouts but loads slower)."
+            )
             act.triggered.connect(lambda _c=False, n=n_cap: self._set_max_pred_bouts(n))
             cap_grp.addAction(act)
 
@@ -3104,59 +3852,217 @@ class BaleDialog(QtWidgets.QDialog):
         self.auto_seek_action = menu.addAction("Auto-Seek JABS Player on Selection")
         self.auto_seek_action.setCheckable(True)
         self.auto_seek_action.setChecked(True)
+        self.auto_seek_action.setToolTip(
+            "Automatically loads the video and jumps JABS to the selected bout, video, or next auto-advanced bout."
+        )
 
         self.bring_jabs_to_front_action = menu.addAction("Bring JABS Window to Front on Click")
         self.bring_jabs_to_front_action.setCheckable(True)
         self.bring_jabs_to_front_action.setChecked(True)
+        self.bring_jabs_to_front_action.setToolTip(
+            "Raises the main JABS video window in front of BALE whenever you click a bout, video, map dot, timeline, or Play/Open."
+        )
 
-        self.auto_mark_viewed_action = menu.addAction("Auto-Mark Examined [V] When Viewed in JABS")
+        self.auto_mark_viewed_action = menu.addAction(
+            "Auto-Mark Seen (V) When Played or Opened in JABS"
+        )
         self.auto_mark_viewed_action.setCheckable(True)
         self.auto_mark_viewed_action.setChecked(True)
+        self.auto_mark_viewed_action.setToolTip(
+            "Automatically marks bouts and videos as Seen when opened or played in JABS so you can track what you have already checked."
+        )
 
         self.auto_advance_action = menu.addAction("Auto-Advance to Next Bout After Edit")
         self.auto_advance_action.setCheckable(True)
         self.auto_advance_action.setChecked(False)
+        self.auto_advance_action.setToolTip(
+            "After you label, confirm (Z), mark Not-Behavior (C), trim (T), split, or clear a bout in BALE or in the JABS window, automatically selects the next bout and seeks JABS to it (applies on Labels, Predictions, and Groups tabs)."
+        )
 
         self.pair_opposite_action = menu.addAction(
             "Auto-Pair Opposite Class on Single-Class Tracks (Dual-Class CV)"
         )
         self.pair_opposite_action.setCheckable(True)
         self.pair_opposite_action.setChecked(True)
+        self.pair_opposite_action.setToolTip(
+            "For binary behaviors: when you confirm a bout on a mouse track with no other labels yet, adds a short matching Not-Behavior label on a quiet stretch so JABS cross-validation can include that track."
+        )
 
         self.show_pred_backdrop_action = menu.addAction(
             "Show Labeled Context Backdrop in Prediction Map"
         )
         self.show_pred_backdrop_action.setCheckable(True)
         self.show_pred_backdrop_action.setChecked(True)
+        self.show_pred_backdrop_action.setToolTip(
+            "Draws your existing human labels as faint background dots on the Predictions 2D map so you can compare predictions against your labeled Behavior and Not-Behavior clusters."
+        )
         self.show_pred_backdrop_action.toggled.connect(lambda _c=False: self._draw_scatter())
 
         self.sync_plot_to_queue_tab_action = menu.addAction(
-            "Restrict 2D Map to Active Queue Tab (Needs Review / Reviewed)"
+            "Restrict 2D Map to Active Queue Tab (To Do / Done)"
         )
         self.sync_plot_to_queue_tab_action.setCheckable(True)
         self.sync_plot_to_queue_tab_action.setChecked(False)
+        self.sync_plot_to_queue_tab_action.setToolTip(
+            "By default the 2D map shows all bouts. Turn this on to hide dots that are not in the active To Do or Done table tab."
+        )
         self.sync_plot_to_queue_tab_action.toggled.connect(lambda _c=False: self._draw_scatter())
 
         self.show_map_legend_action = menu.addAction("Show 2D Map Legend")
         self.show_map_legend_action.setCheckable(True)
-        self.show_map_legend_action.setChecked(True)
+        self.show_map_legend_action.setChecked(self._show_map_legend)
+        self.show_map_legend_action.setToolTip(
+            "Show or hide the legend above the 2D map (mirrors the Legend button on the map toolbar)."
+        )
         self.show_map_legend_action.toggled.connect(self._on_show_map_legend_toggled)
 
         menu.addSeparator()
-        reset_beh_act = menu.addAction("↺ Reset Examined Flags (Current Behavior)…")
+        reset_beh_act = menu.addAction("↺ Reset Seen Flags (Current Behavior)…")
+        reset_beh_act.setToolTip(
+            "Clears saved Seen checkmarks for the current behavior only without changing any labels."
+        )
         reset_beh_act.triggered.connect(lambda: self._on_reset_examined_flags(all_behaviors=False))
 
-        reset_all_act = menu.addAction("↺ Reset All Examined Flags (Project)…")
+        reset_all_act = menu.addAction("↺ Reset All Seen Flags (Project)…")
+        reset_all_act.setToolTip(
+            "Clears all saved Seen checkmarks across every behavior and video in this project."
+        )
         reset_all_act.triggered.connect(lambda: self._on_reset_examined_flags(all_behaviors=True))
 
         menu.addSeparator()
         send_q_act = menu.addAction("Send Current Queue to JABS Search Bar")
+        send_q_act.setToolTip(
+            "Sends the currently filtered list of bouts or videos to the main JABS Search panel."
+        )
         send_q_act.triggered.connect(self._on_send_queue_to_search_bar)
+        self._send_queue_action = send_q_act
 
         export_act = menu.addAction("Export CSV + Summary Figure (PNG & SVG)…")
+        export_act.setToolTip(
+            "Exports the active bout/video table as a CSV spreadsheet plus a summary figure."
+        )
         export_act.triggered.connect(self._on_export_clicked)
+        self._export_action = export_act
+
+        menu.aboutToShow.connect(self._sync_options_menu_state)
+        for target_menu in (menu, proj_menu, space_menu, color_menu, cap_menu):
+            self._attach_menu_hover_tooltips(target_menu)
 
         self.options_btn.setMenu(menu)
+
+    def _sync_options_menu_state(self) -> None:
+        """Keep Settings menu enabled states and export labels synced to active mode."""
+        is_bout = self._mode != "videos"
+        if self._proj_menu is not None:
+            self._proj_menu.menuAction().setEnabled(is_bout)
+        if self._space_menu is not None:
+            self._space_menu.menuAction().setEnabled(is_bout)
+        if self._color_menu is not None:
+            self._color_menu.menuAction().setEnabled(is_bout)
+        if hasattr(self, "show_pred_backdrop_action"):
+            self.show_pred_backdrop_action.setEnabled(is_bout)
+        if hasattr(self, "sync_plot_to_queue_tab_action"):
+            self.sync_plot_to_queue_tab_action.setEnabled(is_bout)
+        if hasattr(self, "auto_advance_action"):
+            self.auto_advance_action.setEnabled(is_bout)
+        if self._send_queue_action is not None:
+            self._send_queue_action.setEnabled(self._central_widget is not None)
+        if self._export_action is not None:
+            if is_bout:
+                self._export_action.setText("Export CSV + Summary Figure (PNG & SVG)…")
+                self._export_action.setToolTip(
+                    "Exports all bouts as a CSV spreadsheet plus a 4-panel summary figure (PNG & SVG)."
+                )
+            else:
+                self._export_action.setText("Export Video Summary CSV…")
+                self._export_action.setToolTip(
+                    "Exports whole-video screening stats and buckets as a CSV spreadsheet."
+                )
+        for key, act in self._space_menu_actions.items():
+            act.blockSignals(True)
+            act.setChecked(key == self._space_override)
+            act.blockSignals(False)
+
+    def _attach_menu_hover_tooltips(self, menu: QtWidgets.QMenu) -> None:
+        """Enable debounced side-positioned explanation popovers for hovered menu items.
+
+        Args:
+            menu: Menu or submenu whose actions carry plain-English tooltips.
+        """
+        menu.setToolTipsVisible(False)
+        if menu.property("_bale_help_attached"):
+            return
+        menu.setProperty("_bale_help_attached", True)
+        menu.hovered.connect(lambda act, m=menu: self._on_menu_action_hovered(m, act))
+        menu.aboutToHide.connect(lambda m=menu: self._on_help_menu_about_to_hide(m))
+        menu.installEventFilter(self)
+
+    def _on_menu_action_hovered(self, menu: QtWidgets.QMenu, action: QtGui.QAction | None) -> None:
+        """Schedule or immediately update the side help popover when hovering a menu item.
+
+        Args:
+            menu: Active menu receiving hover events.
+            action: Hovered menu action or None.
+        """
+        self._menu_help_hide_timer.stop()
+        if self._is_closing or action is None or action.isSeparator():
+            self._hide_menu_help()
+            return
+        tip = action.toolTip().strip()
+        plain_lbl = action.text().replace("&", "").strip()
+        if not tip or tip == plain_lbl:
+            self._hide_menu_help()
+            return
+
+        self._menu_help_pending = (menu, action)
+        if self._menu_help_popover.isVisible():
+            self._show_pending_menu_help()
+        else:
+            self._menu_help_show_timer.start(220)
+
+    def _show_pending_menu_help(self) -> None:
+        """Show the menu help popover beside the pending menu action."""
+        if self._is_closing or self._menu_help_pending is None:
+            return
+        menu, action = self._menu_help_pending
+        tip = action.toolTip().strip()
+        title = action.text().replace("&", "").strip()
+        for prefix in ("↺ ", "✕ ", "○ ", "✂ "):
+            if title.startswith(prefix):
+                title = title[len(prefix) :].strip()
+        if not tip or tip == title:
+            self._hide_menu_help()
+            return
+        self._menu_help_active_menu = menu
+        self._menu_help_popover.show_for_menu_action(menu, action, title, tip)
+
+    def _on_help_menu_about_to_hide(self, menu: QtWidgets.QMenu) -> None:
+        """Clear pending or active help popovers when the associated menu closes."""
+        if self._menu_help_pending is not None and self._menu_help_pending[0] is menu:
+            self._menu_help_show_timer.stop()
+            self._menu_help_pending = None
+        if self._menu_help_active_menu is menu:
+            self._hide_menu_help()
+        QtWidgets.QToolTip.hideText()
+
+    def _check_hide_menu_help(self) -> None:
+        """Hide the menu help popover once no attached menu remains under the pointer."""
+        if any(
+            m.isVisible() and m.underMouse()
+            for m in self.findChildren(QtWidgets.QMenu)
+            if m.property("_bale_help_attached")
+        ):
+            return
+        self._hide_menu_help()
+
+    def _hide_menu_help(self) -> None:
+        """Hide the menu help popover and cancel any pending hover timers."""
+        self._menu_help_show_timer.stop()
+        self._menu_help_hide_timer.stop()
+        self._menu_help_pending = None
+        self._menu_help_active_menu = None
+        self._menu_help_popover.hide()
+        QtWidgets.QToolTip.hideText()
 
     # ------------------------------------------------------------------
     # Signal Wiring, Lifecycle & Populate Helpers
@@ -3184,6 +4090,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._initial_splitters_applied = True
             if not self._map_expanded:
                 self._apply_default_splitter_sizes()
+        self._position_scatter_overlays()
 
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         """Keep Mode 4 Video column well-proportioned when resizing between desktop and compact widths."""
@@ -3202,10 +4109,18 @@ class BaleDialog(QtWidgets.QDialog):
         self._queued_video_refresh = False
         self._pending_bring_main_window_to_front = False
         self._init_refresh_timer.stop()
+        self._busy_spinner_timer.stop()
         self._scatter_redraw_timer.stop()
         self._bout_search_timer.stop()
         self._video_search_timer.stop()
-        for btn_attr in ("map_filter_btn", "table_filter_btn"):
+        self._menu_help_show_timer.stop()
+        self._menu_help_hide_timer.stop()
+        self._menu_help_popover.hide()
+        help_dlg = self._standalone_help_dialog
+        if help_dlg is not None:
+            self._standalone_help_dialog = None
+            help_dlg.close()
+        for btn_attr in ("table_filter_btn", "videos_tag_filter_btn"):
             btn = getattr(self, btn_attr, None)
             if btn is not None:
                 popup = btn.popup_widget()
@@ -3228,6 +4143,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._repr_matrix_cache = None
         clear_pose_cache()
         clear_spatial_cache()
+        clear_icon_cache()
         while self._central_widget_connections:
             sig, slot = self._central_widget_connections.pop()
             with contextlib.suppress(TypeError, RuntimeError):
@@ -3237,14 +4153,14 @@ class BaleDialog(QtWidgets.QDialog):
     @staticmethod
     def _ensure_origin_snapshot(rec: BoutRecord) -> None:
         """Preserve original pre-edit bout identity fields so clearing restores cleanly."""
-        if not hasattr(rec, "origin_source"):
-            rec.origin_source = rec.source  # type: ignore[attr-defined]
-        if not hasattr(rec, "origin_class_name"):
-            rec.origin_class_name = rec.class_name  # type: ignore[attr-defined]
-        if not hasattr(rec, "origin_behavior"):
-            rec.origin_behavior = rec.behavior  # type: ignore[attr-defined]
-        if not hasattr(rec, "origin_is_positive"):
-            rec.origin_is_positive = rec.is_positive  # type: ignore[attr-defined]
+        if rec.origin_source is None:
+            rec.origin_source = rec.source
+        if not rec.origin_class_name:
+            rec.origin_class_name = rec.class_name
+        if not rec.origin_behavior:
+            rec.origin_behavior = rec.behavior
+        if rec.origin_is_positive is None:
+            rec.origin_is_positive = rec.is_positive
 
     def _schedule_scatter_redraw(self) -> None:
         """Coalesce rapid 2D scatter redraws so sequential hotkey edits never stutter."""
@@ -3252,17 +4168,22 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._scatter_redraw_timer.start()
 
+    def _loaded_video_name(self) -> str | None:
+        """Return basename of the video currently loaded in JABS, or None."""
+        if self._central_widget is None:
+            return None
+        loaded = getattr(self._central_widget, "loaded_video", None)
+        if not isinstance(loaded, str | Path):
+            return None
+        return Path(loaded).name or None
+
     def _sync_bouts_from_central_labels(self) -> int:
         """Reconcile in-memory bouts & table rows with edits made in the main JABS GUI (`< 1 ms`)."""
         if self._report is None or self._central_widget is None:
             return 0
-        loaded_video = getattr(self._central_widget, "loaded_video", None)
+        loaded_name = self._loaded_video_name()
         live_labels = getattr(self._central_widget, "_labels", None)
-        if loaded_video is None or live_labels is None:
-            return 0
-        try:
-            loaded_name = Path(loaded_video).name
-        except TypeError:
+        if loaded_name is None or live_labels is None:
             return 0
 
         records = self._report.feature_matrix.records
@@ -3384,6 +4305,7 @@ class BaleDialog(QtWidgets.QDialog):
                     touched_identities.add(int(rec.identity))
 
         if not changed_indices:
+            self._last_external_sync_auto_advanced = False
             return 0
         self._examined_store.save()
 
@@ -3395,30 +4317,84 @@ class BaleDialog(QtWidgets.QDialog):
 
         self._update_queue_filter_counts()
         self._update_table_rows_in_place(changed_indices)
-        if self._selected_bout_idx in set(changed_indices):
+
+        auto_advanced = False
+        cur_idx = self._selected_bout_idx
+        if (
+            self._mode != "videos"
+            and self.auto_advance_action.isChecked()
+            and cur_idx is not None
+            and cur_idx in set(changed_indices)
+            and records[cur_idx].bout_id in self._reviewed_bout_ids
+        ):
+            next_b_idx = self._peek_next_bout_after_current(cur_idx)
+            if next_b_idx is not None:
+                self._selected_bout_idx = next_b_idx
+                nxt_row = self._find_table_row_for_bout(next_b_idx)
+                self.table.blockSignals(True)
+                self._suppress_auto_seek = True
+                try:
+                    if nxt_row is not None:
+                        self.table.selectRow(nxt_row)
+                        nxt_it = self.table.item(nxt_row, 0)
+                        if nxt_it is not None:
+                            self.table.scrollToItem(nxt_it)
+                finally:
+                    self._suppress_auto_seek = False
+                    self.table.blockSignals(False)
+                self._update_inspector_card(redraw_plot=True)
+                if self.auto_seek_action.isChecked():
+                    QtCore.QTimer.singleShot(
+                        0,
+                        self,
+                        lambda idx=next_b_idx: self._seek_after_external_auto_advance(idx),
+                    )
+                auto_advanced = True
+
+        self._last_external_sync_auto_advanced = auto_advanced
+        if not auto_advanced and self._selected_bout_idx in set(changed_indices):
             self._update_inspector_card(sync_mc_target=False, redraw_plot=False)
+        elif not auto_advanced and self._selected_bout_idx is not None:
+            self._update_closest_bouts_panel(self._selected_bout_idx)
         self._schedule_scatter_redraw()
         return len(changed_indices)
+
+    def _seek_after_external_auto_advance(self, target_b_idx: int) -> None:
+        """Seek JABS player to `target_b_idx` after an external-edit auto-advance completes."""
+        if (
+            self._is_closing
+            or self._report is None
+            or self._mode == "videos"
+            or not self.auto_seek_action.isChecked()
+            or self._selected_bout_idx != target_b_idx
+        ):
+            return
+        records = self._report.feature_matrix.records
+        if not (0 <= target_b_idx < len(records)):
+            return
+        self._seek_bout_in_main_window(records[target_b_idx], b_idx=target_b_idx, mark_viewed=True)
 
     def _on_external_jabs_labels_modified(self) -> None:
         if self._ignoring_self_label_signal or self._is_closing:
             return
         self._external_labels_dirty = True
+        self._video_labels_dirty = True
         self._video_report_key = None
         self._update_recalc_button_badge()
         n_synced = self._sync_bouts_from_central_labels()
         if self._mode == "videos":
+            self._mark_loaded_jabs_video_seen()
             self.refresh_video_summary(force=True)
             return
-        if n_synced > 0:
+        if self._last_external_sync_auto_advanced:
+            self.status_summary_label.setText("Synced label from JABS and advanced to next bout.")
+        elif n_synced > 0:
             self.status_summary_label.setText(
                 f"Synced {n_synced} bout{'s' if n_synced != 1 else ''} from JABS timeline — "
-                "click ↻ Recalculate [R] to rescore."
+                "click ↻ (R) to rescore."
             )
         else:
-            self.status_summary_label.setText(
-                "Timeline labels updated — click ↻ Recalculate [R] to rescore."
-            )
+            self.status_summary_label.setText("Timeline labels updated — click ↻ (R) to rescore.")
 
     def _video_external_identities(self, video: str) -> list[str] | None:
         """Read `/poseest/external_identity_mapping` header (< 0.05 ms) without loading full keypoints."""
@@ -3455,13 +4431,11 @@ class BaleDialog(QtWidgets.QDialog):
         """Format `identity` to match JABS's Animal pane (`PoseEstimation.identity_index_to_display`)."""
         idx = int(identity)
         key = (video, idx)
-        loaded = (
-            getattr(self._central_widget, "loaded_video", None) if self._central_widget else None
-        )
+        loaded_name = self._loaded_video_name()
         pose_live = (
             getattr(self._central_widget, "_pose_est", None) if self._central_widget else None
         )
-        if loaded is not None and pose_live is not None and loaded.name == Path(video).name:
+        if loaded_name is not None and pose_live is not None and loaded_name == Path(video).name:
             try:
                 raw_disp = pose_live.identity_index_to_display(idx)
                 if isinstance(raw_disp, str | int | np.integer) and str(raw_disp).strip():
@@ -3501,6 +4475,15 @@ class BaleDialog(QtWidgets.QDialog):
                 if idx >= 0:
                     self.behavior_combo.setCurrentIndex(idx)
         self.behavior_combo.blockSignals(False)
+        single_beh = self.behavior_combo.count() <= 1
+        self.behavior_combo.setVisible(not single_beh)
+        if single_beh and self.behavior_combo.count() == 1:
+            self.behavior_title_lbl.setText(self.behavior_combo.currentText())
+            self.behavior_title_lbl.setVisible(True)
+            self.beh_lbl.setVisible(False)
+        else:
+            self.behavior_title_lbl.setVisible(False)
+            self.beh_lbl.setVisible(True)
         self._refresh_target_pos_combo()
 
     def _refresh_target_pos_combo(self) -> None:
@@ -3603,30 +4586,35 @@ class BaleDialog(QtWidgets.QDialog):
     def _sync_subtypes_bar_from_report(self) -> None:
         if self._report is None:
             self.subtypes_summary_lbl.setText("")
+            self.subtypes_summary_lbl.setToolTip("")
             self.cage_skew_badge.setVisible(False)
             return
         emb = self._report.embedding
-        cnt_parts = " • ".join(f"C{c}:{n}" for c, n in sorted(emb.cluster_counts.items()))
+        cnt_parts = " • ".join(f"G{c}:{n}" for c, n in sorted(emb.cluster_counts.items()))
         scope_tag = "Pos-Only" if emb.subtype_scope == "pos_only" else "Pos+Neg"
         top_txt = ""
+        top_detail = ""
         if emb.cluster_feature_eta2:
             f0, e0 = next(iter(emb.cluster_feature_eta2.items()))
             if e0 > 0.0:
-                top_txt = f" • Top η²: {_short_feature_label(f0, 18)} ({e0 * 100:.0f}%)"
-        self.subtypes_summary_lbl.setText(
-            f"{scope_tag} • k={emb.optimal_k} ({cnt_parts}) • Sil={emb.silhouette:.2f}{top_txt}"
-        )
+                top_txt = f" • Top: {_plain_feature_label(f0, 16)}"
+                top_detail = f"Top feature: {_short_feature_label(f0, 28)} (η²={e0 * 100:.0f}%)"
+        self.subtypes_summary_lbl.setText(f"{emb.optimal_k} groups ({cnt_parts}){top_txt}")
+        tip_parts = [f"Scope: {scope_tag}", f"Separation score (Silhouette): {emb.silhouette:.2f}"]
+        if top_detail:
+            tip_parts.append(top_detail)
+        self.subtypes_summary_lbl.setToolTip(" | ".join(tip_parts))
 
         p_val = emb.cage_skew_p
         v_val = emb.cage_skew_cramers_v
         if p_val is not None and v_val is not None and p_val < 0.005 and v_val >= 0.35:
             dom_lines = [
-                f"C{cid}: {cage} ({frac * 100:.0f}%)"
+                f"Group {cid}: {cage} ({frac * 100:.0f}%)"
                 for cid, (cage, frac) in sorted(emb.dominant_cage_by_cluster.items())
             ]
-            self.cage_skew_badge.setText(f"⚠ Cage Skew (V={v_val:.2f})")
+            self.cage_skew_badge.setText("⚠ Concentrated in few cages")
             self.cage_skew_badge.setToolTip(
-                f"Sub-type clusters correlate strongly with cage/video batch "
+                f"Movement groups correlate strongly with specific cages "
                 f"(chi2 p={p_val:.2e}, Cramér's V={v_val:.2f}).\n" + "\n".join(dom_lines)
             )
             self.cage_skew_badge.setVisible(True)
@@ -3636,6 +4624,10 @@ class BaleDialog(QtWidgets.QDialog):
     def _on_subtypes_lens_combo_changed(self) -> None:
         self._subtypes_lens_ui = str(self.subtypes_lens_combo.currentData() or "intrinsic")
         self._space_override = "auto"
+        for key, act in self._space_menu_actions.items():
+            act.blockSignals(True)
+            act.setChecked(key == "auto")
+            act.blockSignals(False)
         self._on_subtypes_controls_changed()
 
     def _on_subtypes_controls_changed(self) -> None:
@@ -3693,16 +4685,21 @@ class BaleDialog(QtWidgets.QDialog):
     def _on_recalc_btn_clicked(self) -> None:
         """Recompute either the video summary or bout embedding for the active mode."""
         if self._mode == "videos":
+            self._pinned_todo_video_names.clear()
             self.refresh_video_summary(force=True)
         else:
             self.refresh_analysis()
 
     def _on_behavior_combo_changed(self) -> None:
         self._video_report_key = None
+        self._pinned_todo_video_names.clear()
         self._selected_class_filters = None
         self._selected_state_filters = None
+        self._selected_tag_filters = None
         self._selected_cohort_filters = None
+        self._selected_video_tag_filters = None
         self._refresh_category_filter_buttons()
+        self._refresh_video_tag_filter_button()
         self._refresh_target_pos_combo()
         if self._mode == "videos":
             self._analysis_needed_on_bout_mode = True
@@ -3724,6 +4721,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
+        self._pinned_todo_video_names.clear()
         self._clear_custom_selection_state()
         self._selected_state_filters = None
         if (
@@ -3746,36 +4744,64 @@ class BaleDialog(QtWidgets.QDialog):
         self.undo_btn.setVisible(not is_vid)
         self.bout_act_container.setVisible(not is_vid)
         self.bout_plot_hdr_container.setVisible(not is_vid)
+        self.closest_bouts_panel.setVisible(not is_vid)
+        self._video_bottom_spacer.setVisible(is_vid)
+        if is_vid:
+            self.insp_canvas.setMaximumHeight(_video_ethogram_target_height(4, 2))
+        else:
+            self._insp_video_legend_active = False
+            self.insp_canvas.set_top_pad_px(0.0)
+            self.insp_canvas.setMaximumHeight(16777215)
         self.video_action_bar.setVisible(is_vid)
         self.bout_qbar_widget.setVisible(not is_vid)
         self.video_qbar_widget.setVisible(is_vid)
         self.bottom_table_stack.setCurrentIndex(1 if is_vid else 0)
         self.view_clusters_btn.setVisible(is_sub)
         self.view_prob_btn.setVisible(not is_sub)
-        self.qf_halos_btn.setVisible(new_mode == "predict")
-        self.arena_map_btn.setVisible(not is_vid)
-        self.map_filter_btn.setVisible(not is_vid)
-        if not is_vid:
+        self.map_view_overlay.setVisible(not is_vid)
+        self._position_scatter_overlays()
+        if is_vid:
+            self.active_chips_bar.setVisible(False)
+        else:
             self._refresh_category_filter_buttons()
 
         if is_vid:
             self.insp_canvas._interactive_x_scrub = True
             self.insp_canvas._interactive_y_pick = False
-            self.play_clip_btn.setText("▶ Play Focal [Space]")
+            self.play_clip_btn.setText("▶ Play (Space)")
             self.play_clip_btn.setStyleSheet(_PLAY_CLIP_SECONDARY_CSS)
+            self.play_clip_btn.updateGeometry()
             self._update_recalc_button_badge()
             self.shortcut_hint_label.setText(
-                "Keys: ↑/↓ Video • Enter Open • Space Play Focal • Click Timeline Scrub • M Expand • R Rescan"
+                "Keys: ↑/↓ Video • Enter Open • Space Play • V Seen • Click Timeline Scrub • M Expand • R Rescan"
             )
             self.refresh_video_summary(force=False)
             return
 
-        self.play_clip_btn.setText("▶ Play Clip [Space]")
+        # Restore per-mode default/last map projection (Cage Map in Labels/Predictions, Similarity in Groups)
+        desired_proj = self._proj_method_by_mode.get(new_mode, "spatial")
+        if (
+            desired_proj == "spatial"
+            and self._report is not None
+            and self._report.spatial is not None
+            and int(np.sum(self._report.spatial.valid_mask)) == 0
+        ):
+            desired_proj = self._last_feature_proj
+        self._proj_method = desired_proj
+        self._sync_projection_controls()
+
+        self.play_clip_btn.setText("▶ Play (Space)")
         self.play_clip_btn.setStyleSheet(_PLAY_CLIP_PRIMARY_CSS)
+        self.play_clip_btn.updateGeometry()
         self._update_recalc_button_badge()
-        self.shortcut_hint_label.setText(
-            "Keys: ↑/↓ Bout • Space Play/Pause • Z Beh • X No Label • C Not • V Examined • N Similar • A Arena • M Expand • ⌘Z Undo"
-        )
+        if is_sub:
+            self.shortcut_hint_label.setText(
+                "Keys: ↑/↓ Bout • Space Play • V Seen • N Similar • M Expand"
+            )
+        else:
+            self.shortcut_hint_label.setText(
+                "Keys: ↑/↓ Bout • Space Play • Z Keep • C Not • V Seen • T Trim • N Similar • M Expand • ⌘Z Undo"
+            )
 
         # Default queue filter & inspector view per bout mode
         if is_sub:
@@ -3833,23 +4859,252 @@ class BaleDialog(QtWidgets.QDialog):
             self._draw_scatter()
 
     def _toggle_arena_map(self, checked: bool | None = None) -> None:
+        """Toggle between Cage Map (`spatial`) and Similarity (`pca`/`mds`/`tsne`) projection."""
         if self._mode == "videos":
-            self.arena_map_btn.blockSignals(True)
-            self.arena_map_btn.setChecked(False)
-            self.arena_map_btn.blockSignals(False)
+            self._sync_projection_controls()
             return
         want_arena = (self._proj_method != "spatial") if checked is None else bool(checked)
         self._set_projection_method("spatial" if want_arena else self._last_feature_proj)
 
+    def _on_map_view_pill_clicked(self, pill_id: int) -> None:
+        """Handle clicks on the floating Cage Map | Similarity overlay toggle."""
+        if self._mode == "videos":
+            return
+        self._set_projection_method("spatial" if pill_id == 0 else self._last_feature_proj)
+
     def _sync_projection_controls(self) -> None:
+        """Keep the floating map view overlay and Options menu actions in sync."""
         is_arena = self._proj_method == "spatial"
-        self.arena_map_btn.blockSignals(True)
-        self.arena_map_btn.setChecked(is_arena)
-        self.arena_map_btn.blockSignals(False)
+        self.map_view_cage_btn.blockSignals(True)
+        self.map_view_sim_btn.blockSignals(True)
+        self.map_view_cage_btn.setChecked(is_arena)
+        self.map_view_sim_btn.setChecked(not is_arena)
+        self.map_view_cage_btn.blockSignals(False)
+        self.map_view_sim_btn.blockSignals(False)
         for key, act in self._proj_menu_actions.items():
             act.blockSignals(True)
             act.setChecked(key == self._proj_method)
             act.blockSignals(False)
+
+    def _position_scatter_overlays(self) -> None:
+        """Position the floating plot overlays cleanly without overlapping each other."""
+        canvas = getattr(self, "scatter_canvas", None)
+        if canvas is None:
+            return
+        w = max(1, int(canvas.width()))
+        h = max(1, int(canvas.height()))
+        show_view = getattr(self, "_mode", "audit") != "videos"
+        self.map_view_overlay.setVisible(show_view)
+        self.map_view_overlay.adjustSize()
+        self.map_legend_overlay.adjustSize()
+        self.map_tools_overlay.adjustSize()
+
+        vx, vy = 8, 6
+        self.map_view_overlay.move(vx, vy)
+        vw = self.map_view_overlay.width() if show_view else 0
+
+        lw = self.map_legend_overlay.width()
+        lx = max(8, w - lw - 8)
+        self.map_legend_overlay.move(lx, 6)
+
+        tw = self.map_tools_overlay.width()
+        th = self.map_tools_overlay.height()
+        tx_top = lx - tw - 6
+        min_left = (vx + vw + 8) if show_view else 8
+        if tx_top >= min_left:
+            self.map_tools_overlay.move(tx_top, 6)
+        else:
+            self.map_tools_overlay.move(max(8, w - tw - 8), max(40, h - th - 6))
+
+        self.map_view_overlay.raise_()
+        self.map_legend_overlay.raise_()
+        self.map_tools_overlay.raise_()
+
+    def _on_map_legend_overlay_toggled(self, checked: bool) -> None:
+        """Toggle legend visibility from the floating Legend button and sync Options menu."""
+        want = bool(checked)
+        self._show_map_legend = want
+        if hasattr(self, "show_map_legend_action"):
+            self.show_map_legend_action.blockSignals(True)
+            self.show_map_legend_action.setChecked(want)
+            self.show_map_legend_action.blockSignals(False)
+        self._on_show_map_legend_toggled(want)
+
+    def _toggle_diagnosis_details(self, expanded: bool) -> None:
+        """Expand or collapse the secondary diagnostic paragraph inside the triage card."""
+        want = bool(expanded)
+        self._diagnosis_details_expanded = want
+        self.diagnosis_lbl.setVisible(want)
+        self.diagnosis_details_btn.blockSignals(True)
+        self.diagnosis_details_btn.setChecked(want)
+        self.diagnosis_details_btn.setText("Hide ▴" if want else "Details ▾")
+        self.diagnosis_details_btn.blockSignals(False)
+
+    def _refresh_active_filter_chips(self) -> None:
+        """Render dismissible active cohort, filter, and search chips below the queue bar."""
+        bar = getattr(self, "active_chips_bar", None)
+        lay = getattr(self, "active_chips_layout", None)
+        if bar is None or lay is None:
+            return
+        while lay.count():
+            item = lay.takeAt(0)
+            if item is not None:
+                w = item.widget()
+                if w is not None:
+                    w.setParent(None)
+                    w.deleteLater()
+
+        if getattr(self, "_mode", "audit") == "videos":
+            bar.setVisible(False)
+            return
+
+        chips: list[tuple[str, str, Callable[[], None]]] = []
+        if self._lasso_selected_indices:
+            eligible_set = (
+                set(self._mode_eligible_indices()) if self._report is not None else set()
+            )
+            n_act = sum(1 for gi in self._lasso_selected_indices if gi in eligible_set)
+            lbl = self._custom_selection_label or "Selection"
+            chips.append(
+                (
+                    f"✕ {lbl} ({n_act})",
+                    "Clear this focused selection [Esc]",
+                    self._on_clear_box_filter,
+                )
+            )
+        if self._report is not None:
+            eligible = self._mode_eligible_indices()
+            if self._selected_class_filters is not None:
+                class_rows = self._available_class_rows(eligible)
+                sel_names = [str(r["short"]) for r in class_rows if r["checked"]]
+                cls_summary = (
+                    "None"
+                    if not sel_names
+                    else (
+                        " + ".join(sel_names)
+                        if len(sel_names) <= 2
+                        else f"{len(sel_names)} classes"
+                    )
+                )
+                chips.append(
+                    (
+                        f"✕ Class: {cls_summary}",
+                        "Clear class filter",
+                        lambda: self._set_category_filters(classes=None),
+                    )
+                )
+            if self._selected_state_filters is not None:
+                state_rows = self._available_state_rows(eligible)
+                sel_states = [str(r["short"]) for r in state_rows if r["checked"]]
+                st_summary = (
+                    "None"
+                    if not sel_states
+                    else (
+                        " + ".join(sel_states)
+                        if len(sel_states) <= 2
+                        else f"{len(sel_states)} states"
+                    )
+                )
+                chips.append(
+                    (
+                        f"✕ Status: {st_summary}",
+                        "Clear status filter",
+                        lambda: self._set_category_filters(states=None),
+                    )
+                )
+            if self._selected_tag_filters is not None:
+                tag_rows = self._available_tag_rows(eligible)
+                if tag_rows:
+                    sel_tags = [str(r["short"]) for r in tag_rows if r["checked"]]
+                    real_keys = {
+                        str(r["key"]) for r in tag_rows if str(r["key"]) != UNTAGGED_FILTER_KEY
+                    }
+                    if not sel_tags:
+                        tag_summary = "None"
+                    elif real_keys and self._selected_tag_filters == real_keys:
+                        tag_summary = "Any Tag"
+                    elif len(sel_tags) <= 2:
+                        tag_summary = " + ".join(sel_tags)
+                    else:
+                        tag_summary = f"{len(sel_tags)} tags"
+                    chips.append(
+                        (
+                            f"✕ Tags: {tag_summary}",
+                            "Clear hashtag / comment filter",
+                            lambda: self._set_category_filters(tags=None),
+                        )
+                    )
+            if (
+                self._lasso_selected_indices
+                and self._selected_cohort_filters is not None
+                and self._selected_cohort_filters != {"selected"}
+            ):
+                coh_rows = self._available_selection_rows(eligible)
+                sel_coh = [str(r["short"]) for r in coh_rows if r["checked"]]
+                coh_summary = " + ".join(sel_coh) if sel_coh else "None"
+                chips.append(
+                    (
+                        f"✕ Cohort: {coh_summary}",
+                        "Reset cohort override to Selected only",
+                        lambda: self._set_category_filters(selection=None),
+                    )
+                )
+        q_txt = self.search_input.text().strip()
+        if q_txt:
+            disp_q = q_txt if len(q_txt) <= 18 else f"{q_txt[:15]}…"
+            chips.append(
+                (
+                    f"✕ Search: {disp_q}",
+                    "Clear text search filter",
+                    self.search_input.clear,
+                )
+            )
+
+        if not chips:
+            bar.setVisible(False)
+            return
+
+        _chip_css = (
+            f"QPushButton {{ padding: 2px 9px; border: 1px solid {BORDER_CONTROL}; "
+            f"border-radius: 4px; background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; "
+            "font-weight: 600; font-size: 11.2px; }"
+            f"QPushButton:hover {{ background-color: {BORDER_INNER}; border-color: {INK_MUTED}; }}"
+        )
+        for text, tip, cb in chips:
+            btn = QtWidgets.QPushButton(text)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setStyleSheet(_chip_css)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda _c=False, fn=cb: fn())
+            lay.addWidget(btn)
+
+        if len(chips) > 1:
+            rst_btn = QtWidgets.QPushButton("Reset all")
+            rst_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            rst_btn.setStyleSheet(
+                f"QPushButton {{ padding: 2px 9px; border: 1px solid {BORDER_HAIRLINE}; "
+                f"border-radius: 4px; background-color: {PAPER_BG}; color: {INK_SECONDARY}; "
+                "font-weight: 600; font-size: 11.2px; }"
+                f"QPushButton:hover {{ background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; }}"
+            )
+            rst_btn.setToolTip("Clear all active selection, category, and search filters")
+
+            def _reset_all_chips() -> None:
+                self._clear_custom_selection_state()
+                self._set_category_filters(
+                    classes=None, states=None, tags=None, selection=None, redraw=False
+                )
+                self.search_input.blockSignals(True)
+                self.search_input.clear()
+                self.search_input.blockSignals(False)
+                self._populate_table(redraw_scatter_on_change=False)
+                self._draw_scatter()
+                self._refresh_active_filter_chips()
+
+            rst_btn.clicked.connect(_reset_all_chips)
+            lay.addWidget(rst_btn)
+
+        bar.setVisible(True)
 
     def _request_spatial_computation(self) -> None:
         if self._report is None or self._is_closing:
@@ -3861,6 +5116,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.status_summary_label.setText("Mapping bout arena locations…")
         worker = _SpatialComputeTask(req_id, self._project, self._report.feature_matrix.records)
         self._spatial_worker = worker
+        self._update_recalc_button_badge()
         worker.signals.finished.connect(self._on_spatial_finished)
         worker.signals.cancelled.connect(self._on_spatial_cancelled)
         worker.signals.error.connect(self._on_spatial_error)
@@ -3874,29 +5130,38 @@ class BaleDialog(QtWidgets.QDialog):
             and getattr(self._spatial_worker, "req_id", None) == req_id
         ):
             self._spatial_worker = None
+            self._update_recalc_button_badge()
 
     def _on_spatial_finished(self, req_id: int, spatial_res: BoutSpatialResult) -> None:
         if self._is_closing or req_id != self._spatial_request_id or self._report is None:
             return
         self._spatial_worker = None
+        self._update_recalc_button_badge()
         if len(spatial_res.coords_xy) != len(self._report.feature_matrix.records):
             return
         self._report.spatial = spatial_res
         self._report.timings_ms["spatial_ms"] = float(spatial_res.elapsed_ms)
         if self._proj_method == "spatial" and self._mode != "videos":
+            n_mapped = int(np.sum(spatial_res.valid_mask))
+            if n_mapped == 0:
+                self._set_projection_method(self._last_feature_proj)
+                self.status_summary_label.setText(
+                    "Arena coordinates unavailable - showing Similarity map"
+                )
+                return
             self._scatter_view_limits = None
             self._scatter_default_limits = None
             self._redraw_scatter_and_inspector()
-            n_mapped = int(np.sum(spatial_res.valid_mask))
             self.status_summary_label.setText(
-                f"Arena Spatial Map ready ({n_mapped}/{len(spatial_res.coords_xy)} bouts mapped in "
-                f"{spatial_res.elapsed_ms:.0f} ms)"
+                f"Cage Map ready ({n_mapped}/{len(spatial_res.coords_xy)} bouts mapped in "
+                f"{_format_elapsed_duration(spatial_res.elapsed_ms)})"
             )
 
     def _on_spatial_error(self, req_id: int, message: str) -> None:
         if self._is_closing or req_id != self._spatial_request_id:
             return
         self._spatial_worker = None
+        self._update_recalc_button_badge()
         self.status_summary_label.setText(f"Arena spatial mapping failed: {message}")
         if self._proj_method == "spatial":
             self._draw_scatter()
@@ -3905,6 +5170,8 @@ class BaleDialog(QtWidgets.QDialog):
         if method in ("pca", "mds", "tsne"):
             self._last_feature_proj = method
         self._proj_method = method
+        if self._mode in self._proj_method_by_mode:
+            self._proj_method_by_mode[self._mode] = method
         self._sync_projection_controls()
         self._scatter_view_limits = None
         self._scatter_default_limits = None
@@ -3930,12 +5197,26 @@ class BaleDialog(QtWidgets.QDialog):
                 forced_k=self._effective_forced_k(),
             )
             self._sync_subtypes_bar_from_report()
+        if self._report is not None:
+            emb = self._report.embedding
+            if method == "tsne" and emb.coords_tsne_2d is None:
+                self.status_summary_label.setText(
+                    "t-SNE needs at least 6 bouts — showing PCA Similarity map instead."
+                )
+            elif method == "mds" and emb.coords_mds_2d is None:
+                self.status_summary_label.setText(
+                    "MDS (RF Proximity) unavailable here — showing PCA Similarity map instead."
+                )
         self._redraw_scatter_and_inspector()
 
     def _set_space_override(
         self, override: Literal["auto", "classifier", "unsupervised", "rf_proximity"]
     ) -> None:
         self._space_override = override
+        for key, act in self._space_menu_actions.items():
+            act.blockSignals(True)
+            act.setChecked(key == override)
+            act.blockSignals(False)
         self._scatter_view_limits = None
         self._sync_zoom_reset_button()
         if self._report is not None:
@@ -3953,6 +5234,8 @@ class BaleDialog(QtWidgets.QDialog):
                 )
                 self._repr_matrix_cache = None
                 self._sync_subtypes_bar_from_report()
+                if self._mode == "subtypes":
+                    self._populate_table(redraw_scatter_on_change=False)
             self._redraw_scatter_and_inspector()
 
     def _set_color_override(
@@ -3964,16 +5247,15 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _set_max_pred_bouts(self, n_cap: int) -> None:
         self._max_pred_bouts = int(n_cap)
+        self._report_includes_predictions = False
         if self._mode == "predict":
-            self._report_includes_predictions = False
             self.refresh_analysis()
 
     def _set_queue_filter(self, qf: QueueFilterMode, *, redraw: bool = True) -> None:
-        if qf == "label_edges" and self._mode != "predict":
-            qf = "needs_review"
+        if qf == "label_edges":
+            qf = "all"
         self._queue_filter = qf
         self.qf_needs_btn.setChecked(qf == "needs_review")
-        self.qf_halos_btn.setChecked(qf == "label_edges")
         self.qf_all_btn.setChecked(qf == "all")
         self.qf_done_btn.setChecked(qf == "reviewed")
         if redraw:
@@ -3981,9 +5263,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_queue_filter_pill_clicked(self, pill_id: int) -> None:
         qf: QueueFilterMode = (
-            "needs_review"
-            if pill_id == 0
-            else ("all" if pill_id == 1 else ("reviewed" if pill_id == 2 else "label_edges"))
+            "needs_review" if pill_id == 0 else ("all" if pill_id == 1 else "reviewed")
         )
         self._pinned_needs_review_bout_ids.clear()
         had_custom = bool(self._lasso_selected_indices)
@@ -4217,8 +5497,95 @@ class BaleDialog(QtWidgets.QDialog):
             },
         ]
 
+    def _video_comment_annotations_for(
+        self, video_name: str | None
+    ) -> list[VideoCommentAnnotation]:
+        """Return timeline comment & `#hashtag` annotations attached to `video_name`."""
+        if not video_name:
+            return []
+        v_base = Path(str(video_name)).name
+        if self._report is not None:
+            v_map = getattr(self._report, "video_comment_annotations", None) or {}
+            anns = v_map.get(video_name) or v_map.get(v_base)
+            if anns:
+                return list(anns)
+        v_rec = self._get_video_record(video_name) or self._get_video_record(v_base)
+        if v_rec is not None and v_rec.comment_annotations:
+            return list(v_rec.comment_annotations)
+        return []
+
+    def _available_tag_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
+        """Build Hashtags & Comments rows across `eligible` bouts; empty if none exist."""
+        if self._report is None:
+            return []
+        records = self._report.feature_matrix.records
+        counts: dict[str, int] = {}
+        colors: dict[str, str] = {}
+        untagged_cnt = 0
+        for gi in eligible:
+            anns = self._video_comment_annotations_for(records[gi].video)
+            if not anns:
+                untagged_cnt += 1
+                continue
+            seen_b_tags: set[str] = set()
+            for ann in anns:
+                for ht in ann.hashtags:
+                    if ht not in colors:
+                        colors[ht] = ann.color
+                    if ht not in seen_b_tags:
+                        seen_b_tags.add(ht)
+                        counts[ht] = counts.get(ht, 0) + 1
+            if not seen_b_tags:
+                untagged_cnt += 1
+
+        if not counts:
+            return []
+
+        selected_tags = self._selected_tag_filters
+        rows: list[dict[str, Any]] = []
+        for tag, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            rows.append(
+                {
+                    "key": tag,
+                    "label": f"#{tag} ({cnt})",
+                    "short": f"#{tag}",
+                    "count": cnt,
+                    "color": colors.get(tag, "#6D28D9"),
+                    "checked": selected_tags is None or tag in selected_tags,
+                }
+            )
+        rows.append(
+            {
+                "key": UNTAGGED_FILTER_KEY,
+                "label": f"(No Tag / Comment) ({untagged_cnt})",
+                "short": "Untagged",
+                "count": untagged_cnt,
+                "color": "#64748B",
+                "checked": selected_tags is None or UNTAGGED_FILTER_KEY in selected_tags,
+            }
+        )
+        return rows
+
+    def _sanitize_tag_filters(self, eligible: list[int]) -> list[dict[str, Any]]:
+        """Build tag rows and prune obsolete keys when active bout scope changes."""
+        tag_rows = self._available_tag_rows(eligible)
+        if not tag_rows:
+            self._selected_tag_filters = None
+            return []
+        if self._selected_tag_filters is not None:
+            valid_keys = {str(r["key"]) for r in tag_rows}
+            kept = self._selected_tag_filters & valid_keys
+            if not kept and self._selected_tag_filters:
+                self._selected_tag_filters = set()
+            elif valid_keys and kept >= valid_keys:
+                self._selected_tag_filters = None
+            else:
+                self._selected_tag_filters = kept
+            tag_rows = self._available_tag_rows(eligible)
+        return tag_rows
+
     def _has_active_category_filter(self) -> bool:
-        """Return whether any Class, Status, or Cohort Selection override filter is active."""
+        """Return whether any Class, Status, Hashtag, or Cohort Selection override filter is active."""
         has_cohort_override = bool(
             self._lasso_selected_indices
             and self._selected_cohort_filters is not None
@@ -4227,6 +5594,7 @@ class BaleDialog(QtWidgets.QDialog):
         return bool(
             self._selected_class_filters is not None
             or self._selected_state_filters is not None
+            or self._selected_tag_filters is not None
             or has_cohort_override
         )
 
@@ -4245,6 +5613,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._sanitize_class_filters(eligible)
         class_rows = self._available_class_rows(eligible)
         state_rows = self._available_state_rows(eligible)
+        tag_rows = self._sanitize_tag_filters(eligible)
         sel_rows = self._available_selection_rows(eligible)
 
         sections: list[dict[str, Any]] = [
@@ -4263,6 +5632,26 @@ class BaleDialog(QtWidgets.QDialog):
                 "rows": state_rows,
             },
         ]
+        if tag_rows:
+            real_tag_keys = {
+                str(r["key"]) for r in tag_rows if str(r["key"]) != UNTAGGED_FILTER_KEY
+            }
+            has_untagged = any(
+                str(r["key"]) == UNTAGGED_FILTER_KEY and int(r["count"]) > 0 for r in tag_rows
+            )
+            sections.append(
+                {
+                    "group": "tag",
+                    "title": "HASHTAGS & COMMENTS",
+                    "all_label": "All",
+                    "extra_label": "Any Tag",
+                    "extra_enabled": bool(real_tag_keys)
+                    and has_untagged
+                    and (self._selected_tag_filters != real_tag_keys),
+                    "is_default": self._selected_tag_filters is None,
+                    "rows": tag_rows,
+                }
+            )
         if sel_rows:
             is_sel_both = self._selected_cohort_filters == {"selected", "unselected"}
             sections.append(
@@ -4300,6 +5689,16 @@ class BaleDialog(QtWidgets.QDialog):
                     " + ".join(sel_states) if len(sel_states) <= 2 else f"{len(sel_states)} States"
                 )
                 tip_lines.append("Status: " + ", ".join(sel_states))
+        if self._selected_tag_filters is not None and tag_rows:
+            sel_tags = [str(r["short"]) for r in tag_rows if r["checked"]]
+            if not sel_tags:
+                parts.append("No Tags")
+                tip_lines.append("Tags: None checked")
+            else:
+                parts.append(
+                    " + ".join(sel_tags) if len(sel_tags) <= 2 else f"{len(sel_tags)} Tags"
+                )
+                tip_lines.append("Tags: " + ", ".join(sel_tags))
         if (
             sel_rows
             and self._selected_cohort_filters is not None
@@ -4314,11 +5713,11 @@ class BaleDialog(QtWidgets.QDialog):
                 tip_lines.append("Cohort: " + ", ".join(sel_coh))
 
         if parts:
-            btn_text = f"Filter: {' / '.join(parts)} ({n_shown}) ▾"
+            btn_text = f"Filter ({len(parts)}) ▾"
             tip = "\n".join(tip_lines) + f"\nShowing {n_shown} / {len(eligible)} bouts"
         else:
-            btn_text = f"Filter: All ({n_shown}) ▾"
-            tip = f"All behavior classes and categories shown\nShowing {n_shown} / {len(eligible)} bouts"
+            btn_text = "Filter ▾"
+            tip = f"Filter by behavior class or flag\nShowing {n_shown} / {len(eligible)} bouts"
 
         return {
             "sections": sections,
@@ -4330,14 +5729,15 @@ class BaleDialog(QtWidgets.QDialog):
         }
 
     def _refresh_category_filter_buttons(self) -> None:
-        """Synchronize Map and Table Filter button labels, styling, and open menu state."""
+        """Synchronize the Table Filter button label, open menu state, and active filter chips."""
         spec = self._build_category_filter_spec()
         text = str(spec["button_text"])
         tip = str(spec["tooltip"])
         is_filtered = bool(spec["is_filtered"])
-        for btn in (self.map_filter_btn, self.table_filter_btn):
+        for btn in (self.table_filter_btn,):
             btn.apply_button_appearance(text, tip, is_filtered=is_filtered)
             btn.sync_open_panel_in_place(spec)
+        self._refresh_active_filter_chips()
 
     def _ensure_subtypes_scope_allows_negative(self, selected_classes: set[str] | None) -> bool:
         """Expand Sub-Types `pos_only` scope to `all_labeled` if negative bouts are requested."""
@@ -4375,11 +5775,12 @@ class BaleDialog(QtWidgets.QDialog):
         *,
         classes: set[str] | None = _FILTER_UNSET,
         states: set[str] | None = _FILTER_UNSET,
+        tags: set[str] | None = _FILTER_UNSET,
         selection: set[str] | None = _FILTER_UNSET,
         redraw: bool = True,
         allow_subtypes_scope_expand: bool = False,
     ) -> None:
-        """Apply combinable class, status, and cohort selection filters across Map and Table."""
+        """Apply combinable class, status, hashtag, and cohort selection filters across Map and Table."""
         eligible = self._mode_eligible_indices() if self._report is not None else []
         scope_changed = False
 
@@ -4425,6 +5826,23 @@ class BaleDialog(QtWidgets.QDialog):
             else:
                 norm_sel = set(selection)
                 self._selected_cohort_filters = None if norm_sel == {"selected"} else norm_sel
+
+        if tags is not _FILTER_UNSET:
+            if tags is None:
+                self._selected_tag_filters = None
+            else:
+                norm_tags = set(tags)
+                if self._report is not None:
+                    tag_rows = self._available_tag_rows(eligible)
+                    all_tag_keys = {str(r["key"]) for r in tag_rows}
+                    if not norm_tags:
+                        self._selected_tag_filters = set()
+                    elif all_tag_keys and norm_tags >= all_tag_keys:
+                        self._selected_tag_filters = None
+                    else:
+                        self._selected_tag_filters = norm_tags & all_tag_keys
+                else:
+                    self._selected_tag_filters = norm_tags
 
         self._refresh_category_filter_buttons()
         if redraw:
@@ -4488,6 +5906,18 @@ class BaleDialog(QtWidgets.QDialog):
             else:
                 cur.discard(key)
             self._set_category_filters(states=cur, redraw=True)
+        elif group == "tag":
+            all_keys = {str(r["key"]) for r in self._available_tag_rows(eligible)}
+            cur = (
+                set(all_keys)
+                if self._selected_tag_filters is None
+                else set(self._selected_tag_filters)
+            )
+            if checked:
+                cur.add(key)
+            else:
+                cur.discard(key)
+            self._set_category_filters(tags=cur, redraw=True)
         elif group == "selection":
             cur = (
                 {"selected"}
@@ -4510,6 +5940,8 @@ class BaleDialog(QtWidgets.QDialog):
             )
         elif group == "state":
             self._set_category_filters(states={key}, redraw=True)
+        elif group == "tag":
+            self._set_category_filters(tags={key}, redraw=True)
         elif group == "selection":
             self._set_category_filters(selection={key}, redraw=True)
 
@@ -4519,16 +5951,32 @@ class BaleDialog(QtWidgets.QDialog):
             self._set_category_filters(classes=None, redraw=True)
         elif group == "state":
             self._set_category_filters(states=None, redraw=True)
+        elif group == "tag":
+            self._set_category_filters(tags=None, redraw=True)
         elif group == "selection":
             self._set_category_filters(selection={"selected", "unselected"}, redraw=True)
 
+    def _on_filter_section_extra(self, group: str) -> None:
+        """Select all tagged bouts (`Any Tag`) within the Hashtags & Comments section."""
+        if group == "tag" and self._report is not None:
+            eligible = self._mode_eligible_indices()
+            real_keys = {
+                str(r["key"])
+                for r in self._available_tag_rows(eligible)
+                if str(r["key"]) != UNTAGGED_FILTER_KEY
+            }
+            if real_keys:
+                self._set_category_filters(tags=real_keys, redraw=True)
+
     def _on_filter_reset_all(self) -> None:
-        """Reset all Behavior Class, Status, and Selection Cohort filters from the popup."""
+        """Reset all Behavior Class, Status, Hashtag, and Selection Cohort filters from the popup."""
         self._reset_category_filters(redraw=True)
 
     def _reset_category_filters(self, *, redraw: bool = True) -> None:
-        """Reset all Behavior Class, Status/Category, and Selection cohort filters."""
-        self._set_category_filters(classes=None, states=None, selection=None, redraw=redraw)
+        """Reset all Behavior Class, Status/Category, Hashtag, and Selection cohort filters."""
+        self._set_category_filters(
+            classes=None, states=None, tags=None, selection=None, redraw=redraw
+        )
 
     def _set_inspector_view(self, view: InspectorViewMode, *, redraw: bool = True) -> None:
         self._inspector_view = view
@@ -4576,6 +6024,7 @@ class BaleDialog(QtWidgets.QDialog):
         sm = self._project.settings_manager
         behaviors = list(sm.behavior_names)
         if not behaviors:
+            self._update_recalc_button_badge()
             self.status_summary_label.setText("No behaviors configured in this JABS project.")
             return
 
@@ -4602,8 +6051,6 @@ class BaleDialog(QtWidgets.QDialog):
         include_preds = self._mode == "predict" or self._report_includes_predictions
         space = self._effective_space()
 
-        self.recalc_btn.setEnabled(False)
-        self.recalc_btn.setText("Computing…")
         self.status_summary_label.setText(f"Analyzing {beh_label}…")
 
         worker = _ExplorerComputeTask(
@@ -4624,6 +6071,7 @@ class BaleDialog(QtWidgets.QDialog):
             compute_spatial=(self._proj_method == "spatial"),
         )
         self._active_worker = worker
+        self._update_recalc_button_badge()
         worker.signals.finished.connect(self._on_analysis_finished)
         worker.signals.error.connect(self._on_analysis_error)
         self._thread_pool.start(worker)
@@ -4711,8 +6159,8 @@ class BaleDialog(QtWidgets.QDialog):
                     break
             self._selected_bout_idx = matched_idx
         self._ui_undo_history.clear()
-        self._undo_stack = BaleUndoStack()
-        self.undo_btn.setEnabled(False)
+        self._undo_stack = BaleUndoStack(max_depth=200)
+        self._update_undo_button()
         self._pending_recalc_count = 0
         self._external_labels_dirty = False
         self._repr_matrix_cache = None
@@ -4755,26 +6203,40 @@ class BaleDialog(QtWidgets.QDialog):
             return
 
         self._populate_table(auto_fallback_if_clean=True, redraw_scatter_on_change=False)
+        spatial_fallback_note = ""
         if self._proj_method == "spatial" and self._report.spatial is None:
             self._request_spatial_computation()
+        elif (
+            self._proj_method == "spatial"
+            and self._report.spatial is not None
+            and int(np.sum(self._report.spatial.valid_mask)) == 0
+        ):
+            self._proj_method = self._last_feature_proj
+            self._sync_projection_controls()
+            spatial_fallback_note = "Arena coordinates unavailable - showing Similarity map"
         self._draw_scatter()
 
         n_tot = len(self._mode_eligible_indices())
         total_ms = report.timings_ms.get("total_ms", 0.0)
         scope_lbl = self._active_scope_label()
         cache_notice = self._skipped_cache_notice(report)
+        dur_str = _format_elapsed_duration(total_ms)
         if n_tot == 0 and cache_notice:
             self.status_summary_label.setText(f"⚠ {cache_notice}.")
         elif scope_lbl:
-            base_msg = f"Loaded {n_tot} {scope_lbl} bouts in {total_ms:.0f} ms"
-            self.status_summary_label.setText(
-                f"{base_msg} — ⚠ {cache_notice}." if cache_notice else base_msg
-            )
+            base_msg = f"Loaded {n_tot} {scope_lbl} bouts in {dur_str}"
+            if cache_notice:
+                base_msg = f"{base_msg} - ⚠ {cache_notice}."
+            elif spatial_fallback_note:
+                base_msg = f"{base_msg} ({spatial_fallback_note})"
+            self.status_summary_label.setText(base_msg)
         else:
-            base_msg = f"Loaded {n_tot} bouts in {total_ms:.0f} ms"
-            self.status_summary_label.setText(
-                f"{base_msg} — ⚠ {cache_notice}." if cache_notice else base_msg
-            )
+            base_msg = f"Loaded {n_tot} bouts in {dur_str}"
+            if cache_notice:
+                base_msg = f"{base_msg} - ⚠ {cache_notice}."
+            elif spatial_fallback_note:
+                base_msg = f"{base_msg} ({spatial_fallback_note})"
+            self.status_summary_label.setText(base_msg)
 
     def _on_analysis_error(self, err_msg: str) -> None:
         if self._is_closing:
@@ -4790,74 +6252,142 @@ class BaleDialog(QtWidgets.QDialog):
         self.status_summary_label.setText(f"Analysis failed: {err_msg}")
         MessageDialog.error(self, title="BALE Error", message=err_msg)
 
-    def _update_recalc_button_badge(self) -> None:
+    def _update_undo_button(self) -> None:
+        """Sync top-bar undo button enabled state, count badge, and tooltip."""
+        n_undo = len(self._ui_undo_history)
+        self.undo_btn.setEnabled(n_undo > 0)
+        self.undo_btn.setText(f"↶ ({n_undo})" if n_undo > 0 else "↶")
+        self.undo_btn.setToolTip(
+            f"Undo last label change ({n_undo} available, ⌘Z / Ctrl+Z)"
+            if n_undo > 0
+            else "Undo last label change (⌘Z / Ctrl+Z)"
+        )
+
+    def _busy_recalc_state(self) -> tuple[str, str] | None:
+        """Return `(label, tooltip)` while any background worker is active, else `None`."""
         if self._mode == "videos":
-            self.recalc_btn.setToolTip("Rescan whole-video predictions & labels from disk [R]")
             if self._video_worker is not None:
-                self.recalc_btn.setEnabled(False)
-                self.recalc_btn.setText("Scanning…")
-                self.recalc_btn.setStyleSheet("")
-            elif self._external_labels_dirty:
-                self.recalc_btn.setEnabled(True)
-                self.recalc_btn.setText("↻ Rescan (Updated)")
-                self.recalc_btn.setStyleSheet(
-                    "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-                    "padding: 4px 10px; border-radius: 5px; border: 1px solid #93C5FD; }"
-                )
-            else:
-                self.recalc_btn.setEnabled(True)
-                self.recalc_btn.setText("↻ Rescan")
-                self.recalc_btn.setStyleSheet("")
+                return ("Scanning…", "Scanning whole-video predictions and labels from disk…")
+            return None
+        if self._active_worker is not None:
+            return ("Computing…", "Computing cross-validation scores and 2D map…")
+        if self._proj_method == "spatial" and self._spatial_worker is not None:
+            return ("Mapping…", "Mapping bout locations in the cage…")
+        return None
+
+    def _sync_busy_spinner(self, active: bool) -> None:
+        """Start or stop the animated spinner icon on `recalc_btn`."""
+        if active and not self._is_closing:
+            icons = _get_busy_spinner_icons()
+            if icons:
+                self.recalc_btn.setIcon(icons[self._busy_spinner_frame % len(icons)])
+            if not self._busy_spinner_timer.isActive():
+                self._busy_spinner_timer.start()
+        else:
+            self._busy_spinner_timer.stop()
+            self.recalc_btn.setIcon(QtGui.QIcon())
+
+    def _on_busy_spinner_tick(self) -> None:
+        """Advance the rotating spinner icon frame while background computation runs."""
+        if self._is_closing or self._busy_recalc_state() is None:
+            self._sync_busy_spinner(False)
+            return
+        icons = _get_busy_spinner_icons()
+        if not icons:
+            return
+        self._busy_spinner_frame = (self._busy_spinner_frame + 1) % len(icons)
+        self.recalc_btn.setIcon(icons[self._busy_spinner_frame])
+
+    def _update_recalc_button_badge(self) -> None:
+        _active_css = (
+            f"QPushButton {{ background-color: {SELECTED_SAGE_BG}; color: {SAGE_DARK}; "
+            "font-weight: 700; font-size: 12.5px; padding: 4px 9px; border-radius: 5px; "
+            "border: 1px solid #B7D3C2; min-width: 28px; }"
+        )
+        _busy_css = (
+            f"QPushButton, QPushButton:disabled {{ background-color: {QUIET_PILL_BG}; "
+            f"color: {INK_PRIMARY}; font-weight: 600; font-size: 12px; padding: 4px 10px; "
+            f"border-radius: 5px; border: 1px solid {BORDER_CONTROL}; }}"
+        )
+        busy = self._busy_recalc_state()
+        if busy is not None:
+            label, tip = busy
+            self.recalc_btn.setEnabled(False)
+            self.recalc_btn.setText(label)
+            self.recalc_btn.setToolTip(tip)
+            self.recalc_btn.setStyleSheet(_busy_css)
+            self._sync_busy_spinner(True)
             return
 
-        self.recalc_btn.setToolTip(
-            "Re-run cross-validation diagnostic scoring & 2D map from current disk labels [R]"
-        )
-        if self._active_worker is not None:
-            self.recalc_btn.setEnabled(False)
-            self.recalc_btn.setText("Computing…")
-            self.recalc_btn.setStyleSheet("")
+        self._sync_busy_spinner(False)
+        if self._mode == "videos":
+            self.recalc_btn.setToolTip("Rescan whole-video predictions and labels from disk (R)")
+            if self._video_labels_dirty:
+                self.recalc_btn.setEnabled(True)
+                self.recalc_btn.setText("↻ •")
+                self.recalc_btn.setToolTip("Labels changed on disk - click to rescan videos (R)")
+                self.recalc_btn.setStyleSheet(_active_css)
+            else:
+                self.recalc_btn.setEnabled(True)
+                self.recalc_btn.setText("↻")
+                self.recalc_btn.setStyleSheet(UTIL_BTN_QSS)
             return
+
         self.recalc_btn.setEnabled(True)
         if self._pending_recalc_count > 0 or self._external_labels_dirty:
-            tag = (
-                f" ({self._pending_recalc_count})"
-                if self._pending_recalc_count > 0
-                else " (Updated)"
-            )
-            self.recalc_btn.setText(f"↻ Recalculate{tag}")
-            self.recalc_btn.setStyleSheet(
-                "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-                "padding: 4px 10px; border-radius: 5px; border: 1px solid #93C5FD; }"
-            )
+            if self._pending_recalc_count > 0:
+                self.recalc_btn.setText(f"↻ ({self._pending_recalc_count})")
+                self.recalc_btn.setToolTip(
+                    f"{self._pending_recalc_count} label edit(s) waiting - click to refresh scores & map [R]"
+                )
+            else:
+                self.recalc_btn.setText("↻ •")
+                self.recalc_btn.setToolTip(
+                    "Labels changed on disk - click to refresh scores & map [R]"
+                )
+            self.recalc_btn.setStyleSheet(_active_css)
         else:
-            self.recalc_btn.setText("↻ Recalculate")
-            self.recalc_btn.setStyleSheet("")
+            self.recalc_btn.setText("↻")
+            self.recalc_btn.setToolTip(
+                "Re-run cross-validation scores and update the map from disk labels [R]"
+            )
+            self.recalc_btn.setStyleSheet(UTIL_BTN_QSS)
 
     def _update_cv_badge_from_counts(
         self, cv_groups: int, jabs_met: bool, dual_class_cv_met: bool
     ) -> None:
+        self._cv_badge_last_counts = (int(cv_groups), bool(jabs_met), bool(dual_class_cv_met))
+        if hasattr(self, "cv_status_menu_action"):
+            status_word = (
+                "Ready" if dual_class_cv_met else ("Low (<15)" if jabs_met else "Too Low (<2)")
+            )
+            self.cv_status_menu_action.setText(
+                f"Dual-Class CV Tracks: {cv_groups}/15 ({status_word})"
+            )
         if dual_class_cv_met:
             self.cv_badge.setText(f"✓ {cv_groups} CV Tracks")
             self.cv_badge.setStyleSheet(
-                "padding: 4px 9px; border-radius: 5px; background-color: #DCFCE7; "
-                "color: #166534; font-weight: 700;"
+                f"padding: 3px 9px; border-radius: 5px; background-color: {SELECTED_SAGE_BG}; "
+                f"color: {SAGE_DARK}; font-weight: 600;"
             )
+            self.cv_badge.setVisible(False)
         elif jabs_met:
             self.cv_badge.setText(f"⚠ {cv_groups}/15 CV Tracks")
             self.cv_badge.setStyleSheet(
-                "padding: 4px 9px; border-radius: 5px; background-color: #FEF3C7; "
-                "color: #92400E; font-weight: 700;"
+                f"padding: 3px 9px; border-radius: 5px; background-color: #F6F0DF; "
+                f"color: {AMBER_TEXT}; font-weight: 600;"
             )
+            self.cv_badge.setVisible(True)
         else:
             self.cv_badge.setText(f"✗ {cv_groups} CV Tracks")
             self.cv_badge.setStyleSheet(
-                "padding: 4px 9px; border-radius: 5px; background-color: #FEE2E2; "
-                "color: #991B1B; font-weight: 700;"
+                f"padding: 3px 9px; border-radius: 5px; background-color: #F6EBE9; "
+                f"color: {TERRACOTTA_DARK}; font-weight: 600;"
             )
+            self.cv_badge.setVisible(True)
         self.cv_badge.setToolTip(
-            f"{cv_groups} CV group(s) contain ≥20 labeled frames of each class.\n"
-            "JABS requires ≥20 frames per class in ≥2 groups to Train; ≥15 dual-class groups recommended (Dual-Class CV)."
+            f"{cv_groups} animal track(s) contain ≥20 labeled frames of each class.\n"
+            "JABS needs ≥20 frames per class in ≥2 tracks to Train, and ≥15 dual-class tracks for reliable CV."
         )
 
     def _skipped_cache_notice(self, report: BaleReport | None) -> str | None:
@@ -5157,10 +6687,10 @@ class BaleDialog(QtWidgets.QDialog):
                 )
                 return (
                     f"Label Edge ({side_tag})",
-                    "Extend [Z], Skip [X], or Examined [V]",
+                    "Extend [Z], Skip [X], or Seen [V]",
                     f"Predicted boundary/halo fragment ({rec.duration_frames}f / {rec.duration_frames / 30.0:.2f}s, "
                     f"{dist_txt}, mean P={mean_p:.2f}). Useful for refining bout beginnings & ends — "
-                    f"press [Z] to extend {rec.class_name}, [X] for No Label, [C] for {opp_name}, or [V] to mark Examined.",
+                    f"press [Z] to extend {rec.class_name}, [X] for No Label, [C] for {opp_name}, or [V] to mark Seen.",
                     "#7C3AED",
                 )
             if conf >= 0.65 and knn_dis >= 0.50:
@@ -5208,26 +6738,26 @@ class BaleDialog(QtWidgets.QDialog):
                 "#1E40AF",
             )
 
-        # Labeled bout in Sub-Types mode
+        # Labeled bout in Groups mode
         if self._mode == "subtypes":
             c_feats = emb.cluster_top_features.get(cid, [])
             c_desc = (
-                ", ".join(f"{_short_feature_label(n, 20)} ({z:+.1f} SD)" for n, z in c_feats[:2])
+                ", ".join(f"{_plain_feature_label(n, 20)} ({z:+.1f} SD)" for n, z in c_feats[:2])
                 if c_feats
                 else feat_snippet
             )
             if votes >= 3 or float(diag.outlier_scores[b_idx]) >= 0.78:
                 return (
-                    f"Outlier ({votes}/5) • C{cid}",
+                    f"Outlier ({votes}/5) • G{cid}",
                     "Play Clip to Inspect",
-                    f"Kinematic outlier ({votes}/5 metrics) in Sub-Type Cluster C{cid}. "
+                    f"Kinematic outlier ({votes}/5 metrics) in Group {cid}. "
                     f"Deviates most on {feat_snippet}.",
                     "#D97706",
                 )
             return (
-                f"Cluster C{cid}",
-                f"Sub-type signature: {c_desc[:42]}",
-                f"Assigned to behavioral Sub-Type Cluster C{cid} (of {emb.optimal_k}). "
+                f"Group {cid}",
+                f"Group profile: {c_desc[:42]}",
+                f"Assigned to behavioral Group {cid} (of {emb.optimal_k}). "
                 f"Defining kinematics: {c_desc}.",
                 "#0F766E",
             )
@@ -5289,7 +6819,7 @@ class BaleDialog(QtWidgets.QDialog):
         return (
             "Clean",
             "No change needed",
-            f"Consistent {rec.class_name} bout ({round((1.0 - conf) * 100)}% out-of-fold agreement, Cluster C{cid}).",
+            f"Consistent {rec.class_name} bout ({round((1.0 - conf) * 100)}% out-of-fold agreement, Group {cid}).",
             "#0F766E",
         )
 
@@ -5347,9 +6877,28 @@ class BaleDialog(QtWidgets.QDialog):
             return False
         return self._bout_state_key(b_idx) in self._selected_state_filters
 
+    def _bout_matches_tag_filter(self, b_idx: int) -> bool:
+        """Return whether bout index `b_idx` satisfies `self._selected_tag_filters`."""
+        if self._report is None or self._selected_tag_filters is None:
+            return True
+        if not self._selected_tag_filters:
+            return False
+        rec = self._report.feature_matrix.records[b_idx]
+        anns = self._video_comment_annotations_for(rec.video)
+        if not anns:
+            return UNTAGGED_FILTER_KEY in self._selected_tag_filters
+        b_tags = {ht for ann in anns for ht in ann.hashtags}
+        if not b_tags:
+            return UNTAGGED_FILTER_KEY in self._selected_tag_filters
+        return bool(b_tags & self._selected_tag_filters)
+
     def _bout_matches_category_filters(self, b_idx: int) -> bool:
-        """Return whether bout `b_idx` satisfies both Class and Status/Category filters."""
-        return self._bout_matches_class_filter(b_idx) and self._bout_matches_state_filter(b_idx)
+        """Return whether bout `b_idx` satisfies Class, Status/Category, and Hashtag filters."""
+        return (
+            self._bout_matches_class_filter(b_idx)
+            and self._bout_matches_state_filter(b_idx)
+            and self._bout_matches_tag_filter(b_idx)
+        )
 
     def _bout_matches_selection_filter(self, b_idx: int, cohort_set: set[int]) -> bool:
         """Return whether bout `b_idx` satisfies Selected vs Unselected cohort visibility."""
@@ -5365,9 +6914,13 @@ class BaleDialog(QtWidgets.QDialog):
         return ("selected" in active) if (b_idx in cohort_set) else ("unselected" in active)
 
     def _class_filtered_indices(self) -> list[int]:
-        """Return mode-eligible bout indices restricted by active Class and Status filters."""
+        """Return mode-eligible bout indices restricted by active Class, Status, and Hashtag filters."""
         eligible = self._mode_eligible_indices()
-        if self._selected_class_filters is None and self._selected_state_filters is None:
+        if (
+            self._selected_class_filters is None
+            and self._selected_state_filters is None
+            and self._selected_tag_filters is None
+        ):
             return eligible
         return [i for i in eligible if self._bout_matches_category_filters(i)]
 
@@ -5379,6 +6932,8 @@ class BaleDialog(QtWidgets.QDialog):
         emb = self._report.embedding
         anim_txt = self._animal_display_text(r.video, r.identity).lower()
         anim_num = anim_txt.removeprefix("animal ").strip()
+        anns = self._video_comment_annotations_for(r.video)
+        comment_txt = build_comment_search_text(anns) if anns else ""
         if (
             q in r.video.lower()
             or q in _short_video_name(r.video).lower()
@@ -5386,6 +6941,7 @@ class BaleDialog(QtWidgets.QDialog):
             or q == anim_num
             or q == str(r.identity)
             or q in f"c{int(emb.cluster_labels[b_idx])}"
+            or (comment_txt and q in comment_txt)
         ):
             return True
 
@@ -5434,6 +6990,8 @@ class BaleDialog(QtWidgets.QDialog):
                 continue
             if not self._bout_matches_class_filter(i):
                 continue
+            if not self._bout_matches_tag_filter(i):
+                continue
             if q and not self._bout_matches_search_query(i, q):
                 continue
             out.append(i)
@@ -5463,6 +7021,20 @@ class BaleDialog(QtWidgets.QDialog):
             return vis + self._scatter_backdrop_indices()
         return vis
 
+    def _bout_matches_active_queue_tab(self, b_idx: int) -> bool:
+        """Return whether bout index `b_idx` belongs to the active queue tab (`To Do` / `Done` / `All`)."""
+        if self._report is None:
+            return False
+        rec = self._report.feature_matrix.records[b_idx]
+        if self._queue_filter == "needs_review":
+            return self._bout_needs_review(b_idx) or (
+                rec.bout_id in self._pinned_needs_review_bout_ids
+                and rec.bout_id not in self._deleted_bout_ids
+            )
+        if self._queue_filter == "reviewed":
+            return rec.bout_id in self._reviewed_bout_ids
+        return True
+
     def _filtered_bout_indices(self) -> list[int]:
         eligible = self._class_filtered_indices()
         if not eligible or self._report is None:
@@ -5480,37 +7052,8 @@ class BaleDialog(QtWidgets.QDialog):
             else:
                 cohort_set = set(self._lasso_selected_indices)
                 pool = [i for i in eligible if self._bout_matches_selection_filter(i, cohort_set)]
-        elif self._queue_filter == "needs_review":
-            records = self._report.feature_matrix.records
-            pool = [
-                i
-                for i in eligible
-                if self._bout_needs_review(i)
-                or (
-                    records[i].bout_id in self._pinned_needs_review_bout_ids
-                    and records[i].bout_id not in self._deleted_bout_ids
-                )
-            ]
-        elif self._queue_filter == "label_edges":
-            records = self._report.feature_matrix.records
-            pool = [
-                i
-                for i in eligible
-                if self._bout_is_label_halo(i)
-                and (
-                    records[i].bout_id not in self._reviewed_bout_ids
-                    or (
-                        records[i].bout_id in self._pinned_needs_review_bout_ids
-                        and records[i].bout_id not in self._deleted_bout_ids
-                    )
-                )
-            ]
-        elif self._queue_filter == "reviewed":
-            pool = [
-                i
-                for i in eligible
-                if self._report.feature_matrix.records[i].bout_id in self._reviewed_bout_ids
-            ]
+        elif self._queue_filter in ("needs_review", "reviewed"):
+            pool = [i for i in eligible if self._bout_matches_active_queue_tab(i)]
         else:
             pool = list(eligible)
 
@@ -5526,23 +7069,16 @@ class BaleDialog(QtWidgets.QDialog):
         self._refresh_category_filter_buttons()
         eligible = self._class_filtered_indices()
         if self._report is None:
-            self.qf_needs_btn.setText("Needs Review (0)")
-            self.qf_halos_btn.setText("Label Edges (0)")
-            self.qf_all_btn.setText("All Bouts (0)")
-            self.qf_done_btn.setText("Reviewed ✓ (0)")
+            self.qf_needs_btn.setText("To Do (0)")
+            self.qf_done_btn.setText("Done (0)")
+            self.qf_all_btn.setText("All (0)")
             return
         records = self._report.feature_matrix.records
         n_needs = sum(1 for i in eligible if self._bout_needs_review(i))
-        n_halos = sum(
-            1
-            for i in eligible
-            if self._bout_is_label_halo(i) and records[i].bout_id not in self._reviewed_bout_ids
-        )
         n_done = sum(1 for i in eligible if records[i].bout_id in self._reviewed_bout_ids)
-        self.qf_needs_btn.setText(f"Needs Review ({n_needs})")
-        self.qf_halos_btn.setText(f"Label Edges ({n_halos})")
-        self.qf_all_btn.setText(f"All Bouts ({len(eligible)})")
-        self.qf_done_btn.setText(f"Reviewed ✓ ({n_done})")
+        self.qf_needs_btn.setText(f"To Do ({n_needs})")
+        self.qf_done_btn.setText(f"Done ({n_done})")
+        self.qf_all_btn.setText(f"All ({len(eligible)})")
 
     def _populate_table_row(
         self,
@@ -5557,48 +7093,46 @@ class BaleDialog(QtWidgets.QDialog):
         issue_badge, suggested_fix, plain_diag, accent_hex = self._describe_bout_issue(b_idx)
         prio_score = float(self._bout_priority_score(b_idx))
 
-        # Col 0: Priority / Issue (UserRole = b_idx; _SORT_KEY_ROLE = numeric priority)
+        # Col 0: Priority / Issue with clean dot icon and zero noisy cell fills
         it_issue = _SortableTableItem(issue_badge, sort_key=(prio_score, -int(rec.bout_id)))
         it_issue.setData(Qt.ItemDataRole.UserRole, b_idx)
         it_issue.setToolTip(plain_diag)
         if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
-            it_issue.setBackground(QtGui.QColor("#F1F5F9"))
-            it_issue.setForeground(QtGui.QColor("#475569"))
+            it_issue.setIcon(make_color_dot_icon(INK_SUBTLE, size=7))
+            it_issue.setForeground(QtGui.QColor(INK_SECONDARY))
         elif (
             rec.bout_id in self._reviewed_bout_ids
             and rec.bout_id not in self._examined_only_bout_ids
         ):
-            it_issue.setBackground(QtGui.QColor("#DCFCE7"))
-            it_issue.setForeground(QtGui.QColor("#166534"))
+            it_issue.setIcon(make_color_dot_icon(SAGE_ACCENT, size=7))
+            it_issue.setForeground(QtGui.QColor(SAGE_DARK))
         elif accent_hex == "#7C3AED":
-            it_issue.setBackground(QtGui.QColor("#F3E8FF"))
-            it_issue.setForeground(QtGui.QColor("#5B21B6"))
+            it_issue.setIcon(make_color_dot_icon(PLUM_TAG_TEXT, size=7))
+            it_issue.setForeground(QtGui.QColor(PLUM_TAG_TEXT))
         elif accent_hex == "#B91C1C":
-            it_issue.setBackground(QtGui.QColor("#FEE2E2"))
-            it_issue.setForeground(QtGui.QColor("#991B1B"))
+            it_issue.setIcon(make_color_dot_icon(TERRACOTTA_ACCENT, size=7))
+            it_issue.setForeground(QtGui.QColor(TERRACOTTA_DARK))
         elif accent_hex == "#D97706":
-            it_issue.setBackground(QtGui.QColor("#FEF3C7"))
-            it_issue.setForeground(QtGui.QColor("#92400E"))
+            it_issue.setIcon(make_color_dot_icon(AMBER_ACCENT, size=7))
+            it_issue.setForeground(QtGui.QColor(AMBER_TEXT))
+        else:
+            it_issue.setIcon(make_color_dot_icon(INK_SUBTLE, size=7))
+            it_issue.setForeground(QtGui.QColor(INK_SECONDARY))
         self.table.setItem(row_idx, 0, it_issue)
 
-        # Col 1: Current State with matching JABS color symbol
+        # Col 1: Concise Current Label with matching JABS color symbol
         origin_src = getattr(rec, "origin_source", rec.source)
         if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
             state_txt = "○ No Label"
             dot_hex = "#475569"
             state_sort = (2, "no label", int(rec.bout_id))
         elif self._mode == "predict" and origin_src == "predicted" and rec.source == "labeled":
-            state_txt = (
-                f"✓ Confirmed: {rec.class_name}"
-                if rec.is_positive
-                else f"✗ Rejected → {rec.class_name}"
-            )
+            state_txt = f"✓ {rec.class_name}" if rec.is_positive else f"✗ {rec.class_name}"
             dot_hex = cmap.get(rec.class_name, "#1E40AF" if rec.is_positive else "#377EB8")
             state_sort = (1, rec.class_name.lower(), int(rec.bout_id))
         else:
             sym = "◆" if rec.source == "predicted" else "●"
-            src_prefix = "Pred" if rec.source == "predicted" else "Labeled"
-            state_txt = f"{sym} {src_prefix}: {rec.class_name}"
+            state_txt = f"{sym} {rec.class_name}"
             dot_hex = cmap.get(rec.class_name, "#1E40AF" if rec.is_positive else "#377EB8")
             state_sort = (
                 0 if rec.source == "predicted" else 1,
@@ -5608,92 +7142,65 @@ class BaleDialog(QtWidgets.QDialog):
         it_state = _SortableTableItem(state_txt, sort_key=state_sort)
         it_state.setForeground(QtGui.QColor(dot_hex))
         font_bold = it_state.font()
-        font_bold.setBold(True)
+        font_bold.setWeight(QtGui.QFont.Weight.Medium)
         it_state.setFont(font_bold)
         self.table.setItem(row_idx, 1, it_state)
 
-        # Col 2: Scannable Video Name
+        # Col 2: Clip (short video • mouse ID)
         short_vid = _short_video_name(rec.video)
-        it_vid = _SortableTableItem(
-            short_vid,
-            sort_key=(
-                short_vid.lower(),
-                rec.video.lower(),
-                int(rec.identity),
-                int(rec.start_frame),
-            ),
-        )
-        it_vid.setToolTip(rec.video)
-        self.table.setItem(row_idx, 2, it_vid)
-
-        # Col 3: Animal (natural numeric sort by identity, then video & start frame)
         anim_text = self._animal_display_text(rec.video, rec.identity)
-        it_anim = _SortableTableItem(
-            anim_text,
-            sort_key=(int(rec.identity), short_vid.lower(), int(rec.start_frame)),
+        it_clip = _SortableTableItem(
+            f"{short_vid} • {anim_text}",
+            sort_key=(short_vid.lower(), int(rec.identity), int(rec.start_frame)),
         )
         beh_for_tip = self._bout_display_behavior(rec)
-        it_anim.setToolTip(
-            f"{anim_text} (0-based track index {rec.identity} • {beh_for_tip}) "
-            "— click row to sync JABS Player"
+        it_clip.setToolTip(
+            f"{rec.video} • {anim_text} (0-based track index {rec.identity} • {beh_for_tip}) "
+            "- click row to sync JABS Player"
         )
-        self.table.setItem(row_idx, 3, it_anim)
+        self.table.setItem(row_idx, 2, it_clip)
 
-        # Col 4: Frames (Dur) — natural numeric sort by duration (tie-break by start frame)
+        # Col 3: Duration (seconds + frame span)
         dur_s = rec.duration_frames / 30.0
         it_span = _SortableTableItem(
-            f"{rec.start_frame}\u2013{rec.end_frame} ({dur_s:.1f}s)",
+            f"{dur_s:.1f}s ({rec.start_frame}-{rec.end_frame})",
             sort_key=(int(rec.duration_frames), int(rec.start_frame)),
         )
         it_span.setToolTip(f"{rec.duration_frames} frames ({rec.start_frame}..{rec.end_frame})")
-        self.table.setItem(row_idx, 4, it_span)
+        self.table.setItem(row_idx, 3, it_span)
 
-        # Col 5: Suggested Fix
-        it_fix = _SortableTableItem(
-            suggested_fix,
-            sort_key=(suggested_fix.lower(), -prio_score),
-        )
-        it_fix.setToolTip(plain_diag)
-        self.table.setItem(row_idx, 5, it_fix)
-
-        # Col 6: Persistent Examined [V] Tag (clickable directly in the table & sortable)
+        # Col 4: Seen status (transparent editorial mark; clickable directly & sortable)
         if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
-            ex_txt = "○ No Label"
+            ex_txt = "○"
             ex_sort = (2, 0, -int(rec.bout_id))
-            ex_bg = QtGui.QColor("#F1F5F9")
-            ex_fg = QtGui.QColor("#475569")
+            ex_fg = QtGui.QColor(INK_SECONDARY)
             ex_bold = True
         elif rec.bout_id in self._examined_only_bout_ids:
-            ex_txt = "✓ Examined"
+            ex_txt = "✓"
             ex_sort = (1, 1, -int(rec.bout_id))
-            ex_bg = QtGui.QColor("#ECFDF5")
-            ex_fg = QtGui.QColor("#065F46")
+            ex_fg = QtGui.QColor(SAGE_ACCENT)
             ex_bold = True
         elif rec.bout_id in self._reviewed_bout_ids:
-            ex_txt = "✓ Saved"
+            ex_txt = "✓"
             ex_sort = (1, 2, -int(rec.bout_id))
-            ex_bg = QtGui.QColor("#DCFCE7")
-            ex_fg = QtGui.QColor("#166534")
+            ex_fg = QtGui.QColor(SAGE_DARK)
             ex_bold = True
         else:
             ex_txt = "—"
             ex_sort = (0, 0, -int(rec.bout_id))
-            ex_bg = None
-            ex_fg = QtGui.QColor("#94A3B8")
+            ex_fg = QtGui.QColor(INK_SUBTLE)
             ex_bold = False
         it_ex = _SortableTableItem(ex_txt, sort_key=ex_sort)
         it_ex.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         it_ex.setForeground(ex_fg)
-        if ex_bg is not None:
-            it_ex.setBackground(ex_bg)
         if ex_bold:
             ex_font = it_ex.font()
-            ex_font.setBold(True)
+            ex_font.setWeight(QtGui.QFont.Weight.Medium)
             it_ex.setFont(ex_font)
         it_ex.setToolTip(
-            "Automatically marked ✓ Examined when viewed in JABS — click this cell or press [V] to toggle"
+            "Automatically marked Seen (✓) when viewed in JABS - click this cell or press (V) to toggle"
         )
-        self.table.setItem(row_idx, 6, it_ex)
+        self.table.setItem(row_idx, 4, it_ex)
 
     def _on_bout_search_text_changed(self, text: str) -> None:
         """Debounce live typing in `search_input` (120 ms); flush immediately when empty or programmatic."""
@@ -5730,7 +7237,7 @@ class BaleDialog(QtWidgets.QDialog):
         records = self._report.feature_matrix.records
         cmap = self._behavior_color_hex_map()
         target_set = set(changed_b_indices)
-        auto_cols = (0, 1, 3, 4, 6)
+        auto_cols = (0, 1, 3, 4)
         self.table.blockSignals(True)
         self.table.setUpdatesEnabled(False)
         try:
@@ -5761,9 +7268,9 @@ class BaleDialog(QtWidgets.QDialog):
                 else Qt.SortOrder.DescendingOrder
             )
         else:
-            # Default highest-priority / longest-bout / examined-first for Cols 0, 4, 6; A->Z for others
+            # Default highest-priority / longest-bout / seen-first for Cols 0, 3, 4; A-Z for others
             order = (
-                Qt.SortOrder.DescendingOrder if col in (0, 4, 6) else Qt.SortOrder.AscendingOrder
+                Qt.SortOrder.DescendingOrder if col in (0, 3, 4) else Qt.SortOrder.AscendingOrder
             )
         self._table_sort_col = col
         self._table_sort_order = order
@@ -5780,7 +7287,7 @@ class BaleDialog(QtWidgets.QDialog):
             if prev_b_idx is not None:
                 new_row = self._find_table_row_for_bout(prev_b_idx)
                 if new_row is not None:
-                    self.table.selectRow(new_row)
+                    self._select_and_scroll_row(self.table, new_row)
         finally:
             self._suppress_auto_seek = False
             self.table.blockSignals(False)
@@ -5799,11 +7306,9 @@ class BaleDialog(QtWidgets.QDialog):
         if self._lasso_selected_indices:
             eligible_set = set(self._mode_eligible_indices())
             n_act = sum(1 for gi in self._lasso_selected_indices if gi in eligible_set)
-            if n_act > 0:
-                self.clear_box_btn.setText(f"✕ {self._custom_selection_label} ({n_act})")
-                self.clear_box_btn.setVisible(True)
-            else:
+            if n_act == 0:
                 self._clear_custom_selection_state()
+        self._refresh_active_filter_chips()
 
         self._update_queue_filter_counts()
         indices = self._filtered_bout_indices()
@@ -5825,7 +7330,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         prev_b_idx = self._selected_bout_idx
         hdr = self.table.horizontalHeader()
-        auto_cols = (0, 1, 3, 4, 6)
+        auto_cols = (0, 1, 3, 4)
         self.table.blockSignals(True)
         self.table.setUpdatesEnabled(False)
         try:
@@ -5869,7 +7374,7 @@ class BaleDialog(QtWidgets.QDialog):
             else:
                 self._suppress_auto_seek = True
                 try:
-                    self.table.selectRow(reselect_row)
+                    self._select_and_scroll_row(self.table, reselect_row)
                 finally:
                     self._suppress_auto_seek = False
                 sel_item = self.table.item(reselect_row, 0)
@@ -5895,14 +7400,8 @@ class BaleDialog(QtWidgets.QDialog):
     def _is_main_window_on_bout_track(self, rec: BoutRecord) -> bool:
         if self._central_widget is None:
             return False
-        loaded = getattr(self._central_widget, "loaded_video", None)
-        if loaded is None:
-            return False
-        try:
-            loaded_name = Path(loaded).name
-        except TypeError:
-            return False
-        if loaded_name != Path(rec.video).name:
+        loaded_name = self._loaded_video_name()
+        if loaded_name is None or loaded_name != Path(rec.video).name:
             return False
         controls = getattr(self._central_widget, "_controls", None)
         curr_ident = (
@@ -5968,14 +7467,28 @@ class BaleDialog(QtWidgets.QDialog):
         return True
 
     def _on_external_search_hit_loaded(self, hit: SearchHit) -> None:
-        """Auto-mark matching bout Examined when user steps through bouts in JABS Search Bar."""
+        """Auto-mark matching bout or video Seen when user steps in JABS Search Bar."""
         if (
             self._ignoring_self_seek_signal
             or self._is_closing
-            or self._report is None
             or not self.auto_mark_viewed_action.isChecked()
             or hit is None
         ):
+            return
+        if self._mode == "videos":
+            hit_file = getattr(hit, "file", None)
+            if isinstance(hit_file, str | Path):
+                hit_base = Path(hit_file).name
+                if hit_base:
+                    is_selected = bool(
+                        self._selected_video_name
+                        and Path(self._selected_video_name).name == hit_base
+                    )
+                    self._mark_video_seen(hit_base, pin_if_todo=is_selected)
+                    if self._video_unseen_only and not is_selected:
+                        self._remove_video_rows_from_table({hit_base}, advance_if_selected=True)
+            return
+        if self._report is None:
             return
         try:
             hit_vid = Path(hit.file).name
@@ -6008,7 +7521,19 @@ class BaleDialog(QtWidgets.QDialog):
         if best_idx is not None:
             self._mark_bout_auto_examined(best_idx)
 
-    def _sync_selected_bout_to_main_window_if_enabled(self) -> None:
+    @staticmethod
+    def _select_and_scroll_row(tbl: QtWidgets.QTableWidget, row: int) -> None:
+        """Select `row` in `tbl` and ensure its first cell is scrolled into view."""
+        if row < 0 or row >= tbl.rowCount():
+            return
+        tbl.selectRow(row)
+        it = tbl.item(row, 0)
+        if it is not None:
+            tbl.scrollToItem(it, QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible)
+
+    def _sync_selected_bout_to_main_window_if_enabled(
+        self, *, force_explicit: bool = False
+    ) -> None:
         if self._mode == "videos":
             self._on_video_open_clicked()
             return
@@ -6016,7 +7541,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._report is not None
             and self._selected_bout_idx is not None
             and 0 <= self._selected_bout_idx < len(self._report.feature_matrix.records)
-            and self.auto_seek_action.isChecked()
+            and (force_explicit or self.auto_seek_action.isChecked())
             and not self._suppress_auto_seek
         ):
             self._seek_bout_in_main_window(
@@ -6041,7 +7566,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
         skip_seek_for_click = (
-            self._table_mouse_press_col == 6
+            self._table_mouse_press_col == 4
             or self._table_mouse_press_btn == Qt.MouseButton.RightButton
         )
         if (
@@ -6053,12 +7578,14 @@ class BaleDialog(QtWidgets.QDialog):
             self._pending_click_already_sought_row = row
             QtCore.QTimer.singleShot(0, self, self._clear_pending_click_if_released)
             rec = self._report.feature_matrix.records[b_idx]
-            self._seek_bout_in_main_window(rec, b_idx=b_idx, bring_to_front=from_left_click)
+            self._seek_bout_in_main_window(
+                rec, b_idx=b_idx, mark_viewed=False, bring_to_front=from_left_click
+            )
         else:
             self._pending_click_already_sought_row = None
 
     def _on_table_cell_clicked(self, row: int, col: int) -> None:
-        """Sync JABS Player on row click, or toggle Examined directly when clicking Col 6 (`Examined [V]`)."""
+        """Sync JABS Player on row click, or toggle Seen directly when clicking Col 4 (`Seen`)."""
         self._clear_table_mouse_press_state()
         if self._report is None:
             return
@@ -6066,7 +7593,7 @@ class BaleDialog(QtWidgets.QDialog):
         if id_item is None:
             return
         b_idx = int(id_item.data(Qt.ItemDataRole.UserRole))
-        if col == 6:
+        if col == 4:
             self._pending_click_already_sought_row = None
             self._selected_bout_idx = b_idx
             self._toggle_bout_examined(b_idx)
@@ -6083,7 +7610,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._update_inspector_card()
         if self.auto_seek_action.isChecked():
             rec = self._report.feature_matrix.records[b_idx]
-            self._seek_bout_in_main_window(rec, b_idx=b_idx, bring_to_front=True)
+            self._seek_bout_in_main_window(
+                rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True
+            )
 
     def _bring_main_window_to_front(self) -> None:
         """Raise and activate the main JABS window so the sought bout is immediately visible."""
@@ -6185,8 +7714,11 @@ class BaleDialog(QtWidgets.QDialog):
             self._seek_bout_in_main_window(rec, b_idx=b_idx, bring_to_front=True)
 
     def _on_prob_curve_frame_clicked(self, x_frame: float) -> None:
+        y_val = getattr(self.insp_canvas, "_last_click_y", None)
+        if hasattr(self, "insp_canvas"):
+            self.insp_canvas._last_click_y = None
         if self._mode == "videos":
-            self._on_video_timeline_frame_clicked(x_frame)
+            self._on_video_timeline_frame_clicked(x_frame, y_val=y_val)
             return
         if (
             self._report is None
@@ -6201,7 +7733,7 @@ class BaleDialog(QtWidgets.QDialog):
         if self._central_widget is not None:
             # Ensure right video, animal identity, and behavior are active first, then scrub exact frame
             expected_beh = self._bout_display_behavior(rec)
-            loaded = getattr(self._central_widget, "loaded_video", None)
+            loaded_name = self._loaded_video_name()
             controls = getattr(self._central_widget, "_controls", None)
             curr_ident = (
                 getattr(controls, "current_identity_index", None) if controls is not None else None
@@ -6214,8 +7746,8 @@ class BaleDialog(QtWidgets.QDialog):
                 bool(expected_beh) and isinstance(curr_beh, str) and curr_beh != expected_beh
             )
             if (
-                loaded is None
-                or Path(loaded).name != Path(rec.video).name
+                loaded_name is None
+                or loaded_name != Path(rec.video).name
                 or ident_mismatch
                 or beh_mismatch
             ):
@@ -6224,6 +7756,8 @@ class BaleDialog(QtWidgets.QDialog):
                 self._central_widget.seek_to_frame_only(target_f)
             self._mark_bout_auto_examined(b_idx)
             self._request_bring_main_window_to_front()
+        elif self.auto_mark_viewed_action.isChecked():
+            self._mark_bout_auto_examined(b_idx)
         self._draw_inspector_plot()
 
     # ------------------------------------------------------------------
@@ -6240,6 +7774,12 @@ class BaleDialog(QtWidgets.QDialog):
             return emb.coords_tsne_2d, "t-SNE 1", "t-SNE 2"
         if self._proj_method == "mds" and emb.coords_mds_2d is not None:
             return emb.coords_mds_2d, "MDS 1 (RF Proximity)", "MDS 2 (RF Proximity)"
+        if self._report.space == "rf_proximity":
+            return (
+                emb.coords_pca_2d,
+                "MDS 1 (RF Proximity)",
+                "MDS 2 (RF Proximity)",
+            )
         ev1, ev2 = emb.pca_explained_variance_ratio
         return (
             emb.coords_pca_2d,
@@ -6292,9 +7832,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Reflow the outside top map legend to fit `fig_w_in` before constrained layout runs."""
         if not self._scatter_outside_legend_active:
             return
-        show_legend = bool(
-            hasattr(self, "show_map_legend_action") and self.show_map_legend_action.isChecked()
-        )
+        show_legend = bool(self._show_map_legend)
         _place_outside_top_legend(
             self.scatter_ax,
             self._scatter_legend_title,
@@ -6303,15 +7841,52 @@ class BaleDialog(QtWidgets.QDialog):
             visible=show_legend,
         )
 
+    def _current_insp_fig_width_in(self) -> float:
+        """Return the active inspection canvas width in logical inches for legend wrapping.
+
+        Returns:
+            Canvas width in inches at the base 100 DPI logical scale.
+        """
+        w_px = int(self.insp_canvas.width())
+        if w_px >= 80:
+            return float(w_px) / 100.0
+        return float(self.insp_fig.get_figwidth())
+
+    def _on_insp_before_layout(self, fig_w_in: float) -> None:
+        """Reflow the Videos-mode ethogram legend to match `fig_w_in` before tight layout runs.
+
+        Args:
+            fig_w_in: Current inspection canvas width in logical inches.
+        """
+        if self._insp_video_legend_active:
+            _apply_video_timeline_xlabel(self.insp_ax, self._insp_video_max_frame, fig_w_in)
+            pad_px, leg_rows = _place_video_timeline_legend(self.insp_ax, fig_w_in)
+            self.insp_canvas.set_top_pad_px(pad_px)
+            target_h = _video_ethogram_target_height(self._insp_video_n_animals, leg_rows)
+            if self.insp_canvas.maximumHeight() != target_h:
+                self.insp_canvas.setMaximumHeight(target_h)
+        else:
+            self.insp_canvas.set_top_pad_px(0.0)
+
     def _on_show_map_legend_toggled(self, checked: bool) -> None:
         """Toggle visibility of the outside 2D scatter map legend without resetting zoom."""
+        want = bool(checked)
+        self._show_map_legend = want
+        if hasattr(self, "map_legend_toggle_btn"):
+            self.map_legend_toggle_btn.blockSignals(True)
+            self.map_legend_toggle_btn.setChecked(want)
+            self.map_legend_toggle_btn.blockSignals(False)
+        if hasattr(self, "show_map_legend_action"):
+            self.show_map_legend_action.blockSignals(True)
+            self.show_map_legend_action.setChecked(want)
+            self.show_map_legend_action.blockSignals(False)
         if self._scatter_outside_legend_active:
             _place_outside_top_legend(
                 self.scatter_ax,
                 self._scatter_legend_title,
                 self._current_scatter_fig_width_in(),
                 title_fontsize=self._scatter_legend_title_fontsize,
-                visible=bool(checked),
+                visible=want,
             )
             self.scatter_canvas.mark_layout_dirty()
             self.scatter_canvas.draw_idle()
@@ -6319,6 +7894,12 @@ class BaleDialog(QtWidgets.QDialog):
             self._draw_scatter()
 
     def _draw_scatter(self) -> None:
+        """Render the 2D scatter map inside BALE's scoped Matplotlib typography context."""
+        with matplotlib.rc_context(BALE_MPL_RC):
+            self._draw_scatter_impl()
+
+    def _draw_scatter_impl(self) -> None:
+        """Render the 2D bout scatter projection or cage map onto `scatter_ax`."""
         if self._mode == "videos":
             self._draw_video_scatter()
             return
@@ -6327,28 +7908,37 @@ class BaleDialog(QtWidgets.QDialog):
         self._bout_scatter_sel_artist = None
         self._bout_scatter_vis_coords = None
         self._bout_scatter_vis_map = {}
+        self.scatter_fig.patch.set_facecolor(STONE_BG)
         ax = self.scatter_ax
         ax.clear()
+        ax.set_facecolor(STONE_BG)
 
         records = self._report.feature_matrix.records
         is_spatial = self._proj_method == "spatial"
         if is_spatial and self._report.spatial is None:
-            self._scatter_outside_legend_active = False
-            ax.set_aspect("auto", adjustable="box")
-            ax.text(
-                0.5,
-                0.5,
-                "Mapping bout arena locations…",
-                ha="center",
-                va="center",
-                fontsize=11.5,
-                color="#475569",
-                transform=ax.transAxes,
-            )
-            self.scatter_canvas.set_pick_points(None)
-            self.scatter_canvas.mark_layout_dirty()
-            self.scatter_canvas.draw_idle()
-            return
+            if not records:
+                is_spatial = False
+            elif self._spatial_worker is None:
+                self._proj_method = self._last_feature_proj
+                self._sync_projection_controls()
+                is_spatial = False
+            else:
+                self._scatter_outside_legend_active = False
+                ax.set_aspect("auto", adjustable="box")
+                ax.text(
+                    0.5,
+                    0.5,
+                    "Mapping bout arena locations…",
+                    ha="center",
+                    va="center",
+                    fontsize=11.5,
+                    color="#475569",
+                    transform=ax.transAxes,
+                )
+                self.scatter_canvas.set_pick_points(None)
+                self.scatter_canvas.mark_layout_dirty()
+                self.scatter_canvas.draw_idle()
+                return
 
         if is_spatial:
             sp = self._report.spatial
@@ -6361,7 +7951,7 @@ class BaleDialog(QtWidgets.QDialog):
                     cmap="gray",
                     vmin=0,
                     vmax=255,
-                    alpha=0.52,
+                    alpha=0.72,
                     extent=(0.0, w_bound, h_bound, 0.0),
                     interpolation="bilinear",
                     zorder=0,
@@ -6393,11 +7983,15 @@ class BaleDialog(QtWidgets.QDialog):
                 if self._scatter_view_limits is not None:
                     ax.set_xlim(self._scatter_view_limits[0])
                     ax.set_ylim(self._scatter_view_limits[1])
-                empty_msg = (
-                    "No bouts match the active filter."
-                    if base_eligible
-                    else "No mappable arena pose coordinates for this view."
-                )
+                if base_eligible:
+                    empty_msg = "No bouts match the active filter."
+                else:
+                    cache_notice = self._skipped_cache_notice(self._report)
+                    if cache_notice:
+                        scope_lbl = self._active_scope_label() or "this view"
+                        empty_msg = f"No bouts loaded for {scope_lbl}.\n{cache_notice}."
+                    else:
+                        empty_msg = "No mappable arena pose coordinates for this view."
             else:
                 if base_eligible:
                     bc = all_coords[np.asarray(base_eligible, dtype=np.int32)]
@@ -6429,18 +8023,31 @@ class BaleDialog(QtWidgets.QDialog):
                     else:
                         empty_msg = "No bouts to display for this view."
             self._sync_zoom_reset_button()
-            ax.set_xlabel(xlab, fontsize=11.0, fontweight="bold", color="#1E293B")
-            ax.set_ylabel(ylab, fontsize=11.0, fontweight="bold", color="#1E293B")
-            ax.spines["top"].set_visible(False)
-            ax.spines["right"].set_visible(False)
+            if is_spatial:
+                ax.set_xlabel("")
+                ax.set_ylabel("")
+                ax.set_xticks([])
+                ax.set_yticks([])
+                for sp_edge in ax.spines.values():
+                    sp_edge.set_visible(False)
+                ax.grid(False)
+            else:
+                ax.set_xlabel(xlab, fontsize=9.4, fontweight="regular", color=INK_SECONDARY)
+                ax.set_ylabel(ylab, fontsize=9.4, fontweight="regular", color=INK_SECONDARY)
+                ax.spines["top"].set_visible(False)
+                ax.spines["right"].set_visible(False)
+                ax.spines["bottom"].set_color("#D6D2C9")
+                ax.spines["left"].set_color("#D6D2C9")
+                ax.tick_params(colors=INK_MUTED, labelsize=8.8)
+                ax.grid(False)
             ax.text(
                 0.5,
                 0.5,
                 empty_msg,
                 ha="center",
                 va="center",
-                fontsize=11.5,
-                color="#475569",
+                fontsize=11.0,
+                color=INK_SECONDARY,
                 bbox=(
                     {"boxstyle": "round,pad=0.3", "facecolor": "#FFFFFF", "alpha": 0.88}
                     if is_spatial
@@ -6593,7 +8200,7 @@ class BaleDialog(QtWidgets.QDialog):
                     edgecolors=pt_edge,
                     linewidths=pt_lw,
                     zorder=pt_z,
-                    label=f"Cluster C{cid} ({len(loc)})",
+                    label=f"Group {cid} ({len(loc)})",
                 )
         elif color_by == "identity":
             pt_marker = "D" if self._mode == "predict" else "o"
@@ -6783,47 +8390,44 @@ class BaleDialog(QtWidgets.QDialog):
             if (has_active_filter and len(vis_indices) != len(base_eligible))
             else ""
         )
-        pred_subtitle = "◆ Pred / ● Labeled" if backdrop_indices else "◆ Pred only"
+        pred_subtitle = "Predicted + Labeled" if backdrop_indices else "Predicted only"
         lens_lbl = self.subtypes_lens_combo.currentText()
         if is_spatial:
-            sp = self._report.spatial
-            assert sp is not None
-            n_mapped = int(np.sum(sp.valid_mask))
-            mode_short = {
-                "audit": "Audit",
-                "predict": "Predictions",
-                "subtypes": f"{emb.optimal_k} Clusters",
-            }.get(self._mode, self._mode)
+            tab_total = len(self._mode_eligible_indices())
             if has_active_filter and len(vis_indices) != len(base_eligible):
-                title_txt = (
-                    f"Arena Spatial Map ({len(vis_indices)}/{len(base_eligible)} shown • "
-                    f"{mode_short}){zoom_tag}"
-                )
+                title_txt = f"Cage Map ({len(vis_indices)}/{len(base_eligible)}){zoom_tag}"
             else:
-                title_txt = f"Arena Spatial Map ({n_mapped}/{len(records)} mapped • {mode_short}){zoom_tag}"
+                title_txt = f"Cage Map ({len(base_eligible)}/{tab_total} mapped){zoom_tag}"
         else:
             mode_titles = {
-                "audit": f"2D Label Map{filt_cnt_tag}{zoom_tag}",
-                "predict": f"2D Active-Learning Map ({pred_subtitle}){filt_cnt_tag}{zoom_tag}",
-                "subtypes": f"2D Sub-Types ({emb.optimal_k} Clusters • {lens_lbl}){filt_cnt_tag}{zoom_tag}",
+                "audit": f"Similarity Map{filt_cnt_tag}{zoom_tag}",
+                "predict": f"Predictions Map ({pred_subtitle}){filt_cnt_tag}{zoom_tag}",
+                "subtypes": f"Movement Groups ({emb.optimal_k} - {lens_lbl}){filt_cnt_tag}{zoom_tag}",
             }
             title_txt = mode_titles[self._mode]
-        ax.set_xlabel(xlab, fontsize=11.0, fontweight="bold", color="#1E293B")
-        ax.set_ylabel(ylab, fontsize=11.0, fontweight="bold", color="#1E293B")
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.grid(
-            True,
-            color="#CBD5E1" if is_spatial else "#E2E8F0",
-            alpha=0.55 if is_spatial else 1.0,
-            linewidth=0.8,
-        )
+        if is_spatial:
+            ax.set_xlabel("")
+            ax.set_ylabel("")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for sp_edge in ax.spines.values():
+                sp_edge.set_visible(False)
+            ax.grid(False)
+        else:
+            ax.set_xlabel(xlab, fontsize=9.4, fontweight="regular", color=INK_SECONDARY)
+            ax.set_ylabel(ylab, fontsize=9.4, fontweight="regular", color=INK_SECONDARY)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            ax.spines["bottom"].set_color("#D6D2C9")
+            ax.spines["left"].set_color("#D6D2C9")
+            ax.spines["bottom"].set_linewidth(0.8)
+            ax.spines["left"].set_linewidth(0.8)
+            ax.tick_params(colors=INK_MUTED, labelsize=8.8)
+            ax.grid(False)
         self._scatter_legend_title = title_txt
         self._scatter_legend_title_fontsize = 11.5
         self._scatter_outside_legend_active = True
-        show_legend = bool(
-            hasattr(self, "show_map_legend_action") and self.show_map_legend_action.isChecked()
-        )
+        show_legend = bool(self._show_map_legend)
         _place_outside_top_legend(
             ax,
             title_txt,
@@ -6861,17 +8465,23 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _update_empty_card_state(self) -> None:
         self._last_card_bout_idx = None
+        if self._mode != "videos":
+            self._insp_video_legend_active = False
+            self.insp_canvas.set_top_pad_px(0.0)
+            self.insp_canvas.setMaximumHeight(16777215)
+        self.card_tags_lbl.setVisible(False)
+        self.card_tags_lbl.setText("")
+        self.card_tags_lbl.setToolTip("")
         if self._report is not None and self.table.rowCount() > 0:
             self.card_title_lbl.setText("Select a bout to inspect")
-            self.card_meta_lbl.setText(
-                "Click any row in the picker or a dot on the Map to examine it"
-            )
-            self.diagnosis_lbl.setText(
+            self.card_meta_lbl.setText("Click any row below or a dot on the 2D Map to examine it")
+            self.diagnosis_summary_lbl.setText("No bout selected yet")
+            detail_txt = (
                 "No bout selected. Pick a bout on the left to inspect its timeline "
                 "and jump the JABS video player to that clip."
             )
             self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #F8FAFC; border-left: 4px solid #64748B; border-radius: 3px; }"
+                f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
             )
         elif (
             self._mode == "predict"
@@ -6883,40 +8493,59 @@ class BaleDialog(QtWidgets.QDialog):
             self.card_meta_lbl.setText(
                 f"0 unannotated predicted bouts found for {scope_lbl} in jabs/predictions/*.h5"
             )
-            self.diagnosis_lbl.setText(
+            self.diagnosis_summary_lbl.setText(f"No predicted {scope_lbl} bouts")
+            detail_txt = (
                 f"0 unannotated predicted bouts were found for {scope_lbl} in jabs/predictions/*.h5. "
-                "Run JABS prediction or switch Behavior / Workflow mode."
+                "Run JABS prediction or switch Behavior / Tab."
             )
             self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #F8FAFC; border-left: 4px solid #64748B; border-radius: 3px; }"
+                f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
             )
         else:
             self.card_title_lbl.setText("No bouts in current filter")
-            self.card_meta_lbl.setText("Switch to 'All Bouts' below or clear the search filter")
-            self.diagnosis_lbl.setText(
-                "Zero bouts match the active filter. If 'Needs Review (0)' is empty, "
-                "all bouts in this mode look clean!"
+            self.card_meta_lbl.setText("Switch to 'All' above or clear a filter chip")
+            self.diagnosis_summary_lbl.setText("All visible bouts cleared")
+            detail_txt = (
+                "Zero bouts match the active filter. If 'To Do (0)' is empty, "
+                "all bouts in this tab are cleared."
             )
             self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #DCFCE7; border-left: 4px solid #15803D; border-radius: 3px; }"
+                f"QFrame {{ background-color: #F6F9F7; border-left: 3px solid {SAGE_ACCENT}; border-radius: 2px; }}"
             )
+        self.diagnosis_lbl.setText(detail_txt)
+        has_detail = bool(detail_txt.strip())
+        self.diagnosis_details_btn.setVisible(has_detail)
+        self.diagnosis_details_btn.blockSignals(True)
+        self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
+        self.diagnosis_details_btn.setText(
+            "Hide ▴" if self._diagnosis_details_expanded else "Details ▾"
+        )
+        self.diagnosis_details_btn.blockSignals(False)
+        self.diagnosis_lbl.setVisible(self._diagnosis_details_expanded and has_detail)
         self.play_clip_btn.setEnabled(False)
         self.mc_target_lbl.setVisible(False)
         self.target_pos_combo.setVisible(False)
         self.primary_pos_btn.setEnabled(False)
+        self.primary_pos_btn.setIcon(QtGui.QIcon())
         self.primary_pos_btn.setVisible(self._mode != "subtypes")
         self.secondary_neg_btn.setVisible(False)
+        self.secondary_neg_btn.setIcon(QtGui.QIcon())
         self.trim_btn.setVisible(False)
-        self.split_btn.setVisible(False)
-        self.delete_btn.setVisible(False)
+        self.more_actions_btn.setVisible(self._mode != "subtypes")
+        self.clear_label_action.setEnabled(False)
+        self.split_bout_action.setVisible(False)
+        self.similar_bouts_action.setEnabled(False)
         self.examine_btn.setEnabled(False)
         self.examine_btn.setVisible(True)
-        self.examine_btn.setText("✓ Examined [V]")
+        self.examine_btn.setText("✓ Seen (V)")
+        self._insp_video_legend_active = False
+        self.insp_canvas.set_top_pad_px(0.0)
         self.insp_ax.clear()
         self.insp_ax.set_aspect("auto", adjustable="box")
         self.insp_ax.set_axis_off()
         self.insp_canvas.mark_layout_dirty()
         self.insp_canvas.draw_idle()
+        self._update_closest_bouts_panel(None)
 
     def _update_inspector_card(
         self,
@@ -6971,178 +8600,247 @@ class BaleDialog(QtWidgets.QDialog):
             f"Frames {rec.start_frame}\u2013{rec.end_frame} ({dur_s:.1f}s / {rec.duration_frames}f)"
         )
         self.card_meta_lbl.setToolTip(rec.video)
-        self.play_clip_btn.setEnabled(True)
+        self.play_clip_btn.setEnabled(self._central_widget is not None)
 
-        _, _, plain_diag, accent_hex = self._describe_bout_issue(b_idx)
+        anns = self._video_comment_annotations_for(rec.video)
+        if anns:
+            compact_tags, multi_tags = format_comment_summary(
+                anns,
+                bout_identity=rec.identity,
+                bout_start=rec.start_frame,
+                bout_end=rec.end_frame,
+            )
+            self.card_tags_lbl.setText(compact_tags)
+            self.card_tags_lbl.setToolTip(multi_tags)
+            self.card_tags_lbl.setVisible(True)
+        else:
+            multi_tags = ""
+            self.card_tags_lbl.setVisible(False)
+            self.card_tags_lbl.setText("")
+            self.card_tags_lbl.setToolTip("")
+
+        issue_badge, _, plain_diag, accent_hex = self._describe_bout_issue(b_idx)
+        summary_txt = (
+            f"{issue_badge} (Seen)" if rec.bout_id in self._examined_only_bout_ids else issue_badge
+        )
         if rec.bout_id in self._examined_only_bout_ids:
-            plain_diag = f"{plain_diag} (✓ Examined — press [V] or click table tag to unmark.)"
-        bg_hex = (
-            "#FEF2F2"
-            if accent_hex == "#B91C1C"
-            else ("#FFFBEB" if accent_hex == "#D97706" else "#F1F5F9")
-        )
+            plain_diag = f"{plain_diag} (Seen - press (V) or click table Seen column to unmark.)"
+        if multi_tags:
+            plain_diag = (
+                f"{plain_diag}\nComments / #Tags:\n{multi_tags}" if plain_diag else multi_tags
+            )
+        if accent_hex == "#B91C1C":
+            diag_accent = TERRACOTTA_ACCENT
+            diag_bg = "#FAF6F5"
+            diag_txt = TERRACOTTA_DARK
+        elif accent_hex == "#D97706":
+            diag_accent = AMBER_ACCENT
+            diag_bg = "#FAF8F3"
+            diag_txt = AMBER_TEXT
+        elif accent_hex == "#7C3AED":
+            diag_accent = PLUM_TAG_TEXT
+            diag_bg = "#F8F6F9"
+            diag_txt = PLUM_TAG_TEXT
+        else:
+            diag_accent = SLATE_STEEL_ACCENT
+            diag_bg = "#FAFAF8"
+            diag_txt = INK_PRIMARY
         self.diagnosis_frame.setStyleSheet(
-            f"QFrame {{ background-color: {bg_hex}; border-left: 4px solid {accent_hex}; border-radius: 3px; }}"
+            f"QFrame {{ background-color: {diag_bg}; border-left: 3px solid {diag_accent}; "
+            "border-radius: 2px; }"
         )
+        self.diagnosis_summary_lbl.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {diag_txt}; border: none; background: transparent;"
+        )
+        self.diagnosis_summary_lbl.setText(summary_txt)
         self.diagnosis_lbl.setText(plain_diag)
+        has_detail = bool(plain_diag.strip())
+        self.diagnosis_details_btn.setVisible(has_detail)
+        self.diagnosis_details_btn.blockSignals(True)
+        self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
+        self.diagnosis_details_btn.setText(
+            "Hide ▴" if self._diagnosis_details_expanded else "Details ▾"
+        )
+        self.diagnosis_details_btn.blockSignals(False)
+        self.diagnosis_lbl.setVisible(self._diagnosis_details_expanded and has_detail)
 
-        # Update persistent Examined toggle button across all 3 modes
+        # Update persistent Seen toggle button across all tabs
         is_already_reviewed = rec.bout_id in self._reviewed_bout_ids
         self.examine_btn.setVisible(True)
         self.examine_btn.setEnabled(True)
         if is_already_reviewed:
-            self.examine_btn.setText("↺ Unmark [V]")
-            self.examine_btn.setStyleSheet(
-                "QPushButton { background-color: #ECFDF5; color: #065F46; font-weight: 700; "
-                "padding: 5px 9px; border-radius: 5px; border: 1px solid #6EE7B7; }"
-                "QPushButton:hover { background-color: #D1FAE5; }"
-            )
+            self.examine_btn.setText("↺ Unseen (V)")
+            self.examine_btn.setStyleSheet(SEEN_ACTIVE_BTN_QSS)
             self.examine_btn.setToolTip(
-                "Clear persistent Examined flag so this bout returns to Needs Review [Key: V]"
+                "Clear persistent Seen flag so this bout returns to To Do (Key: V)"
             )
         else:
-            self.examine_btn.setText("✓ Examined [V]")
-            self.examine_btn.setStyleSheet(
-                "QPushButton { background-color: #FFFFFF; color: #0F766E; font-weight: 600; "
-                "padding: 5px 9px; border-radius: 5px; border: 1px solid #99F6E4; }"
-                "QPushButton:hover { background-color: #F0FDFA; }"
-            )
+            self.examine_btn.setText("✓ Seen (V)")
+            self.examine_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
             self.examine_btn.setToolTip(
-                "Automatically marked when viewed in JABS — click or press [V] to mark/unmark manually (persists across restarts)"
+                "Automatically marked when viewed in JABS - click or press (V) to mark/unmark manually"
             )
 
-        # In 3. Sub-Types mode, keep inspection uncluttered (hide relabeling controls)
+        # In Groups tab, keep inspection uncluttered (hide relabeling controls)
         if self._mode == "subtypes":
             self.mc_target_lbl.setVisible(False)
             self.target_pos_combo.setVisible(False)
             self.primary_pos_btn.setVisible(False)
             self.secondary_neg_btn.setVisible(False)
             self.trim_btn.setVisible(False)
-            self.split_btn.setVisible(False)
-            self.delete_btn.setVisible(False)
+            self.more_actions_btn.setVisible(False)
+            self.clear_label_action.setEnabled(False)
+            self.split_bout_action.setVisible(False)
+            self.similar_bouts_action.setEnabled(False)
             if redraw_plot:
                 self._draw_inspector_plot()
+            self._update_closest_bouts_panel(b_idx)
             return
 
         self.mc_target_lbl.setVisible(is_mc)
         self.target_pos_combo.setVisible(is_mc)
         self.primary_pos_btn.setVisible(True)
         self.primary_pos_btn.setEnabled(True)
+        self.more_actions_btn.setVisible(True)
+        self.similar_bouts_action.setEnabled(True)
 
-        # Configure JABS-native [Z] Behavior / [C] Not-Behavior / [X] No Label buttons
+        # Configure equal-weight unbiased class action controls matching Cage Map dots
+        cmap = self._behavior_color_hex_map()
         trim = diag.suggested_trim_bounds[b_idx]
         split_f = diag.suggested_split_frame[b_idx]
         pos_target = str(self.target_pos_combo.currentData() or beh)
+        pos_dot_hex = cmap.get(pos_target, AMBER_ACCENT)
+        beh_dot_hex = cmap.get(beh, AMBER_ACCENT)
+        neg_dot_hex = cmap.get(opp_lbl, SLATE_STEEL_ACCENT)
+
+        self.primary_pos_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
+        self.secondary_neg_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
 
         if rec.source in ("predicted", "unlabeled"):
             if is_mc:
                 if rec.source == "predicted" and pos_target == rec.class_name:
-                    self.primary_pos_btn.setText(f"✓ Confirm {rec.class_name} [Z]")
+                    self.primary_pos_btn.setText(f"✓ Confirm {rec.class_name} (Z)")
                     self.primary_pos_btn.setToolTip(
-                        "Save this predicted bout as a verified Positive training annotation [Key: Z or 1]"
+                        "Save this predicted bout as a verified Positive training annotation (Key: Z or 1)"
                     )
                 else:
-                    self.primary_pos_btn.setText(f"⇄ Save as {pos_target} [Z]")
+                    self.primary_pos_btn.setText(f"⇄ Save as {pos_target} (Z)")
                     self.primary_pos_btn.setToolTip(
-                        f"Save this bout as {pos_target} [Key: Z or 1]"
+                        f"Save this bout as {pos_target} (Key: Z or 1)"
                     )
+                self.primary_pos_btn.setIcon(make_color_dot_icon(pos_dot_hex, size=8))
             else:
-                self.primary_pos_btn.setText(f"✓ Confirm {beh} [Z]")
+                self.primary_pos_btn.setText(f"✓ Confirm {beh} (Z)")
                 self.primary_pos_btn.setToolTip(
-                    "Save this bout as a verified Positive training annotation [Key: Z or 1]"
+                    "Save this bout as a verified Positive training annotation (Key: Z or 1)"
                 )
+                self.primary_pos_btn.setIcon(make_color_dot_icon(beh_dot_hex, size=8))
             self.secondary_neg_btn.setVisible(True)
             self.secondary_neg_btn.setEnabled(True)
-            self.secondary_neg_btn.setText(f"✗ Mark {opp_lbl} [C]")
+            self.secondary_neg_btn.setText(f"✗ Mark {opp_lbl} (C)")
+            self.secondary_neg_btn.setIcon(make_color_dot_icon(neg_dot_hex, size=8))
             self.secondary_neg_btn.setToolTip(
-                f"Save as explicit {opp_lbl} training label [Key: C or 2]"
+                f"Save as explicit {opp_lbl} training label (Key: C or 2)"
             )
             self.trim_btn.setVisible(False)
-            self.split_btn.setVisible(
-                rec.source == "predicted"
-                and (rec.postproc_fragility >= 0.35 or split_f is not None)
+            can_split = rec.source == "predicted" and (
+                rec.postproc_fragility >= 0.35 or split_f is not None
             )
-            if self.split_btn.isVisible():
+            self.split_bout_action.setVisible(can_split)
+            if can_split:
                 sf = split_f if split_f is not None else (rec.start_frame + rec.end_frame) // 2
-                self.split_btn.setText(f"✂ Split @ {sf}")
-            self.delete_btn.setVisible(True)
-            self.delete_btn.setEnabled(True)
-            self.delete_btn.setText("○ No Label [X]")
-            self.delete_btn.setToolTip("Leave unlabeled / skip without adding a label [Key: X]")
+                self.split_bout_action.setText(f"✂ Split @ {sf}")
+            self.clear_label_action.setEnabled(True)
+            self.clear_label_action.setText("○ Clear Label (X / Del)")
         else:
             if is_mc:
                 if rec.class_name == MULTICLASS_NONE_BEHAVIOR:
-                    self.primary_pos_btn.setText("✓ Keep None [C]")
+                    self.primary_pos_btn.setText("✓ Keep None (C)")
+                    self.primary_pos_btn.setIcon(make_color_dot_icon(neg_dot_hex, size=8))
                     self.primary_pos_btn.setToolTip(
-                        "Verify this None bout as correct [Key: C or 1]"
+                        "Verify this None bout as correct (Key: C or 1)"
                     )
                     self.secondary_neg_btn.setVisible(True)
                     self.secondary_neg_btn.setEnabled(True)
-                    self.secondary_neg_btn.setText(f"⇄ Switch to {pos_target} [Z]")
+                    self.secondary_neg_btn.setText(f"⇄ Switch to {pos_target} (Z)")
+                    self.secondary_neg_btn.setIcon(make_color_dot_icon(pos_dot_hex, size=8))
                     self.secondary_neg_btn.setToolTip(
-                        f"Relabel this bout from None to {pos_target} [Key: Z or 2]"
+                        f"Relabel this bout from None to {pos_target} (Key: Z or 2)"
                     )
                 else:
                     if pos_target == rec.class_name:
-                        self.primary_pos_btn.setText(f"✓ Keep {rec.class_name} [Z]")
+                        self.primary_pos_btn.setText(f"✓ Keep {rec.class_name} (Z)")
                         self.primary_pos_btn.setToolTip(
-                            f"Verify this {rec.class_name} label as correct [Key: Z or 1]"
+                            f"Verify this {rec.class_name} label as correct (Key: Z or 1)"
                         )
                     else:
-                        self.primary_pos_btn.setText(f"⇄ Switch to {pos_target} [Z]")
+                        self.primary_pos_btn.setText(f"⇄ Switch to {pos_target} (Z)")
                         self.primary_pos_btn.setToolTip(
-                            f"Relabel this bout from {rec.class_name} to {pos_target} [Key: Z or 1]"
+                            f"Relabel this bout from {rec.class_name} to {pos_target} (Key: Z or 1)"
                         )
+                    self.primary_pos_btn.setIcon(make_color_dot_icon(pos_dot_hex, size=8))
                     self.secondary_neg_btn.setVisible(True)
                     self.secondary_neg_btn.setEnabled(True)
-                    self.secondary_neg_btn.setText("✗ Set None [C]")
+                    self.secondary_neg_btn.setText("✗ Set None (C)")
+                    self.secondary_neg_btn.setIcon(make_color_dot_icon(neg_dot_hex, size=8))
                     self.secondary_neg_btn.setToolTip(
-                        "Relabel this bout to None (Not-Behavior) [Key: C or 2]"
+                        "Relabel this bout to None (Not-Behavior) (Key: C or 2)"
                     )
             else:
                 if rec.is_positive:
-                    self.primary_pos_btn.setText(f"✓ Keep {rec.class_name} [Z]")
+                    self.primary_pos_btn.setText(f"✓ Keep {rec.class_name} (Z)")
+                    self.primary_pos_btn.setIcon(
+                        make_color_dot_icon(cmap.get(rec.class_name, beh_dot_hex), size=8)
+                    )
                     self.primary_pos_btn.setToolTip(
-                        f"Verify this {rec.class_name} label as correct [Key: Z or 1]"
+                        f"Verify this {rec.class_name} label as correct (Key: Z or 1)"
                     )
                     self.secondary_neg_btn.setVisible(True)
                     self.secondary_neg_btn.setEnabled(True)
-                    self.secondary_neg_btn.setText(f"✗ Set {opp_lbl} [C]")
+                    self.secondary_neg_btn.setText(f"✗ Set {opp_lbl} (C)")
+                    self.secondary_neg_btn.setIcon(make_color_dot_icon(neg_dot_hex, size=8))
                     self.secondary_neg_btn.setToolTip(
-                        f"Flip this bout's label to {opp_lbl} [Key: C or 2]"
+                        f"Flip this bout's label to {opp_lbl} (Key: C or 2)"
                     )
                 else:
-                    self.primary_pos_btn.setText(f"✓ Keep {rec.class_name} [C]")
+                    self.primary_pos_btn.setText(f"✓ Keep {rec.class_name} (C)")
+                    self.primary_pos_btn.setIcon(
+                        make_color_dot_icon(cmap.get(rec.class_name, neg_dot_hex), size=8)
+                    )
                     self.primary_pos_btn.setToolTip(
-                        f"Verify this {rec.class_name} label as correct [Key: C or 1]"
+                        f"Verify this {rec.class_name} label as correct (Key: C or 1)"
                     )
                     self.secondary_neg_btn.setVisible(True)
                     self.secondary_neg_btn.setEnabled(True)
-                    self.secondary_neg_btn.setText(f"⇄ Switch to {beh} [Z]")
+                    self.secondary_neg_btn.setText(f"⇄ Switch to {beh} (Z)")
+                    self.secondary_neg_btn.setIcon(make_color_dot_icon(beh_dot_hex, size=8))
                     self.secondary_neg_btn.setToolTip(
-                        f"Flip this bout's label to {beh} [Key: Z or 2]"
+                        f"Flip this bout's label to {beh} (Key: Z or 2)"
                     )
 
             self.trim_btn.setVisible(trim is not None)
             if trim is not None:
-                self.trim_btn.setText(f"✂ Trim to {trim[0]}\u2013{trim[1]} [T]")
+                self.trim_btn.setText(f"✂ Trim to {trim[0]}\u2013{trim[1]} (T)")
                 self.trim_btn.setToolTip(
-                    f"Trim sloppy start/end frames to clean span {trim[0]}\u2013{trim[1]} [Key: T]"
+                    f"Trim sloppy start/end frames to clean span {trim[0]}\u2013{trim[1]} (Key: T)"
                 )
-            self.split_btn.setVisible(split_f is not None)
+            self.split_bout_action.setVisible(split_f is not None)
             if split_f is not None:
-                self.split_btn.setText(f"✂ Split @ {split_f}")
-            self.delete_btn.setVisible(True)
-            self.delete_btn.setEnabled(True)
-            self.delete_btn.setText("○ No Label [X]")
-            self.delete_btn.setToolTip(
-                "Clear this human label back to unlabeled [Key: X / Delete / Backspace]"
-            )
+                self.split_bout_action.setText(f"✂ Split @ {split_f}")
+            self.clear_label_action.setEnabled(True)
+            self.clear_label_action.setText("○ Clear Label (X / Del)")
 
         if redraw_plot:
             self._draw_inspector_plot()
+        self._update_closest_bouts_panel(b_idx)
 
     def _draw_inspector_plot(self) -> None:
+        """Render the bout inspection plot inside BALE's scoped Matplotlib typography context."""
+        with matplotlib.rc_context(BALE_MPL_RC):
+            self._draw_inspector_plot_impl()
+
+    def _draw_inspector_plot_impl(self) -> None:
+        """Render the active bout's probability, feature, path, or group plot."""
         if self._report is None or self._selected_bout_idx is None:
             return
         b_idx = self._selected_bout_idx
@@ -7151,8 +8849,13 @@ class BaleDialog(QtWidgets.QDialog):
         emb = self._report.embedding
         fm = self._report.feature_matrix
 
+        self.insp_fig.patch.set_facecolor(PAPER_BG)
+        self._insp_video_legend_active = False
+        self.insp_canvas.set_top_pad_px(0.0)
+        self.insp_canvas.setMaximumHeight(16777215)
         ax = self.insp_ax
         ax.clear()
+        ax.set_facecolor(PAPER_BG)
         ax.set_aspect("auto", adjustable="box")
         ax.set_axis_on()
 
@@ -7160,78 +8863,96 @@ class BaleDialog(QtWidgets.QDialog):
             p_curve = fm.frame_probs_by_bout.get(rec.bout_id)
             frames = np.arange(rec.start_frame, rec.end_frame + 1)
             if p_curve is not None and len(p_curve) == len(frames):
-                ax.plot(frames, p_curve, color="#1E40AF", linewidth=2.2, label="Class Probability")
-                ax.fill_between(frames, 0.0, p_curve, color="#DBEAFE", alpha=0.45)
+                ax.plot(frames, p_curve, color="#3E5C76", linewidth=2.0, label="Class Probability")
+                ax.fill_between(frames, 0.0, p_curve, color="#3E5C76", alpha=0.10)
             else:
                 mean_p = float(diag.oof_mean_probs[b_idx])
                 ax.plot(
                     [rec.start_frame, rec.end_frame],
                     [mean_p, mean_p],
-                    color="#1E40AF",
-                    linewidth=2.2,
+                    color="#3E5C76",
+                    linewidth=2.0,
                     label=f"Mean Probability ({mean_p:.2f})",
                 )
 
-            ax.axhline(0.50, color="#64748B", linestyle=":", linewidth=1.1, label="0.50 Threshold")
+            ax.axhline(0.50, color="#B5B3AC", linestyle=":", linewidth=1.1, label="0.50 Threshold")
             trim = diag.suggested_trim_bounds[b_idx]
             if trim is not None:
-                ax.axvspan(trim[0], trim[1], color="#F1F5F9", alpha=0.85, zorder=0)
+                ax.axvspan(trim[0], trim[1], color="#F1F1ED", alpha=0.85, zorder=0)
                 ax.axvline(
                     trim[0],
-                    color="#B91C1C",
+                    color=TERRACOTTA_ACCENT,
                     linestyle="--",
-                    linewidth=1.5,
+                    linewidth=1.3,
                     label=f"Clean Core ({trim[0]}\u2013{trim[1]})",
                 )
-                ax.axvline(trim[1], color="#B91C1C", linestyle="--", linewidth=1.5)
+                ax.axvline(trim[1], color=TERRACOTTA_ACCENT, linestyle="--", linewidth=1.3)
             split_f = diag.suggested_split_frame[b_idx]
             if split_f is not None:
                 ax.axvline(
                     split_f,
-                    color="#B91C1C",
+                    color=TERRACOTTA_ACCENT,
                     linestyle="-.",
-                    linewidth=1.7,
+                    linewidth=1.5,
                     label=f"Split @ {split_f}",
                 )
             if self._scrubbed_frame is not None:
                 ax.axvline(
                     self._scrubbed_frame,
-                    color="#0F766E",
-                    linewidth=1.8,
+                    color=SAGE_ACCENT,
+                    linewidth=1.6,
                     label=f"Frame {self._scrubbed_frame}",
                 )
 
             ax.set_ylim(-0.04, 1.06)
-            ax.set_xlabel("Video Frame (click to scrub)", fontsize=10.5, fontweight="bold")
-            ax.set_ylabel("Probability", fontsize=10.5, fontweight="bold")
+            ax.set_xlabel(
+                "Video Frame (click to scrub)",
+                fontsize=9.0,
+                fontweight="regular",
+                color=INK_SECONDARY,
+            )
+            ax.set_ylabel("Probability", fontsize=9.0, fontweight="regular", color=INK_SECONDARY)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
-            ax.grid(True, color="#E2E8F0", linewidth=0.8)
-            ax.legend(
-                loc="best", fontsize=8.8, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1"
-            )
+            ax.spines["bottom"].set_color("#D6D2C9")
+            ax.spines["left"].set_color("#D6D2C9")
+            ax.tick_params(colors=INK_MUTED, labelsize=8.5)
+            ax.grid(False)
+            ax.legend(loc="best", fontsize=8.2, frameon=False, labelcolor=INK_SECONDARY)
 
         elif self._inspector_view == "feat":
+            insp_w_in = self._current_insp_fig_width_in()
             top_diffs = (
                 emb.top_z_diffs_per_bout[b_idx] if b_idx < len(emb.top_z_diffs_per_bout) else []
             )
             if top_diffs:
                 top_k = top_diffs[:7][::-1]
-                names = [n[:28] for n, _ in top_k]
+                max_lbl = 18 if insp_w_in >= 3.6 else 14
+                names = [_plain_feature_label(n, max_len=max_lbl) for n, _ in top_k]
                 zvals = [float(z) for _, z in top_k]
                 colors = ["#B91C1C" if abs(z) >= 2.0 else "#1E40AF" for z in zvals]
                 ax.barh(range(len(top_k)), zvals, color=colors, height=0.60)
                 ax.axvline(0.0, color="#334155", linewidth=1.0)
                 ax.set_yticks(range(len(top_k)))
-                ax.set_yticklabels(names, fontsize=9.5)
+                ax.set_yticklabels(names, fontsize=8.6, fontweight="regular", color="#3F3D38")
+            cid = int(emb.cluster_labels[b_idx])
+            feat_xlab = (
+                f"Deviation (SD) \u2022 G{cid}"
+                if insp_w_in < 3.4
+                else f"Deviation vs. Median (SD) \u2022 G{cid}"
+            )
             ax.set_xlabel(
-                f"Deviation vs. Class Median (SD) • Sub-Type C{int(emb.cluster_labels[b_idx])}",
-                fontsize=10.5,
-                fontweight="bold",
+                feat_xlab,
+                fontsize=8.3 if insp_w_in < 3.4 else 8.8,
+                fontweight="regular",
+                color=INK_SECONDARY,
             )
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
-            ax.grid(True, axis="x", color="#E2E8F0", linewidth=0.8)
+            ax.spines["bottom"].set_color("#D6D2C9")
+            ax.spines["left"].set_color("#D6D2C9")
+            ax.tick_params(axis="x", colors=INK_MUTED, labelsize=8.4)
+            ax.grid(True, axis="x", color="#EFECE6", linewidth=0.6)
 
         elif self._inspector_view == "clusters":
             z_mat = emb.cluster_z_matrix
@@ -7240,7 +8961,7 @@ class BaleDialog(QtWidgets.QDialog):
                 ax.text(
                     0.5,
                     0.5,
-                    "Need >= 4 bouts to compute Cluster Profiles.",
+                    "Need >= 4 bouts to compute Group Profiles.",
                     ha="center",
                     va="center",
                     fontsize=10.5,
@@ -7248,8 +8969,10 @@ class BaleDialog(QtWidgets.QDialog):
                     transform=ax.transAxes,
                 )
             else:
+                insp_w_in = self._current_insp_fig_width_in()
+                is_narrow = insp_w_in < 3.4
                 n_clusters = z_mat.shape[0]
-                top_m = min(8, z_mat.shape[1], len(z_names))
+                top_m = min(4 if is_narrow else 6, z_mat.shape[1], len(z_names))
                 mat = np.asarray(z_mat[:, :top_m], dtype=np.float32)
                 feat_cols = z_names[:top_m]
                 active_cid = (
@@ -7264,18 +8987,19 @@ class BaleDialog(QtWidgets.QDialog):
                     vmax=2.5,
                     interpolation="nearest",
                 )
+                cell_fs = 7.5 if is_narrow else 8.0
                 for r_i in range(n_clusters):
                     for c_j in range(top_m):
                         val = float(mat[r_i, c_j])
-                        txt_col = "#FFFFFF" if abs(val) >= 1.35 else "#0F172A"
+                        txt_col = "#FFFFFF" if abs(val) >= 1.35 else "#3F3D38"
                         ax.text(
                             c_j,
                             r_i,
                             f"{val:+.1f}",
                             ha="center",
                             va="center",
-                            fontsize=8.3,
-                            fontweight="bold" if (r_i + 1 == active_cid) else "normal",
+                            fontsize=cell_fs,
+                            fontweight="medium" if (r_i + 1 == active_cid) else "regular",
                             color=txt_col,
                         )
 
@@ -7286,8 +9010,8 @@ class BaleDialog(QtWidgets.QDialog):
                             top_m - 0.02,
                             0.96,
                             fill=False,
-                            edgecolor="#0F172A",
-                            linewidth=2.2,
+                            edgecolor="#2C2A26",
+                            linewidth=1.4,
                             zorder=5,
                         )
                     )
@@ -7301,34 +9025,43 @@ class BaleDialog(QtWidgets.QDialog):
                 y_labels: list[str] = []
                 for c_id in range(1, n_clusters + 1):
                     n_c = emb.cluster_counts.get(c_id, int(np.sum(emb.cluster_labels == c_id)))
-                    prefix = "▶ " if c_id == active_cid else ""
+                    prefix = "\u203a " if c_id == active_cid else ""
                     dom = emb.dominant_cage_by_cluster.get(c_id)
                     if show_dom and dom is not None and dom[1] >= 0.55:
                         dom_lbl = dom[0].replace("cage_", "c")[:14]
                         y_labels.append(
-                            f"{prefix}C{c_id} (n={n_c}, {dom_lbl} {dom[1] * 100:.0f}%)"
+                            f"{prefix}Group {c_id} (n={n_c}, {dom_lbl} {dom[1] * 100:.0f}%)"
                         )
                     else:
-                        y_labels.append(f"{prefix}C{c_id} (n={n_c})")
+                        y_labels.append(f"{prefix}Group {c_id} (n={n_c})")
                 ax.set_yticks(range(n_clusters))
-                ax.set_yticklabels(y_labels, fontsize=9.0, fontweight="bold")
+                ax.set_yticklabels(
+                    y_labels,
+                    fontsize=8.2 if is_narrow else 8.8,
+                    fontweight="medium",
+                    color="#3F3D38",
+                )
 
-                x_labels: list[str] = []
-                for fn in feat_cols:
-                    eta2_pct = emb.cluster_feature_eta2.get(fn, 0.0) * 100.0
-                    short = _short_feature_label(fn, max_len=16)
-                    x_labels.append(f"{short}\n(η²={eta2_pct:.0f}%)" if eta2_pct >= 1.0 else short)
+                x_labels = [
+                    _plain_feature_label(fn, max_len=11 if is_narrow else 13) for fn in feat_cols
+                ]
                 ax.set_xticks(range(top_m))
-                ax.set_xticklabels(x_labels, fontsize=8.0, rotation=24, ha="right")
+                ax.set_xticklabels(
+                    x_labels,
+                    fontsize=7.8 if is_narrow else 8.2,
+                    rotation=24,
+                    ha="right",
+                    color=INK_SECONDARY,
+                )
                 ax.set_title(
-                    f"Sub-Type Cluster Profiles (Median Z-SD) • Click row to filter C1\u2013C{n_clusters}",
-                    fontsize=10.2,
-                    fontweight="bold",
-                    color="#0F172A",
-                    pad=6.0,
+                    "Group Profiles (click)" if is_narrow else "Group Profiles (click row)",
+                    fontsize=8.8 if is_narrow else 9.4,
+                    fontweight="medium",
+                    color=INK_PRIMARY,
+                    pad=5.0,
                 )
                 for sp in ax.spines.values():
-                    sp.set_edgecolor("#CBD5E1")
+                    sp.set_edgecolor("#D6D2C9")
                     sp.set_linewidth(0.8)
 
         else:
@@ -7376,14 +9109,31 @@ class BaleDialog(QtWidgets.QDialog):
                     )
                 ax.invert_yaxis()
                 ax.set_aspect("equal", adjustable="datalim")
-                ax.legend(loc="best", fontsize=8.5)
+                ax.legend(loc="best", fontsize=8.3, frameon=False, labelcolor=INK_SECONDARY)
+                ax.set_xlabel(
+                    "Arena X (px)", fontsize=9.0, fontweight="regular", color=INK_SECONDARY
+                )
+                ax.set_ylabel(
+                    "Arena Y (px)", fontsize=9.0, fontweight="regular", color=INK_SECONDARY
+                )
+                ax.spines["top"].set_visible(False)
+                ax.spines["right"].set_visible(False)
+                ax.spines["bottom"].set_color("#D6D2C9")
+                ax.spines["left"].set_color("#D6D2C9")
+                ax.grid(True, color="#EFECE6", linewidth=0.6)
             except Exception as exc:
-                ax.text(0.5, 0.5, f"Pose trajectory unavailable:\n{exc}", ha="center", va="center")
-            ax.set_xlabel("Arena X (px)", fontsize=10.5, fontweight="bold")
-            ax.set_ylabel("Arena Y (px)", fontsize=10.5, fontweight="bold")
-            ax.spines["top"].set_visible(False)
-            ax.spines["right"].set_visible(False)
-            ax.grid(True, color="#E2E8F0", linewidth=0.8)
+                msg = "Pose trajectory unavailable:\n" + textwrap.fill(str(exc), width=32)
+                ax.text(
+                    0.5,
+                    0.5,
+                    msg,
+                    ha="center",
+                    va="center",
+                    fontsize=8.6,
+                    color=INK_MUTED,
+                    transform=ax.transAxes,
+                )
+                ax.set_axis_off()
 
         self.insp_canvas.mark_layout_dirty()
         self.insp_canvas.draw_idle()
@@ -7396,7 +9146,6 @@ class BaleDialog(QtWidgets.QDialog):
         self._selected_cohort_filters = None
         self._custom_selection_label = ""
         self._custom_selection_preserve_order = False
-        self.clear_box_btn.setVisible(False)
         self._refresh_category_filter_buttons()
 
     def _on_drag_mode_pill_clicked(self, pill_id: int) -> None:
@@ -7406,18 +9155,8 @@ class BaleDialog(QtWidgets.QDialog):
     def _sync_zoom_reset_button(self) -> None:
         is_zoomed = self._scatter_view_limits is not None
         self.map_reset_zoom_btn.setEnabled(is_zoomed)
-        if is_zoomed:
-            self.map_reset_zoom_btn.setStyleSheet(
-                "QPushButton { padding: 2px 7px; border: 1px solid #93C5FD; border-radius: 4px; "
-                "background-color: #DBEAFE; color: #1E40AF; font-weight: 700; font-size: 11.5px; }"
-                "QPushButton:hover { background-color: #BFDBFE; }"
-            )
-        else:
-            self.map_reset_zoom_btn.setStyleSheet(
-                "QPushButton { padding: 2px 7px; border: 1px solid #CBD5E1; border-radius: 4px; "
-                "background-color: #FFFFFF; color: #334155; font-weight: 700; font-size: 11.5px; }"
-                "QPushButton:disabled { color: #CBD5E1; border-color: #E2E8F0; }"
-            )
+        self.map_reset_zoom_btn.setVisible(is_zoomed)
+        self._position_scatter_overlays()
 
     def _apply_scatter_zoom_limits(
         self,
@@ -7531,7 +9270,8 @@ class BaleDialog(QtWidgets.QDialog):
         self._map_expanded = target
         self.expand_map_btn.blockSignals(True)
         self.expand_map_btn.setChecked(target)
-        self.expand_map_btn.setText("⤡ Split [M]" if target else "⤢ Expand [M]")
+        self.expand_map_btn.setText("")
+        self.expand_map_btn.setIcon(make_monochrome_svg_icon("collapse" if target else "expand"))
         self.expand_map_btn.blockSignals(False)
 
         if target:
@@ -7542,6 +9282,8 @@ class BaleDialog(QtWidgets.QDialog):
             if sum(m_sizes) > 0:
                 self._saved_main_sizes = list(m_sizes)
             self._card_panel.setVisible(False)
+            tot_u = max(800, sum(u_sizes) or self.width())
+            self._upper_splitter.setSizes([tot_u, 0])
             tot_h = max(560, sum(m_sizes) or self.height())
             self._main_splitter.setSizes([int(0.78 * tot_h), max(140, int(0.22 * tot_h))])
         else:
@@ -7563,6 +9305,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.insp_canvas.mark_layout_dirty()
         self.scatter_canvas.draw_idle()
         self.insp_canvas.draw_idle()
+        self._position_scatter_overlays()
 
     def _apply_custom_selection(
         self,
@@ -7588,7 +9331,7 @@ class BaleDialog(QtWidgets.QDialog):
             preserve_order = False
 
         if not valid:
-            self.status_summary_label.setText(f"0 bouts matched '{label}' in the current mode.")
+            self.status_summary_label.setText(f"0 bouts matched '{label}' in the current tab.")
             return
 
         if not preserve_order:
@@ -7601,15 +9344,13 @@ class BaleDialog(QtWidgets.QDialog):
         self._selected_cohort_filters = None
         self._custom_selection_label = label
         self._custom_selection_preserve_order = preserve_order
-        self.clear_box_btn.setText(f"✕ {label} ({len(valid)})")
-        self.clear_box_btn.setVisible(True)
         if preserve_order or self._selected_bout_idx not in valid:
             self._selected_bout_idx = valid[0]
         self._refresh_category_filter_buttons()
         self._populate_table(redraw_scatter_on_change=False)
         self._draw_scatter()
         self.status_summary_label.setText(
-            f"Selected {len(valid)} bouts ({label}) — press Esc to clear"
+            f"Selected {len(valid)} bouts ({label}) - press Esc to clear"
         )
 
     def _on_scatter_point_clicked(self, b_idx: int, *, seek_and_mark: bool = True) -> None:
@@ -7645,7 +9386,7 @@ class BaleDialog(QtWidgets.QDialog):
                                 self.table.blockSignals(False)
                         self._on_table_selection_changed()
                     else:
-                        self.table.selectRow(r)
+                        self._select_and_scroll_row(self.table, r)
                 finally:
                     self._suppress_auto_seek = prev_sup
                 self._pending_click_already_sought_row = None
@@ -7658,6 +9399,7 @@ class BaleDialog(QtWidgets.QDialog):
                         self._seek_bout_in_main_window(
                             self._report.feature_matrix.records[b_idx],
                             b_idx=b_idx,
+                            mark_viewed=False,
                             bring_to_front=True,
                         )
                     else:
@@ -7674,8 +9416,23 @@ class BaleDialog(QtWidgets.QDialog):
             self._seek_bout_in_main_window(
                 self._report.feature_matrix.records[b_idx],
                 b_idx=b_idx,
+                mark_viewed=False,
                 bring_to_front=True,
             )
+
+    def _scatter_selection_candidate_indices(self) -> list[int]:
+        """Return pickable indices for 2D box/lasso selection respecting active queue visibility."""
+        if self._report is None:
+            return []
+        eligible = self._class_filtered_indices()
+        if not eligible:
+            return []
+        if self.sync_plot_to_queue_tab_action.isChecked():
+            eligible = [i for i in eligible if self._bout_matches_active_queue_tab(i)]
+        q = self.search_input.text().strip().lower()
+        if q:
+            eligible = [i for i in eligible if self._bout_matches_search_query(i, q)]
+        return eligible
 
     def _on_scatter_box_selected(
         self,
@@ -7691,11 +9448,10 @@ class BaleDialog(QtWidgets.QDialog):
         if self._report is None or ((x1 - x0) < 1e-4 and (y1 - y0) < 1e-4):
             return
         coords, _, _ = self._current_2d_coords()
-        q = self.search_input.text().strip().lower()
         eligible = [
             gi
-            for gi in self._class_filtered_indices()
-            if np.isfinite(coords[gi]).all() and (not q or self._bout_matches_search_query(gi, q))
+            for gi in self._scatter_selection_candidate_indices()
+            if np.isfinite(coords[gi]).all()
         ]
         selected = [
             gi
@@ -7714,11 +9470,10 @@ class BaleDialog(QtWidgets.QDialog):
         if poly_arr.ndim != 2 or len(poly_arr) < 3:
             return
         coords, _, _ = self._current_2d_coords()
-        q = self.search_input.text().strip().lower()
         eligible = [
             gi
-            for gi in self._class_filtered_indices()
-            if np.isfinite(coords[gi]).all() and (not q or self._bout_matches_search_query(gi, q))
+            for gi in self._scatter_selection_candidate_indices()
+            if np.isfinite(coords[gi]).all()
         ]
         if not eligible:
             return
@@ -7834,13 +9589,222 @@ class BaleDialog(QtWidgets.QDialog):
             preserve_order=True,
         )
 
+    def _compute_closest_bouts(
+        self,
+        anchor_b_idx: int,
+        limit: int = MAX_CLOSEST_BOUTS,
+    ) -> tuple[list[tuple[int, int]], bool]:
+        """Return up to `limit` nearest `(bout_idx, similarity_pct)` matches and ref flag."""
+        if self._report is None:
+            return [], False
+        records = self._report.feature_matrix.records
+        n_records = len(records)
+        if not (0 <= anchor_b_idx < n_records):
+            return [], False
+
+        is_labeled_ref = False
+        if self._mode == "predict":
+            single_beh = self._selected_single_behavior()
+            pool = [
+                gi
+                for gi, rec in enumerate(records)
+                if gi != anchor_b_idx
+                and rec.bout_id not in self._deleted_bout_ids
+                and getattr(rec, "origin_source", rec.source) == "labeled"
+                and rec.source == "labeled"
+                and (
+                    single_beh is None
+                    or not self._report.is_multiclass
+                    or rec.behavior in (single_beh, MULTICLASS_NONE_BEHAVIOR)
+                )
+            ]
+            if pool:
+                is_labeled_ref = True
+            else:
+                pool = [gi for gi in self._mode_eligible_indices() if gi != anchor_b_idx]
+        else:
+            pool = [gi for gi in self._mode_eligible_indices() if gi != anchor_b_idx]
+
+        if not pool:
+            return [], is_labeled_ref
+
+        space = self._effective_space()
+        rf_prox = self._report.diagnostics.rf_proximity_matrix
+        if (
+            space == "rf_proximity"
+            and rf_prox is not None
+            and rf_prox.shape == (n_records, n_records)
+        ):
+            scored = []
+            for gi in pool:
+                prox = float(np.clip(rf_prox[anchor_b_idx, gi], 0.0, 1.0))
+                dist = 1.0 - prox
+                sim_pct = round(100.0 * prox)
+                scored.append((dist, int(records[gi].bout_id), gi, sim_pct))
+        else:
+            X_repr = self._get_active_repr_matrix()
+            if anchor_b_idx >= len(X_repr):
+                return [], is_labeled_ref
+            denom = math.sqrt(float(max(1, X_repr.shape[1])))
+            diff = X_repr[pool] - X_repr[anchor_b_idx : anchor_b_idx + 1]
+            dists = np.linalg.norm(diff, axis=1)
+            scored = []
+            for pos_i, gi in enumerate(pool):
+                dist = float(dists[pos_i])
+                if dist <= 1e-9:
+                    sim_pct = 100
+                else:
+                    sim_pct = max(1, min(99, round(100.0 * math.exp(-0.45 * (dist / denom)))))
+                scored.append((dist, int(records[gi].bout_id), gi, sim_pct))
+
+        scored.sort(key=lambda item: (item[0], item[1]))
+        top_items = [(gi, sim_pct) for _, _, gi, sim_pct in scored[: max(0, int(limit))]]
+        return top_items, is_labeled_ref
+
+    def _update_closest_bouts_panel(self, anchor_b_idx: int | None) -> None:
+        """Refresh the bottom-right Closest Bouts comparison list (up to 10 neighbors)."""
+        if not hasattr(self, "closest_bouts_table"):
+            return
+        if (
+            anchor_b_idx is None
+            or self._report is None
+            or self._mode == "videos"
+            or not (0 <= anchor_b_idx < len(self._report.feature_matrix.records))
+        ):
+            self.closest_bouts_eyebrow_lbl.setText("CLOSEST BOUTS")
+            self.closest_bouts_summary_lbl.setText("Select a bout to compare")
+            self.closest_bouts_filter_btn.setEnabled(False)
+            self.closest_bouts_table.setRowCount(0)
+            return
+
+        neighbors, is_labeled_ref = self._compute_closest_bouts(
+            anchor_b_idx, limit=MAX_CLOSEST_BOUTS
+        )
+        self.closest_bouts_eyebrow_lbl.setText(
+            "CLOSEST LABELED BOUTS" if is_labeled_ref else "CLOSEST BOUTS"
+        )
+        n_btn = min(15, len(self._mode_eligible_indices())) if len(neighbors) > 0 else 15
+        if self._mode == "predict":
+            self.closest_bouts_filter_btn.setText(f"Similar Preds ({n_btn})")
+            self.closest_bouts_filter_btn.setToolTip(
+                f"Filter the main predictions table to the {n_btn} nearest predicted bouts "
+                "kinematically similar to the current working bout"
+            )
+        else:
+            self.closest_bouts_filter_btn.setText(f"Filter ({n_btn})")
+            self.closest_bouts_filter_btn.setToolTip(
+                "Filter the main table to the nearest kinematically similar bouts"
+            )
+        self.closest_bouts_filter_btn.setEnabled(len(neighbors) > 0)
+        if not neighbors:
+            self.closest_bouts_summary_lbl.setText("No other bouts to compare")
+            self.closest_bouts_table.setRowCount(0)
+            return
+
+        records = self._report.feature_matrix.records
+        anchor_rec = records[anchor_b_idx]
+        cls_counts: dict[str, int] = {}
+        for gi, _ in neighbors:
+            cname = records[gi].class_name
+            cls_counts[cname] = cls_counts.get(cname, 0) + 1
+        maj_cls, maj_cnt = max(cls_counts.items(), key=lambda kv: kv[1])
+        n_tot = len(neighbors)
+        if maj_cls == anchor_rec.class_name:
+            self.closest_bouts_summary_lbl.setText(f"{maj_cnt} of {n_tot} match {maj_cls}")
+        else:
+            self.closest_bouts_summary_lbl.setText(f"{maj_cnt} of {n_tot} are {maj_cls}")
+
+        cmap = self._behavior_color_hex_map()
+        self.closest_bouts_table.blockSignals(True)
+        self.closest_bouts_table.setUpdatesEnabled(False)
+        try:
+            self.closest_bouts_table.setRowCount(0)
+            self.closest_bouts_table.setRowCount(n_tot)
+            for row_i, (gi, sim_pct) in enumerate(neighbors):
+                rec = records[gi]
+                cls_hex = cmap.get(
+                    rec.class_name,
+                    AMBER_ACCENT if rec.is_positive else SLATE_STEEL_ACCENT,
+                )
+                it_cls = QtWidgets.QTableWidgetItem(rec.class_name)
+                it_cls.setData(Qt.ItemDataRole.UserRole, int(gi))
+                it_cls.setIcon(make_color_dot_icon(cls_hex, size=7))
+                it_cls.setForeground(QtGui.QColor(cls_hex))
+                cfont = it_cls.font()
+                cfont.setWeight(QtGui.QFont.Weight.Medium)
+                it_cls.setFont(cfont)
+                it_cls.setToolTip(
+                    f"Bout #{rec.bout_id} - {rec.class_name} ({rec.source}) - click to inspect"
+                )
+                self.closest_bouts_table.setItem(row_i, 0, it_cls)
+
+                anim_lbl = self._animal_display_text(rec.video, rec.identity)
+                short_clip = _short_video_name(rec.video)
+                m_cage = _CAGE_DATE_RE.search(rec.video)
+                if m_cage:
+                    short_clip = f"{m_cage.group(1)} • {m_cage.group(3)}"
+                it_clip = QtWidgets.QTableWidgetItem(f"{short_clip} • {anim_lbl}")
+                it_clip.setForeground(QtGui.QColor(INK_SECONDARY))
+                it_clip.setToolTip(
+                    f"{rec.video} • {anim_lbl} • Frames {rec.start_frame}-{rec.end_frame}"
+                )
+                self.closest_bouts_table.setItem(row_i, 1, it_clip)
+
+                it_dur = QtWidgets.QTableWidgetItem(f"{rec.duration_frames / 30.0:.1f} s")
+                it_dur.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                it_dur.setForeground(QtGui.QColor(INK_MUTED))
+                self.closest_bouts_table.setItem(row_i, 2, it_dur)
+
+                it_sim = QtWidgets.QTableWidgetItem(f"{sim_pct}%")
+                it_sim.setTextAlignment(
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+                )
+                it_sim.setForeground(QtGui.QColor(INK_PRIMARY))
+                sfont = it_sim.font()
+                sfont.setWeight(QtGui.QFont.Weight.Medium)
+                it_sim.setFont(sfont)
+                self.closest_bouts_table.setItem(row_i, 3, it_sim)
+        finally:
+            self.closest_bouts_table.setUpdatesEnabled(True)
+            self.closest_bouts_table.blockSignals(False)
+
+    def _on_closest_bout_clicked(self, row: int, _col: int) -> None:
+        """Inspect a clicked neighbor row, or jump JABS to a labeled reference neighbor."""
+        if self._report is None:
+            return
+        it = self.closest_bouts_table.item(row, 0)
+        if it is None:
+            return
+        raw_idx = it.data(Qt.ItemDataRole.UserRole)
+        if raw_idx is None:
+            return
+        b_idx = int(raw_idx)
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
+        rec = records[b_idx]
+        if rec.bout_id in self._deleted_bout_ids:
+            return
+        if b_idx in set(self._mode_eligible_indices()):
+            self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
+            return
+        if rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids:
+            return
+        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True)
+        self.status_summary_label.setText(
+            f"Comparing labeled Bout #{rec.bout_id} ({rec.class_name}) in JABS - "
+            "working bout unchanged"
+        )
+
     def _select_cluster_cohort(self, cluster_id: int) -> None:
         if self._report is None:
             return
         cl = self._report.embedding.cluster_labels
         eligible = self._mode_eligible_indices()
         chosen = [gi for gi in eligible if int(cl[gi]) == int(cluster_id)]
-        self._apply_custom_selection(chosen, f"Cluster C{cluster_id}")
+        self._apply_custom_selection(chosen, f"Group {cluster_id}")
 
     def _select_same_track_cohort(self, b_idx: int | None = None) -> None:
         if self._report is None:
@@ -7889,11 +9853,10 @@ class BaleDialog(QtWidgets.QDialog):
     def _select_current_jabs_video_cohort(self) -> None:
         if self._report is None or self._central_widget is None:
             return
-        loaded = getattr(self._central_widget, "loaded_video", None)
-        if loaded is None:
+        loaded_name = self._loaded_video_name()
+        if loaded_name is None:
             self.status_summary_label.setText("No video currently loaded in JABS Player.")
             return
-        loaded_name = Path(loaded).name
         records = self._report.feature_matrix.records
         eligible = self._mode_eligible_indices()
         chosen = sorted(
@@ -7998,7 +9961,10 @@ class BaleDialog(QtWidgets.QDialog):
         if self._selected_bout_idx is not None and 0 <= self._selected_bout_idx < len(records):
             sel_rec = records[self._selected_bout_idx]
             anim_lbl = self._animal_display_text(sel_rec.video, sel_rec.identity)
-            act_sim = menu.addAction(f"🎯 15 Nearest Similar to #{sel_rec.bout_id} [N]")
+            act_sim = menu.addAction(f"15 Nearest Similar to #{sel_rec.bout_id} (N)")
+            act_sim.setToolTip(
+                "Filters the table and 2D map to the 15 bouts whose posture and motion most closely match the current bout."
+            )
             act_sim.triggered.connect(lambda: self._select_nearest_similar_bouts(15))
 
             n_trk = sum(
@@ -8008,7 +9974,10 @@ class BaleDialog(QtWidgets.QDialog):
                 and int(records[gi].identity) == int(sel_rec.identity)
             )
             act_trk = menu.addAction(
-                f"🐁 Same Animal Track ({_short_video_name(sel_rec.video).split(' • ')[0]} • {anim_lbl} — {n_trk})"
+                f"Same Animal Track ({_short_video_name(sel_rec.video).split(' • ')[0]} • {anim_lbl} - {n_trk})"
+            )
+            act_trk.setToolTip(
+                "Shows only bouts from this same mouse in this same recording so you can inspect one track in context."
             )
             act_trk.setEnabled(n_trk > 0)
             act_trk.triggered.connect(
@@ -8016,85 +9985,145 @@ class BaleDialog(QtWidgets.QDialog):
             )
 
             n_vid = sum(1 for gi in eligible if records[gi].video == sel_rec.video)
-            act_vid = menu.addAction(
-                f"🏠 Same Video ({_short_video_name(sel_rec.video)} — {n_vid})"
-            )
+            act_vid = menu.addAction(f"Same Video ({_short_video_name(sel_rec.video)} - {n_vid})")
+            act_vid.setToolTip("Shows all bouts across every mouse in this recording.")
             act_vid.setEnabled(n_vid > 0)
             act_vid.triggered.connect(
                 lambda: self._select_same_video_cohort(self._selected_bout_idx)
             )
 
-        loaded = (
-            getattr(self._central_widget, "loaded_video", None)
-            if self._central_widget is not None
-            else None
-        )
-        if loaded is not None:
-            loaded_name = Path(loaded).name
+        loaded_name = self._loaded_video_name()
+        if loaded_name is not None:
             n_jvid = sum(1 for gi in eligible if Path(records[gi].video).name == loaded_name)
             act_jv = menu.addAction(
-                f"🎬 Current Video in JABS Player ({_short_video_name(loaded_name)} — {n_jvid})"
+                f"Current Video in JABS Player ({_short_video_name(loaded_name)} - {n_jvid})"
+            )
+            act_jv.setToolTip(
+                "Shows only bouts from whichever recording is currently open in the main JABS video window."
             )
             act_jv.setEnabled(n_jvid > 0)
             act_jv.triggered.connect(self._select_current_jabs_video_cohort)
 
         menu.addSeparator()
 
-        # 2. Smart Diagnostic & Duration Slices
+        # 2. Primary Diagnostic & Duration Slices (top 5 directly; advanced slices in submenu)
+        slice_tips = {
+            "high_doubt": (
+                "Shows bouts with strong disagreement between the model and current labels "
+                "(65% or higher doubt score), best for catching mislabels."
+            ),
+            "borderline": (
+                "Shows bouts where the classifier is near 50/50 uncertainty "
+                "(35%-65% confidence), which are the highest-value examples to label next."
+            ),
+            "label_edges": (
+                "Shows predicted bouts touching or right next to an existing human label, "
+                "useful for checking start and end frame boundaries."
+            ),
+            "short_flickers": (
+                "Shows very brief bouts under 0.5 seconds (fewer than 15 frames), "
+                "often quick false alarms or brief noise."
+            ),
+            "long_bouts": (
+                "Shows extended bouts longer than 5.0 seconds (more than 150 frames), "
+                "useful for spotting merged bouts or sustained behavior."
+            ),
+            "boundary": (
+                "Shows bouts whose start or end frames appear shifted or that dip in the middle "
+                "and may need trimming or splitting."
+            ),
+            "outliers": (
+                "Shows bouts with unusual mouse posture or speed flagged by at least 3 of 5 "
+                "independent outlier checks."
+            ),
+            "ood": (
+                "Shows predictions whose movement pattern looks different from all existing "
+                "human-labeled bouts."
+            ),
+        }
         for key, title in (
-            ("high_doubt", "High Disagreement / Doubt (≥65%)"),
-            ("borderline", "Borderline Grey-Zone (Prob 35%\u201365%)"),
-            ("label_edges", "Label Edge / Halo Fragments (Onset/Offset)"),
-            ("boundary", "Boundary Trim & Chimeric Split Candidates"),
-            ("outliers", "Kinematic Outliers (≥3/5 Votes)"),
-            ("ood", "Novel / Out-of-Distribution Kinematics"),
-            ("short_flickers", "Short Flickers (<0.5 s / <15 frames)"),
-            ("long_bouts", "Long Bouts (>5.0 s / >150 frames)"),
+            ("high_doubt", "Flagged / Needs Check (≥65%)"),
+            ("borderline", "Borderline Confidence (35%-65%)"),
+            ("label_edges", "Label Edges (Onset/Offset)"),
+            ("short_flickers", "Short Flickers (<0.5 s)"),
+            ("long_bouts", "Long Bouts (>5.0 s)"),
         ):
             matched, _ = self._quick_slice_matches(key)
             act = menu.addAction(f"{title} ({len(matched)})")
+            act.setToolTip(slice_tips[key])
             act.setEnabled(len(matched) > 0)
             act.triggered.connect(lambda _c=False, k=key: self._select_quick_slice(k))
 
+        more_menu = menu.addMenu("More slices…")
+        more_menu.menuAction().setToolTip(
+            "Additional diagnostic subsets: boundary trim or split candidates, kinematic outliers, and novel movements."
+        )
+        for key, title in (
+            ("boundary", "Boundary Trim & Split Candidates"),
+            ("outliers", "Kinematic Outliers (≥3/5 Votes)"),
+            ("ood", "Novel / Unseen Kinematics"),
+        ):
+            matched, _ = self._quick_slice_matches(key)
+            act = more_menu.addAction(f"{title} ({len(matched)})")
+            act.setToolTip(slice_tips[key])
+            act.setEnabled(len(matched) > 0)
+            act.triggered.connect(lambda _c=False, k=key: self._select_quick_slice(k))
+        self._attach_menu_hover_tooltips(more_menu)
+
         menu.addSeparator()
 
-        # 3. Sub-Type Clusters submenu
-        cl_menu = menu.addMenu(f"By Sub-Type Cluster (C1..C{emb.optimal_k})")
+        # 3. Movement Groups submenu
+        cl_menu = menu.addMenu(f"By Movement Group (1\u2013{emb.optimal_k})")
+        cl_menu.menuAction().setToolTip(
+            "Filters the queue and 2D map to one movement sub-type group discovered automatically from mouse posture and motion."
+        )
         for cid in sorted(set(emb.cluster_labels[eligible].tolist()) if eligible else []):
             cnt = sum(1 for gi in eligible if int(emb.cluster_labels[gi]) == int(cid))
             top_f = emb.cluster_top_features.get(int(cid), [])
-            hint = f" — {_short_feature_label(top_f[0][0], 20)}" if top_f else ""
-            act_c = cl_menu.addAction(f"Cluster C{cid} ({cnt}){hint[:28]}")
+            hint = f" - {_plain_feature_label(top_f[0][0], 18)}" if top_f else ""
+            act_c = cl_menu.addAction(f"Group {cid} ({cnt}){hint[:28]}")
+            feat_note = f" (driven by {_plain_feature_label(top_f[0][0], 32)})." if top_f else "."
+            act_c.setToolTip(f"Shows only bouts assigned to Movement Group {cid}{feat_note}")
             act_c.triggered.connect(lambda _c=False, c=int(cid): self._select_cluster_cohort(c))
+        self._attach_menu_hover_tooltips(cl_menu)
 
         # 4. Behavior Class submenu
         cls_menu = menu.addMenu("By Behavior Class")
+        cls_menu.menuAction().setToolTip(
+            "Filters the queue and 2D map to a single behavior class."
+        )
         for cls_name in sorted({records[gi].class_name for gi in eligible}):
             cnt = sum(1 for gi in eligible if records[gi].class_name == cls_name)
             act_cls = cls_menu.addAction(f"{cls_name} ({cnt})")
+            act_cls.setToolTip(f"Shows only bouts currently assigned to the {cls_name} class.")
             act_cls.triggered.connect(
                 lambda _c=False, cn=cls_name: self._select_quick_slice(f"class:{cn}")
             )
+        self._attach_menu_hover_tooltips(cls_menu)
 
         if self._lasso_selected_indices:
             menu.addSeparator()
-            act_clr = menu.addAction("✕ Clear Active Selection [Esc]")
+            act_clr = menu.addAction("✕ Clear Active Selection (Esc)")
+            act_clr.setToolTip(
+                "Removes the active Focus slice or 2D map selection so all bouts in the current tab are shown again."
+            )
             act_clr.triggered.connect(self._on_clear_box_filter)
 
         menu.addSeparator()
-        act_vids = menu.addAction(
-            "🎬 Whole-Video Screener (Frames / Bouts / 0-Behavior / 50k) → 4. Videos"
+        act_vids = menu.addAction("Whole-Video Screener - Videos")
+        act_vids.setToolTip(
+            "Switches to the Videos tab to rank entire 1-minute recordings by total predicted time, bout count, and tags."
         )
         act_vids.triggered.connect(self._switch_to_videos_mode)
 
     def _on_scatter_context_menu(self, global_pos: QtCore.QPoint, hit_b_idx: int) -> None:
         if self._mode == "videos":
-            if hit_b_idx >= 0 and hit_b_idx < len(self._video_scatter_names):
+            if 0 <= hit_b_idx < len(self._video_scatter_names):
                 vname = self._video_scatter_names[hit_b_idx]
                 self._select_video_by_name(vname, seek_in_jabs=False)
-                self._show_video_context_menu(global_pos, vname)
+                self._show_video_context_menu(global_pos, vname, from_scatter=True)
             else:
-                self._show_video_context_menu(global_pos, self._selected_video_name)
+                self._show_video_context_menu(global_pos, None, from_scatter=True)
             return
         if self._report is None:
             return
@@ -8102,14 +10131,14 @@ class BaleDialog(QtWidgets.QDialog):
             self._on_scatter_point_clicked(hit_b_idx, seek_and_mark=False)
             self._show_bout_context_menu(global_pos, hit_b_idx, from_scatter=True)
         else:
-            self._show_bout_context_menu(global_pos, self._selected_bout_idx, from_scatter=True)
+            self._show_bout_context_menu(global_pos, None, from_scatter=True)
 
     def _on_table_context_menu(self, local_pos: QtCore.QPoint) -> None:
         self._clear_table_mouse_press_state()
         if self._report is None:
             return
         row = self.table.rowAt(local_pos.y())
-        b_idx = self._selected_bout_idx
+        b_idx: int | None = None
         if row >= 0:
             it = self.table.item(row, 0)
             if it is not None:
@@ -8125,6 +10154,330 @@ class BaleDialog(QtWidgets.QDialog):
             self.table.viewport().mapToGlobal(local_pos), b_idx, from_scatter=False
         )
 
+    def _on_closest_bouts_context_menu(self, local_pos: QtCore.QPoint) -> None:
+        """Open context menu for a row in Closest Bouts without changing working bout."""
+        if self._report is None:
+            return
+        row = self.closest_bouts_table.rowAt(local_pos.y())
+        if row < 0:
+            return
+        it = self.closest_bouts_table.item(row, 0)
+        raw_idx = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
+        if raw_idx is None:
+            return
+        b_idx = int(raw_idx)
+        global_pos = self.closest_bouts_table.viewport().mapToGlobal(local_pos)
+        if b_idx not in set(self._mode_eligible_indices()):
+            self._show_closest_ref_context_menu(global_pos, b_idx)
+            return
+        self._show_bout_context_menu(global_pos, b_idx, from_scatter=False)
+
+    def _show_closest_ref_context_menu(self, global_pos: QtCore.QPoint, b_idx: int) -> None:
+        """Show safe read-only actions for a labeled reference row in Predictions mode."""
+        if self._report is None:
+            return
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
+        rec = records[b_idx]
+        menu = QtWidgets.QMenu(self)
+
+        act_jump = menu.addAction(f"Jump JABS to Reference Bout #{rec.bout_id}")
+        act_jump.setEnabled(self._central_widget is not None)
+        act_jump.triggered.connect(
+            lambda _c=False, r=rec, idx=b_idx: self._seek_bout_in_main_window(
+                r, b_idx=idx, mark_viewed=False, bring_to_front=True
+            )
+        )
+
+        act_sim = menu.addAction(f"Select 15 Nearest Similar Predictions to #{rec.bout_id}")
+        act_sim.setEnabled(bool(self._mode_eligible_indices()))
+        act_sim.triggered.connect(
+            lambda _c=False, idx=b_idx: self._select_nearest_similar_bouts(15, idx)
+        )
+
+        menu.addSeparator()
+        act_copy = menu.addAction("Copy Bout Info")
+        act_copy.triggered.connect(lambda _c=False, idx=b_idx: self._copy_bout_info(idx))
+
+        act_copy_vid = menu.addAction("Copy Video Name")
+        act_copy_vid.triggered.connect(lambda _c=False, v=rec.video: self._copy_video_name(v))
+
+        if menu.actions():
+            menu.exec(global_pos)
+
+    def _format_bout_info(self, rec: BoutRecord) -> str:
+        """Format a bout's `(video, animal_id, start_frame, end_frame)` as a TSV row."""
+        anim_id = self._animal_display_text(rec.video, rec.identity).removeprefix("Animal ")
+        return f"{rec.video}\t{anim_id}\t{int(rec.start_frame)}\t{int(rec.end_frame)}"
+
+    def _copy_bout_info(self, b_idx: int) -> None:
+        """Copy one bout's video, animal ID, start frame, and end frame to the clipboard."""
+        if self._report is None:
+            return
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        rec = records[b_idx]
+        clipboard.setText(self._format_bout_info(rec))
+        anim_lbl = self._animal_display_text(rec.video, rec.identity)
+        self.status_summary_label.setText(
+            f"Copied bout info: {_short_video_name(rec.video)} | {anim_lbl} | "
+            f"frames {int(rec.start_frame)}-{int(rec.end_frame)}"
+        )
+
+    def _copy_bouts_info(self, bout_indices: Sequence[int]) -> None:
+        """Copy selected bouts' video, animal ID, and frame ranges as TSV to clipboard."""
+        if self._report is None:
+            return
+        records = self._report.feature_matrix.records
+        unique_indices = sorted(
+            {
+                int(idx)
+                for idx in bout_indices
+                if 0 <= int(idx) < len(records)
+                and records[int(idx)].bout_id not in self._deleted_bout_ids
+            }
+        )
+        if not unique_indices:
+            return
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        recs = sorted(
+            (records[idx] for idx in unique_indices),
+            key=lambda r: (
+                r.video,
+                int(r.identity),
+                int(r.start_frame),
+                int(r.end_frame),
+                int(r.bout_id),
+            ),
+        )
+        lines = ["video\tanimal_id\tstart_frame\tend_frame"]
+        lines.extend(self._format_bout_info(rec) for rec in recs)
+        clipboard.setText("\n".join(lines))
+        self.status_summary_label.setText(
+            f"Copied info for {len(recs)} selected bouts (video, animal_id, start_frame, end_frame)"
+        )
+
+    def _copy_video_name(self, video: str) -> None:
+        """Copy a video filename to the system clipboard."""
+        if not video:
+            return
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        clipboard.setText(video)
+        self.status_summary_label.setText(f"Copied video name: {video}")
+
+    def _video_focal_tsv_row(self, rec: VideoSummaryRecord) -> str:
+        """Format a video's active focal event as `(video, animal_id, start_frame, end_frame)` TSV."""
+        focal = rec.focal_event_for(
+            self._video_preset, self._video_source, active_tags=self._selected_video_tag_filters
+        )
+        anim_id = self._animal_display_text(rec.video, focal.identity).removeprefix("Animal ")
+        return f"{rec.video}\t{anim_id}\t{int(focal.start_frame)}\t{int(focal.end_frame)}"
+
+    def _collect_video_panel_spans(
+        self, rec: VideoSummaryRecord
+    ) -> list[tuple[int, int, int, str]]:
+        """Collect sorted `(identity, start_frame, end_frame, kind)` spans shown on the video panel."""
+        spans: list[tuple[int, int, int, str]] = []
+        src = self._video_source
+        for ident, sp in sorted(rec.track_spans.items()):
+            if src != "labels":
+                for s, e in sp.get("pred_pos", []):
+                    spans.append((int(ident), int(s), int(e), "Predicted"))
+            for s, e in sp.get("label_pos", []):
+                spans.append((int(ident), int(s), int(e), "Pos Label"))
+            for s, e in sp.get("label_neg", []):
+                spans.append((int(ident), int(s), int(e), "Neg Label"))
+        for ann in rec.comment_annotations:
+            ident_val = int(ann.identity) if ann.identity is not None else 0
+            spans.append((ident_val, int(ann.start), int(ann.end), "Comment"))
+        spans.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        return spans
+
+    def _copy_video_info(self, video: str) -> None:
+        """Copy one video's focal animal and frame range as TSV to the clipboard."""
+        rec = self._get_video_record(video)
+        if rec is None:
+            return
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        focal = rec.focal_event_for(
+            self._video_preset, self._video_source, active_tags=self._selected_video_tag_filters
+        )
+        clipboard.setText(self._video_focal_tsv_row(rec))
+        anim_lbl = self._animal_display_text(rec.video, focal.identity)
+        self.status_summary_label.setText(
+            f"Copied video info: {_short_video_name(rec.video)} | {anim_lbl} | "
+            f"frames {int(focal.start_frame)}-{int(focal.end_frame)}"
+        )
+
+    def _copy_video_all_bouts_info(self, video: str) -> None:
+        """Copy all active bouts/labels/comments shown on the video panel as TSV to clipboard."""
+        rec = self._get_video_record(video)
+        if rec is None:
+            return
+        spans = self._collect_video_panel_spans(rec)
+        if not spans:
+            self._copy_video_info(video)
+            return
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        lines = ["video\tanimal_id\tstart_frame\tend_frame\ttype"]
+        for ident, s_f, e_f, kind in spans:
+            anim_id = self._animal_display_text(rec.video, ident).removeprefix("Animal ")
+            lines.append(f"{rec.video}\t{anim_id}\t{s_f}\t{e_f}\t{kind}")
+        clipboard.setText("\n".join(lines))
+        self.status_summary_label.setText(
+            f"Copied all {len(spans)} panel spans for {_short_video_name(rec.video)}"
+        )
+
+    def _copy_videos_info(self, video_names: Sequence[str]) -> None:
+        """Copy selected videos' focal animal and frame ranges as TSV to clipboard."""
+        unique_recs: list[VideoSummaryRecord] = []
+        seen_names: set[str] = set()
+        for vname in sorted(video_names):
+            if vname in seen_names:
+                continue
+            rec = self._get_video_record(vname)
+            if rec is not None:
+                seen_names.add(vname)
+                unique_recs.append(rec)
+        if not unique_recs:
+            return
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        lines = ["video\tanimal_id\tstart_frame\tend_frame"]
+        lines.extend(self._video_focal_tsv_row(rec) for rec in unique_recs)
+        clipboard.setText("\n".join(lines))
+        self.status_summary_label.setText(
+            f"Copied info for {len(unique_recs)} selected videos "
+            "(video, animal_id, start_frame, end_frame)"
+        )
+
+    def _copy_scrubbed_frame_info(self) -> None:
+        """Copy the currently scrubbed frame location as TSV to the clipboard."""
+        clipboard = QtWidgets.QApplication.clipboard()
+        if clipboard is None:
+            return
+        if self._mode == "videos":
+            rec = self._get_video_record(self._selected_video_name)
+            if rec is None or self._video_scrubbed_frame is None:
+                return
+            focal = rec.focal_event_for(
+                self._video_preset,
+                self._video_source,
+                active_tags=self._selected_video_tag_filters,
+            )
+            ident_val = (
+                self._video_scrubbed_identity
+                if self._video_scrubbed_identity is not None
+                else focal.identity
+            )
+            anim_id = self._animal_display_text(rec.video, ident_val).removeprefix("Animal ")
+            f_val = int(self._video_scrubbed_frame)
+            clipboard.setText(f"{rec.video}\t{anim_id}\t{f_val}\t{f_val}")
+            self.status_summary_label.setText(
+                f"Copied scrubbed frame: {_short_video_name(rec.video)} | Animal {anim_id} | f{f_val}"
+            )
+            return
+        if self._report is None or self._selected_bout_idx is None or self._scrubbed_frame is None:
+            return
+        records = self._report.feature_matrix.records
+        if not (0 <= self._selected_bout_idx < len(records)):
+            return
+        rec_b = records[self._selected_bout_idx]
+        anim_id = self._animal_display_text(rec_b.video, rec_b.identity).removeprefix("Animal ")
+        f_val = int(self._scrubbed_frame)
+        clipboard.setText(f"{rec_b.video}\t{anim_id}\t{f_val}\t{f_val}")
+        self.status_summary_label.setText(
+            f"Copied scrubbed frame: {_short_video_name(rec_b.video)} | Animal {anim_id} | f{f_val}"
+        )
+
+    def _mark_videos_seen(self, video_names: Sequence[str]) -> None:
+        """Batch-mark selected videos as Seen with one table/scatter refresh."""
+        beh = self._active_video_seen_behavior()
+        if not beh:
+            return
+        targets: list[str] = []
+        bases_to_remove: set[str] = set()
+        for vname in sorted(set(video_names)):
+            rec = self._get_video_record(vname)
+            if rec is None:
+                continue
+            base = Path(rec.video).name
+            if not base:
+                continue
+            targets.append(rec.video)
+            if base not in self._seen_video_names:
+                self._examined_store.mark_video(base, beh, persist=False)
+                self._seen_video_names.add(base)
+            self._pinned_todo_video_names.discard(base)
+            bases_to_remove.add(base)
+        if not targets:
+            return
+        self._examined_store.save()
+        self._update_video_filter_counts()
+        self._refresh_video_tag_filter_button()
+        if self._video_unseen_only:
+            self._remove_video_rows_from_table(bases_to_remove, advance_if_selected=True)
+        else:
+            for vname in targets:
+                self._refresh_video_table_seen_cell(vname)
+            if self._selected_video_name:
+                self._sync_video_seen_button()
+            if self._mode == "videos":
+                self._draw_video_scatter()
+        self.status_summary_label.setText(
+            f"✓ Marked {len(targets)} selected video(s) as Seen (saved for this project)"
+        )
+
+    def _on_inspection_panel_context_menu(self, global_pos: QtCore.QPoint) -> None:
+        """Show quick copy actions on right-click in the inspection header or plot canvas."""
+        menu = QtWidgets.QMenu(self)
+        if self._mode == "videos":
+            rec = self._get_video_record(self._selected_video_name)
+            if rec is not None:
+                act_info = menu.addAction("Copy Video Info")
+                act_info.triggered.connect(lambda _c=False, v=rec.video: self._copy_video_info(v))
+                spans = self._collect_video_panel_spans(rec)
+                if spans:
+                    act_all = menu.addAction(f"Copy All Video Bouts ({len(spans)})")
+                    act_all.triggered.connect(
+                        lambda _c=False, v=rec.video: self._copy_video_all_bouts_info(v)
+                    )
+                act_name = menu.addAction("Copy Video Name")
+                act_name.triggered.connect(lambda _c=False, v=rec.video: self._copy_video_name(v))
+                if self._video_scrubbed_frame is not None:
+                    act_f = menu.addAction(f"Copy Scrubbed Frame (f{self._video_scrubbed_frame})")
+                    act_f.triggered.connect(self._copy_scrubbed_frame_info)
+        elif self._report is not None and self._selected_bout_idx is not None:
+            records = self._report.feature_matrix.records
+            if 0 <= self._selected_bout_idx < len(records):
+                b_idx = self._selected_bout_idx
+                rec_b = records[b_idx]
+                act_info = menu.addAction("Copy Bout Info")
+                act_info.triggered.connect(lambda _c=False, idx=b_idx: self._copy_bout_info(idx))
+                act_name = menu.addAction("Copy Video Name")
+                act_name.triggered.connect(
+                    lambda _c=False, v=rec_b.video: self._copy_video_name(v)
+                )
+                if self._scrubbed_frame is not None:
+                    act_f = menu.addAction(f"Copy Scrubbed Frame (f{self._scrubbed_frame})")
+                    act_f.triggered.connect(self._copy_scrubbed_frame_info)
+        if menu.actions():
+            menu.exec(global_pos)
+
     def _show_bout_context_menu(
         self,
         global_pos: QtCore.QPoint,
@@ -8139,20 +10492,21 @@ class BaleDialog(QtWidgets.QDialog):
         records = self._report.feature_matrix.records
         emb = self._report.embedding
         eligible = self._mode_eligible_indices()
+        eligible_set = set(eligible)
 
         if b_idx is not None and 0 <= b_idx < len(records):
             rec = records[b_idx]
             cid = int(emb.cluster_labels[b_idx])
             anim_lbl = self._animal_display_text(rec.video, rec.identity)
 
-            act_k15 = menu.addAction(f"🎯 Select 15 Nearest Similar to #{rec.bout_id} [N]")
+            act_k15 = menu.addAction(f"Select 15 Nearest Similar to #{rec.bout_id} (N)")
             act_k15.triggered.connect(lambda: self._select_nearest_similar_bouts(15, b_idx))
 
-            act_k30 = menu.addAction(f"🎯 Select 30 Nearest Similar to #{rec.bout_id}")
+            act_k30 = menu.addAction(f"Select 30 Nearest Similar to #{rec.bout_id}")
             act_k30.triggered.connect(lambda: self._select_nearest_similar_bouts(30, b_idx))
 
             n_cid = sum(1 for gi in eligible if int(emb.cluster_labels[gi]) == cid)
-            act_cl = menu.addAction(f"🧩 Select Sub-Type Cluster C{cid} ({n_cid} bouts)")
+            act_cl = menu.addAction(f"Select Group {cid} ({n_cid} bouts)")
             act_cl.setEnabled(n_cid > 0)
             act_cl.triggered.connect(lambda: self._select_cluster_cohort(cid))
 
@@ -8163,19 +10517,19 @@ class BaleDialog(QtWidgets.QDialog):
                 and int(records[gi].identity) == int(rec.identity)
             )
             act_trk = menu.addAction(
-                f"🐁 Select Same Animal Track ({anim_lbl} — {n_trk} bouts, chronological)"
+                f"Select Same Animal Track ({anim_lbl} — {n_trk} bouts, chronological)"
             )
             act_trk.setEnabled(n_trk > 0)
             act_trk.triggered.connect(lambda: self._select_same_track_cohort(b_idx))
 
             n_vid = sum(1 for gi in eligible if records[gi].video == rec.video)
             act_vid = menu.addAction(
-                f"🏠 Select Same Video ({_short_video_name(rec.video)} — {n_vid} bouts)"
+                f"Select Same Video ({_short_video_name(rec.video)} — {n_vid} bouts)"
             )
             act_vid.setEnabled(n_vid > 0)
             act_vid.triggered.connect(lambda: self._select_same_video_cohort(b_idx))
 
-            act_cls = menu.addAction(f"🔍 Filter Class: {rec.class_name}")
+            act_cls = menu.addAction(f"Filter Class: {rec.class_name}")
             act_cls.triggered.connect(
                 lambda _c=False, cn=rec.class_name: self._set_class_filter(f"class:{cn}")
             )
@@ -8183,17 +10537,31 @@ class BaleDialog(QtWidgets.QDialog):
             menu.addSeparator()
             is_rev = rec.bout_id in self._reviewed_bout_ids
             act_ex = menu.addAction(
-                f"↺ Unmark Bout #{rec.bout_id} as Examined [V]"
+                f"↺ Unmark Bout #{rec.bout_id} as Seen (V)"
                 if is_rev
-                else f"✓ Mark Bout #{rec.bout_id} as Examined [V]"
+                else f"✓ Mark Bout #{rec.bout_id} as Seen (V)"
             )
             act_ex.triggered.connect(lambda: self._toggle_bout_examined(b_idx))
 
-        if self._lasso_selected_indices:
-            n_sel = len(self._lasso_selected_indices)
-            act_ex_all = menu.addAction(f"✓ Mark All {n_sel} Selected Bouts as Examined")
+            act_copy = menu.addAction("Copy Bout Info")
+            act_copy.triggered.connect(lambda _c=False, idx=b_idx: self._copy_bout_info(idx))
+
+            act_copy_vid = menu.addAction("Copy Video Name")
+            act_copy_vid.triggered.connect(lambda _c=False, v=rec.video: self._copy_video_name(v))
+
+        active_lasso = [gi for gi in sorted(self._lasso_selected_indices) if gi in eligible_set]
+        if active_lasso:
+            if menu.actions():
+                menu.addSeparator()
+            n_sel = len(active_lasso)
+            act_ex_all = menu.addAction(f"✓ Mark All {n_sel} Selected Bouts as Seen")
             act_ex_all.triggered.connect(
-                lambda: self._mark_cohort_examined(list(self._lasso_selected_indices))
+                lambda _c=False, idxs=list(active_lasso): self._mark_cohort_examined(idxs)
+            )
+
+            act_copy_all = menu.addAction(f"Copy Info for {n_sel} Selected Bouts")
+            act_copy_all.triggered.connect(
+                lambda _c=False, idxs=list(active_lasso): self._copy_bouts_info(idxs)
             )
 
         if menu.actions() and (
@@ -8203,13 +10571,13 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             menu.addSeparator()
         if self._scatter_view_limits is not None:
-            act_rz = menu.addAction("⟲ Reset 2D Map Zoom [0]")
+            act_rz = menu.addAction("⟲ Reset 2D Map Zoom (0)")
             act_rz.triggered.connect(self._reset_scatter_zoom)
         if self._lasso_selected_indices:
-            act_clr = menu.addAction("✕ Clear Active Selection [Esc]")
+            act_clr = menu.addAction("✕ Clear Active Selection (Esc)")
             act_clr.triggered.connect(self._on_clear_box_filter)
         if self._has_active_category_filter():
-            act_all_cls = menu.addAction("✕ Reset Category Filters [Esc]")
+            act_all_cls = menu.addAction("✕ Reset Category Filters (Esc)")
             act_all_cls.triggered.connect(self._on_filter_reset_all)
 
         if from_scatter and bool(eligible):
@@ -8217,8 +10585,8 @@ class BaleDialog(QtWidgets.QDialog):
                 menu.addSeparator()
             act_legend = menu.addAction("Show 2D Map Legend")
             act_legend.setCheckable(True)
-            act_legend.setChecked(self.show_map_legend_action.isChecked())
-            act_legend.toggled.connect(self.show_map_legend_action.setChecked)
+            act_legend.setChecked(self._show_map_legend)
+            act_legend.toggled.connect(self._on_show_map_legend_toggled)
 
         if menu.actions():
             menu.exec(global_pos)
@@ -8230,15 +10598,12 @@ class BaleDialog(QtWidgets.QDialog):
         """Return already-loaded `CentralWidget._pose_est` when `video` is open in JABS (`0 ms`)."""
         if self._central_widget is None:
             return None
-        loaded = getattr(self._central_widget, "loaded_video", None)
+        loaded_name = self._loaded_video_name()
         pose_live = getattr(self._central_widget, "_pose_est", None)
-        if loaded is None or pose_live is None:
+        if loaded_name is None or pose_live is None:
             return None
-        try:
-            if Path(loaded).name == Path(video).name:
-                return pose_live
-        except TypeError:
-            return None
+        if loaded_name == Path(video).name:
+            return pose_live
         return None
 
     def _finish_fast_inplace_triage_ui(
@@ -8261,11 +10626,9 @@ class BaleDialog(QtWidgets.QDialog):
         if self._lasso_selected_indices:
             eligible_set = set(self._mode_eligible_indices())
             n_act = sum(1 for gi in self._lasso_selected_indices if gi in eligible_set)
-            if n_act > 0:
-                self.clear_box_btn.setText(f"✕ {self._custom_selection_label} ({n_act})")
-                self.clear_box_btn.setVisible(True)
-            else:
+            if n_act == 0:
                 self._clear_custom_selection_state()
+        self._refresh_active_filter_chips()
 
         self._update_queue_filter_counts()
 
@@ -8284,6 +10647,9 @@ class BaleDialog(QtWidgets.QDialog):
                     nxt_row = self._find_table_row_for_bout(self._selected_bout_idx)
                     if nxt_row is not None:
                         self.table.selectRow(nxt_row)
+                        nxt_it = self.table.item(nxt_row, 0)
+                        if nxt_it is not None:
+                            self.table.scrollToItem(nxt_it)
                 else:
                     self.table.clearSelection()
                     self.table.setCurrentCell(-1, -1)
@@ -8306,6 +10672,12 @@ class BaleDialog(QtWidgets.QDialog):
                 if auto_adv:
                     self._selected_bout_idx = next_b_idx
                 self._populate_table(redraw_scatter_on_change=False)
+                if auto_adv and self._selected_bout_idx is not None:
+                    nxt_row = self._find_table_row_for_bout(self._selected_bout_idx)
+                    if nxt_row is not None:
+                        nxt_it = self.table.item(nxt_row, 0)
+                        if nxt_it is not None:
+                            self.table.scrollToItem(nxt_it)
             else:
                 self._update_table_rows_in_place(changed_b_indices)
                 if auto_adv:
@@ -8316,6 +10688,9 @@ class BaleDialog(QtWidgets.QDialog):
                     try:
                         if nxt_row is not None:
                             self.table.selectRow(nxt_row)
+                            nxt_it = self.table.item(nxt_row, 0)
+                            if nxt_it is not None:
+                                self.table.scrollToItem(nxt_it)
                     finally:
                         self._suppress_auto_seek = False
                         self.table.blockSignals(False)
@@ -8377,7 +10752,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._ui_undo_history.append(ui_snap)
         if len(self._ui_undo_history) > 200:
             del self._ui_undo_history[:-200]
-        self.undo_btn.setEnabled(True)
+        self._update_undo_button()
 
         self._unlabeled_bout_ids.discard(rec.bout_id)
         self._examined_only_bout_ids.discard(rec.bout_id)
@@ -8432,7 +10807,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._ui_undo_history.append(ui_snap)
         if len(self._ui_undo_history) > 200:
             del self._ui_undo_history[:-200]
-        self.undo_btn.setEnabled(True)
+        self._update_undo_button()
 
         self._unlabeled_bout_ids.add(rec.bout_id)
         self._examined_only_bout_ids.discard(rec.bout_id)
@@ -8495,7 +10870,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._ui_undo_history.append(ui_snap)
         if len(self._ui_undo_history) > 200:
             del self._ui_undo_history[:-200]
-        self.undo_btn.setEnabled(True)
+        self._update_undo_button()
 
         if was_rev:
             self._reviewed_bout_ids.discard(rec.bout_id)
@@ -8504,15 +10879,15 @@ class BaleDialog(QtWidgets.QDialog):
             self._pinned_needs_review_bout_ids.discard(rec.bout_id)
             self._saved_notes_by_bout.pop(rec.bout_id, None)
             self._examined_store.unmark(rec)
-            status_txt = "↺ Unmarked Examined"
+            status_txt = "↺ Unmarked Seen"
         else:
             self._reviewed_bout_ids.add(rec.bout_id)
             self._examined_only_bout_ids.add(rec.bout_id)
             self._pinned_needs_review_bout_ids.add(rec.bout_id)
-            note = "✓ Examined (saved)"
+            note = "✓ Seen (saved)"
             self._saved_notes_by_bout[rec.bout_id] = note
             self._examined_store.mark(rec, action="examined", note=note)
-            status_txt = "✓ Marked Examined"
+            status_txt = "✓ Marked Seen"
 
         self._finish_fast_inplace_triage_ui(
             b_idx,
@@ -8554,11 +10929,11 @@ class BaleDialog(QtWidgets.QDialog):
         self._update_inspector_card(sync_mc_target=False, redraw_plot=False)
         self._schedule_scatter_redraw()
         self.status_summary_label.setText(
-            f"✓ Marked {len(to_mark)} selected bout(s) as Examined (persisted for this project)"
+            f"✓ Marked {len(to_mark)} selected bout(s) as Seen (saved for this project)"
         )
 
     def _on_reset_examined_flags(self, *, all_behaviors: bool = False) -> None:
-        """Clear persisted Examined flags for the active behavior or the entire project."""
+        """Clear persisted Seen flags for the active behavior or the entire project."""
         scope_beh = None if all_behaviors else self._selected_single_behavior()
         scope_desc = (
             "all behaviors in this project"
@@ -8567,22 +10942,22 @@ class BaleDialog(QtWidgets.QDialog):
         )
         existing_cnt = self._examined_store.count(behavior=scope_beh)
         if existing_cnt == 0:
-            self.status_summary_label.setText(
-                f"No saved Examined flags to reset for {scope_desc}."
-            )
+            self.status_summary_label.setText(f"No saved Seen flags to reset for {scope_desc}.")
             return
         confirmed = MessageDialog.confirm(
             self,
-            title="Reset Examined Flags",
+            title="Reset Seen Flags",
             message=(
-                f"Clear {existing_cnt} saved Examined flag(s) for {scope_desc}?\n\n"
+                f"Clear {existing_cnt} saved Seen flag(s) for {scope_desc}?\n\n"
                 "Your manual JABS annotations are not affected — those bouts will simply "
-                "re-enter the Needs Review queue."
+                "re-enter the To Do queue."
             ),
         )
         if not confirmed:
             return
         cleared = self._examined_store.clear(behavior=scope_beh)
+        self._pinned_todo_video_names.clear()
+        self._sync_seen_videos_from_store(reload_disk=False)
         if self._report is not None:
             for r in self._report.feature_matrix.records:
                 if scope_beh is not None:
@@ -8596,8 +10971,14 @@ class BaleDialog(QtWidgets.QDialog):
                 self._saved_notes_by_bout.pop(r.bout_id, None)
             self._populate_table(redraw_scatter_on_change=False)
             self._draw_scatter()
+        if self._video_report is not None:
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
+            self._populate_video_table(redraw_scatter_on_change=False)
+            if self._mode == "videos":
+                self._draw_video_scatter()
         self.status_summary_label.setText(
-            f"↺ Cleared {cleared} saved Examined flag(s) for {scope_desc}."
+            f"↺ Cleared {cleared} saved Seen flag(s) for {scope_desc}."
         )
 
     def _execute_guarded_edit(
@@ -8701,6 +11082,8 @@ class BaleDialog(QtWidgets.QDialog):
         finally:
             self._ignoring_self_label_signal = False
         self._video_report_key = None
+        self._video_labels_dirty = True
+        self._update_recalc_button_badge()
 
         # Snapshot in-memory UI state for instant < 20 ms Undo
         paired_overlap_ids: list[int] = []
@@ -8749,7 +11132,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._ui_undo_history.append(ui_snap)
         if len(self._ui_undo_history) > 200:
             del self._ui_undo_history[:-200]
-        self.undo_btn.setEnabled(True)
+        self._update_undo_button()
 
         # Clear stale trim/split diagnostic lines on the edited bout (restored on Undo)
         diag.suggested_trim_bounds[b_idx] = None
@@ -8922,6 +11305,9 @@ class BaleDialog(QtWidgets.QDialog):
                 and records[bi].bout_id not in self._deleted_bout_ids
             ):
                 return bi
+
+        if self._queue_filter == "all" and curr_row >= 0 and curr_row + 1 < len(b_list):
+            return b_list[curr_row + 1]
 
         if for_delete and curr_row >= 0:
             if curr_row + 1 < len(b_list):
@@ -9153,11 +11539,12 @@ class BaleDialog(QtWidgets.QDialog):
             finally:
                 self._ignoring_self_label_signal = False
             if snap is None:
-                self.undo_btn.setEnabled(bool(self._ui_undo_history))
+                self._update_undo_button()
                 return
             self._video_report_key = None
+            self._video_labels_dirty = True
 
-        self.undo_btn.setEnabled(bool(self._ui_undo_history))
+        self._update_undo_button()
 
         if self._report is not None:
             b_idx = int(ui_snap["b_idx"])
@@ -9255,7 +11642,7 @@ class BaleDialog(QtWidgets.QDialog):
                     prev_sup = self._suppress_auto_seek
                     self._suppress_auto_seek = True
                     try:
-                        self.table.selectRow(row_for_b)
+                        self._select_and_scroll_row(self.table, row_for_b)
                     finally:
                         self._suppress_auto_seek = prev_sup
                 self._update_inspector_card()
@@ -9264,8 +11651,10 @@ class BaleDialog(QtWidgets.QDialog):
             else:
                 self._populate_table(redraw_scatter_on_change=False)
                 self._draw_scatter()
-            if self.auto_seek_action.isChecked() and not self._is_main_window_on_bout_track(
-                rec_before
+            if (
+                self.auto_seek_action.isChecked()
+                and self._selected_bout_idx == b_idx
+                and not self._is_main_window_on_bout_track(rec_before)
             ):
                 self._seek_bout_in_main_window(rec_before, mark_viewed=False)
             anim_lbl = self._animal_display_text(rec_before.video, rec_before.identity)
@@ -9284,16 +11673,25 @@ class BaleDialog(QtWidgets.QDialog):
             return
         curr = active_tbl.currentRow()
         nxt = max(0, min(n - 1, (curr + delta) if curr >= 0 else 0))
-        active_tbl.selectRow(nxt)
+        self._select_and_scroll_row(active_tbl, nxt)
         self._pending_click_already_sought_row = None
+        self._pending_video_click_already_sought_name = None
 
     def _clear_video_table_mouse_press_state(self) -> None:
+        """Reset recorded video-table mouse press column and button state."""
         if self._is_closing:
             return
         self._video_table_mouse_press_btn = None
+        self._video_table_mouse_press_col = None
 
     def eventFilter(self, source: QtCore.QObject, event: QtCore.QEvent) -> bool:
-        """Intercept table shortcut keys and capture clicked table column/button before selection changes."""
+        """Intercept menu hover leave/enter, table shortcut keys, and clicked table cell state."""
+        if isinstance(source, QtWidgets.QMenu) and source.property("_bale_help_attached"):
+            if event.type() == QtCore.QEvent.Type.Leave:
+                self._menu_help_hide_timer.start(80)
+            elif event.type() == QtCore.QEvent.Type.Enter:
+                self._menu_help_hide_timer.stop()
+            return False
         tbl = getattr(self, "table", None)
         vtbl = getattr(self, "video_table", None)
         if tbl is not None:
@@ -9329,9 +11727,11 @@ class BaleDialog(QtWidgets.QDialog):
                 if event.type() == QtCore.QEvent.Type.MouseButtonPress and isinstance(
                     event, QtGui.QMouseEvent
                 ):
+                    self._video_table_mouse_press_col = vtbl.columnAt(int(event.position().x()))
                     self._video_table_mouse_press_btn = event.button()
                 elif event.type() == QtCore.QEvent.Type.MouseButtonRelease:
                     QtCore.QTimer.singleShot(0, self, self._clear_video_table_mouse_press_state)
+                    QtCore.QTimer.singleShot(0, self, self._prune_unselected_pinned_todo_videos)
                     if self._pending_bring_main_window_to_front:
                         QtCore.QTimer.singleShot(0, self, self._flush_bring_main_window_to_front)
                 elif event.type() in (
@@ -9395,7 +11795,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         if mods == Qt.KeyboardModifier.NoModifier:
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self._sync_selected_bout_to_main_window_if_enabled()
+                self._sync_selected_bout_to_main_window_if_enabled(force_explicit=True)
                 event.accept()
                 return True
             if key == Qt.Key.Key_Escape:
@@ -9403,7 +11803,7 @@ class BaleDialog(QtWidgets.QDialog):
                     self._on_clear_video_map_selection()
                     event.accept()
                     return True
-                if self._lasso_selected_indices:
+                if self._mode != "videos" and self._lasso_selected_indices:
                     self._on_clear_box_filter()
                     event.accept()
                     return True
@@ -9415,7 +11815,11 @@ class BaleDialog(QtWidgets.QDialog):
                     self._reset_scatter_zoom()
                     event.accept()
                     return True
-                if self._has_active_category_filter():
+                if self._mode == "videos" and self._selected_video_tag_filters is not None:
+                    self._on_video_tag_reset_all()
+                    event.accept()
+                    return True
+                if self._mode != "videos" and self._has_active_category_filter():
                     self._reset_category_filters(redraw=True)
                     event.accept()
                     return True
@@ -9448,7 +11852,9 @@ class BaleDialog(QtWidgets.QDialog):
                 event.accept()
                 return True
             if key == Qt.Key.Key_V:
-                if self._mode != "videos":
+                if self._mode == "videos":
+                    self._on_toggle_video_seen_clicked()
+                else:
                     self._on_toggle_examined_v_clicked()
                 event.accept()
                 return True
@@ -9494,12 +11900,16 @@ class BaleDialog(QtWidgets.QDialog):
                 event.accept()
                 return True
             if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-                if self._mode != "videos" and not self.delete_btn.isHidden():
+                if (
+                    self._mode not in ("videos", "subtypes")
+                    and self.clear_label_action.isEnabled()
+                ):
                     self._on_no_label_x_clicked()
                 event.accept()
                 return True
             if key == Qt.Key.Key_R:
                 if self._mode == "videos":
+                    self._pinned_todo_video_names.clear()
                     self.refresh_video_summary(force=True)
                 else:
                     self.refresh_analysis()
@@ -9558,6 +11968,7 @@ class BaleDialog(QtWidgets.QDialog):
         scope_lbl = self._active_scope_label()
         desc = f"BALE: {scope_lbl} ({len(hits)} bouts)"
         self._central_widget.load_custom_search_queue(hits, description=desc)
+        self._request_bring_main_window_to_front()
         self.status_summary_label.setText(
             f"Sent {len(hits)} {scope_lbl} bouts to JABS Search Bar (< Prev | Next >)"
         )
@@ -9592,6 +12003,7 @@ class BaleDialog(QtWidgets.QDialog):
             out_png,
             out_svg,
             projection=self._proj_method,
+            exclude_bout_ids=self._deleted_bout_ids,
         )
         MessageDialog.information(
             self,
@@ -9639,6 +12051,7 @@ class BaleDialog(QtWidgets.QDialog):
                 self._video_report.records, source=self._video_source
             )
             self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
             self._populate_video_table(redraw_scatter_on_change=False)
             self._draw_video_scatter()
             self._update_video_inspector_card()
@@ -9721,8 +12134,11 @@ class BaleDialog(QtWidgets.QDialog):
                 self._update_recalc_button_badge()
             return
 
+        prev_key = self._video_report_key
+        same_scope = prev_key == key
         self._video_report = report
         self._video_report_key = key
+        self._video_labels_dirty = False
 
         # Auto-select Human Labels if no predictions exist yet so the biologist gets immediate value
         if (
@@ -9738,18 +12154,51 @@ class BaleDialog(QtWidgets.QDialog):
                 self.videos_source_combo.blockSignals(False)
 
         report.thresholds = classify_video_outliers(report.records, source=self._video_source)
-        self._video_lasso_selected.clear()
-        self.video_clear_sel_btn.setVisible(False)
-        self._scatter_view_limits = None
-        self._scatter_default_limits = None
+        if same_scope:
+            valid_names = {r.video for r in report.records}
+            self._video_lasso_selected &= valid_names
+            self.video_clear_sel_btn.setVisible(bool(self._video_lasso_selected))
+        else:
+            self._video_lasso_selected.clear()
+            self.video_clear_sel_btn.setVisible(False)
+            self._scatter_view_limits = None
+            self._scatter_default_limits = None
         self._sync_zoom_reset_button()
 
         # Keep CV Tracks badge synced when user opens Mode 4 directly or switches behavior in Mode 4
         if self._report is None or self._analysis_needed_on_bout_mode:
-            cv_cnt = sum(int(r.label_dual_class_tracks) for r in report.records)
-            self._update_cv_badge_from_counts(cv_cnt, cv_cnt >= 2, cv_cnt >= 15)
+            if report.cv_groups_count > 0 or report.jabs_threshold_met:
+                self._update_cv_badge_from_counts(
+                    report.cv_groups_count,
+                    report.jabs_threshold_met,
+                    report.dual_class_cv_met,
+                )
+            else:
+                cv_cnt = sum(int(r.label_dual_class_tracks) for r in report.records)
+                self._update_cv_badge_from_counts(cv_cnt, cv_cnt >= 2, cv_cnt >= 15)
 
+        self._sync_seen_videos_from_store(reload_disk=True)
+        self._pinned_todo_video_names &= self._seen_video_names
         self._update_video_filter_counts()
+        self._refresh_video_tag_filter_button()
+        if (
+            self._mode == "videos"
+            and self._video_unseen_only
+            and not self._filtered_video_records()
+            and not self.video_search_input.text().strip()
+            and not self._video_lasso_selected
+            and self._video_preset == "all"
+            and filter_video_records(
+                report.records,
+                preset="all",
+                source=self._video_source,
+                unlabeled_only=self._video_unlabeled_only,
+                tags=self._selected_video_tag_filters,
+            )
+        ):
+            self._set_video_unseen_only(False, redraw=False)
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
         self._update_recalc_button_badge()
         if self._mode == "videos":
             self._populate_video_table(redraw_scatter_on_change=False)
@@ -9764,7 +12213,8 @@ class BaleDialog(QtWidgets.QDialog):
             )
             scope_lbl = "All Classes" if report.include_all_multiclass else report.behavior
             self.status_summary_label.setText(
-                f"Screened {_plural(n_v, 'video')} for {scope_lbl} in {report.elapsed_ms:.0f} ms "
+                f"Screened {_plural(n_v, 'video')} for {scope_lbl} in "
+                f"{_format_elapsed_duration(report.elapsed_ms)} "
                 f"({n_v - n_zero} with behavior, {n_zero} zero)"
             )
 
@@ -9816,7 +12266,25 @@ class BaleDialog(QtWidgets.QDialog):
         raw = str(self.videos_source_combo.currentData() or "predictions")
         if raw in ("predictions", "labels", "predictions_unlabeled"):
             self._video_source = raw  # type: ignore[assignment]
+        self._pinned_todo_video_names.clear()
+        preset_reset_note = ""
+        if self._video_source == "labels" and self._video_preset in (
+            "low_conf_pos",
+            "low_conf_none",
+            "fragile",
+            "zero_high_conf",
+        ):
+            self._video_preset = "all"
+            idx_all = self.videos_preset_combo.findData("all")
+            if idx_all >= 0:
+                self.videos_preset_combo.blockSignals(True)
+                self.videos_preset_combo.setCurrentIndex(idx_all)
+                self.videos_preset_combo.blockSignals(False)
+            self._sync_video_quick_pills_from_preset()
+            preset_reset_note = "Reset prediction-only filter to All Videos for Human Labels."
         if self._video_report is None:
+            if preset_reset_note:
+                self.status_summary_label.setText(preset_reset_note)
             return
         self._video_report.thresholds = classify_video_outliers(
             self._video_report.records, source=self._video_source
@@ -9825,13 +12293,17 @@ class BaleDialog(QtWidgets.QDialog):
         self._scatter_default_limits = None
         self._sync_zoom_reset_button()
         self._update_video_filter_counts()
+        self._refresh_video_tag_filter_button()
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
         self._update_video_inspector_card()
+        if preset_reset_note:
+            self.status_summary_label.setText(preset_reset_note)
 
     def _on_video_preset_changed(self) -> None:
         raw = str(self.videos_preset_combo.currentData() or "all")
         self._video_preset = raw  # type: ignore[assignment]
+        self._pinned_todo_video_names.clear()
         self._video_lasso_selected.clear()
         self.video_clear_sel_btn.setVisible(False)
         self._sync_video_quick_pills_from_preset()
@@ -9844,7 +12316,9 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_video_unlabeled_toggled(self, checked: bool) -> None:
         self._video_unlabeled_only = bool(checked)
+        self._pinned_todo_video_names.clear()
         self._update_video_filter_counts()
+        self._refresh_video_tag_filter_button()
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
 
@@ -9858,6 +12332,7 @@ class BaleDialog(QtWidgets.QDialog):
         }
         target_preset = preset_map.get(pill_id, "all")
         self._video_preset = target_preset
+        self._pinned_todo_video_names.clear()
         self._video_lasso_selected.clear()
         self.video_clear_sel_btn.setVisible(False)
         idx = self.videos_preset_combo.findData(target_preset)
@@ -9892,56 +12367,447 @@ class BaleDialog(QtWidgets.QDialog):
             b.setChecked(b is target_btn)
         self.vfilter_group.setExclusive(True)
 
+    def _available_video_tag_rows(self) -> list[dict[str, Any]]:
+        """Build Hashtags & Comments rows across Videos tab; empty when project has no tags."""
+        if self._video_report is None:
+            return []
+        all_recs = self._video_report.records
+        all_tags_exist = any(r.comment_tags for r in all_recs)
+        if not all_tags_exist:
+            return []
+
+        base = self._filter_video_records_with_seen(
+            all_recs,
+            preset="all",
+            source=self._video_source,
+            unlabeled_only=self._video_unlabeled_only,
+            tags=None,
+            include_pinned=False,
+        )
+        counts: dict[str, int] = {}
+        colors: dict[str, str] = {}
+        for r in all_recs:
+            for ann in r.comment_annotations:
+                for ht in ann.hashtags:
+                    counts.setdefault(ht, 0)
+                    colors.setdefault(ht, ann.color)
+        untagged_cnt = 0
+        for r in base:
+            if not r.comment_tags:
+                untagged_cnt += 1
+            else:
+                for ht in r.comment_tags:
+                    counts[ht] = counts.get(ht, 0) + 1
+
+        selected = self._selected_video_tag_filters
+        rows: list[dict[str, Any]] = []
+        for tag, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            rows.append(
+                {
+                    "key": tag,
+                    "label": f"#{tag} ({cnt})",
+                    "short": f"#{tag}",
+                    "count": cnt,
+                    "color": colors.get(tag, "#6D28D9"),
+                    "checked": selected is None or tag in selected,
+                }
+            )
+        rows.append(
+            {
+                "key": UNTAGGED_FILTER_KEY,
+                "label": f"(No Tag / Comment) ({untagged_cnt})",
+                "short": "Untagged",
+                "count": untagged_cnt,
+                "color": "#64748B",
+                "checked": selected is None or UNTAGGED_FILTER_KEY in selected,
+            }
+        )
+        return rows
+
+    def _build_video_tag_filter_spec(self) -> dict[str, Any]:
+        """Build popup spec and button label for the Videos tab `Tags ▾` filter."""
+        if self._video_report is None:
+            return {
+                "sections": [],
+                "n_shown": 0,
+                "n_eligible": 0,
+                "unit_label": "videos",
+                "is_filtered": False,
+                "button_text": "Tags ▾",
+                "tooltip": "Filter videos by JABS timeline #hashtags and comments",
+            }
+        tag_rows = self._available_video_tag_rows()
+        if not tag_rows:
+            self._selected_video_tag_filters = None
+            return {
+                "sections": [],
+                "n_shown": len(self._filtered_video_records()),
+                "n_eligible": len(self._video_report.records),
+                "unit_label": "videos",
+                "is_filtered": False,
+                "button_text": "Tags ▾",
+                "tooltip": "No #hashtags or comments found in this project",
+            }
+
+        if self._selected_video_tag_filters is not None:
+            valid_keys = {str(r["key"]) for r in tag_rows}
+            kept = self._selected_video_tag_filters & valid_keys
+            if not kept and self._selected_video_tag_filters:
+                self._selected_video_tag_filters = set()
+            elif valid_keys and kept >= valid_keys:
+                self._selected_video_tag_filters = None
+            else:
+                self._selected_video_tag_filters = kept
+            tag_rows = self._available_video_tag_rows()
+
+        real_tag_keys = {str(r["key"]) for r in tag_rows if str(r["key"]) != UNTAGGED_FILTER_KEY}
+        has_untagged = any(
+            str(r["key"]) == UNTAGGED_FILTER_KEY and int(r["count"]) > 0 for r in tag_rows
+        )
+        sections = [
+            {
+                "group": "vtag",
+                "title": "HASHTAGS & COMMENTS",
+                "all_label": "All",
+                "extra_label": "Any Tag",
+                "extra_enabled": bool(real_tag_keys)
+                and has_untagged
+                and (self._selected_video_tag_filters != real_tag_keys),
+                "is_default": self._selected_video_tag_filters is None,
+                "rows": tag_rows,
+            }
+        ]
+        n_eligible = len(
+            self._filter_video_records_with_seen(
+                self._video_report.records,
+                preset="all",
+                source=self._video_source,
+                unlabeled_only=self._video_unlabeled_only,
+                tags=None,
+                include_pinned=True,
+            )
+        )
+        n_shown = len(self._filtered_video_records())
+        is_filtered = self._selected_video_tag_filters is not None
+
+        if not is_filtered:
+            btn_text = "Tags ▾"
+            tip = (
+                f"Filter videos by JABS timeline #hashtags and comments\n"
+                f"Showing {n_shown} / {n_eligible} videos"
+            )
+        else:
+            sel_rows = [r for r in tag_rows if r["checked"]]
+            if not sel_rows:
+                btn_text = "Tags: None ▾"
+                tip = "No tags selected\nShowing 0 videos"
+            elif real_tag_keys and self._selected_video_tag_filters == real_tag_keys:
+                btn_text = "Tags: Any Tag ▾"
+                tip = f"Tagged videos only\nShowing {n_shown} / {n_eligible} videos"
+            elif len(sel_rows) == 1:
+                btn_text = f"Tags: {sel_rows[0]['short']} ▾"
+                tip = f"Tag: {sel_rows[0]['short']}\nShowing {n_shown} / {n_eligible} videos"
+            else:
+                btn_text = f"Tags ({len(sel_rows)}) ▾"
+                tip = (
+                    "Tags: "
+                    + ", ".join(str(r["short"]) for r in sel_rows)
+                    + f"\nShowing {n_shown} / {n_eligible} videos"
+                )
+
+        return {
+            "sections": sections,
+            "n_shown": n_shown,
+            "n_eligible": n_eligible,
+            "unit_label": "videos",
+            "is_filtered": is_filtered,
+            "button_text": btn_text,
+            "tooltip": tip,
+        }
+
+    def _refresh_video_tag_filter_button(self) -> None:
+        """Show/hide `Tags ▾`, sync active chip button, and refresh open tag popup."""
+        btn = getattr(self, "videos_tag_filter_btn", None)
+        clr_btn = getattr(self, "video_clear_tags_btn", None)
+        if btn is None:
+            return
+        spec = self._build_video_tag_filter_spec()
+        has_sections = bool(spec.get("sections"))
+        btn.setVisible(has_sections)
+        if not has_sections:
+            popup = btn.popup_widget()
+            if popup is not None:
+                popup.hide()
+            if clr_btn is not None:
+                clr_btn.setVisible(False)
+            return
+
+        is_filtered = bool(spec["is_filtered"])
+        btn.apply_button_appearance(
+            str(spec["button_text"]), str(spec["tooltip"]), is_filtered=is_filtered
+        )
+        btn.sync_open_panel_in_place(spec)
+
+        if clr_btn is not None:
+            if not is_filtered or self._selected_video_tag_filters is None:
+                clr_btn.setVisible(False)
+            else:
+                rows = spec["sections"][0]["rows"]
+                real_keys = {str(r["key"]) for r in rows if str(r["key"]) != UNTAGGED_FILTER_KEY}
+                sel_rows = [r for r in rows if r["checked"]]
+                if not sel_rows:
+                    chip_txt = "✕ Tags: None"
+                elif real_keys and self._selected_video_tag_filters == real_keys:
+                    chip_txt = "✕ Any Tag"
+                elif len(sel_rows) == 1:
+                    chip_txt = f"✕ {sel_rows[0]['short']}"
+                else:
+                    chip_txt = f"✕ Tags ({len(sel_rows)})"
+                clr_btn.setText(chip_txt)
+                clr_btn.setVisible(True)
+
+    def _apply_video_tag_filters(self, tags: set[str] | None) -> None:
+        """Update `self._selected_video_tag_filters` cleanly and refresh Videos tab."""
+        if tags is None:
+            self._selected_video_tag_filters = None
+        else:
+            norm = set(tags)
+            all_keys = {str(r["key"]) for r in self._available_video_tag_rows()}
+            if not norm:
+                self._selected_video_tag_filters = set()
+            elif all_keys and norm >= all_keys:
+                self._selected_video_tag_filters = None
+            else:
+                self._selected_video_tag_filters = norm & all_keys
+        self._update_video_filter_counts()
+        self._refresh_video_tag_filter_button()
+        self._populate_video_table(redraw_scatter_on_change=False)
+        self._draw_video_scatter()
+
+    def _on_video_tag_item_toggled(self, _group: str, key: str, checked: bool) -> None:
+        """Toggle a `#tag` or untagged entry in the Videos `#Tags` filter."""
+        all_keys = {str(r["key"]) for r in self._available_video_tag_rows()}
+        cur = (
+            set(all_keys)
+            if self._selected_video_tag_filters is None
+            else set(self._selected_video_tag_filters)
+        )
+        if checked:
+            cur.add(key)
+        else:
+            cur.discard(key)
+        self._apply_video_tag_filters(cur)
+
+    def _on_video_tag_item_soloed(self, _group: str, key: str) -> None:
+        """Restrict the Videos table to only the soloed `#tag` key."""
+        self._apply_video_tag_filters({key})
+
+    def _on_video_tag_section_all(self, _group: str) -> None:
+        """Select every entry in the Videos `#Tags` filter."""
+        self._apply_video_tag_filters(None)
+
+    def _on_video_tag_section_extra(self, _group: str) -> None:
+        """Select all videos carrying at least one user timeline `#tag`."""
+        real_keys = {
+            str(r["key"])
+            for r in self._available_video_tag_rows()
+            if str(r["key"]) != UNTAGGED_FILTER_KEY
+        }
+        if real_keys:
+            self._apply_video_tag_filters(real_keys)
+
+    def _on_video_tag_reset_all(self) -> None:
+        """Clear all active `#Tags` filters in the Videos tab."""
+        self._apply_video_tag_filters(None)
+
+    def _set_video_unseen_only(self, enabled: bool, *, redraw: bool = True) -> None:
+        """Enable or disable the Videos-tab `To Do` (unseen-only) queue filter."""
+        self._video_unseen_only = bool(enabled)
+        self._pinned_todo_video_names.clear()
+        if hasattr(self, "video_todo_btn"):
+            self.video_todo_btn.blockSignals(True)
+            self.video_todo_btn.setChecked(self._video_unseen_only)
+            self.video_todo_btn.blockSignals(False)
+        if redraw:
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
+            self._populate_video_table(redraw_scatter_on_change=False)
+            self._draw_video_scatter()
+
+    def _on_video_todo_toggled(self, checked: bool) -> None:
+        """Toggle the Videos-tab `To Do` (unseen-only) filter pill."""
+        self._set_video_unseen_only(bool(checked), redraw=True)
+
+    def _video_matches_todo_filter(
+        self,
+        video_name: str,
+        *,
+        unseen_only: bool | None = None,
+        include_pinned: bool = True,
+    ) -> bool:
+        """Return True if `video_name` passes the active `To Do` (unseen) filter."""
+        use_unseen = self._video_unseen_only if unseen_only is None else bool(unseen_only)
+        if not use_unseen:
+            return True
+        base = Path(str(video_name)).name
+        if base not in self._seen_video_names:
+            return True
+        return include_pinned and base in self._pinned_todo_video_names
+
+    def _filter_video_records_with_seen(
+        self,
+        records: list[VideoSummaryRecord],
+        *,
+        preset: VideoScreeningPreset,
+        source: VideoMetricSource,
+        unlabeled_only: bool,
+        tags: set[str] | None = None,
+        unseen_only: bool | None = None,
+        include_pinned: bool = True,
+    ) -> list[VideoSummaryRecord]:
+        """Filter video records by screening criteria and the `To Do` Seen filter."""
+        pool = filter_video_records(
+            records,
+            preset=preset,
+            source=source,
+            unlabeled_only=unlabeled_only,
+            text_query="",
+            tags=tags,
+        )
+        use_unseen = self._video_unseen_only if unseen_only is None else bool(unseen_only)
+        if not use_unseen:
+            return pool
+        return [
+            r
+            for r in pool
+            if self._video_matches_todo_filter(
+                r.video, unseen_only=use_unseen, include_pinned=include_pinned
+            )
+        ]
+
     def _update_video_filter_counts(self) -> None:
         if self._video_report is None:
+            if hasattr(self, "video_todo_btn"):
+                self.video_todo_btn.setText("To Do (0)")
             self.vf_all_btn.setText("All Videos (0)")
             self.vf_high_frames_btn.setText("Most Frames (0)")
             self.vf_high_bouts_btn.setText("Most Bouts (0)")
             self.vf_zero_btn.setText("Zero Beh (0)")
-            self.vf_outliers_btn.setText("50k Outliers (0)")
+            self.vf_outliers_btn.setText("Unusual Videos (0)")
             self.videos_summary_lbl.setText("")
             return
 
         recs = self._video_report.records
         unlbl = self._video_unlabeled_only
         src = self._video_source
-        n_all = len(filter_video_records(recs, preset="all", source=src, unlabeled_only=unlbl))
+        vtags = self._selected_video_tag_filters
+        n_todo = len(
+            self._filter_video_records_with_seen(
+                recs,
+                preset="all",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                unseen_only=True,
+                include_pinned=False,
+            )
+        )
+        if hasattr(self, "video_todo_btn"):
+            self.video_todo_btn.setText(f"To Do ({n_todo})")
+
+        n_all = len(
+            self._filter_video_records_with_seen(
+                recs,
+                preset="all",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
+        )
         n_hf = len(
-            filter_video_records(recs, preset="high_frames", source=src, unlabeled_only=unlbl)
+            self._filter_video_records_with_seen(
+                recs,
+                preset="high_frames",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
         )
         n_hb = len(
-            filter_video_records(recs, preset="high_bouts", source=src, unlabeled_only=unlbl)
+            self._filter_video_records_with_seen(
+                recs,
+                preset="high_bouts",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
         )
         n_zero = len(
-            filter_video_records(recs, preset="zero_all", source=src, unlabeled_only=unlbl)
+            self._filter_video_records_with_seen(
+                recs,
+                preset="zero_all",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
         )
         n_out = len(
-            filter_video_records(recs, preset="any_outlier", source=src, unlabeled_only=unlbl)
+            self._filter_video_records_with_seen(
+                recs,
+                preset="any_outlier",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
         )
         n_e3a = len(
-            filter_video_records(recs, preset="low_conf_pos", source=src, unlabeled_only=unlbl)
+            self._filter_video_records_with_seen(
+                recs,
+                preset="low_conf_pos",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
         )
         n_e3b = len(
-            filter_video_records(recs, preset="low_conf_none", source=src, unlabeled_only=unlbl)
+            self._filter_video_records_with_seen(
+                recs,
+                preset="low_conf_none",
+                source=src,
+                unlabeled_only=unlbl,
+                tags=vtags,
+                include_pinned=False,
+            )
         )
 
         self.vf_all_btn.setText(f"All Videos ({n_all})")
         self.vf_high_frames_btn.setText(f"Most Frames ({n_hf})")
         self.vf_high_bouts_btn.setText(f"Most Bouts ({n_hb})")
         self.vf_zero_btn.setText(f"Zero Beh ({n_zero})")
-        self.vf_outliers_btn.setText(f"50k Outliers ({n_out})")
+        self.vf_outliers_btn.setText(f"Unusual Videos ({n_out})")
 
         self.videos_summary_lbl.setText(
-            f"{_plural(n_all, 'video')} • {n_out} outliers • "
-            f"E3a {n_e3a} • E3b {n_e3b} • Zero {n_zero}"
+            f"{_plural(n_all, 'video')} • {n_out} unusual • "
+            f"{n_e3a} uncertain • {n_e3b} possible misses • {n_zero} zero"
         )
 
-    def _on_video_search_text_changed(self, _text: str = "") -> None:
-        self._video_search_timer.start()
+    def _on_video_search_text_changed(self, text: str = "") -> None:
+        if not text.strip() or not self.video_search_input.hasFocus():
+            self._video_search_timer.stop()
+            self._on_video_search_applied()
+        else:
+            self._video_search_timer.start()
 
     def _on_video_search_applied(self) -> None:
         if self._is_closing or self._video_report is None:
             return
+        self._refresh_video_tag_filter_button()
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
 
@@ -9959,35 +12825,284 @@ class BaleDialog(QtWidgets.QDialog):
     def _filtered_video_records(self) -> list[VideoSummaryRecord]:
         if self._video_report is None:
             return []
-        pool = filter_video_records(
+        q = self.video_search_input.text().strip().lower()
+        pool = self._filter_video_records_with_seen(
             self._video_report.records,
             preset=self._video_preset,
             source=self._video_source,
             unlabeled_only=self._video_unlabeled_only,
-            text_query=self.video_search_input.text(),
+            tags=self._selected_video_tag_filters,
+            include_pinned=True,
         )
+        if q:
+            pool = [
+                r
+                for r in pool
+                if q
+                in (
+                    f"{r.video} {r.cage} {r.primary_bucket} "
+                    f"{_display_video_bucket(r.primary_bucket)} "
+                    + " ".join(r.outlier_tags)
+                    + (f" {r.comment_search_text}" if r.comment_search_text else "")
+                ).lower()
+            ]
         if self._video_lasso_selected:
             pool = [r for r in pool if r.video in self._video_lasso_selected]
         return pool
 
     def _find_video_table_row(self, video_name: str) -> int | None:
+        """Return the row index matching `video_name` in `video_table`, or None."""
         for r in range(self.video_table.rowCount()):
             it = self.video_table.item(r, 0)
             if it is not None and str(it.data(Qt.ItemDataRole.UserRole) or "") == video_name:
                 return r
         return None
 
+    def _active_video_seen_behavior(self) -> str:
+        """Return behavior scope key for persisted whole-video Seen tracking."""
+        if self._video_report is not None:
+            return (
+                "__ALL_MC__"
+                if self._video_report.include_all_multiclass
+                else self._video_report.behavior
+            )
+        active_beh, include_all_mc = self._active_video_scope_key()
+        return "__ALL_MC__" if include_all_mc else active_beh
+
+    def _sync_seen_videos_from_store(self, *, reload_disk: bool = False) -> None:
+        """Refresh the cached set of Seen video basenames from `ExaminedBoutStore`."""
+        if reload_disk:
+            self._examined_store.load()
+        self._seen_video_names = self._examined_store.seen_videos_for_behavior(
+            self._active_video_seen_behavior()
+        )
+
+    def _is_video_seen(self, video_name: str | None) -> bool:
+        """Return True if `video_name` is marked as Seen for the active behavior."""
+        if not video_name:
+            return False
+        return Path(str(video_name)).name in self._seen_video_names
+
+    def _make_video_seen_item(self, video_name: str) -> _SortableTableItem:
+        """Build the Col 9 (`Seen`) sortable table cell for a video row."""
+        is_seen = self._is_video_seen(video_name)
+        if is_seen:
+            it_seen = _SortableTableItem("✓", sort_key=(1, video_name.lower()))
+            it_seen.setForeground(QtGui.QColor(SAGE_DARK))
+            sfont = it_seen.font()
+            sfont.setBold(True)
+            it_seen.setFont(sfont)
+        else:
+            it_seen = _SortableTableItem("—", sort_key=(0, video_name.lower()))
+            it_seen.setForeground(QtGui.QColor(INK_SUBTLE))
+        it_seen.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        it_seen.setToolTip(
+            "Automatically marked Seen (✓) when opened in JABS - click this cell or press (V) to toggle"
+        )
+        return it_seen
+
+    def _sync_video_seen_button(self) -> None:
+        """Update the `✓ Seen (V)` / `↺ Unseen (V)` button for the selected video."""
+        if not hasattr(self, "video_seen_btn"):
+            return
+        vname = self._selected_video_name
+        if not vname:
+            self.video_seen_btn.setEnabled(False)
+            self.video_seen_btn.setText("✓ Seen (V)")
+            self.video_seen_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+            return
+        self.video_seen_btn.setEnabled(True)
+        if self._is_video_seen(vname):
+            self.video_seen_btn.setText("↺ Unseen (V)")
+            self.video_seen_btn.setStyleSheet(SEEN_ACTIVE_BTN_QSS)
+            self.video_seen_btn.setToolTip("Clear Seen checkmark for this video [V]")
+        else:
+            self.video_seen_btn.setText("✓ Seen (V)")
+            self.video_seen_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
+            self.video_seen_btn.setToolTip("Mark this video as Seen (✓) [V]")
+
+    def _refresh_video_table_seen_cell(self, video_name: str) -> None:
+        """Refresh Col 9 (`Seen`) in-place without disturbing sort order or selection."""
+        row = self._find_video_table_row(video_name)
+        if row is not None and row < self.video_table.rowCount():
+            self.video_table.setItem(row, 9, self._make_video_seen_item(video_name))
+
+    def _remove_video_rows_from_table(
+        self,
+        bases_to_remove: set[str],
+        *,
+        advance_if_selected: bool = True,
+    ) -> None:
+        """Remove video rows matching `bases_to_remove` cleanly and update selection."""
+        if not bases_to_remove:
+            return
+        rows_to_rm: list[int] = []
+        for r in range(self.video_table.rowCount()):
+            it = self.video_table.item(r, 0)
+            if it is not None:
+                vname = str(it.data(Qt.ItemDataRole.UserRole) or "")
+                if Path(vname).name in bases_to_remove:
+                    rows_to_rm.append(r)
+        if not rows_to_rm:
+            return
+
+        prev_sel = self._selected_video_name
+        prev_base = Path(prev_sel).name if prev_sel else ""
+        sel_removed = bool(prev_base and prev_base in bases_to_remove)
+        prev_sel_row = self._find_video_table_row(prev_sel) if prev_sel else None
+        if prev_sel_row is None:
+            prev_sel_row = rows_to_rm[0]
+
+        self.video_table.blockSignals(True)
+        self.video_table.setUpdatesEnabled(False)
+        self._suppress_auto_seek = True
+        try:
+            for r in sorted(rows_to_rm, reverse=True):
+                self.video_table.removeRow(r)
+            n_left = self.video_table.rowCount()
+            if sel_removed:
+                if advance_if_selected and n_left > 0:
+                    nxt_row = min(prev_sel_row, n_left - 1)
+                    self._select_and_scroll_row(self.video_table, nxt_row)
+                    sel_it = self.video_table.item(nxt_row, 0)
+                    self._selected_video_name = (
+                        str(sel_it.data(Qt.ItemDataRole.UserRole) or "")
+                        if sel_it is not None
+                        else None
+                    )
+                else:
+                    self._selected_video_name = None
+                    self.video_table.clearSelection()
+                    self.video_table.setCurrentCell(-1, -1)
+            elif prev_sel is not None:
+                new_r = self._find_video_table_row(prev_sel)
+                if new_r is not None:
+                    self._select_and_scroll_row(self.video_table, new_r)
+        finally:
+            self._suppress_auto_seek = False
+            self.video_table.setUpdatesEnabled(True)
+            self.video_table.blockSignals(False)
+
+        self._video_scrubbed_frame = None
+        self._video_scrubbed_identity = None
+        self._update_video_inspector_card()
+        if self._mode == "videos":
+            self._draw_video_scatter()
+
+    def _prune_unselected_pinned_todo_videos(self) -> None:
+        """Drop previously opened Seen videos from `To Do` once selection moves away."""
+        if self._is_closing or not self._video_unseen_only or not self._pinned_todo_video_names:
+            return
+        keep_base = Path(self._selected_video_name).name if self._selected_video_name else ""
+        to_remove = {
+            b
+            for b in self._pinned_todo_video_names
+            if b != keep_base and b in self._seen_video_names
+        }
+        if not to_remove:
+            return
+        self._pinned_todo_video_names -= to_remove
+        self._remove_video_rows_from_table(to_remove, advance_if_selected=False)
+
+    def _mark_loaded_jabs_video_seen(self) -> None:
+        """Auto-mark the currently loaded JABS video as Seen when edited in JABS."""
+        if self._is_closing:
+            return
+        base = self._loaded_video_name()
+        if base:
+            self._mark_video_seen(base, pin_if_todo=True)
+
+    def _mark_video_seen(self, video_name: str, *, pin_if_todo: bool = True) -> None:
+        """Persist `video_name` as Seen if not already marked and refresh UI in-place."""
+        base = Path(str(video_name)).name
+        if not base:
+            return
+        already_seen = base in self._seen_video_names
+        if not already_seen:
+            beh = self._active_video_seen_behavior()
+            if not beh:
+                return
+            self._examined_store.mark_video(base, beh)
+            self._seen_video_names.add(base)
+        pin_added = False
+        if self._video_unseen_only and pin_if_todo and base not in self._pinned_todo_video_names:
+            self._pinned_todo_video_names.add(base)
+            pin_added = True
+        if not already_seen or pin_added:
+            self._refresh_video_table_seen_cell(video_name)
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
+            if self._selected_video_name and Path(self._selected_video_name).name == base:
+                self._sync_video_seen_button()
+            if self._mode == "videos" and self._video_unseen_only and not already_seen:
+                self._draw_video_scatter()
+
+    def _toggle_video_seen(self, video_name: str) -> None:
+        """Toggle persistent Seen checkmark for `video_name` and update UI cleanly."""
+        base = Path(str(video_name)).name
+        if not base:
+            return
+        beh = self._active_video_seen_behavior()
+        if not beh:
+            return
+        if base in self._seen_video_names:
+            self._seen_video_names.discard(base)
+            self._pinned_todo_video_names.discard(base)
+            self._examined_store.unmark_video(base, beh)
+            status_txt = f"↺ Unmarked {_short_video_name(video_name)} Seen"
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
+            if self._video_unseen_only and self._find_video_table_row(video_name) is None:
+                self._populate_video_table(redraw_scatter_on_change=False)
+            else:
+                self._refresh_video_table_seen_cell(video_name)
+                if self._selected_video_name and Path(self._selected_video_name).name == base:
+                    self._sync_video_seen_button()
+            if self._mode == "videos":
+                self._draw_video_scatter()
+        else:
+            self._seen_video_names.add(base)
+            self._pinned_todo_video_names.discard(base)
+            self._examined_store.mark_video(base, beh)
+            status_txt = f"✓ Marked {_short_video_name(video_name)} Seen"
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
+            if self._video_unseen_only:
+                to_remove = {base} | (self._pinned_todo_video_names & self._seen_video_names)
+                self._pinned_todo_video_names -= to_remove
+                self._remove_video_rows_from_table(to_remove, advance_if_selected=True)
+            else:
+                self._refresh_video_table_seen_cell(video_name)
+                if self._selected_video_name and Path(self._selected_video_name).name == base:
+                    self._sync_video_seen_button()
+        self.status_summary_label.setText(status_txt)
+
+    def _on_toggle_video_seen_clicked(self) -> None:
+        """Toggle Seen checkmark on the currently selected video in the Videos tab."""
+        if self._selected_video_name:
+            self._toggle_video_seen(self._selected_video_name)
+
     def _fit_video_table_columns(self) -> None:
         """One-shot column sizing protecting Col 0 (`Video`) from collapsing on compact windows."""
-        max_widths = {1: 168, 2: 122, 3: 62, 4: 112, 5: 94, 6: 104, 7: 90, 8: 112}
+        max_widths = {1: 168, 2: 122, 3: 62, 4: 112, 5: 94, 6: 104, 7: 90, 8: 112, 9: 68}
         other_total = 0
-        for c_i in range(1, 9):
+        for c_i in range(1, 10):
             self.video_table.resizeColumnToContents(c_i)
-            w = min(max(self.video_table.columnWidth(c_i) + 14, 54), max_widths[c_i])
+            min_w = 60 if c_i == 9 else 54
+            w = min(max(self.video_table.columnWidth(c_i) + 14, min_w), max_widths[c_i])
             self.video_table.setColumnWidth(c_i, w)
             other_total += w
-        vp_w = self.video_table.viewport().width()
-        col0_w = max(185, (vp_w - other_total - 4) if vp_w > 240 else 195)
+        vbar = self.video_table.verticalScrollBar()
+        sb_w = 0
+        if vbar is not None and not vbar.isVisible() and self.video_table.rowCount() > 0:
+            est_h = (
+                self.video_table.rowCount()
+                * self.video_table.verticalHeader().defaultSectionSize()
+            )
+            if est_h > max(0, self.video_table.viewport().height()):
+                sb_w = max(16, int(vbar.sizeHint().width()))
+        vp_w = self.video_table.viewport().width() - sb_w
+        col0_w = max(185, (vp_w - other_total - 6) if vp_w > 240 else 195)
         self.video_table.setColumnWidth(0, col0_w)
 
     def _populate_video_table(
@@ -10011,33 +13126,50 @@ class BaleDialog(QtWidgets.QDialog):
 
             for row_idx, rec in enumerate(recs):
                 short_vid = _short_video_name(rec.video)
-                # Col 0: Video
+                # Col 0: Video (+ concise primary #hashtag badge when annotated)
+                vid_cell_txt = (
+                    f"{short_vid}  #{rec.comment_tags[0]}"
+                    + (f" +{len(rec.comment_tags) - 1}" if len(rec.comment_tags) > 1 else "")
+                    if rec.comment_tags
+                    else short_vid
+                )
                 it_vid = _SortableTableItem(
-                    short_vid, sort_key=(short_vid.lower(), rec.video.lower())
+                    vid_cell_txt, sort_key=(short_vid.lower(), rec.video.lower())
                 )
                 it_vid.setData(Qt.ItemDataRole.UserRole, rec.video)
-                it_vid.setToolTip(f"{rec.video} ({_plural(rec.n_animals, 'animal track')})")
+                vid_tip = f"{rec.video} ({_plural(rec.n_animals, 'animal track')})"
+                if rec.comment_annotations:
+                    _, multi_tags = format_comment_summary(rec.comment_annotations)
+                    if multi_tags:
+                        vid_tip = f"{vid_tip}\n{multi_tags}"
+                it_vid.setToolTip(vid_tip)
                 self.video_table.setItem(row_idx, 0, it_vid)
 
-                # Col 1: Screening Bucket (subtle tint reserved exclusively for this status column)
-                bg_hex, fg_hex, _ = _VIDEO_BUCKET_STYLE.get(
-                    rec.primary_bucket, ("#F8FAFC", "#475569", "#94A3B8")
+                # Col 1: Screening Bucket (quiet semantic dot + plain label, zero loud fills)
+                disp_bucket = _display_video_bucket(rec.primary_bucket)
+                _bg_hex, fg_hex, dot_hex = _VIDEO_BUCKET_STYLE.get(
+                    rec.primary_bucket, (STONE_BG, INK_SECONDARY, INK_SUBTLE)
                 )
                 it_bkt = _SortableTableItem(
-                    rec.primary_bucket,
+                    disp_bucket,
                     sort_key=(
                         float(rec.outlier_score),
                         rec.active_frames(src),
                         rec.active_bouts(src),
                     ),
                 )
-                it_bkt.setBackground(QtGui.QColor(bg_hex))
+                it_bkt.setIcon(make_color_dot_icon(dot_hex, size=7))
                 it_bkt.setForeground(QtGui.QColor(fg_hex))
                 bfont = it_bkt.font()
-                bfont.setBold(rec.primary_bucket != "Normal")
+                bfont.setWeight(
+                    QtGui.QFont.Weight.Medium
+                    if rec.primary_bucket != "Normal"
+                    else QtGui.QFont.Weight.Normal
+                )
                 it_bkt.setFont(bfont)
                 it_bkt.setToolTip(
-                    "50k tags: " + (", ".join(rec.outlier_tags) if rec.outlier_tags else "Normal")
+                    f"{disp_bucket}"
+                    + (f" ({', '.join(rec.outlier_tags)})" if rec.outlier_tags else "")
                 )
                 self.video_table.setItem(row_idx, 1, it_bkt)
 
@@ -10111,10 +13243,10 @@ class BaleDialog(QtWidgets.QDialog):
                 if e3a_b > 0 or "E3a_low_conf_pos" in rec.outlier_tags:
                     it_e3a.setForeground(QtGui.QColor("#991B1B"))
                     efont = it_e3a.font()
-                    efont.setBold(True)
+                    efont.setWeight(QtGui.QFont.Weight.Medium)
                     it_e3a.setFont(efont)
                     it_e3a.setToolTip(
-                        f"E3a: {_plural(e3a_b, 'low-confidence behavior bout')} "
+                        f"{_plural(e3a_b, 'low-confidence behavior bout')} "
                         f"(min bout confidence {rec.pred_min_bout_prob:.2f})"
                     )
                 else:
@@ -10135,10 +13267,10 @@ class BaleDialog(QtWidgets.QDialog):
                 if e3b_s > 0:
                     it_e3b.setForeground(QtGui.QColor("#92400E"))
                     nfont = it_e3b.font()
-                    nfont.setBold(True)
+                    nfont.setWeight(QtGui.QFont.Weight.Medium)
                     it_e3b.setFont(nfont)
                     it_e3b.setToolTip(
-                        f"E3b: {_plural(e3b_s, 'standalone near-miss Not-Behavior span')} "
+                        f"{_plural(e3b_s, 'standalone near-miss Not-Behavior span')} "
                         f"({rec.pred_low_conf_none_frames} frames = {rec.pred_low_conf_none_frames / 30.0:.1f} s)"
                     )
                 else:
@@ -10165,18 +13297,18 @@ class BaleDialog(QtWidgets.QDialog):
                 )
                 self.video_table.setItem(row_idx, 7, it_conf)
 
-                # Col 8: Human Labels Summary — clean text, no pastel background mosaic
+                # Col 8: Human Labels Summary — clean text without ✓ so it never collides with Seen ✓
                 if rec.has_labels:
                     lbl_tot = rec.label_pos_frames + rec.label_neg_frames
-                    lbl_txt = f"+{rec.label_pos_bouts}/-{rec.label_neg_bouts}"
+                    lbl_txt = f"{rec.label_pos_bouts}+ / {rec.label_neg_bouts}\u2212"
                     if rec.label_dual_class_tracks > 0:
-                        lbl_txt += f" ✓{rec.label_dual_class_tracks}"
+                        lbl_txt += f" ({rec.label_dual_class_tracks} CV)"
                     it_lbl = _SortableTableItem(
                         lbl_txt, sort_key=(2, rec.label_dual_class_tracks, lbl_tot)
                     )
                     it_lbl.setForeground(QtGui.QColor("#166534"))
                     lfont = it_lbl.font()
-                    lfont.setBold(True)
+                    lfont.setWeight(QtGui.QFont.Weight.Medium)
                     it_lbl.setFont(lfont)
                     it_lbl.setToolTip(
                         f"Human labels: {rec.label_pos_frames}f Pos ({_plural(rec.label_pos_bouts, 'bout')}), "
@@ -10188,6 +13320,9 @@ class BaleDialog(QtWidgets.QDialog):
                     it_lbl.setForeground(QtGui.QColor("#64748B"))
                 it_lbl.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 self.video_table.setItem(row_idx, 8, it_lbl)
+
+                # Col 9: Seen (✓ / —) — clickable directly in the table & sortable
+                self.video_table.setItem(row_idx, 9, self._make_video_seen_item(rec.video))
 
             if len(recs) > 1:
                 vhdr = self.video_table.horizontalHeader()
@@ -10211,7 +13346,7 @@ class BaleDialog(QtWidgets.QDialog):
         if len(recs) > 0:
             self._suppress_auto_seek = True
             try:
-                self.video_table.selectRow(reselect_row)
+                self._select_and_scroll_row(self.video_table, reselect_row)
             finally:
                 self._suppress_auto_seek = False
             sel_it = self.video_table.item(reselect_row, 0)
@@ -10220,15 +13355,17 @@ class BaleDialog(QtWidgets.QDialog):
                 if sel_it is not None
                 else recs[0].video
             )
-            self._pending_video_click_already_sought_row = None
+            self._pending_video_click_already_sought_name = None
             self._video_scrubbed_frame = None
+            self._video_scrubbed_identity = None
             self._update_video_inspector_card()
             if redraw_scatter_on_change and self._selected_video_name != prev_video:
                 self._update_video_scatter_selection_ring()
         else:
             self._selected_video_name = None
-            self._pending_video_click_already_sought_row = None
+            self._pending_video_click_already_sought_name = None
             self._video_scrubbed_frame = None
+            self._video_scrubbed_identity = None
             self._update_video_inspector_card()
             if redraw_scatter_on_change and prev_video is not None:
                 self._update_video_scatter_selection_ring()
@@ -10260,7 +13397,7 @@ class BaleDialog(QtWidgets.QDialog):
             if prev_vid is not None:
                 new_r = self._find_video_table_row(prev_vid)
                 if new_r is not None:
-                    self.video_table.selectRow(new_r)
+                    self._select_and_scroll_row(self.video_table, new_r)
         finally:
             self._suppress_auto_seek = False
             self.video_table.setUpdatesEnabled(True)
@@ -10308,52 +13445,71 @@ class BaleDialog(QtWidgets.QDialog):
         vname = str(it.data(Qt.ItemDataRole.UserRole) or "")
         if not vname:
             return
-        is_right_click = self._video_table_mouse_press_btn == Qt.MouseButton.RightButton
+        press_btn = self._video_table_mouse_press_btn
+        is_right_click = press_btn == Qt.MouseButton.RightButton
+        skip_seek_for_click = self._video_table_mouse_press_col == 9 or is_right_click
         self._selected_video_name = vname
         self._video_scrubbed_frame = None
+        self._video_scrubbed_identity = None
         self._update_video_scatter_selection_ring()
         self._update_video_inspector_card()
         if (
             self.auto_seek_action.isChecked()
             and not self._suppress_auto_seek
-            and not is_right_click
+            and not skip_seek_for_click
         ):
             rec = self._get_video_record(vname)
             if rec is not None:
-                from_left_click = self._video_table_mouse_press_btn == Qt.MouseButton.LeftButton
-                self._pending_video_click_already_sought_row = row
+                from_left_click = press_btn == Qt.MouseButton.LeftButton
+                self._pending_video_click_already_sought_name = vname if from_left_click else None
                 self._seek_video_in_main_window(
-                    rec, frame_zero=False, bring_to_front=from_left_click
+                    rec,
+                    frame_zero=False,
+                    bring_to_front=from_left_click,
+                    mark_viewed=from_left_click,
                 )
         else:
-            self._pending_video_click_already_sought_row = None
+            self._pending_video_click_already_sought_name = None
+        if press_btn is None:
+            self._prune_unselected_pinned_todo_videos()
 
-    def _on_video_table_cell_clicked(self, row: int, _col: int) -> None:
-        """Seek JABS even when left-clicking an already-selected row (e.g. row 0 right after load)."""
+    def _on_video_table_cell_clicked(self, row: int, col: int) -> None:
+        """Seek JABS on row click, or toggle Seen directly when clicking Col 9 (`Seen`)."""
         btn = self._video_table_mouse_press_btn
         self._clear_video_table_mouse_press_state()
         if self._video_report is None or btn == Qt.MouseButton.RightButton:
             return
-        if self._pending_video_click_already_sought_row == row:
-            self._pending_video_click_already_sought_row = None
-            if self.auto_seek_action.isChecked():
-                self._request_bring_main_window_to_front()
-            return
-        self._pending_video_click_already_sought_row = None
         it = self.video_table.item(row, 0)
         if it is None:
             return
         vname = str(it.data(Qt.ItemDataRole.UserRole) or "")
         if not vname:
             return
+        if col == 9:
+            self._pending_video_click_already_sought_name = None
+            self._selected_video_name = vname
+            self._toggle_video_seen(vname)
+            self._prune_unselected_pinned_todo_videos()
+            return
+        if self._pending_video_click_already_sought_name == vname:
+            self._pending_video_click_already_sought_name = None
+            if self.auto_seek_action.isChecked():
+                self._request_bring_main_window_to_front()
+            self._prune_unselected_pinned_todo_videos()
+            return
+        self._pending_video_click_already_sought_name = None
         self._selected_video_name = vname
         self._video_scrubbed_frame = None
+        self._video_scrubbed_identity = None
         self._update_video_scatter_selection_ring()
         self._update_video_inspector_card()
         if self.auto_seek_action.isChecked():
             rec = self._get_video_record(vname)
             if rec is not None:
-                self._seek_video_in_main_window(rec, frame_zero=False, bring_to_front=True)
+                self._seek_video_in_main_window(
+                    rec, frame_zero=False, bring_to_front=True, mark_viewed=True
+                )
+        self._prune_unselected_pinned_todo_videos()
 
     def _select_video_by_name(self, video_name: str, *, seek_in_jabs: bool = True) -> None:
         self._clear_video_table_mouse_press_state()
@@ -10361,6 +13517,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._selected_video_name = video_name
         self._video_scrubbed_frame = None
+        self._video_scrubbed_identity = None
         seek_epoch_before = self._video_seek_epoch
         row = self._find_video_table_row(video_name)
         if row is not None:
@@ -10378,48 +13535,112 @@ class BaleDialog(QtWidgets.QDialog):
                             self.video_table.blockSignals(False)
                     self._on_video_table_selection_changed()
                 else:
-                    self.video_table.selectRow(row)
+                    self._select_and_scroll_row(self.video_table, row)
             finally:
                 self._suppress_auto_seek = prev_sup
             if seek_in_jabs and self.auto_seek_action.isChecked() and not self._suppress_auto_seek:
                 if self._video_seek_epoch == seek_epoch_before:
                     rec = self._get_video_record(video_name)
                     if rec is not None:
-                        self._seek_video_in_main_window(rec, frame_zero=False, bring_to_front=True)
+                        self._seek_video_in_main_window(
+                            rec, frame_zero=False, bring_to_front=True, mark_viewed=True
+                        )
                 else:
+                    if self.auto_mark_viewed_action.isChecked():
+                        self._mark_video_seen(video_name)
                     self._request_bring_main_window_to_front()
+            self._prune_unselected_pinned_todo_videos()
             return
+        self.video_table.blockSignals(True)
+        self._suppress_auto_seek = True
+        try:
+            self.video_table.clearSelection()
+            self.video_table.setCurrentCell(-1, -1)
+        finally:
+            self._suppress_auto_seek = False
+            self.video_table.blockSignals(False)
         self._update_video_scatter_selection_ring()
         self._update_video_inspector_card()
         if seek_in_jabs and self.auto_seek_action.isChecked():
             rec = self._get_video_record(video_name)
             if rec is not None:
-                self._seek_video_in_main_window(rec, frame_zero=False, bring_to_front=True)
+                self._seek_video_in_main_window(
+                    rec, frame_zero=False, bring_to_front=True, mark_viewed=True
+                )
+        self._prune_unselected_pinned_todo_videos()
 
-    def _relax_video_preset_if_disjoint(self, picked: set[str]) -> bool:
-        """If user boxes dimmed points outside the active preset, relax preset to `all` so rows appear."""
-        if self._video_report is None or self._video_preset == "all" or not picked:
-            return False
-        preset_names = {
-            r.video
-            for r in filter_video_records(
-                self._video_report.records,
-                preset=self._video_preset,
-                source=self._video_source,
-                unlabeled_only=self._video_unlabeled_only,
-                text_query=self.video_search_input.text(),
-            )
-        }
-        if picked & preset_names:
-            return False
-        self._video_preset = "all"
-        idx = self.videos_preset_combo.findData("all")
-        if idx >= 0:
-            self.videos_preset_combo.blockSignals(True)
-            self.videos_preset_combo.setCurrentIndex(idx)
-            self.videos_preset_combo.blockSignals(False)
-        self._sync_video_quick_pills_from_preset()
-        return True
+    def _relax_video_preset_if_disjoint(self, picked: set[str]) -> str:
+        """Relax preset and/or To Do filter when boxing dimmed map points outside active view."""
+        if self._video_report is None or not picked:
+            return ""
+        cur_names = {r.video for r in self._filtered_video_records()}
+        if picked & cur_names:
+            return ""
+        text_q = self.video_search_input.text()
+        if self._video_preset != "all":
+            all_preset_names = {
+                r.video
+                for r in filter_video_records(
+                    self._video_report.records,
+                    preset="all",
+                    source=self._video_source,
+                    unlabeled_only=self._video_unlabeled_only,
+                    text_query=text_q,
+                    tags=self._selected_video_tag_filters,
+                )
+                if self._video_matches_todo_filter(r.video, include_pinned=True)
+            }
+            if picked & all_preset_names:
+                self._video_preset = "all"
+                idx = self.videos_preset_combo.findData("all")
+                if idx >= 0:
+                    self.videos_preset_combo.blockSignals(True)
+                    self.videos_preset_combo.setCurrentIndex(idx)
+                    self.videos_preset_combo.blockSignals(False)
+                self._sync_video_quick_pills_from_preset()
+                return "preset"
+        if self._video_unseen_only:
+            unfiltered_cur_names = {
+                r.video
+                for r in filter_video_records(
+                    self._video_report.records,
+                    preset=self._video_preset,
+                    source=self._video_source,
+                    unlabeled_only=self._video_unlabeled_only,
+                    text_query=text_q,
+                    tags=self._selected_video_tag_filters,
+                )
+            }
+            if picked & unfiltered_cur_names:
+                self._set_video_unseen_only(False, redraw=False)
+                self._update_video_filter_counts()
+                self._refresh_video_tag_filter_button()
+                return "todo"
+            if self._video_preset != "all":
+                unfiltered_all_names = {
+                    r.video
+                    for r in filter_video_records(
+                        self._video_report.records,
+                        preset="all",
+                        source=self._video_source,
+                        unlabeled_only=self._video_unlabeled_only,
+                        text_query=text_q,
+                        tags=self._selected_video_tag_filters,
+                    )
+                }
+                if picked & unfiltered_all_names:
+                    self._video_preset = "all"
+                    idx = self.videos_preset_combo.findData("all")
+                    if idx >= 0:
+                        self.videos_preset_combo.blockSignals(True)
+                        self.videos_preset_combo.setCurrentIndex(idx)
+                        self.videos_preset_combo.blockSignals(False)
+                    self._sync_video_quick_pills_from_preset()
+                    self._set_video_unseen_only(False, redraw=False)
+                    self._update_video_filter_counts()
+                    self._refresh_video_tag_filter_button()
+                    return "both"
+        return ""
 
     def _on_video_scatter_box_selected(
         self,
@@ -10449,7 +13670,11 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_clear_sel_btn.setVisible(True)
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
-        note = " (switched filter to All Videos)" if relaxed else ""
+        note = {
+            "preset": " (switched filter to All Videos)",
+            "todo": " (included Seen videos)",
+            "both": " (switched to All Videos & included Seen)",
+        }.get(relaxed, "")
         self.status_summary_label.setText(
             f"Selected {_plural(len(picked), 'video')} from 2D map{note} — press Esc to clear"
         )
@@ -10473,14 +13698,27 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_clear_sel_btn.setVisible(True)
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
-        note = " (switched filter to All Videos)" if relaxed else ""
+        note = {
+            "preset": " (switched filter to All Videos)",
+            "todo": " (included Seen videos)",
+            "both": " (switched to All Videos & included Seen)",
+        }.get(relaxed, "")
         self.status_summary_label.setText(
             f"Selected {_plural(len(picked), 'video')} via lasso{note} — press Esc to clear"
         )
 
     def _draw_video_scatter(self) -> None:
+        """Render the Videos-mode outlier scatter plot with BALE typography defaults."""
+        with matplotlib.rc_context(BALE_MPL_RC):
+            self._draw_video_scatter_impl()
+
+    def _draw_video_scatter_impl(self) -> None:
+        """Render the Videos-mode whole-video scatter plot onto `scatter_ax`."""
+        self.scatter_fig.patch.set_facecolor(STONE_BG)
         ax = self.scatter_ax
         ax.clear()
+        ax.set_facecolor(STONE_BG)
+        ax.set_aspect("auto", adjustable="box")
         self._video_scatter_sel_artist = None
 
         if self._video_report is None:
@@ -10555,12 +13793,12 @@ class BaleDialog(QtWidgets.QDialog):
                 ax.text(
                     b_thr,
                     ylim_hi * 0.97,
-                    " P90",
+                    " Top 10%",
                     ha="left",
                     va="top",
-                    fontsize=7.8,
-                    fontweight="bold",
-                    color="#64748B",
+                    fontsize=8.0,
+                    fontweight="regular",
+                    color=SLATE_STEEL_ACCENT,
                     zorder=2,
                 )
             if p_thr > 0:
@@ -10568,12 +13806,12 @@ class BaleDialog(QtWidgets.QDialog):
                 ax.text(
                     xlim_hi * 0.99,
                     p_thr,
-                    "P90 ",
+                    "Top 10% ",
                     ha="right",
                     va="bottom",
-                    fontsize=7.8,
-                    fontweight="bold",
-                    color="#64748B",
+                    fontsize=8.0,
+                    fontweight="regular",
+                    color=SLATE_STEEL_ACCENT,
                     zorder=2,
                 )
 
@@ -10676,18 +13914,21 @@ class BaleDialog(QtWidgets.QDialog):
             if self._video_report.include_all_multiclass
             else self._video_report.behavior
         )
-        title_txt = f"Video Map • {scope_lbl} ({len(active_set)}/{len(base_recs)}){zoom_tag}"
-        ax.set_xlabel("Behavior Bouts / Video", fontsize=9.5, fontweight="bold", color="#1E293B")
-        ax.set_ylabel("Behavior Time (%)", fontsize=9.5, fontweight="bold", color="#1E293B")
+        title_txt = f"Video Map - {scope_lbl} ({len(active_set)}/{len(base_recs)}){zoom_tag}"
+        ax.set_xlabel(
+            "Behavior Bouts / Video", fontsize=9.2, fontweight="regular", color=INK_SECONDARY
+        )
+        ax.set_ylabel("Behavior Time (%)", fontsize=9.2, fontweight="regular", color=INK_SECONDARY)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.grid(True, color="#E2E8F0", linewidth=0.8)
+        ax.spines["bottom"].set_color("#D6D2C9")
+        ax.spines["left"].set_color("#D6D2C9")
+        ax.tick_params(colors=INK_MUTED, labelsize=8.6)
+        ax.grid(True, color="#EFECE6", linewidth=0.6)
         self._scatter_legend_title = title_txt
         self._scatter_legend_title_fontsize = 10.2
         self._scatter_outside_legend_active = True
-        show_legend = bool(
-            hasattr(self, "show_map_legend_action") and self.show_map_legend_action.isChecked()
-        )
+        show_legend = bool(self._show_map_legend)
         _place_outside_top_legend(
             ax,
             title_txt,
@@ -10697,7 +13938,7 @@ class BaleDialog(QtWidgets.QDialog):
         )
 
         hover_tips = [
-            f"{_short_video_name(r.video)} • {r.primary_bucket}\n"
+            f"{_short_video_name(r.video)} • {_display_video_bucket(r.primary_bucket)}\n"
             f"{r.active_frames(src):,}f ({r.active_pct(src):.1f}%) • {_plural(r.active_bouts(src), 'bout')} • "
             f"Max {r.active_max_bout(src)}f\n"
             f"Low-Conf: {r.pred_low_conf_pos_bouts} • Near-Miss: {r.pred_low_conf_none_spans} "
@@ -10715,19 +13956,37 @@ class BaleDialog(QtWidgets.QDialog):
         rec = self._get_video_record(self._selected_video_name)
         if rec is None or self._video_report is None:
             self.card_title_lbl.setText("No videos match current filter")
-            self.card_meta_lbl.setText("Choose 'All Videos' or clear the search filter below")
-            self.diagnosis_lbl.setText(
-                "Zero videos match the active filter. Switch to 'All Videos' "
-                "or uncheck 'Unlabeled Only' to inspect the full project."
+            self.card_meta_lbl.setText("Choose 'All Videos', uncheck 'To Do', or clear search")
+            self.card_tags_lbl.setVisible(False)
+            self.card_tags_lbl.setText("")
+            self.card_tags_lbl.setToolTip("")
+            self.diagnosis_summary_lbl.setText("No videos match filter")
+            detail_txt = (
+                "Zero videos match the active filter. Switch to 'All Videos' above, "
+                "uncheck 'To Do', or uncheck 'Unlabeled Only' to inspect the full project."
             )
+            self.diagnosis_lbl.setText(detail_txt)
+            self.diagnosis_details_btn.setVisible(True)
+            self.diagnosis_details_btn.blockSignals(True)
+            self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
+            self.diagnosis_details_btn.setText(
+                "Hide ▴" if self._diagnosis_details_expanded else "Details ▾"
+            )
+            self.diagnosis_details_btn.blockSignals(False)
+            self.diagnosis_lbl.setVisible(self._diagnosis_details_expanded)
             self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #F8FAFC; border-left: 4px solid #64748B; border-radius: 3px; }"
+                f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
             )
+            self.play_clip_btn.setText("▶ Play (Space)")
             self.play_clip_btn.setEnabled(False)
+            self.play_clip_btn.updateGeometry()
             self.video_open_btn.setEnabled(False)
             self.video_open_start_btn.setEnabled(False)
             self.video_inspect_preds_btn.setEnabled(False)
             self.video_inspect_labels_btn.setEnabled(False)
+            self._sync_video_seen_button()
+            self._insp_video_legend_active = False
+            self.insp_canvas.set_top_pad_px(0.0)
             self.insp_ax.clear()
             self.insp_ax.set_axis_off()
             self.insp_canvas.mark_layout_dirty()
@@ -10739,15 +13998,27 @@ class BaleDialog(QtWidgets.QDialog):
         pct = rec.active_pct(src)
         b_cnt = rec.active_bouts(src)
         max_b = rec.active_max_bout(src)
-        focal = rec.focal_event_for(self._video_preset, src)
+        focal = rec.focal_event_for(
+            self._video_preset, src, active_tags=self._selected_video_tag_filters
+        )
 
-        self.card_title_lbl.setText(f"{_short_video_name(rec.video)}  •  {rec.primary_bucket}")
+        self.card_title_lbl.setText(_short_video_name(rec.video))
         self.card_title_lbl.setToolTip(rec.video)
         self.card_meta_lbl.setText(
             f"{f_cnt:,}f ({pct:.1f}% • {f_cnt / 30.0:.1f}s)  •  {_plural(b_cnt, 'bout')}  •  "
             f"Max {max_b}f ({max_b / 30.0:.1f}s)  •  {_plural(rec.n_animals, 'animal')}"
         )
         self.card_meta_lbl.setToolTip(rec.video)
+        if rec.comment_annotations:
+            compact_tags, multi_tags = format_comment_summary(rec.comment_annotations)
+            self.card_tags_lbl.setText(compact_tags)
+            self.card_tags_lbl.setToolTip(multi_tags)
+            self.card_tags_lbl.setVisible(True)
+        else:
+            multi_tags = ""
+            self.card_tags_lbl.setVisible(False)
+            self.card_tags_lbl.setText("")
+            self.card_tags_lbl.setToolTip("")
 
         # Build crisp 2-line plain-English summary (Line 1: signals; Line 2: labels & focal jump)
         line1_parts: list[str] = []
@@ -10771,16 +14042,18 @@ class BaleDialog(QtWidgets.QDialog):
                 )
             if rec.pred_low_conf_pos_bouts > 0:
                 line1_parts.append(
-                    f"E3a: {rec.pred_low_conf_pos_bouts} low-conf (min {rec.pred_min_bout_prob:.2f})"
+                    f"Uncertain: {rec.pred_low_conf_pos_bouts} bouts (min {rec.pred_min_bout_prob:.2f})"
                 )
             if rec.pred_low_conf_none_spans > 0:
                 line1_parts.append(
-                    f"E3b: {rec.pred_low_conf_none_spans} near-miss ({rec.pred_low_conf_none_frames / 30.0:.1f}s)"
+                    f"Possible misses: {rec.pred_low_conf_none_spans} spans ({rec.pred_low_conf_none_frames / 30.0:.1f}s)"
                 )
             if rec.pred_postproc_fragility >= 0.35:
-                line1_parts.append(f"E4: {rec.pred_postproc_fragility * 100:.0f}% raw/post shift")
+                line1_parts.append(
+                    f"Filter shift: {rec.pred_postproc_fragility * 100:.0f}% raw vs smoothed"
+                )
             if math.isfinite(rec.pred_chiral_asymmetry) and rec.pred_chiral_asymmetry >= 0.70:
-                line1_parts.append(f"E1 chiral {rec.pred_chiral_asymmetry * 100:.0f}%")
+                line1_parts.append(f"Left/right skew {rec.pred_chiral_asymmetry * 100:.0f}%")
 
         if rec.has_labels:
             cv_part = (
@@ -10788,36 +14061,75 @@ class BaleDialog(QtWidgets.QDialog):
                 if rec.label_dual_class_tracks > 0
                 else ""
             )
-            lbl_summary = f"Labels: +{rec.label_pos_bouts}/-{rec.label_neg_bouts}{cv_part}"
+            lbl_summary = f"Labels: {rec.label_pos_bouts}+ / {rec.label_neg_bouts}\u2212{cv_part}"
         else:
             lbl_summary = "Unlabeled"
         focal_summary = (
             f"Focal: {self._animal_display_text(rec.video, focal.identity)} "
-            f"@ f{focal.start_frame} ({focal.reason})"
+            f"@ frame {focal.start_frame} ({focal.reason})"
         )
         line1 = " • ".join(line1_parts) if line1_parts else "Whole-video summary ready"
         line2 = f"{lbl_summary}  •  {focal_summary}"
 
-        bg_hex, _fg_hex, accent_hex = _VIDEO_BUCKET_STYLE.get(
-            rec.primary_bucket, ("#F1F5F9", "#1E293B", "#1E40AF")
+        _bg_hex, fg_hex, accent_hex = _VIDEO_BUCKET_STYLE.get(
+            rec.primary_bucket, ("#FAFAF8", INK_PRIMARY, SLATE_STEEL_ACCENT)
         )
         self.diagnosis_frame.setStyleSheet(
-            f"QFrame {{ background-color: {bg_hex}; border-left: 4px solid {accent_hex}; border-radius: 3px; }}"
+            f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {accent_hex}; border-radius: 2px; }}"
         )
-        self.diagnosis_lbl.setText(f"{line1}\n{line2}")
+        self.diagnosis_summary_lbl.setStyleSheet(
+            f"font-size: 12px; font-weight: 600; color: {fg_hex}; border: none; background: transparent;"
+        )
+        self.diagnosis_summary_lbl.setText(_display_video_bucket(rec.primary_bucket))
+        diag_text = f"{line1}\n{line2}"
+        if multi_tags:
+            diag_text = f"{diag_text}\nComments / #Tags:\n{multi_tags}"
+        self.diagnosis_lbl.setText(diag_text)
+        self.diagnosis_details_btn.setVisible(True)
+        self.diagnosis_details_btn.blockSignals(True)
+        self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
+        self.diagnosis_details_btn.setText(
+            "Hide ▴" if self._diagnosis_details_expanded else "Details ▾"
+        )
+        self.diagnosis_details_btn.blockSignals(False)
+        self.diagnosis_lbl.setVisible(self._diagnosis_details_expanded)
 
         has_cw = self._central_widget is not None
+        self.play_clip_btn.setText(f"▶ Open @ f{focal.start_frame} (Space)")
+        self.play_clip_btn.setToolTip(
+            f"Open and play this video in JABS at focal frame {focal.start_frame} [Space]"
+        )
         self.play_clip_btn.setEnabled(has_cw)
+        self.play_clip_btn.updateGeometry()
         self.video_open_btn.setEnabled(has_cw)
         self.video_open_start_btn.setEnabled(has_cw)
-        self.video_inspect_preds_btn.setEnabled(rec.pred_bout_count > 0)
+        self.video_inspect_preds_btn.setEnabled(rec.unlabeled_pred_bouts > 0)
+        if rec.pred_bout_count > 0 and rec.unlabeled_pred_bouts == 0:
+            self.video_inspect_preds_btn.setToolTip(
+                "All predicted bouts in this video are already labeled (inspect on the Labels tab)"
+            )
+        else:
+            self.video_inspect_preds_btn.setToolTip(
+                "Filter the Predictions tab to inspect predicted bouts in this video"
+            )
         self.video_inspect_labels_btn.setEnabled(rec.has_labels)
+        self._sync_video_seen_button()
 
         self._draw_video_timeline_plot(rec)
 
     def _draw_video_timeline_plot(self, rec: VideoSummaryRecord) -> None:
+        """Render the Videos-mode animal swimlane ethogram with BALE typography defaults."""
+        with matplotlib.rc_context(BALE_MPL_RC):
+            self._draw_video_timeline_plot_impl(rec)
+
+    def _draw_video_timeline_plot_impl(self, rec: VideoSummaryRecord) -> None:
+        """Render the per-animal swimlane ethogram for `rec` onto `insp_ax`."""
+        self.insp_fig.patch.set_facecolor(PAPER_BG)
+        self._insp_video_legend_active = False
+        self.insp_canvas.set_top_pad_px(0.0)
         ax = self.insp_ax
         ax.clear()
+        ax.set_facecolor(PAPER_BG)
         ax.set_aspect("auto", adjustable="box")
         ax.set_axis_on()
 
@@ -10840,27 +14152,27 @@ class BaleDialog(QtWidgets.QDialog):
         cmap = self._behavior_color_hex_map() if is_mc_all else {}
 
         for row_i, ident in enumerate(idents):
-            # Subtle neutral track baseline
+            # Subtle warm-stone track baseline
             ax.plot(
                 [0, max_f],
                 [row_i, row_i],
-                color="#E2E8F0",
-                linewidth=4.0,
+                color="#ECEAE4",
+                linewidth=3.5,
                 solid_capstyle="butt",
                 zorder=1,
             )
             sp = rec.track_spans.get(ident, {})
             cls_map = rec.pred_by_class.get(ident, {}) if is_mc_all else {}
 
-            # Predicted positive bouts (Set1 per-class colors in multi-class All Classes mode!)
+            # Predicted positive bouts (minimum 12-frame width so 6f bursts stay visible)
             if is_mc_all and cls_map:
                 for cls_name, raw_spans in cls_map.items():
-                    c_segs = [(s, max(2, e - s + 1)) for s, e in raw_spans]
+                    c_segs = [(s, max(12, e - s + 1)) for s, e in raw_spans]
                     if not c_segs:
                         continue
                     ax.broken_barh(
                         c_segs,
-                        (row_i - 0.24, 0.48),
+                        (row_i - 0.19, 0.38),
                         facecolors=cmap.get(cls_name, "#1E40AF"),
                         edgecolors="none",
                         alpha=0.88,
@@ -10868,11 +14180,11 @@ class BaleDialog(QtWidgets.QDialog):
                         label=_leg(cls_name),
                     )
             else:
-                pred_segs = [(s, max(2, e - s + 1)) for s, e in sp.get("pred_pos", [])]
+                pred_segs = [(s, max(12, e - s + 1)) for s, e in sp.get("pred_pos", [])]
                 if pred_segs:
                     ax.broken_barh(
                         pred_segs,
-                        (row_i - 0.24, 0.48),
+                        (row_i - 0.19, 0.38),
                         facecolors="#1E40AF",
                         edgecolors="none",
                         alpha=0.88,
@@ -10881,48 +14193,48 @@ class BaleDialog(QtWidgets.QDialog):
                     )
 
             # E3a low-confidence positive bouts overlay
-            e3a_segs = [(s, max(4, e - s + 1)) for s, e in sp.get("low_conf_pos", [])]
+            e3a_segs = [(s, max(12, e - s + 1)) for s, e in sp.get("low_conf_pos", [])]
             if e3a_segs:
                 ax.broken_barh(
                     e3a_segs,
-                    (row_i - 0.24, 0.48),
+                    (row_i - 0.19, 0.38),
                     facecolors="#B91C1C",
                     edgecolors="none",
                     alpha=0.95,
                     zorder=4,
-                    label=_leg("E3a Low-Conf"),
+                    label=_leg("Uncertain Bout"),
                 )
 
-            # E3b standalone near-miss Not-Behavior spans anchored cleanly on track band
-            e3b_segs = [(s, max(5, e - s + 1)) for s, e in sp.get("low_conf_none", [])]
+            # Standalone near-miss Not-Behavior spans anchored cleanly on track band
+            e3b_segs = [(s, max(12, e - s + 1)) for s, e in sp.get("low_conf_none", [])]
             if e3b_segs:
                 ax.broken_barh(
                     e3b_segs,
-                    (row_i - 0.22, 0.20),
+                    (row_i - 0.19, 0.18),
                     facecolors="#D97706",
                     edgecolors="none",
                     alpha=0.92,
                     zorder=4,
-                    label=_leg("E3b Near-Miss"),
+                    label=_leg("Possible Miss"),
                 )
 
             # Human label strips right along the upper edge of each animal lane
-            lpos_segs = [(s, max(3, e - s + 1)) for s, e in sp.get("label_pos", [])]
+            lpos_segs = [(s, max(12, e - s + 1)) for s, e in sp.get("label_pos", [])]
             if lpos_segs:
                 ax.broken_barh(
                     lpos_segs,
-                    (row_i + 0.27, 0.12),
+                    (row_i + 0.23, 0.13),
                     facecolors="#15803D",
                     edgecolors="none",
                     alpha=0.95,
                     zorder=5,
                     label=_leg("Pos Label"),
                 )
-            lneg_segs = [(s, max(3, e - s + 1)) for s, e in sp.get("label_neg", [])]
+            lneg_segs = [(s, max(12, e - s + 1)) for s, e in sp.get("label_neg", [])]
             if lneg_segs:
                 ax.broken_barh(
                     lneg_segs,
-                    (row_i + 0.27, 0.12),
+                    (row_i + 0.23, 0.13),
                     facecolors="#475569",
                     edgecolors="none",
                     alpha=0.85,
@@ -10930,13 +14242,39 @@ class BaleDialog(QtWidgets.QDialog):
                     label=_leg("Neg Label"),
                 )
 
-        focal = rec.focal_event_for(self._video_preset, self._video_source)
+        id_to_row = {ident: row_i for row_i, ident in enumerate(idents)}
+        for ann in rec.comment_annotations:
+            seg_w = max(12, ann.end - ann.start + 1)
+            if ann.identity is not None and ann.identity in id_to_row:
+                r_i = id_to_row[ann.identity]
+                ax.broken_barh(
+                    [(ann.start, seg_w)],
+                    (r_i - 0.36, 0.12),
+                    facecolors=ann.color,
+                    edgecolors="none",
+                    alpha=0.92,
+                    zorder=5,
+                    label=_leg("Comment / #Tag"),
+                )
+            else:
+                ax.axvspan(
+                    ann.start,
+                    ann.end + 1,
+                    color=ann.color,
+                    alpha=0.14,
+                    zorder=2,
+                    label=_leg("Comment / #Tag"),
+                )
+
+        focal = rec.focal_event_for(
+            self._video_preset, self._video_source, active_tags=self._selected_video_tag_filters
+        )
         if focal.start_frame > 0 or focal.end_frame > 0:
             ax.axvline(
                 focal.start_frame,
                 color="#0F766E",
                 linestyle="--",
-                linewidth=1.4,
+                linewidth=1.3,
                 zorder=6,
                 label=_leg(f"Focal f{focal.start_frame}"),
             )
@@ -10944,62 +14282,109 @@ class BaleDialog(QtWidgets.QDialog):
         if self._video_scrubbed_frame is not None:
             ax.axvline(
                 self._video_scrubbed_frame,
-                color="#0F172A",
-                linewidth=1.8,
+                color="#2C2A26",
+                linewidth=1.5,
                 zorder=7,
                 label=_leg(f"Scrub f{self._video_scrubbed_frame}"),
             )
 
         ax.set_xlim(0, max_f)
-        ax.set_ylim(-0.52, max(0.55, len(idents) - 0.45))
+        ax.set_ylim(-0.55, max(0.55, len(idents) - 0.45))
         ax.set_yticks(range(len(idents)))
         ax.set_yticklabels(
             [self._animal_display_text(rec.video, i) for i in idents],
-            fontsize=9.2,
-            fontweight="bold",
+            fontsize=9.0,
+            fontweight="medium",
+            color="#3F3D38",
         )
-        ax.set_xlabel(
-            f"Frame (0\u2013{max_f} = {max_f / 30.0:.0f}s \u2022 click to scrub)",
-            fontsize=9.2,
-            fontweight="bold",
-            color="#1E293B",
-        )
+        self._insp_video_max_frame = max_f
+        self._insp_video_n_animals = len(idents)
+        self._insp_video_idents = list(idents)
+        _apply_video_timeline_xlabel(ax, max_f, self._current_insp_fig_width_in())
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.grid(True, axis="x", color="#E2E8F0", linewidth=0.8)
+        ax.spines["left"].set_visible(False)
+        ax.spines["bottom"].set_color("#D6D2C9")
+        ax.spines["bottom"].set_linewidth(0.8)
+        ax.tick_params(axis="x", colors=INK_MUTED, labelsize=8.5, length=3, width=0.8)
+        ax.tick_params(axis="y", length=0, colors="#3F3D38", labelsize=9.0)
+        ax.grid(True, axis="x", color="#EFECE6", linewidth=0.6)
+        self._insp_video_legend_active = bool(seen_lbls)
         if seen_lbls:
-            tl_w_in = float(self.insp_canvas.figure.get_figwidth())
-            tl_ncol = min(5 if tl_w_in >= 5.2 else 4, len(seen_lbls))
-            ax.legend(
-                loc="lower left",
-                bbox_to_anchor=(0.0, 1.02),
-                fontsize=8.0,
-                ncol=tl_ncol,
-                frameon=False,
-                handletextpad=0.30,
-                columnspacing=0.80,
-                borderaxespad=0.0,
-            )
+            pad_px, leg_rows = _place_video_timeline_legend(ax, self._current_insp_fig_width_in())
+            self.insp_canvas.set_top_pad_px(pad_px)
+        else:
+            self.insp_canvas.set_top_pad_px(0.0)
+            leg_rows = 0
+        self.insp_canvas.setMaximumHeight(_video_ethogram_target_height(len(idents), leg_rows))
         self.insp_canvas.mark_layout_dirty()
         self.insp_canvas.draw_idle()
 
-    def _on_video_timeline_frame_clicked(self, x_frame: float) -> None:
+    def _on_video_timeline_frame_clicked(
+        self, x_frame: float, *, y_val: float | None = None
+    ) -> None:
         rec = self._get_video_record(self._selected_video_name)
         if rec is None:
             return
         max_f = max(1, (rec.max_track_frames or 1800) - 1)
         target_f = max(0, min(round(x_frame), max_f))
         self._video_scrubbed_frame = target_f
+
+        clicked_ident: int | None = None
+        if y_val is not None and math.isfinite(y_val) and self._insp_video_idents:
+            lane_i = max(0, min(round(y_val), len(self._insp_video_idents) - 1))
+            clicked_ident = int(self._insp_video_idents[lane_i])
+        self._video_scrubbed_identity = clicked_ident
+
         if self._central_widget is not None:
-            loaded = getattr(self._central_widget, "loaded_video", None)
-            if loaded is None or Path(loaded).name != Path(rec.video).name:
-                self._seek_video_in_main_window(rec, frame_zero=True)
+            loaded_name = self._loaded_video_name()
+            controls = getattr(self._central_widget, "_controls", None)
+            curr_ident = (
+                getattr(controls, "current_identity_index", None) if controls is not None else None
+            )
+            ident_mismatch = (
+                clicked_ident is not None
+                and isinstance(curr_ident, int | np.integer)
+                and int(curr_ident) != clicked_ident
+            )
+            if loaded_name is None or loaded_name != Path(rec.video).name:
+                self._seek_video_in_main_window(
+                    rec,
+                    frame_zero=(clicked_ident is None),
+                    target_identity=clicked_ident,
+                    target_frame=target_f,
+                )
+            elif ident_mismatch and hasattr(self._central_widget, "seek_to_bout"):
+                beh_target = self._selected_single_behavior() or (
+                    self._video_report.behavior if self._video_report is not None else ""
+                )
+                self._ignoring_self_seek_signal = True
+                try:
+                    self._central_widget.seek_to_bout(
+                        rec.video,
+                        clicked_ident,
+                        target_f,
+                        None,
+                        beh_target or None,
+                        select_span=False,
+                    )
+                finally:
+                    self._ignoring_self_seek_signal = False
             if hasattr(self._central_widget, "seek_to_frame_only"):
                 self._central_widget.seek_to_frame_only(target_f)
+            if self.auto_mark_viewed_action.isChecked():
+                self._mark_video_seen(rec.video)
             self._request_bring_main_window_to_front()
+        elif self.auto_mark_viewed_action.isChecked():
+            self._mark_video_seen(rec.video)
         self._draw_video_timeline_plot(rec)
+        anim_note = (
+            f" • {self._animal_display_text(rec.video, clicked_ident)}"
+            if clicked_ident is not None
+            else ""
+        )
         self.status_summary_label.setText(
-            f"Scrubbed {_short_video_name(rec.video)} to frame {target_f} ({target_f / 30.0:.1f}s)"
+            f"Scrubbed {_short_video_name(rec.video)}{anim_note} to frame {target_f} ({target_f / 30.0:.1f}s)"
         )
 
     def _seek_video_in_main_window(
@@ -11009,18 +14394,35 @@ class BaleDialog(QtWidgets.QDialog):
         frame_zero: bool = False,
         play_focal: bool = False,
         bring_to_front: bool = False,
+        mark_viewed: bool = True,
+        target_identity: int | None = None,
+        target_frame: int | None = None,
     ) -> None:
         if self._central_widget is None:
             return
+        if mark_viewed and self.auto_mark_viewed_action.isChecked():
+            self._mark_video_seen(rec.video)
         self._video_seek_epoch += 1
-        focal = rec.focal_event_for(self._video_preset, self._video_source)
+        focal = rec.focal_event_for(
+            self._video_preset, self._video_source, active_tags=self._selected_video_tag_filters
+        )
         beh_target = self._selected_single_behavior() or (
             self._video_report.behavior if self._video_report is not None else ""
         )
-        ident = 0 if frame_zero else int(focal.identity)
-        start_f = 0 if frame_zero else int(focal.start_frame)
+        ident = (
+            int(target_identity)
+            if target_identity is not None
+            else (0 if frame_zero else int(focal.identity))
+        )
+        start_f = (
+            int(target_frame)
+            if target_frame is not None
+            else (0 if frame_zero else int(focal.start_frame))
+        )
         end_f = (
-            None if (frame_zero or focal.end_frame <= focal.start_frame) else int(focal.end_frame)
+            None
+            if (frame_zero or target_frame is not None or focal.end_frame <= focal.start_frame)
+            else int(focal.end_frame)
         )
 
         self._ignoring_self_seek_signal = True
@@ -11056,30 +14458,35 @@ class BaleDialog(QtWidgets.QDialog):
         if bring_to_front:
             self._request_bring_main_window_to_front()
 
-    def _on_video_open_clicked(self) -> None:
-        rec = self._get_video_record(self._selected_video_name)
+    def _on_video_open_clicked(self, video_name: str | None = None) -> None:
+        rec = self._get_video_record(video_name or self._selected_video_name)
         if rec is None:
             return
         self._seek_video_in_main_window(rec, frame_zero=False, bring_to_front=True)
-        focal = rec.focal_event_for(self._video_preset, self._video_source)
+        focal = rec.focal_event_for(
+            self._video_preset, self._video_source, active_tags=self._selected_video_tag_filters
+        )
         self.status_summary_label.setText(
             f"Opened {_short_video_name(rec.video)} @ frame {focal.start_frame} ({focal.reason})"
         )
 
-    def _on_video_open_start_clicked(self) -> None:
-        rec = self._get_video_record(self._selected_video_name)
+    def _on_video_open_start_clicked(self, video_name: str | None = None) -> None:
+        rec = self._get_video_record(video_name or self._selected_video_name)
         if rec is None:
             return
         self._video_scrubbed_frame = 0
+        self._video_scrubbed_identity = 0
         self._seek_video_in_main_window(rec, frame_zero=True, bring_to_front=True)
         self._draw_video_timeline_plot(rec)
         self.status_summary_label.setText(f"Opened {_short_video_name(rec.video)} at frame 0")
 
-    def _on_video_play_focal_clicked(self) -> None:
-        rec = self._get_video_record(self._selected_video_name)
+    def _on_video_play_focal_clicked(self, video_name: str | None = None) -> None:
+        rec = self._get_video_record(video_name or self._selected_video_name)
         if rec is None:
             return
-        self._seek_video_in_main_window(rec, frame_zero=False, play_focal=True)
+        self._seek_video_in_main_window(
+            rec, frame_zero=False, play_focal=True, bring_to_front=True
+        )
 
     def _apply_video_name_cohort_in_bout_mode(self, video_name: str) -> None:
         if self._report is None:
@@ -11100,39 +14507,53 @@ class BaleDialog(QtWidgets.QDialog):
         else:
             self._populate_table(auto_fallback_if_clean=True, redraw_scatter_on_change=False)
             self._draw_scatter()
-            self.status_summary_label.setText(
-                f"0 bouts for {_short_video_name(video_name)} in this mode."
-            )
+            vrec = self._get_video_record(video_name)
+            if self._mode == "predict" and vrec is not None and vrec.unlabeled_pred_bouts > 0:
+                self.status_summary_label.setText(
+                    f"0 sampled predictions loaded for {_short_video_name(video_name)} "
+                    f"(increase Max Sampled Predictions above {self._max_pred_bouts} in Settings)."
+                )
+            else:
+                self.status_summary_label.setText(
+                    f"0 bouts for {_short_video_name(video_name)} in this mode."
+                )
 
-    def _on_video_inspect_bouts_clicked(self, target_mode: Literal["audit", "predict"]) -> None:
-        rec = self._get_video_record(self._selected_video_name)
+    def _on_video_inspect_bouts_clicked(
+        self, target_mode: Literal["audit", "predict"], video_name: str | None = None
+    ) -> None:
+        rec = self._get_video_record(video_name or self._selected_video_name)
         if rec is None:
             return
-        video_name = rec.video
+        vname = rec.video
         if target_mode == "predict":
             self.mode_predict_btn.setChecked(True)
-            need_fetch = not self._report_includes_predictions or self._report is None
+            need_fetch = (
+                not self._report_includes_predictions
+                or self._report is None
+                or self._analysis_needed_on_bout_mode
+            )
             if need_fetch:
-                self._pending_select_video_after_refresh = video_name
+                self._pending_select_video_after_refresh = vname
                 self._on_mode_pill_clicked(1)
                 return
             self._on_mode_pill_clicked(1)
-            self._apply_video_name_cohort_in_bout_mode(video_name)
+            self._apply_video_name_cohort_in_bout_mode(vname)
         else:
             self.mode_audit_btn.setChecked(True)
-            if self._report is None:
-                self._pending_select_video_after_refresh = video_name
+            need_fetch = (self._report is None) or self._analysis_needed_on_bout_mode
+            if need_fetch:
+                self._pending_select_video_after_refresh = vname
                 self._on_mode_pill_clicked(0)
                 return
             self._on_mode_pill_clicked(0)
-            self._apply_video_name_cohort_in_bout_mode(video_name)
+            self._apply_video_name_cohort_in_bout_mode(vname)
 
     def _on_video_table_context_menu(self, local_pos: QtCore.QPoint) -> None:
         self._clear_video_table_mouse_press_state()
         if self._video_report is None:
             return
         row = self.video_table.rowAt(local_pos.y())
-        vname = self._selected_video_name
+        vname: str | None = None
         if row >= 0:
             it = self.video_table.item(row, 0)
             if it is not None:
@@ -11143,39 +14564,118 @@ class BaleDialog(QtWidgets.QDialog):
                         self.video_table.selectRow(row)
                     finally:
                         self._suppress_auto_seek = False
-        self._show_video_context_menu(self.video_table.viewport().mapToGlobal(local_pos), vname)
+        self._show_video_context_menu(
+            self.video_table.viewport().mapToGlobal(local_pos), vname, from_scatter=False
+        )
 
-    def _show_video_context_menu(self, global_pos: QtCore.QPoint, video_name: str | None) -> None:
+    def _show_video_context_menu(
+        self,
+        global_pos: QtCore.QPoint,
+        video_name: str | None,
+        *,
+        from_scatter: bool = False,
+    ) -> None:
+        """Build and show context actions for a Videos row or 2D scatter point."""
         menu = QtWidgets.QMenu(self)
         rec = self._get_video_record(video_name)
         if rec is not None:
-            act_open = menu.addAction(f"▶ Open {_short_video_name(rec.video)} in JABS [Enter]")
+            v = rec.video
+            act_open = menu.addAction(f"Open {_short_video_name(v)} in JABS (Enter)")
             act_open.setEnabled(self._central_widget is not None)
-            act_open.triggered.connect(self._on_video_open_clicked)
+            act_open.triggered.connect(lambda _c=False, vn=v: self._on_video_open_clicked(vn))
 
-            act_f0 = menu.addAction("⏮ Open at Frame 0")
+            act_play = menu.addAction("Play Focal Clip (Space)")
+            act_play.setEnabled(self._central_widget is not None)
+            act_play.triggered.connect(
+                lambda _c=False, vn=v: self._on_video_play_focal_clicked(vn)
+            )
+
+            act_f0 = menu.addAction("Open at Frame 0")
             act_f0.setEnabled(self._central_widget is not None)
-            act_f0.triggered.connect(self._on_video_open_start_clicked)
+            act_f0.triggered.connect(lambda _c=False, vn=v: self._on_video_open_start_clicked(vn))
 
             menu.addSeparator()
-            act_p = menu.addAction(f"🔍 Inspect Predicted Bouts ({rec.pred_bout_count})")
-            act_p.setEnabled(rec.pred_bout_count > 0)
-            act_p.triggered.connect(lambda: self._on_video_inspect_bouts_clicked("predict"))
+            if rec.unlabeled_pred_bouts > 0:
+                act_p = menu.addAction(f"Inspect Predicted Bouts ({rec.unlabeled_pred_bouts})")
+                act_p.setEnabled(True)
+            elif rec.pred_bout_count > 0:
+                act_p = menu.addAction("Inspect Predicted Bouts (0 unlabeled)")
+                act_p.setEnabled(False)
+            else:
+                act_p = menu.addAction("Inspect Predicted Bouts (0)")
+                act_p.setEnabled(False)
+            act_p.triggered.connect(
+                lambda _c=False, vn=v: self._on_video_inspect_bouts_clicked("predict", vn)
+            )
 
             act_l = menu.addAction(
-                f"🔍 Audit Human Labels (+{rec.label_pos_bouts} / -{rec.label_neg_bouts})"
+                f"Inspect Human Labels (+{rec.label_pos_bouts} / -{rec.label_neg_bouts})"
             )
             act_l.setEnabled(rec.has_labels)
-            act_l.triggered.connect(lambda: self._on_video_inspect_bouts_clicked("audit"))
+            act_l.triggered.connect(
+                lambda _c=False, vn=v: self._on_video_inspect_bouts_clicked("audit", vn)
+            )
 
-        if self._scatter_view_limits is not None or self._video_lasso_selected:
+            menu.addSeparator()
+            seen_lbl = (
+                "↺ Unmark Video Seen (V)" if self._is_video_seen(v) else "✓ Mark Video Seen (V)"
+            )
+            act_seen = menu.addAction(seen_lbl)
+            act_seen.triggered.connect(lambda _c=False, vn=v: self._toggle_video_seen(vn))
+
+            act_copy_info = menu.addAction("Copy Video Info")
+            act_copy_info.triggered.connect(lambda _c=False, vn=v: self._copy_video_info(vn))
+
+            spans = self._collect_video_panel_spans(rec)
+            if spans:
+                act_copy_all_spans = menu.addAction(f"Copy All Video Bouts ({len(spans)})")
+                act_copy_all_spans.triggered.connect(
+                    lambda _c=False, vn=v: self._copy_video_all_bouts_info(vn)
+                )
+
+            act_copy_vid = menu.addAction("Copy Video Name")
+            act_copy_vid.triggered.connect(lambda _c=False, vn=v: self._copy_video_name(vn))
+
+        sel_videos = sorted(
+            vn for vn in self._video_lasso_selected if self._get_video_record(vn) is not None
+        )
+        if sel_videos:
+            if menu.actions():
+                menu.addSeparator()
+            n_sel = len(sel_videos)
+            act_seen_all = menu.addAction(f"✓ Mark All {n_sel} Selected Videos as Seen")
+            act_seen_all.triggered.connect(
+                lambda _c=False, vns=sel_videos: self._mark_videos_seen(vns)
+            )
+
+            act_copy_all = menu.addAction(f"Copy Info for {n_sel} Selected Videos")
+            act_copy_all.triggered.connect(
+                lambda _c=False, vns=sel_videos: self._copy_videos_info(vns)
+            )
+
+        if menu.actions() and (
+            self._scatter_view_limits is not None
+            or self._video_lasso_selected
+            or self._selected_video_tag_filters is not None
+        ):
             menu.addSeparator()
         if self._scatter_view_limits is not None:
-            act_rz = menu.addAction("⟲ Reset 2D Map Zoom [0]")
+            act_rz = menu.addAction("⟲ Reset 2D Map Zoom (0)")
             act_rz.triggered.connect(self._reset_scatter_zoom)
         if self._video_lasso_selected:
-            act_clr = menu.addAction("✕ Clear Map Selection [Esc]")
+            act_clr = menu.addAction("✕ Clear Map Selection (Esc)")
             act_clr.triggered.connect(self._on_clear_video_map_selection)
+        if self._selected_video_tag_filters is not None:
+            act_tags_clr = menu.addAction("✕ Reset Tag Filters (Esc)")
+            act_tags_clr.triggered.connect(self._on_video_tag_reset_all)
+
+        if from_scatter and bool(self._video_scatter_names):
+            if menu.actions():
+                menu.addSeparator()
+            act_legend = menu.addAction("Show 2D Map Legend")
+            act_legend.setCheckable(True)
+            act_legend.setChecked(self._show_map_legend)
+            act_legend.toggled.connect(self._on_show_map_legend_toggled)
 
         if menu.actions():
             menu.exec(global_pos)
@@ -11198,7 +14698,11 @@ class BaleDialog(QtWidgets.QDialog):
             rec = by_name.get(vname)
             if rec is None:
                 continue
-            focal = rec.focal_event_for(self._video_preset, self._video_source)
+            focal = rec.focal_event_for(
+                self._video_preset,
+                self._video_source,
+                active_tags=self._selected_video_tag_filters,
+            )
             end_f = focal.end_frame if focal.end_frame >= focal.start_frame else focal.start_frame
             hits.append(
                 SearchHit(
@@ -11215,6 +14719,7 @@ class BaleDialog(QtWidgets.QDialog):
         preset_txt = self.videos_preset_combo.currentText()
         desc = f"Video Screener: {preset_txt} ({len(hits)} videos)"
         self._central_widget.load_custom_search_queue(hits, description=desc)
+        self._request_bring_main_window_to_front()
         self.status_summary_label.setText(
             f"Sent {len(hits)} videos to JABS Search Bar (< Prev | Next >)"
         )
@@ -11275,11 +14780,17 @@ class BaleDialog(QtWidgets.QDialog):
             win.menu_handlers.open_user_guide("bale.md")
             return
         if self._standalone_help_dialog is None:
-            self._standalone_help_dialog = UserGuideDialog(
-                "JABS", parent=None, initial_page="bale.md"
-            )
+            help_dlg = UserGuideDialog("JABS", parent=None, initial_page="bale.md")
+            help_dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            help_dlg.destroyed.connect(self._on_standalone_help_destroyed)
+            self._standalone_help_dialog = help_dlg
         else:
             self._standalone_help_dialog.show_page("bale.md")
         self._standalone_help_dialog.show()
         self._standalone_help_dialog.raise_()
         self._standalone_help_dialog.activateWindow()
+
+    def _on_standalone_help_destroyed(self, destroyed_obj: object | None = None) -> None:
+        """Clear cached help dialog reference only when the destroyed instance matches."""
+        if self._standalone_help_dialog is None or destroyed_obj is self._standalone_help_dialog:
+            self._standalone_help_dialog = None

@@ -655,7 +655,7 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         assert central._selection_end == 52
 
         # ---- A2. Real Mouse Clicks on Arena Spatial Map -> Full MainWindow / Player Sync ----
-        dlg.arena_map_btn.click()
+        dlg.map_view_cage_btn.click()
         _wait_until(
             qapp,
             lambda: (
@@ -736,8 +736,8 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
             assert len(e2e_raise_calls) >= 1
             assert len(e2e_activate_calls) >= 1
 
-        # Toggle Arena back off before remaining E2E flow
-        dlg.arena_map_btn.click()
+        # Switch back to Similarity Map before remaining E2E flow
+        dlg.map_view_sim_btn.click()
         assert dlg._proj_method == "pca"
         qapp.processEvents()
 
@@ -783,8 +783,12 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         _select_bout_in_dialog(dlg, b_mis)
         QTest.qWait(60)
         qapp.processEvents()
+        # Passive row selection seeks JABS without marking Seen; playing the clip marks Seen
+        assert records[b_mis].bout_id not in dlg._reviewed_bout_ids
+        dlg._on_play_clip_clicked()
+        qapp.processEvents()
 
-        # [1] Keep stays pinned (auto_advance is False), upgrades auto-Examined -> Kept, and undoes cleanly
+        # [1] Keep stays pinned (auto_advance is False), upgrades auto-Seen -> Kept, and undoes cleanly
         assert records[b_mis].bout_id in dlg._examined_only_bout_ids
         dlg._on_primary_action_1_clicked()
         assert dlg._selected_bout_idx == b_mis
@@ -977,7 +981,7 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         )
 
         # Send queue to JABS Search Bar & step with Next > (100 ms debounce!)
-        dlg.send_queue_btn.click()
+        dlg.send_queue_action.trigger()
         QTest.qWait(180)
         qapp.processEvents()
         sb = central._search_bar_widget
