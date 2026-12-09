@@ -7,6 +7,8 @@ import logging
 from PySide6 import QtCore, QtGui, QtSvg
 from PySide6.QtCore import Qt
 
+from jabs.bale.models import BALE_MPL_RC as BALE_MPL_RC
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -39,30 +41,6 @@ AMBER_TEXT = "#92400E"
 SLATE_BLUE_ACCENT = "#3E5C76"
 SLATE_STEEL_ACCENT = "#4D6B88"
 PLUM_TAG_TEXT = "#6B4E71"
-
-BALE_MPL_RC: dict[str, object] = {
-    "font.family": "sans-serif",
-    "font.sans-serif": [
-        "Helvetica Neue",
-        "Segoe UI",
-        "Liberation Sans",
-        "Noto Sans",
-        "Arial",
-        "DejaVu Sans",
-    ],
-    "font.weight": "regular",
-    "axes.titleweight": "medium",
-    "axes.labelweight": "regular",
-    "axes.edgecolor": "#D6D2C9",
-    "axes.linewidth": 0.8,
-    "xtick.color": INK_MUTED,
-    "ytick.color": INK_MUTED,
-    "text.color": INK_PRIMARY,
-    "axes.labelcolor": INK_SECONDARY,
-    "axes.titlecolor": INK_PRIMARY,
-    "grid.color": "#EFECE6",
-    "grid.linewidth": 0.6,
-}
 
 # ---------------------------------------------------------------------------
 # Stylesheets

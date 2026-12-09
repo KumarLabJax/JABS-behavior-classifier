@@ -5570,6 +5570,18 @@ class BaleDialog(QtWidgets.QDialog):
             return list(v_rec.comment_annotations)
         return []
 
+    def _bout_matching_comment_annotations(self, rec: BoutRecord) -> list[VideoCommentAnnotation]:
+        """Return timeline comment and `#hashtag` annotations overlapping `rec`."""
+        return [
+            ann
+            for ann in self._video_comment_annotations_for(rec.video)
+            if ann.matches_bout(
+                identity=rec.identity,
+                start_frame=rec.start_frame,
+                end_frame=rec.end_frame,
+            )
+        ]
+
     def _available_tag_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
         """Build Hashtags & Comments rows across `eligible` bouts; empty if none exist."""
         if self._report is None:
@@ -5579,7 +5591,7 @@ class BaleDialog(QtWidgets.QDialog):
         colors: dict[str, str] = {}
         untagged_cnt = 0
         for gi in eligible:
-            anns = self._video_comment_annotations_for(records[gi].video)
+            anns = self._bout_matching_comment_annotations(records[gi])
             if not anns:
                 untagged_cnt += 1
                 continue
@@ -6941,7 +6953,7 @@ class BaleDialog(QtWidgets.QDialog):
         if not self._selected_tag_filters:
             return False
         rec = self._report.feature_matrix.records[b_idx]
-        anns = self._video_comment_annotations_for(rec.video)
+        anns = self._bout_matching_comment_annotations(rec)
         if not anns:
             return UNTAGGED_FILTER_KEY in self._selected_tag_filters
         b_tags = {ht for ann in anns for ht in ann.hashtags}
@@ -6989,7 +7001,7 @@ class BaleDialog(QtWidgets.QDialog):
         emb = self._report.embedding
         anim_txt = self._animal_display_text(r.video, r.identity).lower()
         anim_num = anim_txt.removeprefix("animal ").strip()
-        anns = self._video_comment_annotations_for(r.video)
+        anns = self._bout_matching_comment_annotations(r)
         comment_txt = build_comment_search_text(anns) if anns else ""
         if (
             q in r.video.lower()

@@ -5517,13 +5517,14 @@ def test_bale_hashtag_and_comment_filtering_across_videos_and_bouts(tmp_path: Pa
         dlg._on_analysis_finished(rep, included_preds=True)
         QtWidgets.QApplication.processEvents()
 
-        # Labels tab: Hashtags section present, Any Tag / solo / search / reset work
+        # Labels tab: Hashtags section present, overlap-scoped Any Tag / solo / untagged / search / reset work
         dlg._set_queue_filter("all", redraw=True)
         QtWidgets.QApplication.processEvents()
         bout_spec = dlg._build_category_filter_spec()
         tag_secs = [s for s in bout_spec["sections"] if s["group"] == "tag"]
         assert len(tag_secs) == 1
-        assert any(r["key"] == "s1_huddle_sleep_fp" for r in tag_secs[0]["rows"])
+        s1_row = next(r for r in tag_secs[0]["rows"] if r["key"] == "s1_huddle_sleep_fp")
+        assert s1_row["count"] == 1
         assert any(r["key"] == UNTAGGED_FILTER_KEY for r in tag_secs[0]["rows"])
 
         dlg._on_filter_section_extra("tag")
@@ -5538,26 +5539,47 @@ def test_bale_hashtag_and_comment_filtering_across_videos_and_bouts(tmp_path: Pa
 
         dlg._on_filter_item_soloed("tag", "s1_huddle_sleep_fp")
         QtWidgets.QApplication.processEvents()
-        assert {
-            dlg._report.feature_matrix.records[
-                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
-            ].video
-            for r in range(dlg.table.rowCount())
-        } == {"cage_00.mp4"}
+        assert dlg.table.rowCount() == 1
+        solo_rec = dlg._report.feature_matrix.records[
+            int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        ]
+        assert solo_rec.video == "cage_00.mp4"
+        assert solo_rec.identity == 0
+        assert solo_rec.start_frame <= 88 and solo_rec.end_frame >= 52
         assert dlg.card_tags_lbl.isVisible()
         assert "#s1_huddle_sleep_fp" in dlg.card_tags_lbl.text()
+
+        # Non-overlapping bouts on the same tagged video remain eligible under UNTAGGED_FILTER_KEY
+        dlg._on_filter_item_soloed("tag", UNTAGGED_FILTER_KEY)
+        QtWidgets.QApplication.processEvents()
+        untagged_c0 = [
+            dlg._report.feature_matrix.records[
+                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            ]
+            for r in range(dlg.table.rowCount())
+            if dlg._report.feature_matrix.records[
+                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
+            ].video
+            == "cage_00.mp4"
+        ]
+        assert len(untagged_c0) >= 1
+        assert all(
+            not (r.identity == 0 and r.start_frame <= 88 and r.end_frame >= 52)
+            for r in untagged_c0
+        )
 
         dlg._on_filter_reset_all()
         QtWidgets.QApplication.processEvents()
         dlg.search_input.setText("#s5_role_ambiguity")
         dlg._flush_bout_search_if_pending()
         QtWidgets.QApplication.processEvents()
-        assert {
-            dlg._report.feature_matrix.records[
-                int(dlg.table.item(r, 0).data(Qt.ItemDataRole.UserRole))
-            ].video
-            for r in range(dlg.table.rowCount())
-        } == {"cage_01.mp4"}
+        assert dlg.table.rowCount() == 1
+        hit_rec = dlg._report.feature_matrix.records[
+            int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        ]
+        assert hit_rec.video == "cage_01.mp4"
+        assert hit_rec.identity == 0
+        assert hit_rec.start_frame <= 455 and hit_rec.end_frame >= 405
         dlg.search_input.clear()
         dlg._flush_bout_search_if_pending()
 

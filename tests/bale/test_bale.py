@@ -3586,18 +3586,45 @@ def test_recompute_preserves_comments_bout_record_origin_export_filter_and_label
     assert rec_mut.origin_class_name == rec0.class_name
     assert rec_mut.origin_is_positive == rec0.is_positive
 
-    # 3. export_bale_summary_figure respects exclude_bout_ids and All Classes suptitle
+    # 3. export_bale_summary_figure respects exclude_bout_ids, All Classes suptitle, and shared BALE_MPL_RC
+    import matplotlib
+
+    from jabs.bale.models import BALE_MPL_RC
+
+    captured_rcs: list[dict[str, object]] = []
+    orig_rc_context = matplotlib.rc_context
+
+    def _spy_rc_context(rc: dict[str, object] | None = None, *args: object, **kwargs: object):
+        if isinstance(rc, dict):
+            captured_rcs.append(dict(rc))
+        return orig_rc_context(rc, *args, **kwargs)
+
     all_mc_rep = dc_replace(rep, include_all_multiclass=True)
     out_png = tmp_path / "summary.png"
     out_svg = tmp_path / "summary.svg"
     excl_ids = {r.bout_id for r in rep.feature_matrix.records[:2]}
-    export_bale_summary_figure(
-        all_mc_rep,
-        out_png,
-        out_svg,
-        projection="pca",
-        exclude_bout_ids=excl_ids,
-    )
+    monkeypatch_rc = matplotlib.rc_context
+    matplotlib.rc_context = _spy_rc_context
+    try:
+        export_bale_summary_figure(
+            all_mc_rep,
+            out_png,
+            out_svg,
+            projection="pca",
+            exclude_bout_ids=excl_ids,
+        )
+    finally:
+        matplotlib.rc_context = monkeypatch_rc
+    assert len(captured_rcs) == 1
+    assert captured_rcs[0]["font.sans-serif"] == BALE_MPL_RC["font.sans-serif"]
+    assert captured_rcs[0]["svg.fonttype"] == "none"
+    assert captured_rcs[0]["figure.facecolor"] == "#FFFFFF"
+    try:
+        from jabs.ui.dialogs.bale_theme import BALE_MPL_RC as THEME_MPL_RC
+
+        assert THEME_MPL_RC is BALE_MPL_RC
+    except ImportError:
+        pass
     svg_txt = out_svg.read_text(encoding="utf-8")
     assert "All Classes" in svg_txt
     expected_lbl_count = sum(

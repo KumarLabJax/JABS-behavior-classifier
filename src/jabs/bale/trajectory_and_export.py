@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from jabs.bale.models import BaleReport
+from jabs.bale.models import BALE_MPL_RC, BaleReport
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -363,7 +363,7 @@ def export_bale_summary_figure(
     """Export a publication-grade 4-panel BALE (Bout & Label Explorer) summary figure (`.png` + `.svg`).
 
     Follows the restrained scientific design system:
-    - Compact `14.0 x 8.8 in` canvas with large `Arial`/`Helvetica` typography
+    - Compact `14.0 x 8.8 in` canvas with the shared cross-platform `BALE_MPL_RC` font stack
     - Editable vector `<text>` elements in `.svg` (`svg.fonttype = 'none'`, `pdf.fonttype = 42`)
     - Restrained Navy (`#1E40AF`), Slate Teal (`#0F766E`), and Crimson (`#B91C1C`) palette
     """
@@ -372,9 +372,8 @@ def export_bale_summary_figure(
     png_path.parent.mkdir(parents=True, exist_ok=True)
     svg_path.parent.mkdir(parents=True, exist_ok=True)
 
-    rc_overrides = {
-        "font.family": "sans-serif",
-        "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+    rc_overrides: dict[str, object] = {
+        **BALE_MPL_RC,
         "font.size": 12.0,
         "axes.titlesize": 14.5,
         "axes.titleweight": "bold",
