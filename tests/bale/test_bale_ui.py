@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from jabs.bale import run_bale
+from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
 from jabs.core.enums import ClassifierMode
 
 try:
@@ -23,6 +24,16 @@ try:
     from PySide6.QtCore import Qt
 
     from jabs.ui.dialogs.bale_dialog import BaleDialog, _short_video_name
+    from jabs.ui.dialogs.bale_theme import (
+        BALE_MPL_RC as THEME_MPL_RC,
+    )
+    from jabs.ui.dialogs.bale_theme import (
+        ISSUE_SEVERITY_STYLES,
+        cv_badge_qss,
+        diagnosis_banner_qss,
+        make_monochrome_svg_icon,
+        make_sub_pill,
+    )
 
     sys.path.insert(0, str(Path(__file__).parent))
     from test_bale import _build_synthetic_explorer_project
@@ -4862,6 +4873,45 @@ def test_bale_predict_scatter_legend_matches_reviewed_state_filter(tmp_path: Pat
         assert all(not lbl.startswith("Flagged ") for lbl in labels_all)
         if n_unrev > 0:
             assert f"Predicted Turn_Left ({n_unrev})" in labels_all
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bale_theme_tokens_severity_styles_and_widget_factories(tmp_path: Path) -> None:
+    """Verify theme parity, semantic severity lookup, and PR 2 widget helpers."""
+    _ensure_qapp()
+    assert THEME_MPL_RC is PLOT_STYLE_MPL_RC
+    for sev_key, style in ISSUE_SEVERITY_STYLES.items():
+        qss = diagnosis_banner_qss(sev_key)
+        assert style.accent_hex in qss
+        assert style.bg_hex in qss
+
+    badge_warn = cv_badge_qss("warn")
+    assert ISSUE_SEVERITY_STYLES["warn"].text_hex in badge_warn
+    assert ISSUE_SEVERITY_STYLES["ok"].bg_hex in cv_badge_qss("ok")
+
+    pill = make_sub_pill("Demo", tooltip="Tip", checked=True)
+    assert pill.objectName() == "subPill"
+    assert pill.isCheckable() is True
+    assert pill.isChecked() is True
+
+    icon = make_monochrome_svg_icon("zoom_in", size=14)
+    assert not icon.isNull()
+
+    proj, _ = _build_synthetic_explorer_project(tmp_path / "theme_proj")
+    rep = run_bale(proj, "Grooming", include_predictions=False, compute_mds=False)
+    dlg = BaleDialog(proj, central_widget=MagicMock())
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(rep, included_preds=False)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.objectName() == "baleDialog"
+        assert dlg._bale_root.objectName() == "baleRoot"
+        _badge, _fix, _diag, severity = dlg._describe_bout_issue(0)
+        assert severity in ISSUE_SEVERITY_STYLES
     finally:
         dlg.close()
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
