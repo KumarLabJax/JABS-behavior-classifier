@@ -1620,6 +1620,31 @@ def test_examined_bout_store_persistence_overlap_and_reset(tmp_path: Path) -> No
     assert reloaded.count() == 0
 
 
+def test_examined_bout_store_video_seen_persistence_and_scoped_clear(tmp_path: Path) -> None:
+    """`ExaminedBoutStore` persists whole-video Seen checkmarks by behavior and supports scoped clear."""
+    from jabs.bale import ExaminedBoutStore
+
+    store = ExaminedBoutStore(tmp_path)
+    store.mark_video("/tmp/study_1.cage_01.top.mp4", "Grooming")
+    store.mark_video("study_1.cage_02.top.mp4", "Rearing")
+    assert store.is_video_seen("study_1.cage_01.top.mp4", "Grooming")
+    assert not store.is_video_seen("study_1.cage_01.top.mp4", "Rearing")
+    assert store.count(behavior="Grooming") == 1
+    assert store.count() == 2
+
+    reloaded = ExaminedBoutStore(tmp_path)
+    assert reloaded.seen_videos_for_behavior("Grooming") == {"study_1.cage_01.top.mp4"}
+    assert reloaded.seen_videos_for_behavior("Rearing") == {"study_1.cage_02.top.mp4"}
+
+    assert reloaded.unmark_video("study_1.cage_01.top.mp4", "Grooming") is not None
+    assert not reloaded.is_video_seen("study_1.cage_01.top.mp4", "Grooming")
+
+    reloaded.mark_video("study_1.cage_01.top.mp4", "Grooming")
+    assert reloaded.clear(behavior="Grooming") == 1
+    assert reloaded.seen_videos_for_behavior("Grooming") == set()
+    assert reloaded.seen_videos_for_behavior("Rearing") == {"study_1.cage_02.top.mp4"}
+
+
 def test_video_screener_binary_high_frames_bouts_zero_and_50k_buckets(tmp_path: Path) -> None:
     """Verify zero-Parquet whole-video scanning finds high-frame, high-bout, zero-behavior, and 50k E1-E5 outliers."""
     from jabs.bale import filter_video_records, summarize_project_videos
@@ -3377,3 +3402,571 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
     assert entry["num_frames"] == n_frames
     assert entry["pos_spans"] == [(10, 40)]
     assert entry["neg_spans"] == [(60, 90)]
+
+
+def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
+    """Verify `#hashtag` & comment parsing, system tag exclusion, and screener tag filtering."""
+    from jabs.bale import (
+        UNTAGGED_FILTER_KEY,
+        filter_video_records,
+        load_project_comment_annotations,
+        summarize_project_videos,
+    )
+    from jabs.bale.comment_tags import (
+        build_comment_search_text,
+        extract_comment_annotations_from_doc,
+        format_comment_summary,
+    )
+
+    doc = {
+        "annotations": [
+            {
+                "start": 100,
+                "end": 220,
+                "tag": "s1_huddle_sleep_fp",
+                "color": "#B91C1C",
+                "description": "Huddle pile check",
+                "identity": 1,
+            },
+            {
+                "start": 300,
+                "end": 350,
+                "tag": "note",
+                "color": "#6D28D9",
+                "description": "Suspect dyad #s5_role_ambiguity near wall",
+                "identity": 0,
+            },
+            {
+                "start": 400,
+                "end": 420,
+                "tag": "remap-split",
+                "color": "#000000",
+                "description": "Internal system remap marker",
+                "identity": 0,
+            },
+            {
+                "start": True,
+                "end": 50,
+                "tag": "bad_bool",
+                "color": "#111111",
+            },
+        ]
+    }
+    parsed = extract_comment_annotations_from_doc(doc)
+    assert len(parsed) == 2
+    assert parsed[0].hashtags == ("s1_huddle_sleep_fp",)
+    assert parsed[0].identity == 1
+    assert parsed[1].tag == "s5_role_ambiguity"
+    assert parsed[1].hashtags == ("s5_role_ambiguity",)
+    assert "huddle pile check" in build_comment_search_text(parsed)
+    assert "#s5_role_ambiguity" in build_comment_search_text(parsed)
+    compact, multi = format_comment_summary(parsed, bout_identity=0, bout_start=295, bout_end=355)
+    assert compact.startswith("#s5_role_ambiguity")
+    assert "#s1_huddle_sleep_fp" in multi
+
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    anno_dir = proj_dir / "jabs" / "annotations"
+
+    # cage_00: explicit tag only (missing `hashtags` list field, like 48 Round-6 JSONs)
+    d0 = json.loads((anno_dir / "cage_00.json").read_text())
+    d0["annotations"] = [doc["annotations"][0]]
+    (anno_dir / "cage_00.json").write_text(json.dumps(d0))
+
+    # cage_01: note with inline #hashtag in description
+    d1 = json.loads((anno_dir / "cage_01.json").read_text())
+    d1["annotations"] = [doc["annotations"][1]]
+    (anno_dir / "cage_01.json").write_text(json.dumps(d1))
+
+    # cage_02: only system tag (must count as untagged!)
+    d2 = json.loads((anno_dir / "cage_02.json").read_text())
+    d2["annotations"] = [doc["annotations"][2]]
+    (anno_dir / "cage_02.json").write_text(json.dumps(d2))
+
+    # Add an unlabeled annotated video with `#s7_cross_study_extreme`
+    (anno_dir / "cage_unlbl.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "file": "cage_unlbl.mp4",
+                "num_frames": 600,
+                "labels": {},
+                "unfragmented_labels": {},
+                "annotations": [
+                    {
+                        "start": 45,
+                        "end": 180,
+                        "tag": "s7_cross_study_extreme",
+                        "color": "#475569",
+                        "description": "Cross study extreme clip",
+                        "identity": 2,
+                        "hashtags": ["s7_cross_study_extreme"],
+                    }
+                ],
+            }
+        )
+    )
+
+    loaded = load_project_comment_annotations(proj)
+    assert set(loaded.keys()) == {"cage_00.mp4", "cage_01.mp4", "cage_unlbl.mp4"}
+
+    rep = run_bale(proj, "Grooming", include_predictions=False, compute_mds=False)
+    assert set(rep.video_comment_annotations.keys()) == {
+        "cage_00.mp4",
+        "cage_01.mp4",
+        "cage_unlbl.mp4",
+    }
+
+    vrep = summarize_project_videos(proj, "Grooming")
+    df = vrep.to_dataframe()
+    assert "hashtags" in df.columns
+    assert "#s1_huddle_sleep_fp" in set(df["hashtags"])
+
+    tagged_all = filter_video_records(vrep.records, preset="has_comment")
+    assert {r.video for r in tagged_all} == {"cage_00.mp4", "cage_01.mp4", "cage_unlbl.mp4"}
+
+    by_s1 = filter_video_records(vrep.records, tags={"s1_huddle_sleep_fp"})
+    assert [r.video for r in by_s1] == ["cage_00.mp4"]
+    focal = by_s1[0].focal_event_for("all", "predictions", active_tags={"s1_huddle_sleep_fp"})
+    assert (focal.identity, focal.start_frame, focal.end_frame) == (1, 100, 220)
+    assert "#s1_huddle_sleep_fp" in focal.reason
+
+    untagged = filter_video_records(vrep.records, tags={UNTAGGED_FILTER_KEY})
+    assert {r.video for r in untagged} == {
+        "cage_02.mp4",
+        "cage_03.mp4",
+        "cage_04.mp4",
+        "cage_05.mp4",
+    }
+
+    unlbl_tagged = filter_video_records(
+        vrep.records, unlabeled_only=True, tags={"s7_cross_study_extreme"}
+    )
+    assert [r.video for r in unlbl_tagged] == ["cage_unlbl.mp4"]
+    desc_search = filter_video_records(vrep.records, text_query="cross study extreme")
+    assert [r.video for r in desc_search] == ["cage_unlbl.mp4"]
+    clear_bout_extractor_cache()
+
+
+def test_recompute_preserves_comments_bout_record_origin_export_filter_and_label_focal(
+    tmp_path: Path,
+) -> None:
+    """Verify warm recompute, BoutRecord origin fields, export filtering, and comment focal fallback."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale import VideoCommentAnnotation, VideoSummaryRecord, export_bale_summary_figure
+    from jabs.bale.video_screener import VideoFocalEvent
+
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "bale_core_fixes")
+    anno_dir = proj_dir / "jabs" / "annotations"
+    d0 = json.loads((anno_dir / "cage_00.json").read_text())
+    d0["annotations"] = [
+        {
+            "start": 100,
+            "end": 180,
+            "tag": "s1_huddle_sleep_fp",
+            "color": "#475569",
+            "description": "Check posture",
+            "identity": 0,
+            "hashtags": ["s1_huddle_sleep_fp"],
+        }
+    ]
+    (anno_dir / "cage_00.json").write_text(json.dumps(d0))
+
+    rep = run_bale(proj, "Grooming", include_predictions=False, compute_mds=False)
+    assert "cage_00.mp4" in rep.video_comment_annotations
+
+    # 1. recompute_embedding_only preserves video_comment_annotations
+    warm = recompute_embedding_only(rep, space="unsupervised", forced_k=2)
+    assert warm.video_comment_annotations == rep.video_comment_annotations
+
+    # 2. BoutRecord preserves origin_class_name and origin_is_positive across dataclasses.replace
+    rec0 = rep.feature_matrix.records[0]
+    assert rec0.origin_class_name == rec0.class_name
+    assert rec0.origin_is_positive == rec0.is_positive
+    rec_mut = dc_replace(rec0, class_name="FlippedClass", is_positive=not rec0.is_positive)
+    assert rec_mut.origin_class_name == rec0.class_name
+    assert rec_mut.origin_is_positive == rec0.is_positive
+
+    # 3. export_bale_summary_figure respects exclude_bout_ids, All Classes suptitle, and shared BALE_MPL_RC
+    import matplotlib
+
+    from jabs.bale.models import BALE_MPL_RC
+
+    captured_rcs: list[dict[str, object]] = []
+    orig_rc_context = matplotlib.rc_context
+
+    def _spy_rc_context(rc: dict[str, object] | None = None, *args: object, **kwargs: object):
+        if isinstance(rc, dict):
+            captured_rcs.append(dict(rc))
+        return orig_rc_context(rc, *args, **kwargs)
+
+    all_mc_rep = dc_replace(rep, include_all_multiclass=True)
+    out_png = tmp_path / "summary.png"
+    out_svg = tmp_path / "summary.svg"
+    excl_ids = {r.bout_id for r in rep.feature_matrix.records[:2]}
+    monkeypatch_rc = matplotlib.rc_context
+    matplotlib.rc_context = _spy_rc_context
+    try:
+        export_bale_summary_figure(
+            all_mc_rep,
+            out_png,
+            out_svg,
+            projection="pca",
+            exclude_bout_ids=excl_ids,
+        )
+    finally:
+        matplotlib.rc_context = monkeypatch_rc
+    assert len(captured_rcs) == 1
+    assert captured_rcs[0]["font.sans-serif"] == BALE_MPL_RC["font.sans-serif"]
+    assert captured_rcs[0]["svg.fonttype"] == "none"
+    assert captured_rcs[0]["figure.facecolor"] == "#FFFFFF"
+    svg_txt = out_svg.read_text(encoding="utf-8")
+    assert "All Classes" in svg_txt
+    expected_lbl_count = sum(
+        1
+        for r in rep.feature_matrix.records
+        if r.source == "labeled" and r.bout_id not in excl_ids
+    )
+    assert f"{expected_lbl_count} Labeled" in svg_txt
+
+    # 4. VideoSummaryRecord.focal_event_for(..., source="labels") falls back to comment in `all` preset
+    vrec = VideoSummaryRecord(
+        video="cage_comment_only.mp4",
+        comment_annotations=(
+            VideoCommentAnnotation(
+                start=200,
+                end=260,
+                tag="edge",
+                color="#475569",
+                description="Note",
+                identity=1,
+                hashtags=("edge",),
+            ),
+        ),
+        focal_events={"comment": VideoFocalEvent(1, 200, 260, "#edge (61f)")},
+    )
+    ev = vrec.focal_event_for("all", "labels")
+    assert (ev.identity, ev.start_frame, ev.end_frame) == (1, 200, 260)
+    assert "#edge" in ev.reason
+
+
+def test_apply_batch_bout_edits_once_per_video_atomic_undo_and_cv_guard(tmp_path: Path) -> None:
+    """Verify `apply_batch_bout_edits` writes once per video and undoes atomically."""
+    from types import SimpleNamespace
+
+    from jabs.bale import (
+        BatchBoutEditItem,
+        apply_batch_bout_edits,
+        evaluate_batch_cv_group_impact,
+    )
+    from jabs.project import TrackLabels, VideoLabels
+
+    lbl_none = int(TrackLabels.Label.NONE.value)
+    lbl_pos = int(TrackLabels.Label.BEHAVIOR.value)
+    lbl_neg = int(TrackLabels.Label.NOT_BEHAVIOR.value)
+
+    # 1. Binary batch: 2 bouts in vid_a + 1 bout in vid_b -> exactly 2 save calls per batch/undo/redo
+    labels_by_vid = {
+        "vid_a.mp4": VideoLabels("vid_a.mp4", 400),
+        "vid_b.mp4": VideoLabels("vid_b.mp4", 400),
+    }
+    labels_by_vid["vid_a.mp4"].get_track_labels("0", "Grooming").label_behavior(300, 340)
+    labels_by_vid["vid_b.mp4"].get_track_labels("1", "Grooming").label_behavior(10, 40)
+
+    proj = MagicMock()
+    proj.settings_manager.classifier_mode = ClassifierMode.BINARY
+    proj.settings_manager.behavior_names = ["Grooming"]
+    proj.settings_manager.is_video_excluded.return_value = False
+    proj.settings_manager.cv_grouping_strategy = None
+    proj.video_manager.videos = ["vid_a.mp4", "vid_b.mp4"]
+    proj.video_manager.load_video_labels.side_effect = lambda v, _p=None: labels_by_vid[v]
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=400)
+    proj.session_tracker = None
+
+    undo_stack = BaleUndoStack()
+    saved_events: list[str] = []
+
+    def _on_saved(v: str, _vl: VideoLabels) -> None:
+        saved_events.append(v)
+
+    items = [
+        BatchBoutEditItem("vid_a.mp4", 0, "Grooming", 20, 50, True, source_is_predicted=True),
+        BatchBoutEditItem("vid_a.mp4", 0, "Grooming", 100, 130, True, source_is_predicted=True),
+        BatchBoutEditItem("vid_b.mp4", 1, "Grooming", 10, 40, True, source_is_predicted=False),
+    ]
+    snap = apply_batch_bout_edits(
+        proj,
+        "Grooming",
+        items,
+        batch_action="set_not_behavior",
+        target_behavior="Grooming",
+        undo_stack=undo_stack,
+        on_video_labels_saved=_on_saved,
+    )
+    assert len(snap.snapshots) == 3
+    assert proj.save_annotations.call_count == 2
+    assert saved_events == ["vid_a.mp4", "vid_b.mp4"]
+    assert undo_stack.can_undo
+
+    arr_a = labels_by_vid["vid_a.mp4"].get_track_labels("0", "Grooming").get_labels()
+    arr_b = labels_by_vid["vid_b.mp4"].get_track_labels("1", "Grooming").get_labels()
+    assert int(arr_a[25]) == lbl_neg
+    assert int(arr_a[115]) == lbl_neg
+    assert int(arr_a[320]) == lbl_pos  # untouched positive bout outside batch
+    assert int(arr_b[20]) == lbl_neg  # flipped from positive to not-behavior
+
+    # Atomic 1-step Undo restores all 3 bouts and writes each video once
+    proj.save_annotations.reset_mock()
+    saved_events.clear()
+    undo_stack.undo(proj, on_video_labels_saved=_on_saved)
+    assert proj.save_annotations.call_count == 2
+    assert saved_events == ["vid_a.mp4", "vid_b.mp4"]
+    assert int(arr_a[25]) == lbl_none
+    assert int(arr_a[115]) == lbl_none
+    assert int(arr_a[320]) == lbl_pos
+    assert int(arr_b[20]) == lbl_pos
+
+    # Redo re-applies in 1 step
+    proj.save_annotations.reset_mock()
+    undo_stack.redo(proj, on_video_labels_saved=_on_saved)
+    assert proj.save_annotations.call_count == 2
+    assert int(arr_a[25]) == lbl_neg
+    assert int(arr_b[20]) == lbl_neg
+
+    # 2. Combined batch CV impact guard triggers when cumulative clears drop below 15 tracks
+    track_counts = {(f"v{i:02d}.mp4", 0): (25, 25) for i in range(16)}
+    drop_items = [
+        BatchBoutEditItem(f"v{i:02d}.mp4", 0, "Grooming", 10, 34, True, source_is_predicted=False)
+        for i in range(3)
+    ]
+    impact = evaluate_batch_cv_group_impact(
+        proj,
+        "Grooming",
+        drop_items,
+        batch_action="clear_label",
+        precomputed_track_counts=track_counts,
+    )
+    assert impact.before_groups == 16
+    assert impact.after_groups == 13
+    assert impact.safe_to_apply is False
+    assert "Dual-Class CV" in (impact.warning_message or "")
+
+    # 3. Multi-Class clear_label wipes all class tracks on touched spans and restores cleanly
+    mc_vid = VideoLabels("mc.mp4", 200)
+    mc_vid.get_track_labels("0", "Turn_Left").label_behavior(20, 40)
+    mc_vid.get_track_labels("0", "Turn_Right").label_behavior(80, 100)
+    mc_proj = MagicMock()
+    mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    mc_proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
+    mc_proj.video_manager.load_video_labels.return_value = mc_vid
+    mc_proj.load_pose_est.return_value = SimpleNamespace(num_frames=200)
+    mc_proj.session_tracker = None
+    mc_undo = BaleUndoStack()
+    mc_items = [
+        BatchBoutEditItem("mc.mp4", 0, "Turn_Left", 20, 40, True, source_is_predicted=False),
+        BatchBoutEditItem("mc.mp4", 0, "Turn_Right", 80, 100, True, source_is_predicted=False),
+    ]
+    apply_batch_bout_edits(
+        mc_proj,
+        "Turn_Left",
+        mc_items,
+        batch_action="clear_label",
+        undo_stack=mc_undo,
+    )
+    assert mc_proj.save_annotations.call_count == 1
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_none
+    assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[90]) == lbl_none
+    mc_undo.undo(mc_proj)
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
+    assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[90]) == lbl_pos
+
+    # 4. clear_label leaves predicted items untouched on disk (matches CV guard)
+    mc_proj.save_annotations.reset_mock()
+    pred_only_snap = apply_batch_bout_edits(
+        mc_proj,
+        "Turn_Left",
+        [BatchBoutEditItem("mc.mp4", 0, "Turn_Left", 20, 40, True, source_is_predicted=True)],
+        batch_action="clear_label",
+        undo_stack=mc_undo,
+    )
+    assert pred_only_snap.snapshots == []
+    assert mc_proj.save_annotations.call_count == 0
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
+
+    # 5. Multi-Class set_not_behavior writes None track + overlapping CV deduplication
+    from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+
+    apply_batch_bout_edits(
+        mc_proj,
+        "Turn_Left",
+        [BatchBoutEditItem("mc.mp4", 0, "Turn_Left", 110, 130, True, source_is_predicted=True)],
+        batch_action="set_not_behavior",
+        target_behavior="Turn_Left",
+        undo_stack=mc_undo,
+    )
+    assert int(mc_vid.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).get_labels()[120]) == lbl_pos
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[120]) == lbl_none
+    assert int(mc_vid.get_track_labels("0", "Turn_Right").get_labels()[120]) == lbl_none
+    assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
+    mc_undo.undo(mc_proj)
+    assert (
+        int(mc_vid.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).get_labels()[120]) == lbl_none
+    )
+
+    overlap_items = [
+        BatchBoutEditItem("v_00.mp4", 0, "Grooming", 10, 29, True, source_is_predicted=False),
+        BatchBoutEditItem("v_00.mp4", 0, "Grooming", 15, 29, True, source_is_predicted=False),
+    ]
+    overlap_counts = dict(track_counts)
+    overlap_counts[("v_00.mp4", 0)] = (25, 25)
+    ov_impact = evaluate_batch_cv_group_impact(
+        proj,
+        "Grooming",
+        overlap_items,
+        batch_action="clear_label",
+        precomputed_track_counts=overlap_counts,
+    )
+    # Only 20 unique positive frames deleted (25 -> 5 < 20 -> track breaks), same as 1 span
+    single_impact = evaluate_batch_cv_group_impact(
+        proj,
+        "Grooming",
+        [overlap_items[0]],
+        batch_action="clear_label",
+        precomputed_track_counts=overlap_counts,
+    )
+    assert ov_impact.after_groups == single_impact.after_groups
+
+
+def test_extracted_bale_backend_helpers_nearest_tags_tsv_and_export(tmp_path: Path) -> None:
+    """Verify extracted nearest_bouts, tag helpers, seen filtering, TSV, and export guards."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale import (
+        DEFAULT_TAG_COLOR,
+        UNTAGGED_FILTER_KEY,
+        VideoCommentAnnotation,
+        VideoSummaryRecord,
+        collect_video_panel_spans,
+        export_bale_summary_figure,
+        filter_video_records,
+        format_bout_tsv_row,
+        format_bouts_tsv,
+        matches_tag_filter,
+        nearest_bouts,
+        normalize_tag_selection,
+        tally_comment_tags,
+    )
+
+    # 1. Tag normalization, matching, and tallying (with and without seed_tags)
+    valid = {"rare", "edge", UNTAGGED_FILTER_KEY}
+    assert normalize_tag_selection(None, valid) is None
+    assert normalize_tag_selection(set(), valid) == set()
+    assert normalize_tag_selection({"rare", "edge", UNTAGGED_FILTER_KEY, "other"}, valid) is None
+    assert normalize_tag_selection({"rare", "other"}, valid) == {"rare"}
+
+    assert matches_tag_filter(["rare"], None) is True
+    assert matches_tag_filter(["rare"], set()) is False
+    assert matches_tag_filter(["rare"], {"rare"}) is True
+    assert matches_tag_filter([], {UNTAGGED_FILTER_KEY}) is True
+    assert matches_tag_filter(["rare"], {UNTAGGED_FILTER_KEY}) is False
+
+    cnt, cols, untagged = tally_comment_tags(
+        [
+            (["edge"], {"edge": "#B91C1C"}),
+            ([], None),
+        ],
+        seed_tags=[("edge", "#B91C1C"), ("empty_seed", "#123456")],
+    )
+    assert cnt == {"edge": 1, "empty_seed": 0}
+    assert cols["empty_seed"] == "#123456"
+    assert cols.get("missing", DEFAULT_TAG_COLOR) == DEFAULT_TAG_COLOR
+    assert untagged == 1
+
+    # 2. nearest_bouts across feature distance and RF proximity scales
+    X = np.array([[0.0, 0.0], [0.1, 0.0], [2.0, 0.0], [5.0, 0.0]], dtype=np.float32)
+    fd = nearest_bouts(0, [0, 1, 2, 3], X_repr=X, limit=2, bout_ids=[10, 11, 12, 13])
+    assert [m.bout_idx for m in fd] == [1, 2]
+    assert all(m.scale == "feature_distance" for m in fd)
+    assert fd[0].similarity_pct > fd[1].similarity_pct
+
+    fd_with_anchor = nearest_bouts(0, [0, 1, 2], X_repr=X, limit=2, include_anchor=True)
+    assert [(m.bout_idx, m.similarity_pct) for m in fd_with_anchor] == [
+        (0, 100),
+        (1, fd[0].similarity_pct),
+    ]
+
+    rf_prox = np.array(
+        [
+            [1.0, 0.8, 0.2],
+            [0.8, 1.0, 0.1],
+            [0.2, 0.1, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    rf_m = nearest_bouts(0, [0, 1, 2], rf_prox=rf_prox, limit=2)
+    assert [(m.bout_idx, m.similarity_pct, m.scale) for m in rf_m] == [
+        (1, 80, "rf_proximity"),
+        (2, 20, "rf_proximity"),
+    ]
+    assert nearest_bouts(-1, [0, 1, 2], X_repr=X, rf_prox=rf_prox, limit=2) == []
+    assert nearest_bouts(99, [0, 1, 2], X_repr=X, rf_prox=rf_prox, limit=2) == []
+
+    # 3. filter_video_records Seen + pinned To Do support
+    v_seen = VideoSummaryRecord(video="v_seen.mp4", cage="c1")
+    v_pin = VideoSummaryRecord(video="v_pin.mp4", cage="c1")
+    v_todo = VideoSummaryRecord(video="v_todo.mp4", cage="c1")
+    kept = filter_video_records(
+        [v_seen, v_pin, v_todo],
+        unseen_only=True,
+        seen_videos={"v_seen.mp4", "v_pin.mp4"},
+        pinned_todo_videos={"v_pin.mp4"},
+    )
+    assert [r.video for r in kept] == ["v_pin.mp4", "v_todo.mp4"]
+
+    # 4. TSV & span collection helpers
+    assert format_bout_tsv_row("v.mp4", 1, 10, 25) == "v.mp4\t1\t10\t25"
+    tsv = format_bouts_tsv([("v.mp4", 1, 10, 25), ("v2.mp4", 0, 5, 8)])
+    assert tsv.splitlines() == [
+        "video\tanimal_id\tstart_frame\tend_frame",
+        "v.mp4\t1\t10\t25",
+        "v2.mp4\t0\t5\t8",
+    ]
+    v_sp = VideoSummaryRecord(
+        video="v.mp4",
+        cage="c1",
+        track_spans={0: {"pred_pos": [(10, 20)], "label_pos": [(30, 40)], "label_neg": []}},
+        comment_annotations=(
+            VideoCommentAnnotation(start=5, end=8, tag="note", hashtags=("note",), identity=0),
+        ),
+    )
+    assert collect_video_panel_spans(v_sp, source="labels") == [
+        (0, 5, 8, "Comment"),
+        (0, 30, 40, "Pos Label"),
+    ]
+    assert len(collect_video_panel_spans(v_sp, source="predictions")) == 3
+
+    # 5. Export array mismatch raises ValueError and Panel D drops excluded empty clusters
+    proj, _ = _build_synthetic_explorer_project(tmp_path / "export_panel_d")
+    rep = run_bale(proj, "Grooming", include_predictions=False, compute_mds=False)
+    bad_diag = dc_replace(rep.diagnostics, confusion_scores=np.array([0.1], dtype=np.float32))
+    bad_rep = dc_replace(rep, diagnostics=bad_diag)
+    with pytest.raises(ValueError, match="confusion_scores length"):
+        export_bale_summary_figure(bad_rep, tmp_path / "bad.png", tmp_path / "bad.svg")
+
+    if (
+        rep.embedding.cluster_z_matrix is not None
+        and len(np.unique(rep.embedding.cluster_labels)) >= 2
+    ):
+        c0 = int(sorted(np.unique(rep.embedding.cluster_labels))[0])
+        excl_c0 = {
+            r.bout_id
+            for r, cl in zip(rep.feature_matrix.records, rep.embedding.cluster_labels, strict=True)
+            if int(cl) == c0
+        }
+        out_png = tmp_path / "filtered_d.png"
+        out_svg = tmp_path / "filtered_d.svg"
+        export_bale_summary_figure(rep, out_png, out_svg, exclude_bout_ids=excl_c0)
+        svg_txt = out_svg.read_text(encoding="utf-8")
+        assert f"C{c0} (n=" not in svg_txt
+        other_c = int(sorted(np.unique(rep.embedding.cluster_labels))[1])
+        assert f"C{other_c} (n=" in svg_txt

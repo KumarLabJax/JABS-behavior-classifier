@@ -7,8 +7,11 @@ eta-squared feature ranking, and cage-skew batch auditing.
 from __future__ import annotations
 
 import logging
+import math
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from scipy.cluster.hierarchy import fcluster, ward
@@ -30,6 +33,99 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+DEFAULT_NEAREST_BOUTS_LIMIT = 15
+EUCLIDEAN_SIMILARITY_DECAY = 0.45
+
+
+@dataclass(frozen=True)
+class NearestBoutMatch:
+    """One ranked neighbor returned by `nearest_bouts`.
+
+    `similarity_pct` uses either direct Random Forest leaf proximity
+    (`round(100 * prox)` when `scale == "rf_proximity"`) or an exponential
+    feature-distance decay (`round(100 * exp(-0.45 * L2 / sqrt(d)))`, clipped
+    to `[1, 99]` for nonzero distances when `scale == "feature_distance"`).
+    Because those scales are defined on different spaces, percentages are only
+    comparable within the same representation space.
+    """
+
+    bout_idx: int
+    similarity_pct: int
+    distance: float
+    scale: Literal["rf_proximity", "feature_distance"]
+
+
+def nearest_bouts(
+    anchor_idx: int,
+    pool_indices: Sequence[int],
+    *,
+    X_repr: np.ndarray | None = None,
+    rf_prox: np.ndarray | None = None,
+    limit: int = DEFAULT_NEAREST_BOUTS_LIMIT,
+    bout_ids: Sequence[int] | None = None,
+    include_anchor: bool = False,
+) -> list[NearestBoutMatch]:
+    """Return up to `limit` nearest neighbors for `anchor_idx` from `pool_indices`.
+
+    Uses `rf_prox` when supplied (measuring proximity in `[0, 1]`); otherwise
+    computes L2 distance in `X_repr` with exponential similarity scaling.
+    """
+    candidates = [int(gi) for gi in pool_indices if include_anchor or int(gi) != anchor_idx]
+    if not candidates or int(limit) <= 0:
+        return []
+
+    scored: list[tuple[int, float, int, int, int, Literal["rf_proximity", "feature_distance"]]]
+    scored = []
+    if rf_prox is not None:
+        if not (0 <= anchor_idx < rf_prox.shape[0]):
+            return []
+        scale: Literal["rf_proximity", "feature_distance"] = "rf_proximity"
+        for gi in candidates:
+            if not (0 <= gi < rf_prox.shape[1]):
+                continue
+            if gi == anchor_idx:
+                dist = 0.0
+                sim_pct = 100
+            else:
+                prox = float(np.clip(rf_prox[anchor_idx, gi], 0.0, 1.0))
+                dist = 1.0 - prox
+                sim_pct = round(100.0 * prox)
+            bid = int(bout_ids[gi]) if bout_ids is not None else gi
+            scored.append((0 if gi == anchor_idx else 1, dist, bid, gi, sim_pct, scale))
+    else:
+        if X_repr is None or not (0 <= anchor_idx < len(X_repr)):
+            return []
+        scale = "feature_distance"
+        denom = math.sqrt(float(max(1, X_repr.shape[1])))
+        cand_arr = np.asarray(candidates, dtype=np.intp)
+        diff = X_repr[cand_arr] - X_repr[anchor_idx : anchor_idx + 1]
+        dists = np.linalg.norm(diff, axis=1)
+        for pos_i, gi in enumerate(candidates):
+            if gi == anchor_idx:
+                dist = 0.0
+                sim_pct = 100
+            else:
+                dist = float(dists[pos_i])
+                if dist <= 1e-9:
+                    sim_pct = 100
+                else:
+                    sim_pct = max(
+                        1,
+                        min(
+                            99,
+                            round(100.0 * math.exp(-EUCLIDEAN_SIMILARITY_DECAY * (dist / denom))),
+                        ),
+                    )
+            bid = int(bout_ids[gi]) if bout_ids is not None else gi
+            scored.append((0 if gi == anchor_idx else 1, dist, bid, gi, sim_pct, scale))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [
+        NearestBoutMatch(bout_idx=gi, similarity_pct=sim_pct, distance=dist, scale=sc)
+        for _, dist, _, gi, sim_pct, sc in scored[: max(0, int(limit))]
+    ]
+
+
 _META_VALIDITY_TOKENS = (
     "_jabs_frame_valid",
     "point_mask",
