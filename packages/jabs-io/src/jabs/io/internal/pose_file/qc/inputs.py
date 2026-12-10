@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 CONFIDENCE = "jabs.pose.confidence"
 POINT_VALID = "jabs.pose.point_valid"
+POINTS = "jabs.pose.points"
 CORNERS = "jabs.static_objects.corners"
 FECAL_BOLI = "jabs.dynamic_objects.fecal_boli"
 
@@ -54,6 +55,11 @@ class QCInput:
         corners: The finite points of ``jabs.static_objects.corners`` as
             ``(x, y)`` pixels, shape ``(point, 2)``; empty when the file has none.
         fecal_boli: The fecal-boli detections, or None when the file has none.
+        skeleton: The confidence component's skeleton id, e.g. ``jabs.mouse12``,
+            or None when the file has no confidence.
+        points: Identity 0's ``jabs.pose.points`` as ``(x, y)`` pixels, shape
+            ``(frame, keypoint, 2)``, or None when they were not asked for or the
+            file has none.
     """
 
     frame_count: int
@@ -63,6 +69,8 @@ class QCInput:
     point_valid: npt.NDArray[np.bool_] | None
     corners: npt.NDArray[np.float64]
     fecal_boli: FecalBoli | None = None
+    skeleton: str | None = None
+    points: npt.NDArray[np.float32] | None = None
 
     @property
     def corner_count(self) -> int:
@@ -102,6 +110,12 @@ def _identity_zero(reader: ComponentReader, spec: dict) -> npt.NDArray[np.generi
     return data[:, 0, :]
 
 
+def _identity_zero_points(reader: ComponentReader, spec: dict) -> npt.NDArray[np.float32]:
+    """Read ``jabs.pose.points`` as identity 0's ``(frame, keypoint, 2)`` ``(x, y)`` array."""
+    data = _read_ordered(reader, spec, ("frame", "slot", "keypoint", "coord"))
+    return _xy(data[:, 0, :, :], spec).astype(np.float32, copy=False)
+
+
 def _corners(reader: ComponentReader, spec: dict | None) -> npt.NDArray[np.float64]:
     """Return the corners component's finite points; none when it is absent."""
     if spec is None:
@@ -124,22 +138,24 @@ def _fecal_boli(reader: ComponentReader, manifest: dict) -> FecalBoli | None:
     return FecalBoli(frame_index, counts, points[:, :, 0, :].astype(np.float64))
 
 
-def load_qc_input(path: str | Path) -> QCInput:
+def load_qc_input(path: str | Path, *, with_points: bool = False) -> QCInput:
     """Read the components single-pose QC needs.
 
     Args:
         path: The pose file.
+        with_points: Also read identity 0's ``jabs.pose.points``, which the
+            label candidates need. Off by default, so plain QC does not read them.
 
     Returns:
-        The QC input. A missing confidence, point_valid, corners or fecal-boli
-        component is not an error: QC reports what the file lacks.
+        The QC input. A missing confidence, point_valid, points, corners or
+        fecal-boli component is not an error: QC reports what the file lacks.
 
     Raises:
         PoseQCError: If the file holds more than one identity. A file with no
             identity, where pose found no mouse, has no confidence.
         PoseFileError: If the file is not a readable ``jabs.pose-file``, its
-            confidence or point_valid does not have one row per frame and one
-            column per keypoint, or a component QC reads lacks an axis it needs.
+            confidence, point_valid or points do not have one row per frame and
+            one column per keypoint, or a component QC reads lacks an axis it needs.
         OSError: If the file cannot be opened.
         NotImplementedError: If a component's encoding cannot be decoded.
     """
@@ -154,19 +170,25 @@ def load_qc_input(path: str | Path) -> QCInput:
         # With no identity there is no identity 0 to read.
         confidence_spec = _declares(manifest, CONFIDENCE) if identities else None
         point_valid_spec = _declares(manifest, POINT_VALID) if identities else None
-        confidence = point_valid = None
+        points_spec = _declares(manifest, POINTS) if identities and with_points else None
+        confidence = point_valid = points = None
         keypoints: tuple[str, ...] = ()
+        skeleton: str | None = None
         if confidence_spec is not None:
             confidence = _identity_zero(reader, confidence_spec).astype(np.float32, copy=False)
-            keypoints = tuple(manifest["skeletons"][confidence_spec["skeleton"]]["body_parts"])
+            skeleton = confidence_spec["skeleton"]
+            keypoints = tuple(manifest["skeletons"][skeleton]["body_parts"])
         if point_valid_spec is not None:
             point_valid = _identity_zero(reader, point_valid_spec).astype(bool, copy=False)
+        if points_spec is not None:
+            points = _identity_zero_points(reader, points_spec)
         corners = _corners(reader, _declares(manifest, CORNERS))
         fecal_boli = _fecal_boli(reader, manifest)
     expected = (manifest["dimensions"]["frame"], len(keypoints))
-    for name, data in ((CONFIDENCE, confidence), (POINT_VALID, point_valid)):
-        # point_valid without confidence is never used, so its shape does not matter.
-        if data is not None and confidence is not None and data.shape != expected:
+    for name, data in ((CONFIDENCE, confidence), (POINT_VALID, point_valid), (POINTS, points)):
+        # point_valid or points without confidence are never used, so their
+        # shape does not matter.
+        if data is not None and confidence is not None and data.shape[:2] != expected:
             raise PoseFileError(
                 f"{path}: {name} is {data.shape} for identity 0; expected {expected} "
                 "(frames by keypoints)"
@@ -179,4 +201,6 @@ def load_qc_input(path: str | Path) -> QCInput:
         point_valid=point_valid,
         corners=corners,
         fecal_boli=fecal_boli,
+        skeleton=skeleton,
+        points=points,
     )

@@ -18,6 +18,7 @@ from jabs.io.internal.pose_file.qc.checks import make_check
 from jabs.io.internal.pose_file.qc.corners import CornerLimits, corner_checks
 from jabs.io.internal.pose_file.qc.fecal_boli import FecalBoliLimits, fecal_boli_checks
 from jabs.io.internal.pose_file.qc.inputs import QCInput, load_qc_input
+from jabs.io.internal.pose_file.qc.label_candidates import LabelCandidateLimits, label_candidates
 from jabs.io.internal.pose_file.qc.metrics import (
     THRESHOLDS,
     bin_starts,
@@ -76,6 +77,7 @@ def build_verdict(
     threshold: float = DEFAULT_THRESHOLD,
     corners: CornerLimits | None = None,
     fecal_boli: FecalBoliLimits | None = None,
+    candidates: LabelCandidateLimits | None = None,
 ) -> dict[str, object]:
     """Grade one pose file's keypoints and, optionally, its corners and fecal boli.
 
@@ -84,6 +86,8 @@ def build_verdict(
         threshold: The confidence threshold the checks and grade use.
         corners: When given, add the corner checks with these settings.
         fecal_boli: When given, add the fecal-boli checks with these settings.
+        candidates: When given, add ``label_candidates`` to the metrics, chosen
+            with these settings. ``qc_input`` must then hold the points.
 
     Returns:
         The verdict: ``pass``, ``checks`` and ``metrics``. ``pass`` is true
@@ -93,7 +97,9 @@ def build_verdict(
         has frames and confidence it also holds the confidence metrics, and
         ``thresholds``, the loss metrics at each of 0.50, 0.55, ..., 0.95.
         With ``corners`` it also holds ``corners``, and with ``fecal_boli``
-        ``fecal_boli``: those checks' metrics.
+        ``fecal_boli``: those checks' metrics. With ``candidates`` it also
+        holds ``label_candidates``, a list that is empty when no frame
+        qualifies; it adds no check.
     """
     frames_per_bin = _frames_per_bin(qc_input.fps)
     metrics: dict[str, object] = {
@@ -138,6 +144,13 @@ def build_verdict(
     if fecal_boli is not None:
         boli_checks, metrics["fecal_boli"] = fecal_boli_checks(qc_input, fecal_boli)
         checks.extend(boli_checks)
+    if candidates is not None:
+        metrics["label_candidates"] = label_candidates(
+            qc_input,
+            threshold=threshold,
+            fps=qc_input.fps or FALLBACK_FPS,
+            limits=candidates,
+        )
     logger.info(
         "QC grade %s (major loss %s, unreliable keypoints %s)",
         metrics["grade"],
@@ -157,6 +170,7 @@ def qc_pose_file(
     threshold: float = DEFAULT_THRESHOLD,
     corners: CornerLimits | None = None,
     fecal_boli: FecalBoliLimits | None = None,
+    candidates: LabelCandidateLimits | None = None,
 ) -> dict[str, object]:
     """Read a single-identity pose file and build its QC verdict.
 
@@ -165,6 +179,8 @@ def qc_pose_file(
         threshold: The confidence threshold the checks and grade use.
         corners: When given, add the corner checks with these settings.
         fecal_boli: When given, add the fecal-boli checks with these settings.
+        candidates: When given, also read the points and add the label
+            candidates, chosen with these settings.
 
     Returns:
         The verdict, as :func:`build_verdict` returns it.
@@ -176,5 +192,9 @@ def qc_pose_file(
         NotImplementedError: If a component's encoding cannot be decoded.
     """
     return build_verdict(
-        load_qc_input(path), threshold=threshold, corners=corners, fecal_boli=fecal_boli
+        load_qc_input(path, with_points=candidates is not None),
+        threshold=threshold,
+        corners=corners,
+        fecal_boli=fecal_boli,
+        candidates=candidates,
     )
