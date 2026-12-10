@@ -60,6 +60,8 @@ class QCInput:
         points: Identity 0's ``jabs.pose.points`` as ``(x, y)`` pixels, shape
             ``(frame, keypoint, 2)``, or None when they were not asked for or the
             file has none.
+        points_skeleton: The points component's skeleton id, or None when
+            there are no points.
     """
 
     frame_count: int
@@ -71,6 +73,7 @@ class QCInput:
     fecal_boli: FecalBoli | None = None
     skeleton: str | None = None
     points: npt.NDArray[np.float32] | None = None
+    points_skeleton: str | None = None
 
     @property
     def corner_count(self) -> int:
@@ -180,17 +183,23 @@ def load_qc_input(path: str | Path, *, with_points: bool = False) -> QCInput:
             keypoints = tuple(manifest["skeletons"][skeleton]["body_parts"])
         if point_valid_spec is not None:
             point_valid = _identity_zero(reader, point_valid_spec).astype(bool, copy=False)
+        points_skeleton: str | None = None
         if points_spec is not None:
             points = _identity_zero_points(reader, points_spec)
+            points_skeleton = points_spec.get("skeleton")
         corners = _corners(reader, _declares(manifest, CORNERS))
         fecal_boli = _fecal_boli(reader, manifest)
     expected = (manifest["dimensions"]["frame"], len(keypoints))
-    for name, data in ((CONFIDENCE, confidence), (POINT_VALID, point_valid), (POINTS, points)):
+    for name, data, shape in (
+        (CONFIDENCE, confidence, expected),
+        (POINT_VALID, point_valid, expected),
+        (POINTS, points, (*expected, 2)),
+    ):
         # point_valid or points without confidence are never used, so their
         # shape does not matter.
-        if data is not None and confidence is not None and data.shape[:2] != expected:
+        if data is not None and confidence is not None and data.shape != shape:
             raise PoseFileError(
-                f"{path}: {name} is {data.shape} for identity 0; expected {expected} "
+                f"{path}: {name} is {data.shape} for identity 0; expected {shape} "
                 "(frames by keypoints)"
             )
     return QCInput(
@@ -203,4 +212,5 @@ def load_qc_input(path: str | Path, *, with_points: bool = False) -> QCInput:
         fecal_boli=fecal_boli,
         skeleton=skeleton,
         points=points,
+        points_skeleton=points_skeleton,
     )

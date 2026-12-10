@@ -44,13 +44,15 @@ def qc_input(
     frame_count: int | None = None,
     points: npt.NDArray[np.float32] | None = None,
     skeleton: str | None = "jabs.mouse12",
+    points_skeleton: str | None = "jabs.mouse12",
 ) -> QCInput:
     """Build a QC input around a ``(frame, keypoint)`` confidence array.
 
     ``corners`` defaults to the first ``corner_count`` points of :data:`ARENA`,
     and ``frame_count`` to the confidence's length. ``points`` are identity 0's
     ``(frame, keypoint, 2)`` ``(x, y)`` pose points, and ``skeleton`` is
-    recorded only when there is confidence.
+    recorded only when there is confidence, ``points_skeleton`` only when there
+    are points.
     """
     if frame_count is None:
         frame_count = 0 if confidence is None else confidence.shape[0]
@@ -64,6 +66,7 @@ def qc_input(
         fecal_boli=fecal_boli,
         skeleton=skeleton if confidence is not None else None,
         points=points,
+        points_skeleton=points_skeleton if points is not None else None,
     )
 
 

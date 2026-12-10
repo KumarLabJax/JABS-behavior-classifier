@@ -30,6 +30,7 @@ partly wrong, so the selection works like this:
 
 import dataclasses
 import logging
+import math
 
 import numpy as np
 import numpy.typing as npt
@@ -75,6 +76,33 @@ class LabelCandidateLimits:
     max_event_seconds: float = DEFAULT_MAX_EVENT_SECONDS
     min_separation_seconds: float = DEFAULT_MIN_SEPARATION_SECONDS
     skip_seconds: float = DEFAULT_SKIP_SECONDS
+
+    def __post_init__(self) -> None:
+        """Reject settings that cannot select anything sensible.
+
+        Raises:
+            ValueError: If ``max_candidates`` is not a positive integer, or a
+                number of seconds is negative or not finite.
+        """
+        if isinstance(self.max_candidates, bool) or not isinstance(self.max_candidates, int):
+            raise ValueError(f"max_candidates must be an integer, not {self.max_candidates!r}")
+        if self.max_candidates <= 0:
+            raise ValueError(f"max_candidates must be positive, not {self.max_candidates}")
+        for name in (
+            "event_gap_seconds",
+            "max_event_seconds",
+            "min_separation_seconds",
+            "skip_seconds",
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be a non-negative, finite number, not {value!r}")
+
+
+def _to_frames(seconds: float, fps: float, frame_count: int) -> int:
+    """Convert seconds to a whole number of frames, at most ``frame_count``."""
+    # Capping first keeps a huge setting from overflowing to infinity.
+    return round(min(seconds * fps, frame_count))
 
 
 def frame_scores(
@@ -186,7 +214,8 @@ def prediction(
     Returns:
         ``skeleton``, ``points``, ``point_valid`` and ``confidence``. Every point
         is a finite pair: an invalid or non-finite point is ``[0, 0]`` and not
-        valid. A non-finite confidence is 0.
+        valid. A negative or non-finite confidence is 0, since the Hub refuses
+        both.
     """
     xy = points.astype(np.float64)
     valid = np.isfinite(xy).all(axis=1)
@@ -194,7 +223,7 @@ def prediction(
         valid &= point_valid
     xy = np.where(valid[:, None], xy, 0.0)
     scores = confidence.astype(np.float64)
-    scores = np.where(np.isfinite(scores), scores, 0.0)
+    scores = np.where(np.isfinite(scores), np.maximum(scores, 0.0), 0.0)
     return {
         "skeleton": skeleton,
         "points": [[round(float(x), POINT_DIGITS), round(float(y), POINT_DIGITS)] for x, y in xy],
@@ -223,29 +252,40 @@ def label_candidates(
         ``frame`` (0-based), ``lost`` (the names of the keypoints lost at
         ``threshold``) and ``predictions`` (identity ``"0"``'s ``skeleton``,
         ``points`` as ``(x, y)`` pixels, ``point_valid`` and ``confidence``).
+        A keypoint whose point is not finite counts as invalid, so it is lost.
         No candidate is from the first ``limits.skip_seconds``. Empty when no
         frame qualifies, and when the file has no confidence, no points, or a
-        skeleton other than ``jabs.mouse12``.
+        confidence or points skeleton other than ``jabs.mouse12``.
     """
-    confidence, points, point_valid = qc_input.confidence, qc_input.points, qc_input.point_valid
-    if confidence is None or qc_input.frame_count == 0:
+    confidence, points = qc_input.confidence, qc_input.points
+    frame_count = qc_input.frame_count
+    if confidence is None or frame_count == 0:
         return []
-    if points is None or qc_input.skeleton != JABS_MOUSE12:
+    if (
+        points is None
+        or qc_input.skeleton != JABS_MOUSE12
+        or qc_input.points_skeleton != JABS_MOUSE12
+    ):
         logger.warning(
-            "No label candidates: they need jabs.pose.points and the %s skeleton "
-            "(points %s, skeleton %s)",
+            "No label candidates: they need jabs.pose.points and confidence on the %s "
+            "skeleton (points %s, confidence skeleton %s, points skeleton %s)",
             JABS_MOUSE12,
             "present" if points is not None else "absent",
             qc_input.skeleton,
+            qc_input.points_skeleton,
         )
         return []
+    # A point that is not finite cannot be labeled, so it is invalid, and lost.
+    point_valid = np.isfinite(points).all(axis=2)
+    if qc_input.point_valid is not None:
+        point_valid &= qc_input.point_valid
     lost = lost_mask(confidence, point_valid, threshold)
     scores = frame_scores(confidence, point_valid, threshold)
-    scores[: round(limits.skip_seconds * fps)] = 0.0
+    scores[: _to_frames(limits.skip_seconds, fps, frame_count)] = 0.0
     spans = events(
         scores > 0,
-        max_gap=round(limits.event_gap_seconds * fps),
-        max_span=round(limits.max_event_seconds * fps),
+        max_gap=_to_frames(limits.event_gap_seconds, fps, frame_count),
+        max_span=_to_frames(limits.max_event_seconds, fps, frame_count),
     )
     if not spans:
         logger.info("No label candidates: no frame has a partly lost pose")
@@ -258,7 +298,7 @@ def label_candidates(
         scores[frames],
         lost[frames],
         limit=limits.max_candidates,
-        min_separation=round(limits.min_separation_seconds * fps),
+        min_separation=_to_frames(limits.min_separation_seconds, fps, frame_count),
     )
     logger.info("Chose %d label candidates from %d events", len(chosen), len(spans))
     candidates = []
@@ -274,10 +314,7 @@ def label_candidates(
                 ],
                 "predictions": {
                     "0": prediction(
-                        points[frame],
-                        None if point_valid is None else point_valid[frame],
-                        confidence[frame],
-                        JABS_MOUSE12,
+                        points[frame], point_valid[frame], confidence[frame], JABS_MOUSE12
                     )
                 },
             }

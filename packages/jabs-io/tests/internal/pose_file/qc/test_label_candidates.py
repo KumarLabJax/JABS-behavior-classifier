@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 
+import h5py
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -16,6 +17,7 @@ from jabs.io.internal.pose_file.qc import (
     load_qc_input,
     qc_pose_file,
 )
+from jabs.io.internal.pose_file.qc import inputs as qc_inputs
 from jabs.io.internal.pose_file.qc.label_candidates import (
     events,
     frame_scores,
@@ -23,6 +25,7 @@ from jabs.io.internal.pose_file.qc.label_candidates import (
     prediction,
     select,
 )
+from jabs.io.internal.pose_file.reader import PoseFileError
 
 from ..convert.conftest import generator
 from .conftest import KEYPOINTS, qc_input, write_single_pose
@@ -69,7 +72,7 @@ def _assert_keypoints_payload(payload: dict) -> None:
     assert len(payload["point_valid"]) == KEYPOINTS
     assert all(isinstance(v, bool) for v in payload["point_valid"])
     assert len(payload["confidence"]) == KEYPOINTS
-    assert all(math.isfinite(v) for v in payload["confidence"])
+    assert all(math.isfinite(v) and v >= 0 for v in payload["confidence"])
     json.dumps(payload, allow_nan=False)
 
 
@@ -173,13 +176,14 @@ def test_select_stops_at_the_limit_and_breaks_ties_by_earlier_frame() -> None:
 
 
 def test_prediction_is_a_valid_keypoints_payload() -> None:
-    """Invalid and non-finite points become ``[0, 0]``, and a NaN confidence becomes 0."""
+    """Invalid and non-finite points become ``[0, 0]``; a NaN or negative confidence, 0."""
     points = _points(1)[0]
     points[3] = np.nan
     valid = np.ones(KEYPOINTS, dtype=bool)
     valid[4] = False
     confidence = np.full(KEYPOINTS, 0.9, dtype=np.float32)
     confidence[5] = np.nan
+    confidence[6] = -0.25
 
     payload = prediction(points, valid, confidence, "jabs.mouse12")
 
@@ -190,6 +194,7 @@ def test_prediction_is_a_valid_keypoints_payload() -> None:
     assert payload["point_valid"][3] is False
     assert payload["point_valid"][4] is False
     assert payload["confidence"][5] == 0.0
+    assert payload["confidence"][6] == 0.0
 
 
 def test_a_long_dropout_yields_one_candidate() -> None:
@@ -276,12 +281,16 @@ def test_candidates_are_ranked_bounded_and_valid() -> None:
 
 
 @pytest.mark.parametrize(
-    ("points", "skeleton"),
-    [(None, "jabs.mouse12"), (_points(300), "other.skeleton")],
-    ids=["no-points", "other-skeleton"],
+    ("points", "skeleton", "points_skeleton"),
+    [
+        (None, "jabs.mouse12", "jabs.mouse12"),
+        (_points(300), "other.skeleton", "jabs.mouse12"),
+        (_points(300), "jabs.mouse12", "other.skeleton"),
+    ],
+    ids=["no-points", "other-confidence-skeleton", "other-points-skeleton"],
 )
 def test_no_candidates_without_mouse12_points(
-    points: npt.NDArray[np.float32] | None, skeleton: str
+    points: npt.NDArray[np.float32] | None, skeleton: str, points_skeleton: str
 ) -> None:
     """Predictions need jabs.mouse12 points, so a file without them has none."""
     confidence = _confident(300)
@@ -289,7 +298,9 @@ def test_no_candidates_without_mouse12_points(
 
     assert (
         label_candidates(
-            qc_input(confidence, points=points, skeleton=skeleton),
+            qc_input(
+                confidence, points=points, skeleton=skeleton, points_skeleton=points_skeleton
+            ),
             threshold=0.8,
             fps=FPS,
             limits=LIMITS,
@@ -346,7 +357,7 @@ def test_single_mouse_v8_input(tmp_path: Path) -> None:
     """A converted single-mouse v8 file gives xy predictions, skipping empty frames."""
     frames = 600
 
-    def _dropout(h5) -> None:
+    def _dropout(h5: h5py.File) -> None:
         """Leave the first 60 frames empty and drop two keypoints for a while."""
         confidence = h5["poseest/confidence"][...]
         points = h5["poseest/points"][...]
@@ -386,3 +397,75 @@ def test_single_mouse_v8_input(tmp_path: Path) -> None:
             if valid
         )
     json.dumps(verdict, allow_nan=False)
+
+
+def test_a_non_finite_point_is_lost() -> None:
+    """A keypoint with no finite point is lost, though its confidence is high."""
+    confidence = _confident(300)
+    points = _points(300)
+    points[100, 6] = np.nan
+
+    candidates = label_candidates(
+        qc_input(confidence, points=points), threshold=0.8, fps=FPS, limits=LIMITS
+    )
+
+    assert [candidate["frame"] for candidate in candidates] == [100]
+    assert candidates[0]["lost"] == ["CENTER_SPINE"]
+    assert candidates[0]["predictions"]["0"]["point_valid"][6] is False
+
+
+def test_a_huge_skip_gives_no_candidates_without_overflowing() -> None:
+    """A skip longer than any video leaves nothing, rather than overflowing."""
+    confidence = _confident(300)
+    confidence[100, :6] = 0.0
+
+    assert _candidates(confidence, skip_seconds=1e308) == []
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"max_candidates": 0},
+        {"max_candidates": 2.5},
+        {"max_candidates": True},
+        {"skip_seconds": -1.0},
+        {"event_gap_seconds": float("nan")},
+        {"max_event_seconds": float("inf")},
+        {"min_separation_seconds": -5.0},
+    ],
+    ids=["zero", "float", "bool", "negative-skip", "nan-gap", "inf-span", "negative-separation"],
+)
+def test_limits_reject_unusable_settings(settings: dict[str, object]) -> None:
+    """Settings that cannot select anything sensible are refused when the limits are made."""
+    with pytest.raises(ValueError, match=next(iter(settings))):
+        LabelCandidateLimits(**settings)
+
+
+def test_load_qc_input_refuses_points_without_two_coordinates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Points with a coord axis that is not 2 wide are a file error, not a crash later."""
+    frames = 6
+    path = write_single_pose(tmp_path / "pose.h5", frames=frames, points=_points(frames)[:, None])
+    monkeypatch.setattr(
+        qc_inputs,
+        "_identity_zero_points",
+        lambda reader, spec: np.zeros((frames, KEYPOINTS, 3), dtype=np.float32),
+    )
+
+    with pytest.raises(PoseFileError, match="jabs.pose.points"):
+        load_qc_input(path, with_points=True)
+
+
+def test_load_qc_input_refuses_confidence_with_an_extra_axis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confidence must be exactly frames by keypoints, whether or not points are read."""
+    path = write_single_pose(tmp_path / "pose.h5", frames=6)
+    zero = qc_inputs._identity_zero
+    monkeypatch.setattr(
+        qc_inputs, "_identity_zero", lambda reader, spec: zero(reader, spec)[..., None]
+    )
+
+    with pytest.raises(PoseFileError, match="jabs.pose.confidence"):
+        load_qc_input(path)
