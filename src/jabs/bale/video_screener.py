@@ -43,7 +43,11 @@ from .comment_tags import (
     matches_tag_filter,
 )
 from .prediction_extractor import _lookup_identity_arr
-from .relabel_guard import _project_cv_grouping, summarize_cv_track_counts
+from .relabel_guard import (
+    _project_cv_grouping,
+    summarize_cv_track_counts,
+    summarize_multiclass_counts_by_behavior,
+)
 
 if TYPE_CHECKING:
     from jabs.project import Project
@@ -327,6 +331,7 @@ def _load_video_annotation_details(
     include_all_multiclass: bool,
     *,
     comment_out: dict[str, list[VideoCommentAnnotation]] | None = None,
+    mc_counts_out: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] | None = None,
 ) -> dict[str, dict[int, dict[str, Any]]]:
     """Return per-video, per-identity human label spans and frame counts.
 
@@ -340,6 +345,7 @@ def _load_video_annotation_details(
     sm = project.settings_manager
     behavior_names = list(sm.behavior_names)
     eff_beh = behavior or (behavior_names[0] if behavior_names else "")
+    all_mc_behaviors = [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
 
     details: dict[str, dict[int, dict[str, Any]]] = {}
 
@@ -362,6 +368,19 @@ def _load_video_annotation_details(
             if num_frames > entry["num_frames"]:
                 entry["num_frames"] = int(num_frames)
             if is_multiclass:
+                if mc_counts_out is not None:
+                    for b_key in all_mc_behaviors:
+                        pos_f = sum(
+                            int(blk["end"]) - int(blk["start"]) + 1
+                            for blk in (beh_map.get(b_key, []) or [])
+                            if isinstance(blk, dict)
+                            and blk.get("present", False)
+                            and int(blk["end"]) >= int(blk["start"])
+                        )
+                        if pos_f > 0:
+                            mc_counts_out.setdefault(b_key, {}).setdefault(video_name, {})[
+                                ident
+                            ] = {"fragmented_frame_counts": (int(pos_f), 0)}
                 pos_keys = (
                     [b for b in behavior_names if b != MULTICLASS_NONE_BEHAVIOR]
                     if (include_all_multiclass or not eff_beh)
@@ -910,12 +929,16 @@ def summarize_project_videos(
             _add_video(Path(str(v)).name)
 
     comment_anns_by_video: dict[str, list[VideoCommentAnnotation]] = {}
+    mc_counts_by_behavior: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] | None = (
+        {} if is_multiclass else None
+    )
     anno_details = _load_video_annotation_details(
         project,
         active_behavior if not eff_all_mc else None,
         is_multiclass,
         eff_all_mc,
         comment_out=comment_anns_by_video,
+        mc_counts_out=mc_counts_by_behavior,
     )
     for v_name in sorted(anno_details.keys()):
         _add_video(v_name)
@@ -1619,12 +1642,19 @@ def summarize_project_videos(
     if eff_source != "labels" and not has_any_preds and has_any_labels:
         eff_source = "labels"
     thresholds = classify_video_outliers(records, source=eff_source)
-    cv_strategy, cv_regex = _project_cv_grouping(project)
-    cv_groups_count, jabs_threshold_met, dual_class_cv_met = summarize_cv_track_counts(
-        cv_track_counts,
-        cv_grouping_strategy=cv_strategy,
-        cv_grouping_regex=cv_regex,
-    )
+    if is_multiclass and mc_counts_by_behavior is not None:
+        cv_groups_count, jabs_threshold_met, dual_class_cv_met, _ = (
+            summarize_multiclass_counts_by_behavior(
+                project, active_behavior, mc_counts_by_behavior
+            )
+        )
+    else:
+        cv_strategy, cv_regex = _project_cv_grouping(project)
+        cv_groups_count, jabs_threshold_met, dual_class_cv_met = summarize_cv_track_counts(
+            cv_track_counts,
+            cv_grouping_strategy=cv_strategy,
+            cv_grouping_regex=cv_regex,
+        )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return VideoScreenerReport(
@@ -1642,3 +1672,35 @@ def summarize_project_videos(
         jabs_threshold_met=jabs_threshold_met,
         dual_class_cv_met=dual_class_cv_met,
     )
+
+
+def collect_video_panel_spans(
+    rec: VideoSummaryRecord,
+    *,
+    source: VideoMetricSource = "predictions",
+) -> list[tuple[int, int, int, str]]:
+    """Collect sorted ``(identity, start_frame, end_frame, kind)`` spans shown on a video panel.
+
+    Args:
+        rec: Whole-video screening record holding track spans and comment annotations.
+        source: Active metric view (``"labels"`` omits predicted spans; ``"predictions"``
+            and ``"predictions_unlabeled"`` include both predicted and labeled spans).
+
+    Returns:
+        Sorted list of ``(identity, start_frame, end_frame, kind)`` tuples ready for
+        TSV clipboard export.
+    """
+    spans: list[tuple[int, int, int, str]] = []
+    for ident, sp in sorted(rec.track_spans.items()):
+        if source != "labels":
+            for s, e in sp.get("pred_pos", []):
+                spans.append((int(ident), int(s), int(e), "Predicted"))
+        for s, e in sp.get("label_pos", []):
+            spans.append((int(ident), int(s), int(e), "Pos Label"))
+        for s, e in sp.get("label_neg", []):
+            spans.append((int(ident), int(s), int(e), "Neg Label"))
+    for ann in rec.comment_annotations:
+        ident_val = int(ann.identity) if ann.identity is not None else 0
+        spans.append((ident_val, int(ann.start), int(ann.end), "Comment"))
+    spans.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return spans

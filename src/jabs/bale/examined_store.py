@@ -55,7 +55,15 @@ def make_bout_signature_key(rec: BoutRecord) -> str:
 
 
 def make_video_signature_key(video: str, behavior: str) -> str:
-    """Return a stable string key for `(video_basename, behavior)`."""
+    """Return a stable string key for ``(video_basename, behavior)``.
+
+    Args:
+        video: Video path or filename.
+        behavior: Target behavior name associated with the video review state.
+
+    Returns:
+        Normalized ``"<basename>|<behavior>"`` lookup key.
+    """
     return f"{_normalize_video(video)}|{str(behavior).strip()}"
 
 
@@ -312,11 +320,26 @@ class ExaminedBoutStore:
             self.save()
 
     def is_video_seen(self, video: str, behavior: str) -> bool:
-        """Return True if `video` is marked as Seen for `behavior`."""
+        """Return ``True`` if ``video`` is marked as Seen for ``behavior``.
+
+        Args:
+            video: Video path or filename.
+            behavior: Behavior name to check.
+
+        Returns:
+            ``True`` when the video is recorded as Seen for ``behavior``.
+        """
         return make_video_signature_key(video, behavior) in self._videos
 
     def seen_videos_for_behavior(self, behavior: str) -> set[str]:
-        """Return normalized video basenames marked as Seen for `behavior`."""
+        """Return normalized video basenames marked as Seen for ``behavior``.
+
+        Args:
+            behavior: Behavior name to filter by.
+
+        Returns:
+            Set of normalized video filenames marked as Seen for ``behavior``.
+        """
         target = str(behavior).strip()
         seen: set[str] = set()
         for ent in self._videos.values():
@@ -334,7 +357,17 @@ class ExaminedBoutStore:
         note: str = "✓ Seen",
         persist: bool = True,
     ) -> dict[str, Any]:
-        """Record a whole `video` as Seen for `behavior` and persist to disk."""
+        """Record a whole ``video`` as Seen for ``behavior`` and optionally persist to disk.
+
+        Args:
+            video: Video path or filename.
+            behavior: Behavior name associated with the Seen flag.
+            note: Human-readable status note stored on the ledger entry.
+            persist: Whether to write the updated ledger JSON to disk immediately.
+
+        Returns:
+            Copy of the persisted video Seen entry dictionary.
+        """
         beh = str(behavior).strip()
         key = make_video_signature_key(video, beh)
         entry = {
@@ -356,7 +389,16 @@ class ExaminedBoutStore:
         *,
         persist: bool = True,
     ) -> dict[str, Any] | None:
-        """Remove a whole-video Seen flag for `(video, behavior)` and persist."""
+        """Remove a whole-video Seen flag for ``(video, behavior)`` and optionally persist.
+
+        Args:
+            video: Video path or filename.
+            behavior: Behavior name whose Seen flag should be cleared.
+            persist: Whether to persist the deletion to disk immediately.
+
+        Returns:
+            Copy of the removed entry dict if present, otherwise ``None``.
+        """
         key = make_video_signature_key(video, behavior)
         removed = self._videos.pop(key, None)
         if removed is not None and persist:

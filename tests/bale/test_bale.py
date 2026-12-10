@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace as dc_replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
@@ -13,19 +16,47 @@ from scipy.spatial.distance import mahalanobis
 from sklearn.decomposition import PCA
 
 from jabs.bale import (
+    BALE_MPL_RC,
+    DEFAULT_TAG_COLOR,
+    UNTAGGED_FILTER_KEY,
     BaleUndoStack,
+    BatchBoutEditItem,
+    BatchEditSnapshot,
+    ExaminedBoutStore,
+    VideoCommentAnnotation,
+    VideoSummaryRecord,
+    apply_batch_bout_edits,
     apply_bout_edit,
     clear_bout_extractor_cache,
+    collect_video_panel_spans,
     compute_fast_bout_quantiles,
     compute_within_class_consensus_outliers,
+    evaluate_batch_cv_group_impact,
     evaluate_cv_group_impact,
     export_bale_summary_figure,
+    filter_video_records,
     find_dual_class_pairing_candidate,
+    format_bout_tsv_row,
+    format_bouts_tsv,
+    load_project_comment_annotations,
+    matches_tag_filter,
+    nearest_bouts,
+    normalize_tag_selection,
     recompute_embedding_only,
     run_bale,
+    summarize_project_videos,
+    tally_comment_tags,
 )
+from jabs.bale.comment_tags import (
+    build_comment_search_text,
+    extract_comment_annotations_from_doc,
+    format_comment_summary,
+)
+from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_details
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.project import TrackLabels, VideoLabels
 
 
 def _write_synthetic_parquet_cache(
@@ -2946,11 +2977,9 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
     import jabs.bale.bout_extractor as be
     from jabs.bale import (
         BoutRecord,
-        ExaminedBoutStore,
         compute_clustering_and_embedding,
         count_dual_class_cv_groups,
         summarize_cv_track_counts,
-        summarize_project_videos,
     )
     from jabs.bale.models import BoutFeatureMatrix, ConfusionAndOutlierResult
     from jabs.core.enums import CrossValidationGroupingStrategy
@@ -3374,9 +3403,6 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
     JSON path takes from the document, so a track labeled only near the start of a
     video does not make the video look that short.
     """
-    from jabs.bale.video_screener import _load_video_annotation_details
-    from jabs.project.video_labels import VideoLabels
-
     n_frames = 900
     video_name = "live_only.mp4"
 
@@ -3406,18 +3432,6 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
 
 def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
     """Verify `#hashtag` & comment parsing, system tag exclusion, and screener tag filtering."""
-    from jabs.bale import (
-        UNTAGGED_FILTER_KEY,
-        filter_video_records,
-        load_project_comment_annotations,
-        summarize_project_videos,
-    )
-    from jabs.bale.comment_tags import (
-        build_comment_search_text,
-        extract_comment_annotations_from_doc,
-        format_comment_summary,
-    )
-
     doc = {
         "annotations": [
             {
@@ -3551,11 +3565,6 @@ def test_recompute_preserves_comments_bout_record_origin_export_filter_and_label
     tmp_path: Path,
 ) -> None:
     """Verify warm recompute, BoutRecord origin fields, export filtering, and comment focal fallback."""
-    from dataclasses import replace as dc_replace
-
-    from jabs.bale import VideoCommentAnnotation, VideoSummaryRecord, export_bale_summary_figure
-    from jabs.bale.video_screener import VideoFocalEvent
-
     proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "bale_core_fixes")
     anno_dir = proj_dir / "jabs" / "annotations"
     d0 = json.loads((anno_dir / "cage_00.json").read_text())
@@ -3588,10 +3597,6 @@ def test_recompute_preserves_comments_bout_record_origin_export_filter_and_label
     assert rec_mut.origin_is_positive == rec0.is_positive
 
     # 3. export_bale_summary_figure respects exclude_bout_ids, All Classes suptitle, and shared BALE_MPL_RC
-    import matplotlib
-
-    from jabs.bale.models import BALE_MPL_RC
-
     captured_rcs: list[dict[str, object]] = []
     orig_rc_context = matplotlib.rc_context
 
@@ -3652,15 +3657,6 @@ def test_recompute_preserves_comments_bout_record_origin_export_filter_and_label
 
 def test_apply_batch_bout_edits_once_per_video_atomic_undo_and_cv_guard(tmp_path: Path) -> None:
     """Verify `apply_batch_bout_edits` writes once per video and undoes atomically."""
-    from types import SimpleNamespace
-
-    from jabs.bale import (
-        BatchBoutEditItem,
-        apply_batch_bout_edits,
-        evaluate_batch_cv_group_impact,
-    )
-    from jabs.project import TrackLabels, VideoLabels
-
     lbl_none = int(TrackLabels.Label.NONE.value)
     lbl_pos = int(TrackLabels.Label.BEHAVIOR.value)
     lbl_neg = int(TrackLabels.Label.NOT_BEHAVIOR.value)
@@ -3794,8 +3790,6 @@ def test_apply_batch_bout_edits_once_per_video_atomic_undo_and_cv_guard(tmp_path
     assert int(mc_vid.get_track_labels("0", "Turn_Left").get_labels()[30]) == lbl_pos
 
     # 5. Multi-Class set_not_behavior writes None track + overlapping CV deduplication
-    from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
-
     apply_batch_bout_edits(
         mc_proj,
         "Turn_Left",
@@ -3839,24 +3833,6 @@ def test_apply_batch_bout_edits_once_per_video_atomic_undo_and_cv_guard(tmp_path
 
 def test_extracted_bale_backend_helpers_nearest_tags_tsv_and_export(tmp_path: Path) -> None:
     """Verify extracted nearest_bouts, tag helpers, seen filtering, TSV, and export guards."""
-    from dataclasses import replace as dc_replace
-
-    from jabs.bale import (
-        DEFAULT_TAG_COLOR,
-        UNTAGGED_FILTER_KEY,
-        VideoCommentAnnotation,
-        VideoSummaryRecord,
-        collect_video_panel_spans,
-        export_bale_summary_figure,
-        filter_video_records,
-        format_bout_tsv_row,
-        format_bouts_tsv,
-        matches_tag_filter,
-        nearest_bouts,
-        normalize_tag_selection,
-        tally_comment_tags,
-    )
-
     # 1. Tag normalization, matching, and tallying (with and without seed_tags)
     valid = {"rare", "edge", UNTAGGED_FILTER_KEY}
     assert normalize_tag_selection(None, valid) is None
@@ -3910,6 +3886,14 @@ def test_extracted_bale_backend_helpers_nearest_tags_tsv_and_export(tmp_path: Pa
     ]
     assert nearest_bouts(-1, [0, 1, 2], X_repr=X, rf_prox=rf_prox, limit=2) == []
     assert nearest_bouts(99, [0, 1, 2], X_repr=X, rf_prox=rf_prox, limit=2) == []
+    with pytest.raises(IndexError):
+        nearest_bouts(0, [0, -1], X_repr=X)
+    with pytest.raises(IndexError):
+        nearest_bouts(0, [0, 99], X_repr=X)
+    with pytest.raises(IndexError):
+        nearest_bouts(0, [0, -1], rf_prox=rf_prox)
+    with pytest.raises(IndexError):
+        nearest_bouts(0, [0, 99], rf_prox=rf_prox)
 
     # 3. filter_video_records Seen + pinned To Do support
     v_seen = VideoSummaryRecord(video="v_seen.mp4", cage="c1")
@@ -3970,3 +3954,141 @@ def test_extracted_bale_backend_helpers_nearest_tags_tsv_and_export(tmp_path: Pa
         assert f"C{c0} (n=" not in svg_txt
         other_c = int(sorted(np.unique(rep.embedding.cluster_labels))[1])
         assert f"C{other_c} (n=" in svg_txt
+
+
+def test_apply_batch_bout_edits_partial_save_failure_pushes_undo() -> None:
+    """Verify partial save failures record an undo bundle and Pass-1 load errors abort cleanly."""
+    lbl_none = int(TrackLabels.Label.NONE.value)
+    lbl_pos = int(TrackLabels.Label.BEHAVIOR.value)
+
+    labels_by_vid = {
+        "v1.mp4": VideoLabels("v1.mp4", 200),
+        "v2.mp4": VideoLabels("v2.mp4", 200),
+    }
+    labels_by_vid["v1.mp4"].get_track_labels("0", "Grooming").label_behavior(10, 30)
+    labels_by_vid["v2.mp4"].get_track_labels("0", "Grooming").label_behavior(10, 30)
+
+    proj = MagicMock()
+    proj.settings_manager.classifier_mode = ClassifierMode.BINARY
+    proj.settings_manager.behavior_names = ["Grooming"]
+    proj.video_manager.load_video_labels.side_effect = lambda v, _p=None: labels_by_vid[v]
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=200)
+    proj.session_tracker = None
+
+    def _fail_second_save(vl: VideoLabels, _pose: object) -> None:
+        if vl is labels_by_vid["v2.mp4"]:
+            raise OSError("disk full on second video")
+
+    proj.save_annotations.side_effect = _fail_second_save
+    undo_stack = BaleUndoStack()
+    items = [
+        BatchBoutEditItem("v1.mp4", 0, "Grooming", 10, 30, True, source_is_predicted=False),
+        BatchBoutEditItem("v2.mp4", 0, "Grooming", 10, 30, True, source_is_predicted=False),
+    ]
+    with pytest.raises(OSError, match="disk full"):
+        apply_batch_bout_edits(
+            proj,
+            "Grooming",
+            items,
+            batch_action="clear_label",
+            undo_stack=undo_stack,
+        )
+
+    assert undo_stack.can_undo is True
+    assert (
+        int(labels_by_vid["v1.mp4"].get_track_labels("0", "Grooming").get_labels()[20]) == lbl_none
+    )
+
+    proj.save_annotations.side_effect = None
+    proj.save_annotations.reset_mock()
+    undone_snap = undo_stack.undo(proj)
+    assert isinstance(undone_snap, BatchEditSnapshot)
+    assert undone_snap.videos_written == ["v1.mp4"]
+    assert proj.save_annotations.call_count == 1
+    assert (
+        int(labels_by_vid["v1.mp4"].get_track_labels("0", "Grooming").get_labels()[20]) == lbl_pos
+    )
+
+    # Failure while loading the second video aborts in Pass 1 with zero disk writes.
+    def _fail_load_v2(v: str, _p: object = None) -> VideoLabels:
+        if v == "v2.mp4":
+            raise RuntimeError("corrupt annotation file")
+        return labels_by_vid[v]
+
+    proj.video_manager.load_video_labels.side_effect = _fail_load_v2
+    proj.save_annotations.reset_mock()
+    with pytest.raises(RuntimeError, match="corrupt annotation file"):
+        apply_batch_bout_edits(
+            proj,
+            "Grooming",
+            items,
+            batch_action="set_not_behavior",
+            undo_stack=BaleUndoStack(),
+        )
+    assert proj.save_annotations.call_count == 0
+
+
+def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> None:
+    """Verify multi-class video screening counts CV groups per class instead of binary totals."""
+    proj_dir = tmp_path / "mc_screener_cv"
+    anno_dir = proj_dir / "jabs" / "annotations"
+    anno_dir.mkdir(parents=True)
+
+    # v0 lacks Turn_Right, while v1 has all 3 classes -> only 1 multi-class CV group (< min 2),
+    # whereas binary (Turn_Left vs None+Turn_Right) would wrongly report 2 dual-class groups.
+    docs = {
+        "v0.json": {
+            "version": 1,
+            "file": "v0.mp4",
+            "num_frames": 200,
+            "unfragmented_labels": {
+                "0": {
+                    MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
+                    "Turn_Left": [{"start": 30, "end": 54, "present": True}],
+                    "Turn_Right": [],
+                }
+            },
+        },
+        "v1.json": {
+            "version": 1,
+            "file": "v1.mp4",
+            "num_frames": 200,
+            "unfragmented_labels": {
+                "0": {
+                    MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
+                    "Turn_Left": [{"start": 30, "end": 54, "present": True}],
+                    "Turn_Right": [{"start": 60, "end": 84, "present": True}],
+                }
+            },
+        },
+    }
+    for fname, doc in docs.items():
+        (anno_dir / fname).write_text(json.dumps(doc))
+
+    proj = MagicMock()
+    proj.project_paths.project_dir = proj_dir
+    proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
+    proj.settings_manager.cv_grouping_strategy = None
+    proj.settings_manager.cv_grouping_regex = None
+    proj.settings_manager.is_video_excluded.return_value = False
+    proj.video_manager.videos = ["v0.mp4", "v1.mp4"]
+
+    rep = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
+    assert rep.cv_groups_count == 1
+    assert rep.jabs_threshold_met is True
+    assert rep.dual_class_cv_met is False
+
+    # If v1 also lacks Turn_Right, binary would report 2 groups, while multi-class reports 0.
+    v1_doc = dict(docs["v1.json"])
+    v1_doc["unfragmented_labels"] = {
+        "0": {
+            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
+            "Turn_Left": [{"start": 30, "end": 54, "present": True}],
+            "Turn_Right": [],
+        }
+    }
+    (anno_dir / "v1.json").write_text(json.dumps(v1_doc))
+    rep_missing = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
+    assert rep_missing.cv_groups_count == 0
+    assert rep_missing.jabs_threshold_met is False

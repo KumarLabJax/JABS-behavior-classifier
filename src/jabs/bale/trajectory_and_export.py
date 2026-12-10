@@ -6,19 +6,16 @@ import logging
 import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 
-from jabs.bale.models import BALE_MPL_RC, BaleReport
+from jabs.bale.models import BaleReport
+from jabs.bale.plot_style import BALE_MPL_RC
 from jabs.project import Project
-
-if TYPE_CHECKING:
-    from jabs.bale.video_screener import VideoMetricSource, VideoSummaryRecord
 
 logger = logging.getLogger(__name__)
 
@@ -729,9 +726,6 @@ def export_bale_summary_figure(
     return png_path, svg_path
 
 
-DEFAULT_BOUTS_TSV_HEADER = "video\tanimal_id\tstart_frame\tend_frame"
-
-
 def _filter_aligned_array(
     arr: np.ndarray, keep_mask: np.ndarray, expected_len: int, name: str
 ) -> np.ndarray:
@@ -742,55 +736,3 @@ def _filter_aligned_array(
             f"{name} length ({len(arr_np)}) does not match bout records length ({expected_len})"
         )
     return arr_np[keep_mask]
-
-
-def format_bout_tsv_row(
-    video: str,
-    animal_id: int | str,
-    start_frame: int,
-    end_frame: int,
-    *,
-    extra: str | None = None,
-) -> str:
-    """Format one bout or focal interval as a tab-separated row."""
-    base = f"{video}\t{animal_id}\t{int(start_frame)}\t{int(end_frame)}"
-    return f"{base}\t{extra}" if extra is not None else base
-
-
-def format_bouts_tsv(
-    rows: Sequence[tuple[str, int | str, int, int] | tuple[str, int | str, int, int, str]],
-    *,
-    header: str | None = DEFAULT_BOUTS_TSV_HEADER,
-) -> str:
-    """Format a sequence of bout/span tuples as TSV text with an optional header line."""
-    lines: list[str] = [header] if header is not None else []
-    for row in rows:
-        if len(row) == 5:
-            vid, anim, s_f, e_f, extra = row
-            lines.append(format_bout_tsv_row(vid, anim, s_f, e_f, extra=extra))
-        else:
-            vid, anim, s_f, e_f = row
-            lines.append(format_bout_tsv_row(vid, anim, s_f, e_f))
-    return "\n".join(lines)
-
-
-def collect_video_panel_spans(
-    rec: VideoSummaryRecord,
-    *,
-    source: VideoMetricSource = "predictions",
-) -> list[tuple[int, int, int, str]]:
-    """Collect sorted `(identity, start_frame, end_frame, kind)` spans shown on a video panel."""
-    spans: list[tuple[int, int, int, str]] = []
-    for ident, sp in sorted(rec.track_spans.items()):
-        if source != "labels":
-            for s, e in sp.get("pred_pos", []):
-                spans.append((int(ident), int(s), int(e), "Predicted"))
-        for s, e in sp.get("label_pos", []):
-            spans.append((int(ident), int(s), int(e), "Pos Label"))
-        for s, e in sp.get("label_neg", []):
-            spans.append((int(ident), int(s), int(e), "Neg Label"))
-    for ann in rec.comment_annotations:
-        ident_val = int(ann.identity) if ann.identity is not None else 0
-        spans.append((ident_val, int(ann.start), int(ann.end), "Comment"))
-    spans.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-    return spans

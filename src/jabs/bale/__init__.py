@@ -53,6 +53,7 @@ from .outlier_and_confusion import (
     compute_confusion_and_outliers,
     compute_within_class_consensus_outliers,
 )
+from .plot_style import BALE_MPL_RC
 from .prediction_extractor import collect_predicted_bout_records
 from .relabel_guard import (
     BaleUndoStack,
@@ -75,16 +76,13 @@ from .relabel_guard import (
 )
 from .spatial_localization import clear_spatial_cache, extract_bout_spatial_locations
 from .trajectory_and_export import (
-    DEFAULT_BOUTS_TSV_HEADER,
     BoutPoseTrajectory,
-    collect_video_panel_spans,
     draw_arena_static_landmarks,
     export_bale_summary_figure,
-    format_bout_tsv_row,
-    format_bouts_tsv,
     load_bout_pose_trajectory,
     load_pose_cached,
 )
+from .tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
 from .video_screener import (
     VideoFocalEvent,
     VideoMetricSource,
@@ -92,11 +90,13 @@ from .video_screener import (
     VideoScreeningPreset,
     VideoSummaryRecord,
     classify_video_outliers,
+    collect_video_panel_spans,
     filter_video_records,
     summarize_project_videos,
 )
 
 __all__ = [
+    "BALE_MPL_RC",
     "DEFAULT_BOUTS_TSV_HEADER",
     "DEFAULT_NEAREST_BOUTS_LIMIT",
     "DEFAULT_TAG_COLOR",

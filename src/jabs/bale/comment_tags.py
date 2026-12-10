@@ -64,14 +64,32 @@ class VideoCommentAnnotation:
         start_frame: int,
         end_frame: int,
     ) -> bool:
-        """Return whether this annotation overlaps `(identity, start_frame..end_frame)`."""
+        """Return whether this annotation overlaps ``(identity, start_frame..end_frame)``.
+
+        Args:
+            identity: Target animal identity index, or ``None`` to ignore identity.
+            start_frame: Inclusive bout start frame index.
+            end_frame: Inclusive bout end frame index.
+
+        Returns:
+            ``True`` when the annotation overlaps the bout span and matches identity (or
+            applies to all identities).
+        """
         if self.identity is not None and identity is not None and self.identity != identity:
             return False
         return self.start <= end_frame and self.end >= start_frame
 
 
 def normalize_comment_tag(raw: Any) -> str:
-    """Normalize a tag or `#hashtag` string; return ``""`` for empty or system tags."""
+    """Normalize a tag or ``#hashtag`` string; return ``""`` for empty or system tags.
+
+    Args:
+        raw: Candidate tag object from JSON or user input.
+
+    Returns:
+        Normalized lowercase tag name without leading ``#``, or ``""`` if invalid or
+        reserved as an internal system tag.
+    """
     if not isinstance(raw, str):
         return ""
     norm = raw.strip().lstrip("#").strip().lower()
@@ -94,7 +112,14 @@ def _dedupe_ordered(items: Sequence[str]) -> tuple[str, ...]:
 def extract_comment_annotations_from_doc(
     doc: dict[str, Any] | None,
 ) -> list[VideoCommentAnnotation]:
-    """Extract normalized user comment & `#hashtag` annotations from an annotation document."""
+    """Extract normalized user comment & ``#hashtag`` annotations from an annotation document.
+
+    Args:
+        doc: Parsed JSON annotation document dictionary, or ``None``.
+
+    Returns:
+        Sorted list of normalized :class:`VideoCommentAnnotation` items excluding system tags.
+    """
     if not isinstance(doc, dict):
         return []
     raw_list = doc.get("annotations")
@@ -193,7 +218,14 @@ def extract_comment_annotations_from_doc(
 
 
 def load_project_annotation_docs(project: Project) -> dict[str, dict[str, Any]]:
-    """Read raw annotation JSON documents keyed by canonical non-excluded video name."""
+    """Read raw annotation JSON documents keyed by canonical non-excluded video name.
+
+    Args:
+        project: Active JABS project instance.
+
+    Returns:
+        Mapping from canonical non-excluded video filename to parsed annotation JSON dict.
+    """
     sm = project.settings_manager
     project_dir = Path(project.project_paths.project_dir)
     anno_dir = project_dir / "jabs" / "annotations"
@@ -220,7 +252,15 @@ def load_project_comment_annotations(
     *,
     docs: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[VideoCommentAnnotation]]:
-    """Load non-empty comment & `#hashtag` annotations keyed by canonical project video name."""
+    """Load non-empty comment & ``#hashtag`` annotations keyed by canonical project video name.
+
+    Args:
+        project: Active JABS project instance.
+        docs: Optional preloaded mapping of ``video_name -> annotation_doc`` to avoid extra I/O.
+
+    Returns:
+        Mapping from non-excluded video name to its sorted list of parsed comment annotations.
+    """
     raw_docs = load_project_annotation_docs(project) if docs is None else docs
     sm = project.settings_manager
     result: dict[str, list[VideoCommentAnnotation]] = {}
@@ -237,7 +277,16 @@ def normalize_tag_selection(
     selected: Iterable[str] | None,
     valid_keys: set[str],
 ) -> set[str] | None:
-    """Normalize selected tag/untagged keys (`None` means all valid keys active)."""
+    """Normalize selected tag/untagged keys (``None`` means all valid keys active).
+
+    Args:
+        selected: Raw iterable of selected tag keys, or ``None`` for no filter.
+        valid_keys: Universe of valid tag keys (including ``UNTAGGED_FILTER_KEY`` if applicable).
+
+    Returns:
+        ``None`` when unfiltered or when all valid keys are selected, ``set()`` when none
+        match, or the intersecting subset of ``valid_keys``.
+    """
     if selected is None:
         return None
     kept = {str(k) for k in selected if k in valid_keys}
@@ -252,7 +301,16 @@ def matches_tag_filter(
     item_tags: Sequence[str],
     selected_tags: set[str] | None,
 ) -> bool:
-    """Return whether `item_tags` matches an optional tag/untagged selection set."""
+    """Return whether ``item_tags`` matches an optional tag/untagged selection set.
+
+    Args:
+        item_tags: Hashtags attached to one bout or video item.
+        selected_tags: Active normalized filter set from :func:`normalize_tag_selection`,
+            or ``None`` when filtering is disabled.
+
+    Returns:
+        ``True`` if the item matches any selected tag or passes the untagged filter.
+    """
     if selected_tags is None:
         return True
     if not selected_tags:
@@ -270,10 +328,18 @@ def tally_comment_tags(
 ) -> tuple[dict[str, int], dict[str, str], int]:
     """Count per-tag occurrences, first-seen colors, and untagged items.
 
-    When `seed_tags` is supplied (for example, all project-level tags when building
+    When ``seed_tags`` is supplied (for example, all project-level tags when building
     whole-video screener filters), every seeded tag stays present with count ``0`` even if
     zero active items match it. When omitted, only tags observed in
-    `items_tags_and_colors` appear.
+    ``items_tags_and_colors`` appear.
+
+    Args:
+        items_tags_and_colors: Iterable of ``(tags, optional_color_map)`` pairs per item.
+        seed_tags: Optional ``(tag, hex_color)`` entries seeded at count ``0``.
+        default_color: Fallback hex color when no color is specified for a tag.
+
+    Returns:
+        Tuple ``(counts_by_tag, colors_by_tag, untagged_count)``.
     """
     counts: dict[str, int] = {}
     colors: dict[str, str] = {}
@@ -300,7 +366,14 @@ def tally_comment_tags(
 
 
 def build_comment_search_text(anns: Sequence[VideoCommentAnnotation]) -> str:
-    """Return a single lowercase searchable string covering all tags and descriptions."""
+    """Return a single lowercase searchable string covering all tags and descriptions.
+
+    Args:
+        anns: Comment annotations attached to a bout or video.
+
+    Returns:
+        Space-joined lowercase string containing ``#tag``, ``tag``, and description text.
+    """
     if not anns:
         return ""
     parts: list[str] = []
@@ -332,7 +405,17 @@ def format_comment_summary(
     bout_start: int | None = None,
     bout_end: int | None = None,
 ) -> tuple[str, str]:
-    """Build `(compact_one_line, multiline_detail_text)` for inspector card and details drawer."""
+    """Build ``(compact_one_line, multiline_detail_text)`` for inspector and details drawers.
+
+    Args:
+        anns: Comment annotations associated with a video or bout.
+        bout_identity: Optional bout animal identity used to prioritize overlapping comments.
+        bout_start: Optional bout start frame index for prioritizing matching comments.
+        bout_end: Optional bout end frame index for prioritizing matching comments.
+
+    Returns:
+        Two-tuple ``(compact_one_line, multiline_detail_text)`` formatted for UI display.
+    """
     if not anns:
         return "", ""
 

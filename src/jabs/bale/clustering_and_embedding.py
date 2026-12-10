@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
+import numpy.typing as npt
 from scipy.cluster.hierarchy import fcluster, ward
 from scipy.spatial.distance import pdist, squareform
 from scipy.stats import chi2_contingency
@@ -59,70 +60,97 @@ def nearest_bouts(
     anchor_idx: int,
     pool_indices: Sequence[int],
     *,
-    X_repr: np.ndarray | None = None,
-    rf_prox: np.ndarray | None = None,
+    X_repr: npt.NDArray[np.float64] | npt.NDArray[np.float32] | None = None,
+    rf_prox: npt.NDArray[np.float64] | npt.NDArray[np.float32] | None = None,
     limit: int = DEFAULT_NEAREST_BOUTS_LIMIT,
     bout_ids: Sequence[int] | None = None,
     include_anchor: bool = False,
 ) -> list[NearestBoutMatch]:
-    """Return up to `limit` nearest neighbors for `anchor_idx` from `pool_indices`.
+    """Return up to ``limit`` nearest neighbors for ``anchor_idx`` from ``pool_indices``.
 
-    Uses `rf_prox` when supplied (measuring proximity in `[0, 1]`); otherwise
-    computes L2 distance in `X_repr` with exponential similarity scaling.
+    Uses ``rf_prox`` when supplied (measuring proximity in ``[0, 1]``); otherwise
+    computes L2 distance in ``X_repr`` with exponential similarity scaling.
+
+    Args:
+        anchor_idx: Zero-based row index of the query bout. Returns ``[]`` if out of
+            range for the active representation matrix.
+        pool_indices: Candidate bout row indices to rank against ``anchor_idx``.
+        X_repr: Dense representation matrix of shape ``(n_bouts, n_dims)`` used when
+            ``rf_prox`` is ``None``.
+        rf_prox: Symmetric Random Forest proximity matrix of shape ``(n_bouts, n_bouts)``.
+        limit: Maximum number of neighbors to return.
+        bout_ids: Optional per-row bout IDs used as deterministic tie-breakers.
+        include_anchor: Whether to keep ``anchor_idx`` when present in ``pool_indices``.
+
+    Returns:
+        Ranked list of up to ``limit`` :class:`NearestBoutMatch` neighbors ordered by
+        distance (anchor first when included) and tie-broken by bout ID.
+
+    Raises:
+        IndexError: If any candidate in ``pool_indices`` is negative or out of bounds
+            for the active matrix or ``bout_ids``.
     """
     candidates = [int(gi) for gi in pool_indices if include_anchor or int(gi) != anchor_idx]
     if not candidates or int(limit) <= 0:
         return []
 
-    scored: list[tuple[int, float, int, int, int, Literal["rf_proximity", "feature_distance"]]]
-    scored = []
     if rf_prox is not None:
-        if not (0 <= anchor_idx < rf_prox.shape[0]):
+        n_rows, n_cols = rf_prox.shape[:2]
+        if not (0 <= anchor_idx < n_rows):
             return []
+        cand_arr = np.asarray(candidates, dtype=np.intp)
+        if np.any((cand_arr < 0) | (cand_arr >= n_cols)):
+            raise IndexError(f"pool_indices contains out-of-range bout index for width {n_cols}")
+        if bout_ids is not None and len(bout_ids) < n_cols:
+            raise IndexError(
+                f"bout_ids length ({len(bout_ids)}) is smaller than rf_prox width ({n_cols})"
+            )
         scale: Literal["rf_proximity", "feature_distance"] = "rf_proximity"
-        for gi in candidates:
-            if not (0 <= gi < rf_prox.shape[1]):
-                continue
-            if gi == anchor_idx:
-                dist = 0.0
-                sim_pct = 100
-            else:
-                prox = float(np.clip(rf_prox[anchor_idx, gi], 0.0, 1.0))
-                dist = 1.0 - prox
-                sim_pct = round(100.0 * prox)
-            bid = int(bout_ids[gi]) if bout_ids is not None else gi
-            scored.append((0 if gi == anchor_idx else 1, dist, bid, gi, sim_pct, scale))
+        prox_arr = np.clip(np.asarray(rf_prox[anchor_idx, cand_arr], dtype=np.float64), 0.0, 1.0)
+        dists = np.where(cand_arr == anchor_idx, 0.0, 1.0 - prox_arr)
+        sim_pcts = np.where(
+            cand_arr == anchor_idx, 100, np.rint(100.0 * prox_arr).astype(np.int64)
+        )
     else:
         if X_repr is None or not (0 <= anchor_idx < len(X_repr)):
             return []
+        n_rows = len(X_repr)
+        cand_arr = np.asarray(candidates, dtype=np.intp)
+        if np.any((cand_arr < 0) | (cand_arr >= n_rows)):
+            raise IndexError(f"pool_indices contains out-of-range bout index for length {n_rows}")
+        if bout_ids is not None and len(bout_ids) < n_rows:
+            raise IndexError(
+                f"bout_ids length ({len(bout_ids)}) is smaller than X_repr length ({n_rows})"
+            )
         scale = "feature_distance"
         denom = math.sqrt(float(max(1, X_repr.shape[1])))
-        cand_arr = np.asarray(candidates, dtype=np.intp)
-        diff = X_repr[cand_arr] - X_repr[anchor_idx : anchor_idx + 1]
-        dists = np.linalg.norm(diff, axis=1)
-        for pos_i, gi in enumerate(candidates):
-            if gi == anchor_idx:
-                dist = 0.0
-                sim_pct = 100
-            else:
-                dist = float(dists[pos_i])
-                if dist <= 1e-9:
-                    sim_pct = 100
-                else:
-                    sim_pct = max(
-                        1,
-                        min(
-                            99,
-                            round(100.0 * math.exp(-EUCLIDEAN_SIMILARITY_DECAY * (dist / denom))),
-                        ),
-                    )
-            bid = int(bout_ids[gi]) if bout_ids is not None else gi
-            scored.append((0 if gi == anchor_idx else 1, dist, bid, gi, sim_pct, scale))
+        diff = np.asarray(X_repr[cand_arr], dtype=np.float64) - np.asarray(
+            X_repr[anchor_idx : anchor_idx + 1], dtype=np.float64
+        )
+        dists = np.where(cand_arr == anchor_idx, 0.0, np.linalg.norm(diff, axis=1))
+        exp_pcts = np.clip(
+            np.rint(100.0 * np.exp(-EUCLIDEAN_SIMILARITY_DECAY * (dists / denom))),
+            1,
+            99,
+        ).astype(np.int64)
+        sim_pcts = np.where((cand_arr == anchor_idx) | (dists <= 1e-9), 100, exp_pcts)
 
-    scored.sort(key=lambda item: (item[0], item[1], item[2]))
+    order = sorted(
+        range(len(candidates)),
+        key=lambda pos: (
+            0 if candidates[pos] == anchor_idx else 1,
+            float(dists[pos]),
+            int(bout_ids[candidates[pos]]) if bout_ids is not None else candidates[pos],
+        ),
+    )
     return [
-        NearestBoutMatch(bout_idx=gi, similarity_pct=sim_pct, distance=dist, scale=sc)
-        for _, dist, _, gi, sim_pct, sc in scored[: max(0, int(limit))]
+        NearestBoutMatch(
+            bout_idx=candidates[pos],
+            similarity_pct=int(sim_pcts[pos]),
+            distance=float(dists[pos]),
+            scale=scale,
+        )
+        for pos in order[: max(0, int(limit))]
     ]
 
 
