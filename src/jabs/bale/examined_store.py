@@ -1,8 +1,8 @@
 """Persistent per-project examined/reviewed bout ledger for `jabs.bale`.
 
-Stores user-reviewed bout flags in `<project>/jabs/session/bale_reviewed.json`
-using atomic file replacement (`tempfile` + `os.replace`) so examined bouts remain
-marked across recalculates, behavior switches, and JABS restarts.
+Stores user-reviewed bout flags in `<project>/jabs/session/bale_reviewed.json`,
+written to a uniquely named temporary file and renamed into place, so examined
+bouts remain marked across recalculates, behavior switches, and JABS restarts.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import contextlib
 import json
 import logging
 import os
-import tempfile
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -174,8 +174,28 @@ class ExaminedBoutStore:
         self._rebuild_index()
 
     def save(self) -> bool:
-        """Persist examined flags atomically to `<project>/jabs/session/bale_reviewed.json`."""
-        tmp_path: Path | None = None
+        """Persist examined flags atomically to `<project>/jabs/session/bale_reviewed.json`.
+
+        The ledger is written to a uniquely named temporary file in the same
+        directory and renamed over the published one, so a reader sees either the
+        previous ledger or the new one, and two JABS sessions saving at the same
+        time cannot interleave into a single document.
+
+        The temporary file is created with ``Path.open`` rather than
+        ``tempfile.mkstemp``: mkstemp forces mode 0600, and since the rename
+        publishes that temporary as the ledger, the ledger would be unreadable to
+        other members of a lab sharing a project directory - and would drop back to
+        0600 on the next save even after a chmod. A normal create respects the
+        user's umask, as every other JSON file JABS writes into a project does.
+
+        Returns:
+            True when the ledger was written, False when it could not be. A
+            failure is logged rather than raised: the ledger is an optimization,
+            so failing to persist it must never break BALE.
+        """
+        tmp_path = self._path.with_name(
+            f".{self._path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = json.dumps(
@@ -188,16 +208,9 @@ class ExaminedBoutStore:
                 ensure_ascii=False,
                 sort_keys=True,
             )
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=".bale_reviewed.",
-                suffix=".tmp",
-                dir=str(self._path.parent),
-            )
-            tmp_path = Path(tmp_name)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with tmp_path.open("w", encoding="utf-8") as fh:
                 fh.write(payload)
-                fh.flush()
-            os.replace(tmp_path, self._path)
+            tmp_path.replace(self._path)
             return True
         except OSError:
             logger.warning(
@@ -205,9 +218,10 @@ class ExaminedBoutStore:
                 self._path,
                 exc_info=True,
             )
-            if tmp_path is not None:
-                with contextlib.suppress(OSError):
-                    tmp_path.unlink(missing_ok=True)
+            # a unique temporary would otherwise accumulate in the session
+            # directory on every failed write
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
             return False
 
     def find_match_key(self, rec: BoutRecord) -> str | None:

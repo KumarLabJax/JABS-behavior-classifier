@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1653,8 +1654,6 @@ def test_examined_bout_store_persistence_overlap_and_reset(tmp_path: Path) -> No
 
 def test_examined_bout_store_video_seen_persistence_and_scoped_clear(tmp_path: Path) -> None:
     """`ExaminedBoutStore` persists whole-video Seen checkmarks by behavior and supports scoped clear."""
-    from jabs.bale import ExaminedBoutStore
-
     store = ExaminedBoutStore(tmp_path)
     store.mark_video("/tmp/study_1.cage_01.top.mp4", "Grooming")
     store.mark_video("study_1.cage_02.top.mp4", "Rearing")
@@ -1674,6 +1673,46 @@ def test_examined_bout_store_video_seen_persistence_and_scoped_clear(tmp_path: P
     assert reloaded.clear(behavior="Grooming") == 1
     assert reloaded.seen_videos_for_behavior("Grooming") == set()
     assert reloaded.seen_videos_for_behavior("Rearing") == {"study_1.cage_02.top.mp4"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes are not meaningful on Windows")
+def test_examined_bout_store_save_respects_umask(tmp_path: Path) -> None:
+    """The ledger is created with the mode a normal write gives, not ``mkstemp``'s 0600.
+
+    The ledger lives in a project directory a lab may share, and every save
+    renames a fresh temporary over it, so an owner-only temporary would make the
+    ledger unreadable to collaborators on the first save and again on every save
+    after a chmod.
+    """
+    from jabs.bale import BoutRecord
+
+    umask = os.umask(0)
+    os.umask(umask)
+    expected_mode = 0o666 & ~umask
+
+    rec = BoutRecord(
+        bout_id=0,
+        source="predicted",
+        video="cage_01.top.mp4",
+        identity=0,
+        behavior="Rearing",
+        class_name="Rearing",
+        is_positive=True,
+        start_frame=10,
+        end_frame=20,
+        duration_frames=11,
+    )
+
+    store = ExaminedBoutStore(tmp_path)
+    store.mark(rec)
+    assert store.path.stat().st_mode & 0o777 == expected_mode
+
+    # a second save replaces the published file, so it must not regress the mode
+    store.unmark(rec)
+    assert store.path.stat().st_mode & 0o777 == expected_mode
+
+    # no temporary is left behind in the session directory
+    assert [f.name for f in store.path.parent.iterdir()] == [store.path.name]
 
 
 def test_video_screener_binary_high_frames_bouts_zero_and_50k_buckets(tmp_path: Path) -> None:
