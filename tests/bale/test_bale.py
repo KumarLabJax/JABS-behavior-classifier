@@ -29,9 +29,11 @@ from jabs.bale import (
     apply_batch_bout_edits,
     apply_bout_edit,
     clear_bout_extractor_cache,
+    collect_multiclass_counts_by_behavior,
     collect_video_panel_spans,
     compute_fast_bout_quantiles,
     compute_within_class_consensus_outliers,
+    count_dual_class_cv_groups,
     evaluate_batch_cv_group_impact,
     evaluate_cv_group_impact,
     export_bale_summary_figure,
@@ -45,6 +47,7 @@ from jabs.bale import (
     normalize_tag_selection,
     recompute_embedding_only,
     run_bale,
+    summarize_multiclass_counts_by_behavior,
     summarize_project_videos,
     tally_comment_tags,
 )
@@ -57,7 +60,8 @@ from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_det
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.project import TrackLabels, VideoLabels
+from jabs.io.annotations import LocalAnnotationStore
+from jabs.project import Project, TrackLabels, VideoLabels
 
 
 def _write_synthetic_parquet_cache(
@@ -4075,30 +4079,34 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
 
     # v0 lacks Turn_Right, while v1 has all 3 classes -> only 1 multi-class CV group (< min 2),
     # whereas binary (Turn_Left vs None+Turn_Right) would wrongly report 2 dual-class groups.
+    v0_blocks = {
+        "0": {
+            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
+            "Turn_Left": [{"start": 30, "end": 54, "present": True}],
+            "Turn_Right": [],
+        }
+    }
+    v1_blocks = {
+        "0": {
+            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
+            "Turn_Left": [{"start": 30, "end": 54, "present": True}],
+            "Turn_Right": [{"start": 60, "end": 84, "present": True}],
+        }
+    }
     docs = {
         "v0.json": {
             "version": 1,
             "file": "v0.mp4",
             "num_frames": 200,
-            "unfragmented_labels": {
-                "0": {
-                    MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
-                    "Turn_Left": [{"start": 30, "end": 54, "present": True}],
-                    "Turn_Right": [],
-                }
-            },
+            "labels": v0_blocks,
+            "unfragmented_labels": v0_blocks,
         },
         "v1.json": {
             "version": 1,
             "file": "v1.mp4",
             "num_frames": 200,
-            "unfragmented_labels": {
-                "0": {
-                    MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
-                    "Turn_Left": [{"start": 30, "end": 54, "present": True}],
-                    "Turn_Right": [{"start": 60, "end": 84, "present": True}],
-                }
-            },
+            "labels": v1_blocks,
+            "unfragmented_labels": v1_blocks,
         },
     }
     for fname, doc in docs.items():
@@ -4120,14 +4128,160 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
 
     # If v1 also lacks Turn_Right, binary would report 2 groups, while multi-class reports 0.
     v1_doc = dict(docs["v1.json"])
-    v1_doc["unfragmented_labels"] = {
-        "0": {
-            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
-            "Turn_Left": [{"start": 30, "end": 54, "present": True}],
-            "Turn_Right": [],
-        }
-    }
+    v1_doc["labels"] = v0_blocks
+    v1_doc["unfragmented_labels"] = v0_blocks
     (anno_dir / "v1.json").write_text(json.dumps(v1_doc))
     rep_missing = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
     assert rep_missing.cv_groups_count == 0
     assert rep_missing.jabs_threshold_met is False
+    assert all(r.label_dual_class_tracks == 0 for r in rep_missing.records)
+
+
+def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_path: Path) -> None:
+    """Verify multi-class and binary CV badges match Project.load_counts when identity drops out."""
+    # 1. Multi-class: unfragmented has 25f (>= 20) in 3 groups, fragmented has 10f (< 20).
+    mc_dir = tmp_path / "mc_dropout"
+    mc_anno = mc_dir / "jabs" / "annotations"
+    mc_anno.mkdir(parents=True)
+    mc_videos = ["c1_v0.mp4", "c2_v1.mp4", "c3_v2.mp4"]
+    mc_unfrag = {
+        "0": {
+            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 24, "present": True}],
+            "Turn_Left": [{"start": 30, "end": 54, "present": True}],
+            "Turn_Right": [{"start": 60, "end": 84, "present": True}],
+        }
+    }
+    mc_frag = {
+        "0": {
+            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 9, "present": True}],
+            "Turn_Left": [{"start": 30, "end": 39, "present": True}],
+            "Turn_Right": [{"start": 60, "end": 69, "present": True}],
+        }
+    }
+    for v_name in mc_videos:
+        doc = {
+            "version": 1,
+            "file": v_name,
+            "num_frames": 200,
+            "labels": mc_frag,
+            "unfragmented_labels": mc_unfrag,
+        }
+        (mc_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
+
+    mc_store = LocalAnnotationStore(mc_anno)
+    mc_proj = MagicMock()
+    mc_proj.project_paths.project_dir = mc_dir
+    mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    mc_proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
+    mc_proj.settings_manager.cv_grouping_strategy = None
+    mc_proj.settings_manager.cv_grouping_regex = None
+    mc_proj.settings_manager.is_video_excluded.return_value = False
+    mc_proj.video_manager.videos = mc_videos
+    mc_proj._annotation_store = mc_store
+    mc_proj.load_counts.side_effect = lambda v, b: Project.load_counts(mc_proj, v, b)
+    mc_proj.counts.side_effect = lambda b: {v: mc_proj.load_counts(v, b) for v in mc_videos}
+
+    mc_rep = summarize_project_videos(mc_proj, "Turn_Left", include_all_multiclass=False)
+    mc_expected_groups, mc_expected_jabs, mc_expected_dual, _ = (
+        summarize_multiclass_counts_by_behavior(
+            mc_proj, "Turn_Left", collect_multiclass_counts_by_behavior(mc_proj)
+        )
+    )
+    assert mc_rep.cv_groups_count == mc_expected_groups == 0
+    assert mc_rep.jabs_threshold_met is mc_expected_jabs is False
+    assert mc_rep.dual_class_cv_met is mc_expected_dual is False
+    assert mc_rep.records[0].label_dual_class_tracks == 0
+
+    # When fragmented labels reach >= 20f per class across >= 2 videos, both agree threshold is met.
+    mc_frag_ok = {
+        "0": {
+            MULTICLASS_NONE_BEHAVIOR: [{"start": 0, "end": 21, "present": True}],
+            "Turn_Left": [{"start": 30, "end": 51, "present": True}],
+            "Turn_Right": [{"start": 60, "end": 81, "present": True}],
+        }
+    }
+    for v_name in mc_videos[:2]:
+        doc = {
+            "version": 1,
+            "file": v_name,
+            "num_frames": 200,
+            "labels": mc_frag_ok,
+            "unfragmented_labels": mc_unfrag,
+        }
+        (mc_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
+    mc_rep_ok = summarize_project_videos(mc_proj, "Turn_Left", include_all_multiclass=False)
+    exp_ok_groups, exp_ok_jabs, exp_ok_dual, _ = summarize_multiclass_counts_by_behavior(
+        mc_proj, "Turn_Left", collect_multiclass_counts_by_behavior(mc_proj)
+    )
+    assert mc_rep_ok.cv_groups_count == exp_ok_groups == 2
+    assert mc_rep_ok.jabs_threshold_met is exp_ok_jabs is True
+    assert mc_rep_ok.dual_class_cv_met is exp_ok_dual is False
+    assert sum(r.label_dual_class_tracks for r in mc_rep_ok.records) == 2
+
+    # 2. Binary: unfragmented has (25, 25), fragmented has (10, 10) -> must report 0 CV groups.
+    bin_dir = tmp_path / "bin_dropout"
+    bin_anno = bin_dir / "jabs" / "annotations"
+    bin_anno.mkdir(parents=True)
+    bin_videos = ["g1_v0.mp4", "g2_v1.mp4", "g3_v2.mp4"]
+    bin_unfrag = {
+        "0": {
+            "Grooming": [
+                {"start": 0, "end": 24, "present": True},
+                {"start": 40, "end": 64, "present": False},
+            ]
+        }
+    }
+    bin_frag = {
+        "0": {
+            "Grooming": [
+                {"start": 0, "end": 9, "present": True},
+                {"start": 40, "end": 49, "present": False},
+            ]
+        }
+    }
+    for v_name in bin_videos:
+        doc = {
+            "version": 1,
+            "file": v_name,
+            "num_frames": 200,
+            "labels": bin_frag,
+            "unfragmented_labels": bin_unfrag,
+        }
+        (bin_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
+
+    bin_store = LocalAnnotationStore(bin_anno)
+    bin_proj = MagicMock()
+    bin_proj.project_paths.project_dir = bin_dir
+    bin_proj.settings_manager.classifier_mode = ClassifierMode.BINARY
+    bin_proj.settings_manager.behavior_names = ["Grooming"]
+    bin_proj.settings_manager.cv_grouping_strategy = None
+    bin_proj.settings_manager.cv_grouping_regex = None
+    bin_proj.settings_manager.is_video_excluded.return_value = False
+    bin_proj.video_manager.videos = bin_videos
+    bin_proj._annotation_store = bin_store
+    bin_proj.load_counts.side_effect = lambda v, b: Project.load_counts(bin_proj, v, b)
+    bin_proj.counts.side_effect = lambda b: {v: bin_proj.load_counts(v, b) for v in bin_videos}
+
+    bin_rep = summarize_project_videos(bin_proj, "Grooming")
+    exp_groups, exp_jabs, exp_dual, _ = count_dual_class_cv_groups(bin_proj, "Grooming")
+    assert bin_rep.cv_groups_count == exp_groups == 0
+    assert bin_rep.jabs_threshold_met is exp_jabs is False
+    assert bin_rep.dual_class_cv_met is exp_dual is False
+    assert bin_rep.records[0].label_pos_frames == 25
+    assert bin_rep.records[0].label_dual_class_tracks == 0
+
+    # When fragmented binary labels reach >= 20 pos & neg across >= 2 videos, both agree threshold is met.
+    for v_name in bin_videos[:2]:
+        doc = {
+            "version": 1,
+            "file": v_name,
+            "num_frames": 200,
+            "labels": bin_unfrag,
+            "unfragmented_labels": bin_unfrag,
+        }
+        (bin_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
+    bin_rep_ok = summarize_project_videos(bin_proj, "Grooming")
+    exp_ok_b, exp_jabs_b, exp_dual_b, _ = count_dual_class_cv_groups(bin_proj, "Grooming")
+    assert bin_rep_ok.cv_groups_count == exp_ok_b == 2
+    assert bin_rep_ok.jabs_threshold_met is exp_jabs_b is True
+    assert bin_rep_ok.dual_class_cv_met is exp_dual_b is False

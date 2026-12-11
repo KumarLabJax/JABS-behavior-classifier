@@ -6,12 +6,12 @@ import json
 import logging
 import re
 import shutil
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import as_completed
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import h5py
 import numpy as np
@@ -268,6 +268,40 @@ def _rename_behavior_in_document(document: dict, old_name: str, new_name: str) -
         for identity_behaviors in section.values():
             if old_name in identity_behaviors:
                 identity_behaviors[new_name] = identity_behaviors.pop(old_name)
+
+
+def count_behavior_label_blocks(
+    behavior_labels: Mapping[str, Sequence[Mapping[str, Any]]],
+    behavior: str,
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Count positive/negative labeled frames and bouts for one behavior on an identity track.
+
+    Args:
+        behavior_labels: Mapping from behavior name to raw JSON span dicts
+            (``{"start": int, "end": int, "present": bool}``).
+        behavior: Target behavior key (or ``MULTICLASS_NONE_BEHAVIOR``) to summarize.
+
+    Returns:
+        Tuple ``((frames_behavior, frames_not_behavior), (bouts_behavior, bouts_not_behavior))``.
+    """
+    blocks = behavior_labels.get(behavior, []) or []
+    frames_behavior = 0
+    frames_not_behavior = 0
+    bouts_behavior = 0
+    bouts_not_behavior = 0
+    for b in blocks:
+        if not isinstance(b, Mapping):
+            continue
+        span = int(b["end"]) - int(b["start"]) + 1
+        if span <= 0:
+            continue
+        if b.get("present"):
+            bouts_behavior += 1
+            frames_behavior += span
+        else:
+            bouts_not_behavior += 1
+            frames_not_behavior += span
+    return (frames_behavior, frames_not_behavior), (bouts_behavior, bouts_not_behavior)
 
 
 class Project:
@@ -2091,24 +2125,6 @@ class Project:
         Todo:
             - with the addition of unfragmented counts, we should switch to a dict with descriptive key names instead of a tuple
         """
-
-        def count_labels(
-            behavior_labels: dict[str, list[dict]],
-        ) -> tuple[tuple[int, int], tuple[int, int]]:
-            blocks = behavior_labels.get(behavior, [])
-            frames_behavior = 0
-            frames_not_behavior = 0
-            bouts_behavior = 0
-            bouts_not_behavior = 0
-            for b in blocks:
-                if b["present"]:
-                    bouts_behavior += 1
-                    frames_behavior += b["end"] - b["start"] + 1
-                else:
-                    bouts_not_behavior += 1
-                    frames_not_behavior += b["end"] - b["start"] + 1
-            return (frames_behavior, frames_not_behavior), (bouts_behavior, bouts_not_behavior)
-
         counts = {}
 
         document = self._annotation_store.load_document(Path(video).name)
@@ -2121,10 +2137,12 @@ class Project:
                 # an identity may be present in one of the two label sections but not
                 # the other, so default to an empty behavior mapping (which counts as
                 # zero frames and zero bouts) rather than assuming it is present
-                fragmented_counts = count_labels(labels.get(identity, {}))
+                fragmented_counts = count_behavior_label_blocks(labels.get(identity, {}), behavior)
 
                 if "unfragmented_labels" in data:
-                    unfragmented_counts = count_labels(unfragmented_labels.get(identity, {}))
+                    unfragmented_counts = count_behavior_label_blocks(
+                        unfragmented_labels.get(identity, {}), behavior
+                    )
                 else:
                     # if the file doesn't have unfragmented labels, use the fragmented counts -- they're the same
                     # unless the user creates some new labels over frames without identity

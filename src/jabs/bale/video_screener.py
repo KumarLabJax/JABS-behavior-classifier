@@ -18,7 +18,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import pandas as pd
@@ -27,6 +27,7 @@ from jabs.classifier.classifier_utils import LABEL_THRESHOLD as _DUAL_CLASS_FRAM
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils import contiguous_true_runs
+from jabs.project.project import count_behavior_label_blocks
 from jabs.project.track_labels import TrackLabels
 
 from .bout_extractor import (
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 VideoMetricSource = Literal["predictions", "labels", "predictions_unlabeled"]
+MultiClassCounts: TypeAlias = dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]]
 VideoScreeningPreset = Literal[
     "all",
     "any_outlier",
@@ -331,7 +333,8 @@ def _load_video_annotation_details(
     include_all_multiclass: bool,
     *,
     comment_out: dict[str, list[VideoCommentAnnotation]] | None = None,
-    mc_counts_out: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] | None = None,
+    mc_counts_out: MultiClassCounts | None = None,
+    binary_cv_counts_out: dict[tuple[str, int], tuple[int, int]] | None = None,
 ) -> dict[str, dict[int, dict[str, Any]]]:
     """Return per-video, per-identity human label spans and frame counts.
 
@@ -348,6 +351,31 @@ def _load_video_annotation_details(
     all_mc_behaviors = [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
 
     details: dict[str, dict[int, dict[str, Any]]] = {}
+
+    def _accumulate_fragmented_cv_counts(video_name: str, label_dict: Any) -> None:
+        """Record CV-eligible counts from fragmented `doc['labels']` matching `Project.load_counts`."""
+        if not isinstance(label_dict, dict):
+            return
+        for id_str, beh_map in label_dict.items():
+            try:
+                ident = int(id_str)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(beh_map, dict):
+                continue
+            if is_multiclass:
+                if mc_counts_out is None:
+                    continue
+                for b_key in all_mc_behaviors:
+                    (pos_f, neg_f), _ = count_behavior_label_blocks(beh_map, b_key)
+                    if pos_f > 0 or neg_f > 0:
+                        mc_counts_out.setdefault(b_key, {}).setdefault(video_name, {})[ident] = {
+                            "fragmented_frame_counts": (int(pos_f), int(neg_f))
+                        }
+            elif binary_cv_counts_out is not None and eff_beh:
+                (pos_f, neg_f), _ = count_behavior_label_blocks(beh_map, eff_beh)
+                if pos_f > 0 or neg_f > 0:
+                    binary_cv_counts_out[(video_name, ident)] = (int(pos_f), int(neg_f))
 
     def _merge_label_dict(video_name: str, label_dict: Any, num_frames: int) -> None:
         """Merge positive and negative spans from `label_dict` into `details`."""
@@ -368,19 +396,6 @@ def _load_video_annotation_details(
             if num_frames > entry["num_frames"]:
                 entry["num_frames"] = int(num_frames)
             if is_multiclass:
-                if mc_counts_out is not None:
-                    for b_key in all_mc_behaviors:
-                        pos_f = sum(
-                            int(blk["end"]) - int(blk["start"]) + 1
-                            for blk in (beh_map.get(b_key, []) or [])
-                            if isinstance(blk, dict)
-                            and blk.get("present", False)
-                            and int(blk["end"]) >= int(blk["start"])
-                        )
-                        if pos_f > 0:
-                            mc_counts_out.setdefault(b_key, {}).setdefault(video_name, {})[
-                                ident
-                            ] = {"fragmented_frame_counts": (int(pos_f), 0)}
                 pos_keys = (
                     [b for b in behavior_names if b != MULTICLASS_NONE_BEHAVIOR]
                     if (include_all_multiclass or not eff_beh)
@@ -422,6 +437,8 @@ def _load_video_annotation_details(
         n_frames = int(doc.get("num_frames") or 0)
         lbl_dict = doc.get("unfragmented_labels") or doc.get("labels") or {}
         _merge_label_dict(video_name, lbl_dict, n_frames)
+        # CV threshold readiness must use fragmented `doc["labels"]`, matching Project.load_counts.
+        _accumulate_fragmented_cv_counts(video_name, doc.get("labels") or {})
     if comment_out is not None:
         comment_out.update(load_project_comment_annotations(project, docs=anno_docs))
 
@@ -462,6 +479,8 @@ def _load_video_annotation_details(
                 continue
             if live_dict:
                 _merge_label_dict(v_name, live_dict, n_frames)
+                if v_name not in seen_json_videos:
+                    _accumulate_fragmented_cv_counts(v_name, live_dict)
 
     # Deduplicate & sort spans cleanly
     for vid_map in details.values():
@@ -929,8 +948,12 @@ def summarize_project_videos(
             _add_video(Path(str(v)).name)
 
     comment_anns_by_video: dict[str, list[VideoCommentAnnotation]] = {}
-    mc_counts_by_behavior: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] | None = (
-        {} if is_multiclass else None
+    all_mc_behaviors = (
+        [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)] if is_multiclass else []
+    )
+    mc_counts_by_behavior: MultiClassCounts | None = {} if is_multiclass else None
+    binary_cv_counts_raw: dict[tuple[str, int], tuple[int, int]] | None = (
+        None if is_multiclass else {}
     )
     anno_details = _load_video_annotation_details(
         project,
@@ -939,6 +962,7 @@ def summarize_project_videos(
         eff_all_mc,
         comment_out=comment_anns_by_video,
         mc_counts_out=mc_counts_by_behavior,
+        binary_cv_counts_out=binary_cv_counts_raw,
     )
     for v_name in sorted(anno_details.keys()):
         _add_video(v_name)
@@ -956,7 +980,11 @@ def summarize_project_videos(
     all_videos_ordered.sort()
 
     records: list[VideoSummaryRecord] = []
-    cv_track_counts: dict[tuple[str, int], tuple[int, int]] = {}
+    cv_track_counts: dict[tuple[str, int], tuple[int, int]] = (
+        {k: counts for k, counts in binary_cv_counts_raw.items() if not sm.is_video_excluded(k[0])}
+        if binary_cv_counts_raw is not None
+        else {}
+    )
     has_any_preds = False
     has_any_labels = False
 
@@ -1011,9 +1039,26 @@ def summarize_project_videos(
             rec.label_neg_frames += neg_f
             rec.label_pos_bouts += len(pos_spans)
             rec.label_neg_bouts += len(neg_spans)
-            if pos_f > 0 or neg_f > 0:
-                cv_track_counts[(video_name, int(ident))] = (int(pos_f), int(neg_f))
-            if pos_f >= _DUAL_CLASS_FRAME_THRESHOLD and neg_f >= _DUAL_CLASS_FRAME_THRESHOLD:
+            if is_multiclass and mc_counts_by_behavior is not None:
+                is_cv_track = bool(all_mc_behaviors) and all(
+                    mc_counts_by_behavior.get(b_name, {})
+                    .get(video_name, {})
+                    .get(int(ident), {})
+                    .get("fragmented_frame_counts", (0, 0))[0]
+                    >= _DUAL_CLASS_FRAME_THRESHOLD
+                    for b_name in all_mc_behaviors
+                )
+            else:
+                frag_pos, frag_neg = (
+                    binary_cv_counts_raw.get((video_name, int(ident)), (0, 0))
+                    if binary_cv_counts_raw is not None
+                    else (0, 0)
+                )
+                is_cv_track = (
+                    frag_pos >= _DUAL_CLASS_FRAME_THRESHOLD
+                    and frag_neg >= _DUAL_CLASS_FRAME_THRESHOLD
+                )
+            if is_cv_track:
                 rec.label_dual_class_tracks += 1
             if pos_spans:
                 longest_s, longest_e = max(pos_spans, key=lambda se: se[1] - se[0] + 1)
