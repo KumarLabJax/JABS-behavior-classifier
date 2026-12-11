@@ -1040,7 +1040,10 @@ def summarize_project_videos(
             rec.label_pos_bouts += len(pos_spans)
             rec.label_neg_bouts += len(neg_spans)
             if is_multiclass and mc_counts_by_behavior is not None:
-                is_cv_track = bool(all_mc_behaviors) and all(
+                # MultiClassClassifier.count_label_threshold's per-group rule: at
+                # least 2 classes above the threshold. Whether every class is
+                # covered somewhere is a project-wide question, left to the badge.
+                classes_above = sum(
                     mc_counts_by_behavior.get(b_name, {})
                     .get(video_name, {})
                     .get(int(ident), {})
@@ -1048,6 +1051,7 @@ def summarize_project_videos(
                     >= _DUAL_CLASS_FRAME_THRESHOLD
                     for b_name in all_mc_behaviors
                 )
+                is_cv_track = classes_above >= 2
             else:
                 frag_pos, frag_neg = (
                     binary_cv_counts_raw.get((video_name, int(ident)), (0, 0))
