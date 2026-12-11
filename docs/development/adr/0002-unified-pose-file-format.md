@@ -436,6 +436,7 @@ specification. Any other producer **must** use a reverse-DNS root of at least tw
         "sparse": { "$ref": "#/$defs/sparse" },
         "layout": { "$ref": "#/$defs/layout" },
         "skeleton": { "$ref": "#/$defs/componentId" },
+        "geometry": { "enum": ["point", "polyline", "polygon"] },
         "provenance": { "type": "string" },
         "description": { "type": "string" },
         "alternates": { "type": "array", "items": { "$ref": "#/$defs/alternate" } },
@@ -603,6 +604,73 @@ is the case that already exists.
 > **Note (2026-11):** `PoseEstimation` has since been removed. `FULL_CONNECTED_SEGMENTS`,
 > `NVSN_CONNECTED_SEGMENTS` and `KeypointIndex` now live in `jabs.core.pose_skeleton`.
 
+### Object geometry
+
+A component whose last three axes are `object, point, coord` (every static object, every dynamic
+object's `.points`, and any foreign component built the same way) may declare `geometry`: what
+each object's points, taken in `point` order, trace.
+
+| `geometry` | meaning | points per object |
+|---|---|---:|
+| `point` | nothing joins the points; each is a separate location | ≥ 1 |
+| `polyline` | an open line: point *i* joins point *i* + 1 | ≥ 2 |
+| `polygon` | a closed outline, in boundary order: point *i* joins point *i* + 1, and the last joins the first | ≥ 3 |
+
+`point` is the default: omitting `geometry` means the same thing, and a producer may write it to
+say so explicitly.
+
+Without it, an outline can be stated only in a component's `description`, which code cannot
+read, so a reader has to know the object by name. Object names are open, so a reader meeting a
+new or foreign object would draw its outline as unconnected points.
+
+`geometry` states a fact about the data, not how to draw it: the points form a line or bound a
+region. A renderer draws a `polygon` as an outline in whatever style it likes, and a consumer that
+draws nothing, such as a test of whether an animal is inside a region, relies on the same
+declaration.
+
+- **One geometry per component.** Every object in every sample shares it, as it shares the
+  `point` axis length.
+- **Every point of a valid `polyline` or `polygon` object is real.** Such a component marks only
+  whole objects missing: its missing policy is `none`, a `mask` whose axes stop before `point`, or
+  a `length` that bounds an axis before `point` (`.points`' `length` → `.counts` bounds `object`).
+  `nan` is not allowed, since a NaN can fall on a single point. A `point` component may mark
+  single points missing, as it may without `geometry`, since nothing joins them.
+- **Vertex order is the producer's obligation.** A `polygon`'s outline does not cross itself; its
+  orientation, clockwise or counterclockwise, is unspecified. Neither is validated: checking that
+  every outline is simple would cost a pass over every object.
+
+Of the objects this revision defines, `corners`, `lixit` and `fecal_boli` are `point` objects,
+and `food_hopper` is one `geometry` cannot describe (`jabs.static_objects`).
+
+### Rendering
+
+The file states what an object's points trace (Object geometry) and nothing about how to draw
+them: no colors, sizes, line widths or marker shapes. How an object is drawn is up to the client.
+
+A client that has no rule for an object draws it from its geometry:
+
+| `geometry` | drawn as |
+|---|---|
+| `point` | a marker at each point |
+| `polyline` | line segments, each point joined to the next |
+| `polygon` | an outline: line segments, each point joined to the next and the last to the first |
+
+Missing points and objects are not drawn.
+
+A client may have its own style rules for objects it knows. `jabs-behavior-classifier` and its
+standalone viewer, `jabs-viewer`, build in rules for the objects this revision defines:
+`corners`, `lixit`, `food_hopper` and `fecal_boli`. A rule can draw an object differently from
+the default. Fecal boli, for example, are circled, large enough to enclose each bolus, rather than
+marked with a dot. A rule matches a whole component id, such as
+`jabs.dynamic_objects.fecal_boli.points`, so a foreign object that shares a name gets the default.
+
+Rendering hints were left out of the file on purpose. A size has no single meaning across clients:
+JABS draws on screen at display scale, growing with zoom, and draws exports at the video's native
+resolution with markers scaled to the frame size, and a size written in the file could suit only
+one of them. Pose files are read-only, so a style written in one could change only by
+regenerating the file, and because the format is additive-only, every style key would stay in the
+specification for good.
+
 ### Encodings
 
 Each component kind declares a **baseline** encoding. A conforming reader must implement the
@@ -699,7 +767,7 @@ The rules:
 
 - **Fields.** An alternate carries every field a component requires except `id`, which it shares
   with its component, plus `units` and `coord_order` wherever it has a `coord` axis. It does not
-  repeat `skeleton` or `provenance`; it has the component's.
+  repeat `skeleton`, `geometry` or `provenance`; it has the component's.
 - **One name, one encoding.** Alternates with the same `name` on different components of one file
   are one encoding. A reader looks an encoding up by name, and a tool keeps or drops them together.
   `jabs.segmentation.external_flag`, for instance, carries a group-level `ragged` alternate naming
@@ -849,6 +917,11 @@ The uniform `object, point, coord` shape replaces today's per-object shapes and 
 coordinate orders. `corners` carries no ordering guarantee; `food_hopper` corners are ordered to
 form a valid polygon — both stated in the component's `description`.
 
+A static object may declare `geometry` (Object geometry). `corners` and `lixit` are separate
+points, so their geometry is `point`, declared or omitted. `food_hopper`'s outline runs across its
+four one-point objects rather than along the `point` axis, which `geometry` does not describe, so
+it declares none.
+
 #### `jabs.dynamic_objects`
 
 Objects predicted on a subset of frames. `jabs.dynamic_objects.<name>.*` at
@@ -877,7 +950,9 @@ self-reference is not a curiosity: it is what makes the generic clipping rule ap
 well, so a clip tool filters and rewrites it by the same rule it uses for everything else, rather
 than needing a special case for the one component that describes the others.
 
-`fecal_boli` (P=1) is defined by this revision.
+`fecal_boli` (P=1) is defined by this revision; its geometry is `point`, declared or omitted. Any
+dynamic object may declare `geometry` on `.points` (Object geometry); `.frame_index` and
+`.counts` hold no points and never do.
 
 #### `jabs.time`
 
@@ -1207,6 +1282,9 @@ question, not a requirement of this revision.
 | an RLE instance's runs sum to `video.width * video.height` | error |
 | a sparse index is integer-typed | error |
 | a `coord` axis has length exactly 2 — `coord_order` describes two values and nothing else | error |
+| a component that declares `geometry` has `object`, `point`, `coord` as its last three axes | error |
+| a `polyline`'s `point` axis has length at least 2, and a `polygon`'s at least 3 | error |
+| a `polyline` or `polygon` component has a missing policy of `none`, a `mask` whose axes stop before `point`, or a `length` that bounds an axis before `point` | error |
 | offset datasets are `uint64`, as the encoding text requires; a float offset cannot index an array, a signed one admits negatives, and a narrower unsigned one is not the declared type | error |
 | a `mask` reference is boolean, and a `length` reference is a non-negative integer no larger than the axis it bounds | error |
 | dense segmentation's `contour_count` is a non-negative integer no larger than the `contour` axis of `jabs.segmentation.contours` — it is not a `length` reference, so the row above does not cover it | error |
@@ -1233,11 +1311,12 @@ reading the payload. A tool that writes or ingests alternates runs it; a reader 
 
 **Conformance fixtures ship with the specification** in `packages/jabs-io/tests/data/pose-format/`:
 a minimal valid file, one file per defined encoding, one with a sparse component, one with a
-foreign component and an attachment, one with the `ragged` segmentation alternate — including an
-instance whose every contour has exactly one point, the case in which the two ragged levels have
-equal lengths — and a set of deliberately invalid files, one per error check above. Three
-repositories have independently reimplemented the identity scatter; fixtures are the cheapest
-available defense against a fourth.
+foreign component and an attachment, one with a static and a dynamic object that each declare a
+`geometry`, one with the `ragged` segmentation alternate — including an instance whose every
+contour has exactly one point, the case in which the two ragged levels have equal lengths — and a
+set of deliberately invalid files, one per error check above. Three repositories have
+independently reimplemented the identity scatter; fixtures are the cheapest available defense
+against a fourth.
 
 ## Consequences
 
@@ -1346,6 +1425,13 @@ plausible converter goes wrong:
   `slot_occupied` false.
 - **`point_valid`** is true where confidence is above 0.3. **`NaN`** is written only where confidence
   is 0 or the source coordinate is already `NaN` (`jabs.pose`). Raw confidences are always kept.
+- **Object geometry** cannot be stated by a legacy file, so none is written, except from an
+  optional `geometry` attribute (`"point"`, `"polyline"` or `"polygon"`) on a static object's
+  dataset or a dynamic object's `points` dataset, which the converter copies as it reads
+  `axis_order` beside it. The detection pipeline writes legacy files until it writes this format,
+  and the attribute lets a multi-point object carry its geometry through conversion. An unknown
+  value, or too few points per object for it, makes the object malformed, like any other
+  malformed object.
 
 `jabs-io`'s conformance fixtures must include real legacy files of both kinds in the table above —
 aligned and unaligned, with and without segmentation — so a fourth reimplementation has something
@@ -1427,6 +1513,14 @@ not mandated.
 **Bake validity into `points` and drop `confidence`.** Smallest files, simplest readers. Rejected:
 it makes one threshold permanent and destroys the ability to re-evaluate it.
 
+**Object geometry from skeleton edges, `extra`, or rules per object name.** Skeleton edges can
+describe any connection, but a skeleton names the parts of a `keypoint` axis, and an outline's
+vertices are anonymous: a producer would invent names, and an edge list that restates "each to the
+next, and the last to the first" still cannot say whether the ring bounds a region. Nothing
+validates `extra`, so JABS would depend on a name this specification does not define. Rules per
+object name work only for names defined here, and leave a reader meeting any other object where it
+started.
+
 ## Open questions
 
 1. **Do the recording devices drop frames in practice?** If they do, `jabs.time.timestamps` should
@@ -1465,6 +1559,17 @@ it makes one threshold permanent and destroys the ability to re-evaluate it.
 11. **Does `jabs.identity.embeddings` need its network name preserved as a first-class field?**
    `JABS-postprocess` reads `identity_embeds.attrs["network"]`; this ADR puts it in provenance as
    `model.name`, which is a rename that consumer will have to follow.
+12. **Should the NWB export carry object geometry?** It writes an object's skeleton as one node per
+    slot and point, with no edges. A `polyline` or `polygon` could be written as edges, but
+    whether import should recover `geometry` from them, or from `jabs_metadata`, is open.
+13. **Should an object component allow a different number of points per object?** Every object
+    has as many points as the `point` axis is long, so a producer whose outlines vary in vertex
+    count, such as a nest that changes shape as the mouse builds it, must resample each outline to
+    a fixed count. Segmentation's pattern would lift that: an optional `.point_counts`
+    (`sample, object`) as `.points`' `length` reference, with `.counts` kept as the object count
+    the way `contour_count` is, and the whole-object rule in Object geometry relaxed to let a
+    `length` bound `point` as long as every valid object meets its geometry's minimum. Both are
+    additive, so this can wait for a producer that needs exact contours.
 
 ## References
 
