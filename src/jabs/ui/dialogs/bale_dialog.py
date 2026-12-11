@@ -31,11 +31,13 @@ from matplotlib.patches import Rectangle
 from matplotlib.path import Path as MplPath
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
+from shiboken6 import isValid as _shiboken_is_valid
 
 from jabs.bale import (
     DEFAULT_BOUTS_TSV_HEADER,
     DEFAULT_NEAREST_BOUTS_LIMIT,
     DEFAULT_TAG_COLOR,
+    DEFAULT_VIDEO_FPS,
     BaleReport,
     BaleUndoStack,
     BatchBoutEditItem,
@@ -55,6 +57,7 @@ from jabs.bale import (
     VideoSummaryRecord,
     apply_batch_bout_edits,
     apply_bout_edit,
+    build_batch_edit_items,
     classify_video_outliers,
     collect_video_panel_spans,
     draw_arena_static_landmarks,
@@ -62,15 +65,21 @@ from jabs.bale import (
     evaluate_cv_group_impact,
     export_bale_summary_figure,
     extract_bout_spatial_locations,
+    filter_batch_action_indices,
     filter_video_records,
     format_bout_tsv_row,
     format_bouts_tsv,
+    frames_to_seconds,
+    is_manual_label,
     load_bout_pose_trajectory,
     matches_tag_filter,
     nearest_bouts,
     normalize_tag_selection,
     recompute_embedding_only,
+    relabel_record,
+    resolve_video_fps,
     run_bale,
+    select_batch_targets,
     select_feature_lens_mask,
     simulate_track_count_delta,
     summarize_cv_track_counts,
@@ -88,7 +97,6 @@ from jabs.bale.relabel_guard import (
     MIN_DUAL_CLASS_FRAMES_PER_TRACK,
     _project_cv_grouping,
     collect_multiclass_counts_by_behavior,
-    merge_frame_intervals,
     refresh_multiclass_video_counts,
     summarize_multiclass_counts_by_behavior,
 )
@@ -149,7 +157,6 @@ from .bale_theme import (
     IssueSeverity,
     clear_icon_cache,
     cv_badge_qss,
-    diagnosis_banner_qss,
     make_color_dot_icon,
     make_monochrome_svg_icon,
 )
@@ -1055,19 +1062,27 @@ def _place_video_timeline_legend(ax: Any, fig_w_in: float) -> tuple[float, int]:
     return 8.0 + 16.5 * leg_rows, leg_rows
 
 
-def _apply_video_timeline_xlabel(ax: Any, max_f: int, fig_w_in: float) -> None:
+def _apply_video_timeline_xlabel(
+    ax: Any,
+    max_f: int,
+    fig_w_in: float,
+    *,
+    fps: float = DEFAULT_VIDEO_FPS,
+) -> None:
     """Set the Videos-mode ethogram x-axis label sized cleanly for `fig_w_in`.
 
     Args:
         ax: Target inspection Matplotlib axes.
         max_f: Maximum frame index on the video timeline.
         fig_w_in: Available logical figure width in inches.
+        fps: Video frame rate used to convert frame indices into seconds.
     """
+    dur_s = frames_to_seconds(max_f, fps)
     if float(fig_w_in) < 3.4:
-        lbl = f"Frame (0\u2013{max_f}, {max_f / 30.0:.0f}s \u2022 scrub)"
+        lbl = f"Frame (0\u2013{max_f}, {dur_s:.0f}s \u2022 scrub)"
         fs = 8.5
     else:
-        lbl = f"Frame (0\u2013{max_f} = {max_f / 30.0:.0f}s \u2022 click to scrub)"
+        lbl = f"Frame (0\u2013{max_f} = {dur_s:.0f}s \u2022 click to scrub)"
         fs = 8.8
     ax.set_xlabel(lbl, fontsize=fs, fontweight="regular", color=INK_SECONDARY)
 
@@ -1875,6 +1890,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._repr_matrix_cache: tuple[int, str, np.ndarray] | None = None
         self._identity_label_cache: dict[tuple[str, int], str] = {}
         self._video_ext_id_cache: dict[str, list[str] | None] = {}
+        self._video_fps_cache: dict[str, float] = {}
+        self._insp_video_fps: float = DEFAULT_VIDEO_FPS
+        self._quick_select_submenus: list[QtWidgets.QMenu] = []
 
         # Fast in-place triage state (< 25 ms per edit without cold 5-fold CV reload)
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
@@ -2367,7 +2385,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.videos_bar.setVisible(False)
         root_layout.addWidget(self.videos_bar)
 
-        # 2. Full-Height Look 2 Workspace: Left Warm Stone [Map / Queue] | Right White Paper [Inspector]
+        # 2. Full-Height Workspace: Left Warm Stone [Map / Queue] | Right White Paper [Inspector]
         upper_splitter = QtWidgets.QSplitter(Qt.Orientation.Horizontal)
         self._upper_splitter = upper_splitter
 
@@ -3253,6 +3271,8 @@ class BaleDialog(QtWidgets.QDialog):
         self._video_worker = None
         self._identity_label_cache.clear()
         self._video_ext_id_cache.clear()
+        self._video_fps_cache.clear()
+        self._quick_select_submenus.clear()
         self._repr_matrix_cache = None
         clear_pose_cache()
         clear_spatial_cache()
@@ -3312,12 +3332,44 @@ class BaleDialog(QtWidgets.QDialog):
             return (len(t_anns),)
         return None
 
+    def _cw_controls(self) -> Any | None:
+        """Return public ``CentralWidget.controls`` when attached, or ``None``."""
+        cw = self._central_widget
+        return getattr(cw, "controls", None) if cw is not None else None
+
+    def _cw_labels(self) -> VideoLabels | None:
+        """Return public ``CentralWidget.labels`` when attached, or ``None``."""
+        cw = self._central_widget
+        return getattr(cw, "labels", None) if cw is not None else None
+
+    def _cw_pose_est(self) -> Any | None:
+        """Return public ``CentralWidget.pose_est`` when attached, or ``None``."""
+        cw = self._central_widget
+        return getattr(cw, "pose_est", None) if cw is not None else None
+
+    def _cw_last_edited_range(self) -> tuple[int, int, int] | None:
+        """Return public ``CentralWidget.last_edited_range`` when available."""
+        cw = self._central_widget
+        edited = getattr(cw, "last_edited_range", None) if cw is not None else None
+        if isinstance(edited, tuple) and len(edited) == 3:
+            return (int(edited[0]), int(edited[1]), int(edited[2]))
+        return None
+
+    def _video_fps(self, video: str) -> float:
+        """Resolve and cache actual fps for ``video`` (falling back to 30.0 if unavailable)."""
+        return resolve_video_fps(
+            self._project,
+            video,
+            live_pose=self._live_pose_for_video(video),
+            cache=self._video_fps_cache,
+        )
+
     def _snapshot_live_annotation_count(self) -> None:
         """Record current timeline-annotation snapshot for the loaded JABS video."""
         if self._central_widget is None:
             return
         loaded_name = self._loaded_video_name()
-        live_labels = getattr(self._central_widget, "_labels", None)
+        live_labels = self._cw_labels()
         if loaded_name is None or live_labels is None:
             return
         sig = self._live_annotation_signature(live_labels)
@@ -3325,23 +3377,23 @@ class BaleDialog(QtWidgets.QDialog):
             self._live_annotation_signatures[loaded_name] = sig
 
     def _is_external_edit_on_selected_bout(self, rec: BoutRecord, loaded_name: str) -> bool:
-        """Return whether an external JABS edit matches `rec`'s loaded video and active identity."""
+        """Return True only when the latest main-window edit matches video, identity, and frames."""
         if Path(rec.video).name != loaded_name:
             return False
-        controls = getattr(self._central_widget, "_controls", None)
-        curr_ident = (
-            getattr(controls, "current_identity_index", None) if controls is not None else None
-        )
-        if isinstance(curr_ident, int | np.integer):
-            return int(curr_ident) == int(rec.identity)
-        return True
+        edited = self._cw_last_edited_range()
+        if edited is None:
+            return False
+        ed_ident, ed_start, ed_end = edited
+        if int(ed_ident) != int(rec.identity):
+            return False
+        return int(ed_start) <= int(rec.end_frame) and int(ed_end) >= int(rec.start_frame)
 
     def _sync_bouts_from_central_labels(self) -> int:
         """Reconcile in-memory bouts & table rows with edits made in the main JABS GUI (`< 1 ms`)."""
         if self._report is None or self._central_widget is None:
             return 0
         loaded_name = self._loaded_video_name()
-        live_labels = getattr(self._central_widget, "_labels", None)
+        live_labels = self._cw_labels()
         if loaded_name is None or live_labels is None:
             return 0
 
@@ -3462,8 +3514,11 @@ class BaleDialog(QtWidgets.QDialog):
                     self._examined_store.unmark(rec, persist=False)
                     changed_indices.append(b_idx)
                     touched_identities.add(int(rec.identity))
-                elif origin_src == "labeled" and rec.source == "labeled":
-                    rec.source = "unlabeled"  # type: ignore[assignment]
+                elif (
+                    origin_src == "labeled"
+                    and rec.source == "labeled"
+                    and rec.bout_id not in self._unlabeled_bout_ids
+                ):
                     rec.class_name = "No Label"
                     rec.is_positive = False
                     self._unlabeled_bout_ids.add(rec.bout_id)
@@ -3687,9 +3742,7 @@ class BaleDialog(QtWidgets.QDialog):
         idx = int(identity)
         key = (video, idx)
         loaded_name = self._loaded_video_name()
-        pose_live = (
-            getattr(self._central_widget, "_pose_est", None) if self._central_widget else None
-        )
+        pose_live = self._cw_pose_est()
         if loaded_name is not None and pose_live is not None and loaded_name == Path(video).name:
             try:
                 raw_disp = pose_live.identity_index_to_display(idx)
@@ -4505,8 +4558,8 @@ class BaleDialog(QtWidgets.QDialog):
 
     @staticmethod
     def _is_bout_unlabeled(rec: BoutRecord, unlabeled_ids: set[int]) -> bool:
-        """Return True if a bout is unlabeled in the current session or source record."""
-        return rec.bout_id in unlabeled_ids or rec.source == "unlabeled"
+        """Return True if a bout was cleared to No Label in the active session."""
+        return rec.bout_id in unlabeled_ids
 
     def _is_all_multiclass_view(self) -> bool:
         """Return whether the active report or behavior selector displays all multiclass labels."""
@@ -5830,7 +5883,7 @@ class BaleDialog(QtWidgets.QDialog):
             and rec.bout_id not in self._examined_only_bout_ids
         ):
             saved_txt = self._saved_notes_by_bout[rec.bout_id]
-            if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
+            if rec.bout_id in self._unlabeled_bout_ids:
                 return (
                     "○ No Label",
                     saved_txt,
@@ -5900,7 +5953,8 @@ class BaleDialog(QtWidgets.QDialog):
                 return (
                     f"Label Edge ({side_tag})",
                     "Extend [Z], Skip [X], or Seen [V]",
-                    f"Predicted boundary/halo fragment ({rec.duration_frames}f / {rec.duration_frames / 30.0:.2f}s, "
+                    f"Predicted boundary/halo fragment ({rec.duration_frames}f / "
+                    f"{frames_to_seconds(rec.duration_frames, self._video_fps(rec.video)):.2f}s, "
                     f"{dist_txt}, mean P={mean_p:.2f}). Useful for refining bout beginnings & ends — "
                     f"press [Z] to extend {rec.class_name}, [X] for No Label, [C] for {opp_name}, or [V] to mark Seen.",
                     "tag",
@@ -6304,7 +6358,7 @@ class BaleDialog(QtWidgets.QDialog):
         it_issue.setData(Qt.ItemDataRole.UserRole, b_idx)
         it_issue.setToolTip(plain_diag)
         row_sev: IssueSeverity | None = None
-        if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
+        if rec.bout_id in self._unlabeled_bout_ids:
             row_sev = "neutral"
         elif (
             rec.bout_id in self._reviewed_bout_ids
@@ -6325,7 +6379,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Col 1: Concise Current Label with matching JABS color symbol
         origin_src = getattr(rec, "origin_source", rec.source)
-        if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
+        if rec.bout_id in self._unlabeled_bout_ids:
             state_txt = "○ No Label"
             dot_hex = "#475569"
             state_sort = (2, "no label", int(rec.bout_id))
@@ -6364,7 +6418,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.setItem(row_idx, 2, it_clip)
 
         # Col 3: Duration (seconds + frame span)
-        dur_s = rec.duration_frames / 30.0
+        dur_s = frames_to_seconds(rec.duration_frames, self._video_fps(rec.video))
         it_span = _SortableTableItem(
             f"{dur_s:.1f}s ({rec.start_frame}-{rec.end_frame})",
             sort_key=(int(rec.duration_frames), int(rec.start_frame)),
@@ -6373,7 +6427,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.setItem(row_idx, 3, it_span)
 
         # Col 4: Seen status (transparent editorial mark; clickable directly & sortable)
-        if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
+        if rec.bout_id in self._unlabeled_bout_ids:
             ex_txt = "○"
             ex_sort = (2, 0, -int(rec.bout_id))
             ex_fg = QtGui.QColor(INK_SECONDARY)
@@ -6615,7 +6669,7 @@ class BaleDialog(QtWidgets.QDialog):
         loaded_name = self._loaded_video_name()
         if loaded_name is None or loaded_name != Path(rec.video).name:
             return False
-        controls = getattr(self._central_widget, "_controls", None)
+        controls = self._cw_controls()
         curr_ident = (
             getattr(controls, "current_identity_index", None) if controls is not None else None
         )
@@ -7152,7 +7206,7 @@ class BaleDialog(QtWidgets.QDialog):
             # Ensure right video, animal identity, and behavior are active first, then scrub exact frame
             expected_beh = self._bout_display_behavior(rec)
             loaded_name = self._loaded_video_name()
-            controls = getattr(self._central_widget, "_controls", None)
+            controls = self._cw_controls()
             curr_ident = (
                 getattr(controls, "current_identity_index", None) if controls is not None else None
             )
@@ -7277,7 +7331,12 @@ class BaleDialog(QtWidgets.QDialog):
             fig_w_in: Current inspection canvas width in logical inches.
         """
         if self._insp_video_legend_active:
-            _apply_video_timeline_xlabel(self.insp_ax, self._insp_video_max_frame, fig_w_in)
+            _apply_video_timeline_xlabel(
+                self.insp_ax,
+                self._insp_video_max_frame,
+                fig_w_in,
+                fps=self._insp_video_fps,
+            )
             pad_px, leg_rows = _place_video_timeline_legend(self.insp_ax, fig_w_in)
             self.insp_canvas.set_top_pad_px(pad_px)
             target_h = _video_ethogram_target_height(self._insp_video_n_animals, leg_rows)
@@ -7896,9 +7955,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "No bout selected. Pick a bout on the left to inspect its timeline "
                 "and jump the JABS video player to that clip."
             )
-            self.diagnosis_frame.setStyleSheet(
-                f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
-            )
+            self._inspector_card.set_diagnosis_severity("neutral")
         elif (
             self._mode == "predict"
             and self._report is not None
@@ -7914,9 +7971,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"0 unannotated predicted bouts were found for {scope_lbl} in jabs/predictions/*.h5. "
                 "Run JABS prediction or switch Behavior / Tab."
             )
-            self.diagnosis_frame.setStyleSheet(
-                f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
-            )
+            self._inspector_card.set_diagnosis_severity("neutral")
         else:
             self.card_title_lbl.setText("No bouts in current filter")
             self.card_meta_lbl.setText("Switch to 'All' above or clear a filter chip")
@@ -7925,9 +7980,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "Zero bouts match the active filter. If 'To Do (0)' is empty, "
                 "all bouts in this tab are cleared."
             )
-            self.diagnosis_frame.setStyleSheet(
-                f"QFrame {{ background-color: #F6F9F7; border-left: 3px solid {SAGE_ACCENT}; border-radius: 2px; }}"
-            )
+            self._inspector_card.set_diagnosis_severity("ok")
         self.diagnosis_lbl.setText(detail_txt)
         has_detail = bool(detail_txt.strip())
         self.diagnosis_details_btn.setVisible(has_detail)
@@ -7990,7 +8043,7 @@ class BaleDialog(QtWidgets.QDialog):
             and is_mc
             and b_idx != self._last_card_bout_idx
             and rec.class_name != MULTICLASS_NONE_BEHAVIOR
-            and rec.source != "unlabeled"
+            and is_manual_label(rec, self._unlabeled_bout_ids)
         ):
             idx = self.target_pos_combo.findData(rec.class_name)
             if idx >= 0:
@@ -8000,7 +8053,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._last_card_bout_idx = b_idx
 
         origin_src = getattr(rec, "origin_source", rec.source)
-        if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
+        if rec.bout_id in self._unlabeled_bout_ids:
             src_tag = "Unlabeled"
         elif self._mode == "predict" and origin_src == "predicted" and rec.source == "labeled":
             src_tag = "Reviewed Prediction"
@@ -8008,7 +8061,7 @@ class BaleDialog(QtWidgets.QDialog):
             src_tag = "Predicted"
         else:
             src_tag = "Labeled"
-        dur_s = rec.duration_frames / 30.0
+        dur_s = frames_to_seconds(rec.duration_frames, self._video_fps(rec.video))
         anim_lbl = self._animal_display_text(rec.video, rec.identity)
         self.card_title_lbl.setText(f"Bout #{rec.bout_id}  •  {src_tag}: {rec.class_name}")
         self.card_meta_lbl.setText(
@@ -8046,7 +8099,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"{plain_diag}\nComments / #Tags:\n{multi_tags}" if plain_diag else multi_tags
             )
         eff_sev: IssueSeverity = severity if severity in ("error", "warn", "tag") else "info"
-        self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss(eff_sev))
+        self._inspector_card.set_diagnosis_severity(eff_sev)
         diag_txt = ISSUE_SEVERITY_STYLES[eff_sev].text_hex
         self.diagnosis_summary_lbl.setStyleSheet(
             f"font-size: 12px; font-weight: 600; color: {diag_txt}; border: none; background: transparent;"
@@ -8115,7 +8168,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.primary_pos_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
         self.secondary_neg_btn.setStyleSheet(UNBIASED_ACTION_BTN_QSS)
 
-        if rec.source in ("predicted", "unlabeled"):
+        if not is_manual_label(rec, self._unlabeled_bout_ids):
             if is_mc:
                 if rec.source == "predicted" and pos_target == rec.class_name:
                     self.primary_pos_btn.setText(f"✓ Confirm {rec.class_name} (Z)")
@@ -9124,7 +9177,7 @@ class BaleDialog(QtWidgets.QDialog):
                     clip_tooltip=(
                         f"{rec.video} • {anim_lbl} • Frames {rec.start_frame}-{rec.end_frame}"
                     ),
-                    duration_text=f"{rec.duration_frames / 30.0:.1f} s",
+                    duration_text=f"{frames_to_seconds(rec.duration_frames, self._video_fps(rec.video)):.1f} s",
                     similarity_text=f"{sim_pct}%",
                 )
             )
@@ -9314,6 +9367,11 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _populate_quick_select_menu(self) -> None:
         menu = self.quick_select_menu
+        for sub in self._quick_select_submenus:
+            self._menu_help.detach(sub)
+            if _shiboken_is_valid(sub):
+                sub.deleteLater()
+        self._quick_select_submenus.clear()
         menu.clear()
         if self._report is None:
             act = menu.addAction("Loading bouts…")
@@ -9422,6 +9480,7 @@ class BaleDialog(QtWidgets.QDialog):
             act.triggered.connect(lambda _c=False, k=key: self._select_quick_slice(k))
 
         more_menu = menu.addMenu("More slices…")
+        self._quick_select_submenus.append(more_menu)
         more_menu.menuAction().setToolTip(
             "Additional diagnostic subsets: boundary trim or split candidates, kinematic outliers, and novel movements."
         )
@@ -9441,6 +9500,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # 3. Movement Groups submenu
         cl_menu = menu.addMenu(f"By Movement Group (1\u2013{emb.optimal_k})")
+        self._quick_select_submenus.append(cl_menu)
         cl_menu.menuAction().setToolTip(
             "Filters the queue and 2D map to one movement sub-type group discovered automatically from mouse posture and motion."
         )
@@ -9456,6 +9516,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # 4. Behavior Class submenu
         cls_menu = menu.addMenu("By Behavior Class")
+        self._quick_select_submenus.append(cls_menu)
         cls_menu.menuAction().setToolTip(
             "Filters the queue and 2D map to a single behavior class."
         )
@@ -9939,11 +10000,11 @@ class BaleDialog(QtWidgets.QDialog):
     # Instant (< 25 ms) Guarded 1-Click Triage + Auto-Advance + Undo
     # ------------------------------------------------------------------
     def _live_pose_for_video(self, video: str) -> Any | None:
-        """Return already-loaded `CentralWidget._pose_est` when `video` is open in JABS (`0 ms`)."""
+        """Return already-loaded `CentralWidget.pose_est` when `video` is open in JABS (`0 ms`)."""
         if self._central_widget is None:
             return None
         loaded_name = self._loaded_video_name()
-        pose_live = getattr(self._central_widget, "_pose_est", None)
+        pose_live = self._cw_pose_est()
         if loaded_name is None or pose_live is None:
             return None
         if loaded_name == Path(video).name:
@@ -9955,31 +10016,12 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> list[BatchBoutEditItem]:
         """Build `BatchBoutEditItem` list for `indices` using current in-memory bout state."""
         assert self._report is not None
-        records = self._report.feature_matrix.records
-        items: list[BatchBoutEditItem] = []
-        for gi in indices:
-            if not (0 <= gi < len(records)):
-                continue
-            rec = records[gi]
-            is_unlabeled = rec.bout_id in self._unlabeled_bout_ids
-            src_is_pred = rec.source != "labeled" or is_unlabeled
-            beh = (
-                rec.behavior
-                if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
-                else target_behavior
-            )
-            items.append(
-                BatchBoutEditItem(
-                    video=rec.video,
-                    identity=int(rec.identity),
-                    behavior=beh,
-                    start_frame=int(rec.start_frame),
-                    end_frame=int(rec.end_frame),
-                    current_is_positive=bool(rec.is_positive),
-                    source_is_predicted=src_is_pred,
-                )
-            )
-        return items
+        return build_batch_edit_items(
+            self._report.feature_matrix.records,
+            indices,
+            target_behavior=target_behavior,
+            unlabeled_bout_ids=self._unlabeled_bout_ids,
+        )
 
     def _sync_central_video_labels(self, video_name: str, updated_labels: VideoLabels) -> None:
         """Forward saved central VideoLabels back into the JABS main window when attached."""
@@ -10040,6 +10082,7 @@ class BaleDialog(QtWidgets.QDialog):
             evaluate_impact_fn=lambda idxs: self._evaluate_batch_cv_impact(
                 idxs, action=action, target_behavior=target_beh
             ),
+            fps_for_video=self._video_fps,
         )
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
@@ -10047,100 +10090,26 @@ class BaleDialog(QtWidgets.QDialog):
         if chosen:
             self._execute_batch_label_action(chosen, action, target_behavior=target_beh)
 
-    def _execute_batch_label_action(
+    def _commit_batch_ui_state(
         self,
-        target_indices: Sequence[int],
-        action: BatchEditAction,
         *,
-        target_behavior: str | None = None,
+        applied_indices: list[int],
+        applied_snaps: list[dict[str, Any]],
+        touched_videos: set[str],
+        action: BatchEditAction,
+        eff_target_beh: str,
+        description: str,
+        batch_error: Exception | None = None,
     ) -> None:
-        """Apply a confirmed batch label action once per video with single-step Undo."""
-        if self._report is None:
-            return
-        self._cancel_pending_auto_advance()
+        """Apply persisted batch changes to in-memory records, UI undo stack, and views."""
+        assert self._report is not None
         records = self._report.feature_matrix.records
         diag = self._report.diagnostics
-        eff_target_beh = target_behavior or self._target_behavior_label() or self._report.behavior
-
-        unique_indices: list[int] = []
-        seen_idx: set[int] = set()
-        for idx in target_indices:
-            gi = int(idx)
-            if (
-                0 <= gi < len(records)
-                and gi not in seen_idx
-                and records[gi].bout_id not in self._deleted_bout_ids
-            ):
-                if action == "clear_label" and (
-                    records[gi].source != "labeled"
-                    or records[gi].bout_id in self._unlabeled_bout_ids
-                ):
-                    continue
-                seen_idx.add(gi)
-                unique_indices.append(gi)
-        if not unique_indices:
-            return
-
-        item_snaps: list[dict[str, Any]] = []
-        prev_track_counts: dict[tuple[str, int], tuple[int, int] | None] = {}
-        live_poses_by_video: dict[str, Any] = {}
-        for b_idx in unique_indices:
-            rec = records[b_idx]
-            self._ensure_origin_snapshot(rec)
-            t_key = (rec.video, int(rec.identity))
-            if t_key not in prev_track_counts:
-                prev_track_counts[t_key] = (
-                    self._report.cv_track_counts.get(t_key)
-                    if self._report.cv_track_counts is not None
-                    else None
-                )
-            if rec.video not in live_poses_by_video:
-                lp = self._live_pose_for_video(rec.video)
-                if lp is not None:
-                    live_poses_by_video[rec.video] = lp
-            item_snaps.append(
-                {
-                    "b_idx": b_idx,
-                    "rec_before": replace(rec),
-                    "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
-                    "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
-                    "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
-                    "was_deleted": rec.bout_id in self._deleted_bout_ids,
-                    "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
-                    "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
-                    "prev_examined_entry": self._examined_store.find_match(rec),
-                    "prev_trim": diag.suggested_trim_bounds[b_idx],
-                    "prev_split": diag.suggested_split_frame[b_idx],
-                }
-            )
-
-        items = self._build_batch_edit_items(unique_indices, target_behavior=eff_target_beh)
-
-        self._ignoring_self_label_signal = True
-        try:
-            batch_snap = apply_batch_bout_edits(
-                self._project,
-                self._report.behavior,
-                items,
-                batch_action=action,
-                target_behavior=eff_target_beh,
-                live_poses_by_video=live_poses_by_video or None,
-                undo_stack=self._undo_stack,
-                on_video_labels_saved=self._sync_central_video_labels,
-            )
-        finally:
-            self._ignoring_self_label_signal = False
-
-        if not batch_snap.snapshots:
-            return
-
         self._video_report_key = None
         self._video_labels_dirty = True
 
-        touched_videos: set[str] = set()
-        for b_idx in unique_indices:
+        for b_idx in applied_indices:
             rec = records[b_idx]
-            touched_videos.add(rec.video)
             diag.suggested_trim_bounds[b_idx] = None
             diag.suggested_split_frame[b_idx] = None
             if action == "clear_label":
@@ -10163,30 +10132,13 @@ class BaleDialog(QtWidgets.QDialog):
                     self._saved_notes_by_bout[rec.bout_id] = "Batch removed label"
                     self._examined_store.unmark(rec, persist=False)
             else:
-                new_pos = action == "set_behavior"
-                item_beh = (
-                    rec.behavior
-                    if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
-                    else self._report.behavior
+                new_cls = relabel_record(
+                    rec,
+                    target_behavior=eff_target_beh,
+                    is_positive=(action == "set_behavior"),
+                    is_multiclass=self._report.is_multiclass,
+                    default_behavior=self._report.behavior,
                 )
-                target_b = eff_target_beh or item_beh
-                new_cls = (
-                    target_b
-                    if new_pos
-                    else (
-                        MULTICLASS_NONE_BEHAVIOR
-                        if self._report.is_multiclass
-                        else f"Not-{target_b}"
-                    )
-                )
-                rec.source = "labeled"
-                rec.is_positive = new_pos
-                rec.behavior = (
-                    target_b
-                    if (new_pos or not self._report.is_multiclass)
-                    else MULTICLASS_NONE_BEHAVIOR
-                )
-                rec.class_name = new_cls
                 self._unlabeled_bout_ids.discard(rec.bout_id)
                 self._examined_only_bout_ids.discard(rec.bout_id)
                 self._reviewed_bout_ids.add(rec.bout_id)
@@ -10196,57 +10148,16 @@ class BaleDialog(QtWidgets.QDialog):
                 self._examined_store.mark(rec, action="batch", note=note, persist=False)
 
         self._examined_store.save()
-        self._pending_recalc_count += len(unique_indices)
+        self._pending_recalc_count += len(applied_indices)
         self._update_recalc_button_badge()
-
-        # Refresh CV badge incrementally across touched videos
-        if not self._report.is_multiclass and self._report.cv_track_counts is not None:
-            sim_tracks = dict(self._report.cv_track_counts)
-            grouped_bin: dict[
-                tuple[str, int, EditAction, bool, bool, bool | None], list[tuple[int, int]]
-            ] = {}
-            for item in items:
-                edit_act: EditAction = (
-                    "delete"
-                    if action == "clear_label"
-                    else ("promote_prediction" if item.source_is_predicted else "flip")
-                )
-                t_pos = None if action == "clear_label" else (action == "set_behavior")
-                g_k = (
-                    item.video,
-                    int(item.identity),
-                    edit_act,
-                    bool(item.source_is_predicted),
-                    bool(item.current_is_positive),
-                    t_pos,
-                )
-                grouped_bin.setdefault(g_k, []).append((item.start_frame, item.end_frame))
-            for (vid, ident_int, edit_act, src_pred, cur_pos, t_pos), spans in grouped_bin.items():
-                t_key = (vid, ident_int)
-                for sp_s, sp_e in merge_frame_intervals(spans):
-                    pos_b, neg_b = sim_tracks.get(t_key, (0, 0))
-                    sim_tracks[t_key] = simulate_track_count_delta(
-                        pos_b,
-                        neg_b,
-                        action=edit_act,
-                        start_frame=sp_s,
-                        end_frame=sp_e,
-                        current_is_positive=cur_pos,
-                        target_is_positive=t_pos,
-                        source_is_predicted=src_pred,
-                    )
-            for t_key, vals in sim_tracks.items():
-                if t_key in prev_track_counts:
-                    self._report.cv_track_counts[t_key] = vals
         self._refresh_cv_badge_from_project(touched_videos)
 
         ui_entry: dict[str, Any] = {
             "is_batch": True,
             "disk_mutated": True,
-            "description": batch_snap.description,
+            "description": description,
             "selected_before": self._selected_bout_idx,
-            "items": item_snaps,
-            "prev_track_counts": prev_track_counts,
+            "items": applied_snaps,
             "touched_videos": sorted(touched_videos),
         }
         self._ui_undo_history.append(ui_entry)
@@ -10268,9 +10179,25 @@ class BaleDialog(QtWidgets.QDialog):
         else:
             self._update_empty_card_state()
 
+        if batch_error is not None:
+            self.status_summary_label.setText(
+                f"Partial batch save: {len(applied_indices)} bout(s) across "
+                f"{len(touched_videos)} video(s) saved before error — Undo [⌘Z]"
+            )
+            MessageDialog.warning(
+                self,
+                title="Partial Batch Save Failed",
+                message=(
+                    f"Saved {len(applied_indices)} bout(s) across {len(touched_videos)} video(s), "
+                    f"then hit an error:\n{batch_error}\n\n"
+                    "Press Undo (Cmd+Z / Ctrl+Z) to revert the partial batch cleanly."
+                ),
+            )
+            return
+
         if action == "clear_label":
             msg = (
-                f"Cleared manual labels on {len(unique_indices)} bout(s) across "
+                f"Cleared manual labels on {len(applied_indices)} bout(s) across "
                 f"{len(touched_videos)} video(s) — Undo [⌘Z]"
             )
         else:
@@ -10284,10 +10211,127 @@ class BaleDialog(QtWidgets.QDialog):
                 )
             )
             msg = (
-                f"Batch marked {len(unique_indices)} bout(s) as {tgt_lbl} across "
+                f"Batch marked {len(applied_indices)} bout(s) as {tgt_lbl} across "
                 f"{len(touched_videos)} video(s) — Undo [⌘Z]"
             )
         self.status_summary_label.setText(msg)
+
+    def _execute_batch_label_action(
+        self,
+        target_indices: Sequence[int],
+        action: BatchEditAction,
+        *,
+        target_behavior: str | None = None,
+    ) -> None:
+        """Apply a confirmed batch label action once per video with single-step Undo."""
+        if self._report is None:
+            return
+        self._cancel_pending_auto_advance()
+        records = self._report.feature_matrix.records
+        diag = self._report.diagnostics
+        eff_target_beh = target_behavior or self._target_behavior_label() or self._report.behavior
+
+        selection = select_batch_targets(
+            records,
+            target_indices,
+            deleted_bout_ids=self._deleted_bout_ids,
+            unlabeled_bout_ids=self._unlabeled_bout_ids,
+        )
+        unique_indices = filter_batch_action_indices(selection, action, include_manual=True)
+        if not unique_indices:
+            return
+
+        item_snaps: list[dict[str, Any]] = []
+        live_poses_by_video: dict[str, Any] = {}
+        for b_idx in unique_indices:
+            rec = records[b_idx]
+            self._ensure_origin_snapshot(rec)
+            if rec.video not in live_poses_by_video:
+                lp = self._live_pose_for_video(rec.video)
+                if lp is not None:
+                    live_poses_by_video[rec.video] = lp
+            item_snaps.append(
+                {
+                    "b_idx": b_idx,
+                    "rec_before": replace(rec),
+                    "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
+                    "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
+                    "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
+                    "was_deleted": rec.bout_id in self._deleted_bout_ids,
+                    "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
+                    "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
+                    "prev_examined_entry": self._examined_store.find_match(rec),
+                    "prev_trim": diag.suggested_trim_bounds[b_idx],
+                    "prev_split": diag.suggested_split_frame[b_idx],
+                }
+            )
+
+        items = self._build_batch_edit_items(unique_indices, target_behavior=eff_target_beh)
+        written_videos: list[str] = []
+
+        def _on_video_saved(vid_name: str, updated_labels: VideoLabels) -> None:
+            try:
+                self._sync_central_video_labels(vid_name, updated_labels)
+            except Exception:
+                logger.exception("Failed to sync central labels after saving %s", vid_name)
+            written_videos.append(vid_name)
+
+        batch_error: Exception | None = None
+        batch_snap = None
+        self._ignoring_self_label_signal = True
+        try:
+            batch_snap = apply_batch_bout_edits(
+                self._project,
+                self._report.behavior,
+                items,
+                batch_action=action,
+                target_behavior=eff_target_beh,
+                live_poses_by_video=live_poses_by_video or None,
+                undo_stack=self._undo_stack,
+                on_video_labels_saved=_on_video_saved,
+            )
+        except Exception as exc:
+            logger.exception("Batch label action %s failed during save", action)
+            batch_error = exc
+        finally:
+            self._ignoring_self_label_signal = False
+
+        if batch_error is not None:
+            written_set = set(written_videos)
+            if not written_set:
+                MessageDialog.error(
+                    self,
+                    title="Batch Label Failed",
+                    message=f"Could not save batch label edits:\n{batch_error}",
+                )
+                return
+            applied_indices = [
+                b_idx for b_idx in unique_indices if records[b_idx].video in written_set
+            ]
+            applied_snaps = [
+                snap for snap in item_snaps if records[int(snap["b_idx"])].video in written_set
+            ]
+            desc = (
+                f"batch {action} (partial: {len(applied_indices)} bouts across "
+                f"{len(written_set)} videos)"
+            )
+        else:
+            if batch_snap is None or not batch_snap.snapshots:
+                return
+            applied_indices = unique_indices
+            applied_snaps = item_snaps
+            written_set = {records[i].video for i in applied_indices}
+            desc = batch_snap.description
+
+        self._commit_batch_ui_state(
+            applied_indices=applied_indices,
+            applied_snaps=applied_snaps,
+            touched_videos=written_set,
+            action=action,
+            eff_target_beh=eff_target_beh,
+            description=desc,
+            batch_error=batch_error,
+        )
 
     def _finish_fast_inplace_triage_ui(
         self,
@@ -10656,7 +10700,7 @@ class BaleDialog(QtWidgets.QDialog):
         rec = self._report.feature_matrix.records[b_idx]
         self._ensure_origin_snapshot(rec)
         diag = self._report.diagnostics
-        src_is_pred = rec.source in ("predicted", "unlabeled")
+        src_is_pred = not is_manual_label(rec, self._unlabeled_bout_ids)
         behavior = (
             target_behavior
             or (rec.behavior if rec.behavior and rec.behavior != "None" else None)
@@ -10735,6 +10779,14 @@ class BaleDialog(QtWidgets.QDialog):
                 undo_stack=self._undo_stack,
                 on_video_labels_saved=self._sync_central_video_labels,
             )
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.exception("Guarded bout edit %s failed during save", action)
+            MessageDialog.error(
+                self,
+                title="Label Edit Failed",
+                message=f"Could not save bout edit:\n{exc}",
+            )
+            return
         finally:
             self._ignoring_self_label_signal = False
         self._video_report_key = None
@@ -10820,23 +10872,13 @@ class BaleDialog(QtWidgets.QDialog):
             gap_e = min(old_end - 1, gap_s + 2)
             if src_is_pred:
                 new_pos = True if target_is_positive is None else bool(target_is_positive)
-                new_cls = (
-                    eff_target_beh
-                    if new_pos
-                    else (
-                        MULTICLASS_NONE_BEHAVIOR
-                        if self._report.is_multiclass
-                        else f"Not-{behavior}"
-                    )
+                relabel_record(
+                    rec,
+                    target_behavior=eff_target_beh,
+                    is_positive=new_pos,
+                    is_multiclass=self._report.is_multiclass,
+                    default_behavior=behavior,
                 )
-                rec.source = "labeled"
-                rec.is_positive = new_pos
-                rec.behavior = (
-                    eff_target_beh
-                    if (new_pos or not self._report.is_multiclass)
-                    else MULTICLASS_NONE_BEHAVIOR
-                )
-                rec.class_name = new_cls
             rec.end_frame = max(old_start, gap_s - 1)
             rec.duration_frames = rec.end_frame - rec.start_frame + 1
             self._unlabeled_bout_ids.discard(rec.bout_id)
@@ -10846,21 +10888,13 @@ class BaleDialog(QtWidgets.QDialog):
             new_pos = (
                 bool(target_is_positive) if target_is_positive is not None else rec.is_positive
             )
-            new_cls = (
-                eff_target_beh
-                if new_pos
-                else (
-                    MULTICLASS_NONE_BEHAVIOR if self._report.is_multiclass else f"Not-{behavior}"
-                )
+            new_cls = relabel_record(
+                rec,
+                target_behavior=eff_target_beh,
+                is_positive=new_pos,
+                is_multiclass=self._report.is_multiclass,
+                default_behavior=behavior,
             )
-            rec.source = "labeled"
-            rec.is_positive = new_pos
-            rec.behavior = (
-                eff_target_beh
-                if (new_pos or not self._report.is_multiclass)
-                else MULTICLASS_NONE_BEHAVIOR
-            )
-            rec.class_name = new_cls
             self._unlabeled_bout_ids.discard(rec.bout_id)
             self._reviewed_bout_ids.add(rec.bout_id)
             note = f"✓ Saved as {new_cls}"
@@ -10985,7 +11019,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         rec = self._report.feature_matrix.records[self._selected_bout_idx]
         target_cls = str(self.target_pos_combo.currentData() or self._report.behavior)
-        if rec.source in ("predicted", "unlabeled"):
+        if not is_manual_label(rec, self._unlabeled_bout_ids):
             self._execute_guarded_edit(
                 "promote_prediction",
                 target_is_positive=True,
@@ -11022,7 +11056,7 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        if rec.source in ("predicted", "unlabeled"):
+        if not is_manual_label(rec, self._unlabeled_bout_ids):
             pred_beh = self._bout_display_behavior(rec)
             self._execute_guarded_edit(
                 "promote_prediction",
@@ -11058,7 +11092,7 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        if rec.source in ("predicted", "unlabeled"):
+        if not is_manual_label(rec, self._unlabeled_bout_ids):
             self._mark_current_bout_unlabeled()
             return
         self._execute_guarded_edit("delete")
@@ -11073,7 +11107,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         rec = self._report.feature_matrix.records[self._selected_bout_idx]
         target_cls = str(self.target_pos_combo.currentData() or self._report.behavior)
-        if rec.source in ("predicted", "unlabeled"):
+        if not is_manual_label(rec, self._unlabeled_bout_ids):
             self._execute_guarded_edit(
                 "promote_prediction",
                 target_is_positive=True,
@@ -11106,7 +11140,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         rec = self._report.feature_matrix.records[self._selected_bout_idx]
         target_cls = str(self.target_pos_combo.currentData() or self._report.behavior)
-        if rec.source in ("predicted", "unlabeled"):
+        if not is_manual_label(rec, self._unlabeled_bout_ids):
             pred_beh = self._bout_display_behavior(rec)
             self._execute_guarded_edit(
                 "promote_prediction",
@@ -11243,15 +11277,6 @@ class BaleDialog(QtWidgets.QDialog):
             if disk_mutated:
                 self._pending_recalc_count = max(0, self._pending_recalc_count - len(item_snaps))
                 self._update_recalc_button_badge()
-                prev_tc_map: dict[tuple[str, int], tuple[int, int] | None] = ui_snap.get(
-                    "prev_track_counts", {}
-                )
-                if self._report.cv_track_counts is not None:
-                    for t_k, prev_tc in prev_tc_map.items():
-                        if prev_tc is not None:
-                            self._report.cv_track_counts[t_k] = prev_tc
-                        else:
-                            self._report.cv_track_counts.pop(t_k, None)
                 touched_vids = set(ui_snap.get("touched_videos", []))
                 self._refresh_cv_badge_from_project(touched_vids or None)
 
@@ -11890,17 +11915,11 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Keep CV Tracks badge synced when user opens Mode 4 directly or switches behavior in Mode 4
         if self._report is None or self._analysis_needed_on_bout_mode:
-            if report.cv_groups_count > 0 or report.jabs_threshold_met:
-                self._update_cv_badge_from_counts(
-                    report.cv_groups_count,
-                    report.jabs_threshold_met,
-                    report.dual_class_cv_met,
-                )
-            else:
-                cv_cnt = sum(int(r.label_dual_class_tracks) for r in report.records)
-                self._update_cv_badge_from_counts(
-                    cv_cnt, cv_cnt >= 2, cv_cnt >= MIN_DUAL_CLASS_CV_TRACKS
-                )
+            self._update_cv_badge_from_counts(
+                report.cv_groups_count,
+                report.jabs_threshold_met,
+                report.dual_class_cv_met,
+            )
 
         self._examined_store.load()
         self._pinned_todo_video_names &= self._seen_videos_set()
@@ -12906,7 +12925,8 @@ class BaleDialog(QtWidgets.QDialog):
                 # Col 2: Frames (%)
                 f_cnt = rec.active_frames(src)
                 pct = rec.active_pct(src)
-                sec_tot = f_cnt / 30.0
+                fps = self._video_fps(rec.video)
+                sec_tot = frames_to_seconds(f_cnt, fps)
                 f_txt = f"{f_cnt:,}f ({pct:.1f}%)" if f_cnt > 0 else "0f (0.0%)"
                 it_frm = _SortableTableItem(f_txt, sort_key=(int(f_cnt), float(pct)))
                 it_frm.setTextAlignment(
@@ -12935,7 +12955,7 @@ class BaleDialog(QtWidgets.QDialog):
 
                 # Col 4: Max Bout
                 max_b = rec.active_max_bout(src)
-                mb_txt = f"{max_b}f ({max_b / 30.0:.1f}s)" if max_b > 0 else "—"
+                mb_txt = f"{max_b}f ({frames_to_seconds(max_b, fps):.1f}s)" if max_b > 0 else "—"
                 it_max = _SortableTableItem(mb_txt, sort_key=int(max_b))
                 it_max.setTextAlignment(
                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
@@ -12986,7 +13006,7 @@ class BaleDialog(QtWidgets.QDialog):
                 # Col 6: Near-Miss Not-Behavior (E3b) — `count (seconds)` avoids `s` unit collision
                 e3b_s = rec.pred_low_conf_none_spans
                 if e3b_s > 0:
-                    e3b_sec = rec.pred_low_conf_none_frames / 30.0
+                    e3b_sec = frames_to_seconds(rec.pred_low_conf_none_frames, fps)
                     e3b_txt = f"{e3b_s} ({e3b_sec:.1f}s)"
                     e3b_sort = (e3b_s, rec.pred_low_conf_none_frames)
                 else:
@@ -13001,7 +13021,8 @@ class BaleDialog(QtWidgets.QDialog):
                     it_e3b.setFont(nfont)
                     it_e3b.setToolTip(
                         f"{_plural(e3b_s, 'standalone near-miss Not-Behavior span')} "
-                        f"({rec.pred_low_conf_none_frames} frames = {rec.pred_low_conf_none_frames / 30.0:.1f} s)"
+                        f"({rec.pred_low_conf_none_frames} frames = "
+                        f"{frames_to_seconds(rec.pred_low_conf_none_frames, fps):.1f} s)"
                     )
                 else:
                     it_e3b.setForeground(QtGui.QColor("#94A3B8"))
@@ -13676,7 +13697,7 @@ class BaleDialog(QtWidgets.QDialog):
             f"{r.active_frames(src):,}f ({r.active_pct(src):.1f}%) • {_plural(r.active_bouts(src), 'bout')} • "
             f"Max {r.active_max_bout(src)}f\n"
             f"Low-Conf: {r.pred_low_conf_pos_bouts} • Near-Miss: {r.pred_low_conf_none_spans} "
-            f"({r.pred_low_conf_none_frames / 30.0:.1f}s) • "
+            f"({frames_to_seconds(r.pred_low_conf_none_frames, self._video_fps(r.video)):.1f}s) • "
             f"{'Labeled' if r.has_labels else 'Unlabeled'}"
             for r in base_recs
         ]
@@ -13708,9 +13729,7 @@ class BaleDialog(QtWidgets.QDialog):
             )
             self.diagnosis_details_btn.blockSignals(False)
             self.diagnosis_lbl.setVisible(self._diagnosis_details_expanded)
-            self.diagnosis_frame.setStyleSheet(
-                f"QFrame {{ background-color: #FAFAF8; border-left: 3px solid {INK_MUTED}; border-radius: 2px; }}"
-            )
+            self._inspector_card.set_diagnosis_severity("neutral")
             self.play_clip_btn.setText("▶ Play (Space)")
             self.play_clip_btn.setEnabled(False)
             self.play_clip_btn.updateGeometry()
@@ -13736,11 +13755,12 @@ class BaleDialog(QtWidgets.QDialog):
             self._video_preset, src, active_tags=self._selected_video_tag_filters
         )
 
+        vid_fps = self._video_fps(rec.video)
         self.card_title_lbl.setText(_short_video_name(rec.video))
         self.card_title_lbl.setToolTip(rec.video)
         self.card_meta_lbl.setText(
-            f"{f_cnt:,}f ({pct:.1f}% • {f_cnt / 30.0:.1f}s)  •  {_plural(b_cnt, 'bout')}  •  "
-            f"Max {max_b}f ({max_b / 30.0:.1f}s)  •  {_plural(rec.n_animals, 'animal')}"
+            f"{f_cnt:,}f ({pct:.1f}% • {frames_to_seconds(f_cnt, vid_fps):.1f}s)  •  {_plural(b_cnt, 'bout')}  •  "
+            f"Max {max_b}f ({frames_to_seconds(max_b, vid_fps):.1f}s)  •  {_plural(rec.n_animals, 'animal')}"
         )
         self.card_meta_lbl.setToolTip(rec.video)
         if rec.comment_annotations:
@@ -13760,7 +13780,7 @@ class BaleDialog(QtWidgets.QDialog):
             if rec.pred_low_conf_none_spans > 0:
                 line1_parts.append(
                     f"Zero behavior • {_plural(rec.pred_low_conf_none_spans, 'near-miss span')} "
-                    f"({rec.pred_low_conf_none_frames / 30.0:.1f}s) may hide missed bouts"
+                    f"({frames_to_seconds(rec.pred_low_conf_none_frames, vid_fps):.1f}s) may hide missed bouts"
                 )
             elif rec.has_predictions and math.isfinite(rec.pred_mean_none_prob):
                 line1_parts.append(
@@ -13780,7 +13800,8 @@ class BaleDialog(QtWidgets.QDialog):
                 )
             if rec.pred_low_conf_none_spans > 0:
                 line1_parts.append(
-                    f"Possible misses: {rec.pred_low_conf_none_spans} spans ({rec.pred_low_conf_none_frames / 30.0:.1f}s)"
+                    f"Possible misses: {rec.pred_low_conf_none_spans} spans "
+                    f"({frames_to_seconds(rec.pred_low_conf_none_frames, vid_fps):.1f}s)"
                 )
             if rec.pred_postproc_fragility >= 0.35:
                 line1_parts.append(
@@ -13807,7 +13828,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         bkt_sev = _VIDEO_BUCKET_SEVERITY.get(rec.primary_bucket, "info")
         sev_style = ISSUE_SEVERITY_STYLES[bkt_sev]
-        self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss(bkt_sev))
+        self._inspector_card.set_diagnosis_severity(bkt_sev)
         self.diagnosis_summary_lbl.setStyleSheet(
             f"font-size: 12px; font-weight: 600; color: {sev_style.text_hex}; "
             "border: none; background: transparent;"
@@ -14030,9 +14051,15 @@ class BaleDialog(QtWidgets.QDialog):
             color="#3F3D38",
         )
         self._insp_video_max_frame = max_f
+        self._insp_video_fps = self._video_fps(rec.video)
         self._insp_video_n_animals = len(idents)
         self._insp_video_idents = list(idents)
-        _apply_video_timeline_xlabel(ax, max_f, self._current_insp_fig_width_in())
+        _apply_video_timeline_xlabel(
+            ax,
+            max_f,
+            self._current_insp_fig_width_in(),
+            fps=self._insp_video_fps,
+        )
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.spines["left"].set_visible(False)
@@ -14070,7 +14097,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         if self._central_widget is not None:
             loaded_name = self._loaded_video_name()
-            controls = getattr(self._central_widget, "_controls", None)
+            controls = self._cw_controls()
             curr_ident = (
                 getattr(controls, "current_identity_index", None) if controls is not None else None
             )
@@ -14116,7 +14143,8 @@ class BaleDialog(QtWidgets.QDialog):
             else ""
         )
         self.status_summary_label.setText(
-            f"Scrubbed {_short_video_name(rec.video)}{anim_note} to frame {target_f} ({target_f / 30.0:.1f}s)"
+            f"Scrubbed {_short_video_name(rec.video)}{anim_note} to frame {target_f} "
+            f"({frames_to_seconds(target_f, self._video_fps(rec.video)):.1f}s)"
         )
 
     def _seek_video_in_main_window(

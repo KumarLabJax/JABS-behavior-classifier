@@ -196,6 +196,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._loaded_video = None
         self._project: Project | None = None
         self._labels: VideoLabels | None = None
+        self._last_edited_range: tuple[int, int, int] | None = None
         self._prediction_list = None
         self._probability_list = None
         self._pose_est: PoseLike | None = None
@@ -303,6 +304,34 @@ class CentralWidget(QtWidgets.QWidget):
     def loaded_video(self) -> Path | None:
         """get the currently loaded video path"""
         return self._loaded_video
+
+    @property
+    def labels(self) -> VideoLabels | None:
+        """Return the ``VideoLabels`` loaded for the current video, or ``None``.
+
+        Returns:
+            Active ``VideoLabels`` instance, or ``None`` when no video is loaded.
+        """
+        return self._labels
+
+    @property
+    def pose_est(self) -> PoseLike | None:
+        """Return the active ``PoseLike`` instance for the current video, or ``None``.
+
+        Returns:
+            Loaded ``PoseLike`` object, or ``None`` when no pose file is active.
+        """
+        return self._pose_est
+
+    @property
+    def last_edited_range(self) -> tuple[int, int, int] | None:
+        """Return the ``(identity, start_frame, end_frame)`` of the most recent manual edit.
+
+        Returns:
+            Tuple ``(identity, start_frame, end_frame)`` for the latest label mutation, or
+            ``None`` if no manual edit has occurred for the currently loaded video.
+        """
+        return self._last_edited_range
 
     @property
     def overlay_annotations_enabled(self) -> bool:
@@ -454,6 +483,7 @@ class CentralWidget(QtWidgets.QWidget):
         # we need to set it to None so that we don't try to cache the current
         # labels when we do so (the current labels belong to the previous project)
         self._labels = None
+        self._last_edited_range = None
         self._loaded_video = None
 
         # Unload the previous project's video as a failed load_video does. When none of
@@ -594,11 +624,13 @@ class CentralWidget(QtWidgets.QWidget):
             if previous_video is not None:
                 self._project.session_tracker.video_closed(previous_video)
             self._project.session_tracker.video_opened(path)
+            self._last_edited_range = None
 
         except (OSError, PoseOpenError) as e:
             # error loading
             failed_pose = self._pose_est
             self._labels = None
+            self._last_edited_range = None
             self._loaded_video = None
             self._pose_est = None
             self._set_identities([])
@@ -992,6 +1024,7 @@ class CentralWidget(QtWidgets.QWidget):
             start,
             end,
         )
+        self._last_edited_range = (int(identity_index), int(start), int(end))
         self._label_button_common()
 
     def _label_not_behavior(self) -> None:
@@ -1014,19 +1047,22 @@ class CentralWidget(QtWidgets.QWidget):
             start,
             end,
         )
+        self._last_edited_range = (int(identity_index), int(start), int(end))
         self._label_button_common()
 
     def _clear_behavior_label(self) -> None:
         """clear all behavior/not behavior labels from current selection"""
         start, end = sorted([self._selection_start, self._curr_selection_end])
+        identity_index = self._controls.current_identity_index
         self._project.session_tracker.label_deleted(
             self._loaded_video,
-            self._controls.current_identity_index,
+            identity_index,
             self._controls.current_behavior,
             start,
             end,
         )
         self._get_label_track().clear_labels(start, end)
+        self._last_edited_range = (int(identity_index), int(start), int(end))
         self._label_button_common()
 
     def _label_button_common(self) -> None:

@@ -19,6 +19,7 @@ from jabs.bale import run_bale
 from jabs.bale.models import BoutRecord, CVGroupImpact
 from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
 from jabs.core.enums import ClassifierMode
+from jabs.project import VideoLabels
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -163,7 +164,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = Path(proj_dir / "cage_00.mp4")
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     dlg.show()
@@ -181,10 +182,10 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     # Also verify external_identities / RFID mapping both via live pose_est AND via VideoManager.get_cached_pose_path (.h5)
     fake_pose = MagicMock()
     fake_pose.identity_index_to_display.side_effect = lambda idx: f"RFID-{idx + 1}"
-    central_mock._pose_est = fake_pose
+    central_mock.pose_est = fake_pose
     dlg._identity_label_cache.clear()
     assert dlg._animal_display_text("cage_00.mp4", 0) == "Animal RFID-1"
-    central_mock._pose_est = None
+    central_mock.pose_est = None
     dlg._identity_label_cache.clear()
     dlg._video_ext_id_cache.clear()
 
@@ -222,7 +223,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     expected_next_b_idx = int(second_row_item.data(Qt.ItemDataRole.UserRole))
 
     central_mock.loaded_video = proj_dir / first_rec.video
-    central_mock._controls.current_identity_index = first_rec.identity
+    central_mock.controls.current_identity_index = first_rec.identity
     central_mock.seek_to_bout.reset_mock()
 
     t_keep = time.perf_counter()
@@ -462,7 +463,7 @@ def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(tmp_path: 
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = Path(proj_dir / "cage_00.mp4")
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     dlg.show()
@@ -574,7 +575,7 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = Path(proj_dir / "cage_00.mp4")
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     dlg.show()
@@ -796,9 +797,9 @@ def test_animal_id_sync_already_selected_row_click_prob_scrub_and_mc_queue(tmp_p
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = Path(proj_dir / "cage_00.mp4")
-    central_mock._pose_est = None
-    central_mock._controls = MagicMock()
-    central_mock._controls.current_identity_index = 0
+    central_mock.pose_est = None
+    central_mock.controls = MagicMock()
+    central_mock.controls.current_identity_index = 0
 
     dlg = BaleDialog(project, central_widget=central_mock)
     dlg.show()
@@ -846,7 +847,7 @@ def test_animal_id_sync_already_selected_row_click_prob_scrub_and_mc_queue(tmp_p
     central_mock.seek_to_bout.reset_mock()
     central_mock.seek_to_frame_only.reset_mock()
     central_mock.loaded_video = Path(proj_dir / "cage_00.mp4")
-    central_mock._controls.current_identity_index = 0
+    central_mock.controls.current_identity_index = 0
     central_mock.behavior = "Grooming"
     id1_rec = rep.feature_matrix.records[
         int(dlg.table.item(id1_row, 0).data(Qt.ItemDataRole.UserRole))
@@ -1559,8 +1560,8 @@ def test_z_x_c_shortcuts_no_label_and_fast_inplace_triage(tmp_path: Path) -> Non
     proj.video_manager.load_video_labels.side_effect = lambda *_a, **_kw: live_labels
     proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=220)
     cw.loaded_video = proj.dir / "cage1.top.mp4"
-    cw._pose_est = SimpleNamespace(num_frames=220)
-    cw._labels = live_labels
+    cw.pose_est = SimpleNamespace(num_frames=220)
+    cw.labels = live_labels
 
     dlg = BaleDialog(proj, central_widget=cw)
     dlg._init_refresh_timer.stop()
@@ -1658,7 +1659,7 @@ def test_gui_timeline_edits_reflect_live_in_explorer_table_and_inspector(tmp_pat
         recs[2].start_frame, recs[2].end_frame
     )
     cw.loaded_video = proj.dir / "cage1.top.mp4"
-    cw._labels = live_labels
+    cw.labels = live_labels
 
     dlg = BaleDialog(proj, central_widget=cw)
     dlg._init_refresh_timer.stop()
@@ -1834,8 +1835,8 @@ def test_auto_examined_on_gui_view_click_play_scrub_search_and_opt_out(tmp_path:
     proj.video_manager.load_video_labels.side_effect = lambda *_a, **_kw: live_labels
     proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=220)
     cw.loaded_video = proj.dir / "cage1.top.mp4"
-    cw._pose_est = SimpleNamespace(num_frames=220)
-    cw._labels = live_labels
+    cw.pose_est = SimpleNamespace(num_frames=220)
+    cw.labels = live_labels
     cw.play_bout_clip = MagicMock()
     cw.seek_to_frame_only = MagicMock()
 
@@ -2159,7 +2160,7 @@ def test_mode4_videos_screener_sorting_filtering_timeline_scrub_and_jabs_handoff
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = Path(proj_dir / "cage_00.mp4")
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     try:
@@ -2339,7 +2340,7 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = None
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     try:
@@ -3539,7 +3540,7 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
             super().__init__(parent)
             self.loaded_video = Path("cage_00.mp4")
             self.behavior = "Grooming"
-            self._controls = SimpleNamespace(current_identity_index=0)
+            self.controls = SimpleNamespace(current_identity_index=0)
 
         def seek_to_bout(
             self,
@@ -3553,7 +3554,7 @@ def test_click_bout_brings_jabs_main_window_to_front_without_stealing_keyboard_f
         ) -> None:
             del end_frame, behavior, select_span
             self.loaded_video = Path(video_name)
-            self._controls.current_identity_index = int(identity)
+            self.controls.current_identity_index = int(identity)
             seek_calls.append((Path(video_name).name, int(identity), int(start_frame)))
 
         def play_bout_clip(
@@ -6137,7 +6138,7 @@ def test_bale_video_ethogram_width_stable_across_redraws_and_narrow_panel(tmp_pa
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = None
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     try:
@@ -6264,7 +6265,7 @@ def test_bale_inspector_panels_and_buttons_no_clipping_on_narrow_window(tmp_path
     central_mock = MagicMock()
     central_mock.behavior = "Grooming"
     central_mock.loaded_video = None
-    central_mock._pose_est = None
+    central_mock.pose_est = None
 
     dlg = BaleDialog(project, central_widget=central_mock)
     try:
@@ -6770,7 +6771,7 @@ def test_bale_auto_advance_on_external_jabs_edit_and_settings_hover_tooltips(
         recs[2].start_frame, recs[2].end_frame
     )
     cw.loaded_video = proj.dir / "cage1.top.mp4"
-    cw._labels = live_labels
+    cw.labels = live_labels
 
     dlg = BaleDialog(proj, central_widget=cw)
     dlg._init_refresh_timer.stop()
@@ -6968,9 +6969,9 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
     proj.video_manager.load_video_labels.side_effect = lambda *_a, **_kw: live_labels
     proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=220)
     cw.loaded_video = proj.dir / "cage1.top.mp4"
-    cw._labels = live_labels
-    cw._pose_est = SimpleNamespace(num_frames=220)
-    cw._controls = SimpleNamespace(current_identity_index=0)
+    cw.labels = live_labels
+    cw.pose_est = SimpleNamespace(num_frames=220)
+    cw.controls = SimpleNamespace(current_identity_index=0)
 
     dlg = BaleDialog(proj, central_widget=cw)
     dlg._init_refresh_timer.stop()
@@ -7022,6 +7023,7 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
         assert row_b3 is not None
         dlg.table.selectRow(row_b3)
         cw.seek_to_bout.reset_mock()
+        cw.last_edited_range = (0, recs[3].start_frame, recs[3].end_frame)
         dlg._on_external_jabs_labels_modified()
         assert dlg._auto_advance_timer.isActive() is True
         _wait_dwell()
@@ -7041,6 +7043,11 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
         first_bi, second_bi = table_order[0], table_order[1]
         dlg.table.selectRow(0)
         cw.seek_to_bout.reset_mock()
+        cw.last_edited_range = (
+            int(recs[first_bi].identity),
+            recs[first_bi].start_frame,
+            recs[first_bi].end_frame,
+        )
         dlg._on_external_jabs_labels_modified()
         assert recs[first_bi].bout_id in dlg._reviewed_bout_ids
         assert dlg._auto_advance_timer.isActive() is True
@@ -7050,6 +7057,11 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
 
         dlg.table.selectRow(0)
         cw.seek_to_bout.reset_mock()
+        cw.last_edited_range = (
+            int(recs[first_bi].identity),
+            recs[first_bi].start_frame,
+            recs[first_bi].end_frame,
+        )
         dlg._on_external_jabs_labels_modified()
         assert dlg._auto_advance_timer.isActive() is True
         _wait_dwell()
@@ -7883,3 +7895,238 @@ def test_bale_extracted_modular_widgets_and_batch_confirm_dialog(tmp_path: Path)
         host.close()
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
         QtWidgets.QApplication.processEvents()
+
+
+def test_bale_batch_partial_save_failure_syncs_undo_and_shows_dialog(tmp_path: Path) -> None:
+    """Partial batch disk failure syncs UI/backend undo stacks and alerts the user."""
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "partial_batch")
+    rep = run_bale(proj, "Grooming", include_predictions=False, space="classifier")
+    recs = rep.feature_matrix.records
+
+    # Find 1 baseline bout in cage_02 plus 1 bout each in cage_00 and cage_01
+    b_base = next(i for i, r in enumerate(recs) if r.video == "cage_02.mp4")
+    b_v1 = next(i for i, r in enumerate(recs) if r.video == "cage_00.mp4")
+    b_v2 = next(i for i, r in enumerate(recs) if r.video == "cage_01.mp4")
+    orig_v1_pos = recs[b_v1].is_positive
+    orig_v2_pos = recs[b_v2].is_positive
+    target_v1_action = "set_not_behavior" if orig_v1_pos else "set_behavior"
+    target_v2_pos = target_v1_action != "set_behavior"
+
+    # Align recs[b_v2] to match the opposite polarity so batch flips BOTH videos when succeeding
+    labels_by_vid = {v: VideoLabels(v, 600) for v in proj.video_manager.videos}
+    for r in recs:
+        tl = labels_by_vid[r.video].get_track_labels(str(r.identity), "Grooming")
+        if r.is_positive:
+            tl.label_behavior(r.start_frame, r.end_frame)
+        else:
+            tl.label_not_behavior(r.start_frame, r.end_frame)
+
+    proj.video_manager.load_video_labels.side_effect = lambda v, _p=None: labels_by_vid[v]
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(num_frames=600)
+    saved_vids: list[str] = []
+    fail_on: set[str] = set()
+
+    def _save_side_effect(vl: VideoLabels, _pose: object = None) -> None:
+        vname = Path(str(vl.filename)).name
+        if vname in fail_on:
+            raise OSError(f"simulated disk error saving {vname}")
+        saved_vids.append(vname)
+
+    proj.save_annotations.side_effect = _save_side_effect
+    cw = SimpleNamespace(
+        behavior="Grooming",
+        loaded_video=None,
+        seek_to_bout=MagicMock(),
+        load_custom_search_queue=MagicMock(),
+        sync_external_video_labels=MagicMock(),
+    )
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(rep, included_preds=False)
+        dlg._set_queue_filter("all", redraw=True)
+
+        # 1. Seed one prior single-bout edit in Undo history (must stay untouched by failed batch Undo)
+        row_base = dlg._find_table_row_for_bout(b_base)
+        assert row_base is not None
+        dlg.table.selectRow(row_base)
+        dlg._execute_guarded_edit("flip", target_is_positive=(not recs[b_base].is_positive))
+        assert len(dlg._ui_undo_history) == 1
+        base_pos_after_edit = recs[b_base].is_positive
+
+        # 2. Failure on FIRST video -> error dialog shown, undo history & records unchanged
+        fail_on = {recs[b_v1].video}
+        with (
+            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.error") as mock_err,
+            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.warning") as mock_warn,
+        ):
+            dlg._execute_batch_label_action(
+                [b_v1, b_v2], target_v1_action, target_behavior="Grooming"
+            )
+        assert mock_err.call_count == 1
+        assert mock_warn.call_count == 0
+        assert len(dlg._ui_undo_history) == 1
+        assert recs[b_v1].is_positive is orig_v1_pos
+
+        # 3. Partial failure on SECOND video -> warning dialog, partial UI undo synced 1:1 with backend
+        fail_on = {recs[b_v2].video}
+        saved_vids.clear()
+        with (
+            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.error") as mock_err2,
+            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.warning") as mock_warn2,
+        ):
+            dlg._execute_batch_label_action(
+                [b_v1, b_v2], target_v1_action, target_behavior="Grooming"
+            )
+        assert mock_err2.call_count == 0
+        assert mock_warn2.call_count == 1
+        assert saved_vids == [recs[b_v1].video]
+        assert len(dlg._ui_undo_history) == 2
+        assert recs[b_v1].is_positive is (target_v1_action == "set_behavior")
+        assert recs[b_v2].is_positive is orig_v2_pos
+
+        # Pressing Undo reverts ONLY the partial batch (v1), keeping earlier b_base edit intact!
+        fail_on.clear()
+        dlg._on_undo_clicked()
+        assert len(dlg._ui_undo_history) == 1
+        assert recs[b_v1].is_positive is orig_v1_pos
+        assert recs[b_base].is_positive is base_pos_after_edit
+        assert target_v2_pos != (target_v1_action == "set_behavior") or orig_v2_pos is not None
+    finally:
+        dlg.close()
+
+
+def test_bale_external_edit_requires_frame_overlap_and_known_identity(tmp_path: Path) -> None:
+    """External main-window edits only confirm/advance the selected bout on matching identity & frames."""
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "ext_overlap", all_multiclass=False)
+    recs = report.feature_matrix.records
+    live_labels = VideoLabels("cage1.top.mp4", 220)
+    live_labels.get_track_labels("0", "Turn_Left").label_behavior(
+        recs[0].start_frame, recs[0].end_frame
+    )
+    live_labels.get_track_labels("0", "Turn_Right").label_behavior(
+        recs[1].start_frame, recs[1].end_frame
+    )
+    live_labels.get_track_labels("0", "None").label_behavior(
+        recs[2].start_frame, recs[2].end_frame
+    )
+    cw.loaded_video = proj.dir / "cage1.top.mp4"
+    cw.labels = live_labels
+    cw.controls = SimpleNamespace(current_identity_index=0)
+    cw.last_edited_range = None
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        dlg._auto_advance_delay_ms = 40
+        dlg.auto_advance_action.setChecked(True)
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        dlg._set_queue_filter("all", redraw=True)
+        row_b0 = dlg._find_table_row_for_bout(0)
+        assert row_b0 is not None
+        dlg.table.selectRow(row_b0)
+        dlg._reviewed_bout_ids.discard(recs[0].bout_id)
+
+        # 1. Unknown identity / no recorded edit range -> must NOT mark bout confirmed or advance
+        cw.last_edited_range = None
+        dlg._on_external_jabs_labels_modified()
+        assert recs[0].bout_id not in dlg._reviewed_bout_ids
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 2. Same animal, non-overlapping frames -> must NOT mark bout confirmed or advance
+        cw.last_edited_range = (
+            int(recs[0].identity),
+            recs[0].end_frame + 20,
+            recs[0].end_frame + 30,
+        )
+        dlg._on_external_jabs_labels_modified()
+        assert recs[0].bout_id not in dlg._reviewed_bout_ids
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 3. Matching animal AND overlapping frame span -> marks confirmed and arms auto-advance
+        cw.last_edited_range = (
+            int(recs[0].identity),
+            recs[0].start_frame,
+            recs[0].start_frame + 5,
+        )
+        dlg._on_external_jabs_labels_modified()
+        assert recs[0].bout_id in dlg._reviewed_bout_ids
+        assert dlg._auto_advance_timer.isActive() is True
+    finally:
+        dlg.close()
+
+
+def test_bale_focus_menu_does_not_leak_submenus_or_help_entries(tmp_path: Path) -> None:
+    """Rebuilding Focus menu detaches and deletes old submenus without growing controller list."""
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "focus_leak")
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        dlg._populate_quick_select_menu()
+        baseline_count = len(dlg._menu_help._attached_menus)
+        for _ in range(5):
+            dlg._populate_quick_select_menu()
+            QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+            QtWidgets.QApplication.processEvents()
+        assert len(dlg._menu_help._attached_menus) == baseline_count
+
+        # Verify explicit detach removes a menu and clears attachment property
+        extra_menu = QtWidgets.QMenu(dlg)
+        dlg._menu_help.attach(extra_menu)
+        assert extra_menu in dlg._menu_help._attached_menus
+        dlg._menu_help.detach(extra_menu)
+        assert extra_menu not in dlg._menu_help._attached_menus
+        assert extra_menu.property("_bale_help_attached") is False
+    finally:
+        dlg.close()
+
+
+def test_bale_durations_use_actual_video_fps(tmp_path: Path) -> None:
+    """Batch confirm dialog and BALE bout card convert frames using actual video fps."""
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "fps_60")
+    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(fps=60.0, num_frames=600)
+    recs = report.feature_matrix.records
+    recs[0].duration_frames = 30  # 0.5s at 60 fps (vs 1.0s if hardcoded / 30.0)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        row_b0 = dlg._find_table_row_for_bout(0)
+        assert row_b0 is not None
+        dlg.table.selectRow(row_b0)
+        assert "0.5s / 30f" in dlg.card_meta_lbl.text()
+
+        confirm_60 = BatchLabelConfirmDialog(
+            dlg,
+            action="set_behavior",
+            target_behavior="Turn_Left",
+            source_label="Table Selection",
+            records=[
+                BoutRecord(
+                    99, "predicted", "cage1.top.mp4", 0, "Turn_Left", "Turn_Left", True, 0, 59, 60
+                )
+            ],
+            candidate_indices=[0],
+            reviewed_bout_ids=set(),
+            unlabeled_bout_ids=set(),
+            deleted_bout_ids=set(),
+            evaluate_impact_fn=lambda idxs: dlg._evaluate_batch_cv_impact(
+                idxs, action="set_behavior", target_behavior="Turn_Left"
+            ),
+            fps_for_video=dlg._video_fps,
+        )
+        try:
+            assert "1.0 s total" in confirm_60.summary_label.text()
+        finally:
+            confirm_60.close()
+    finally:
+        dlg.close()

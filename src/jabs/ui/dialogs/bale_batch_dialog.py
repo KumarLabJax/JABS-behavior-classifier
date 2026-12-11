@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 from PySide6 import QtWidgets
 
+from jabs.bale.bout_ops import (
+    DEFAULT_VIDEO_FPS,
+    filter_batch_action_indices,
+    frames_to_seconds,
+    select_batch_targets,
+)
 from jabs.bale.models import BoutRecord
 from jabs.bale.relabel_guard import BatchEditAction, CVGroupImpact
 from jabs.ui.dialogs.bale_theme import (
@@ -22,6 +29,16 @@ from jabs.ui.dialogs.bale_theme import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _BatchSelectionStats:
+    """Summary counts rendered inside the batch confirmation dialog."""
+
+    n_videos: int
+    n_tracks: int
+    total_seconds: float
+    n_reviewed: int
 
 
 class BatchLabelConfirmDialog(QtWidgets.QDialog):
@@ -41,8 +58,25 @@ class BatchLabelConfirmDialog(QtWidgets.QDialog):
         unlabeled_bout_ids: set[int],
         deleted_bout_ids: set[int],
         evaluate_impact_fn: Callable[[list[int]], CVGroupImpact],
+        fps_for_video: Callable[[str], float] | None = None,
     ) -> None:
-        """Build the safeguard dialog summarizing candidate bouts and overwrite status."""
+        """Build the safeguard dialog summarizing candidate bouts and overwrite status.
+
+        Args:
+            parent: Optional parent widget hosting the modal dialog.
+            action: Batch action to confirm (``"set_behavior"``, ``"set_not_behavior"``,
+                or ``"clear_label"``).
+            target_behavior: Target behavior name for labeling or fallback display.
+            neg_label: Optional custom label text for ``"set_not_behavior"``.
+            source_label: Short plain-English origin label (e.g., ``"Map Selection"``).
+            records: Full ``BoutRecord`` list from the active report.
+            candidate_indices: Indices into ``records`` selected by the user.
+            reviewed_bout_ids: Bout IDs already reviewed in the current session.
+            unlabeled_bout_ids: Bout IDs whose manual labels were cleared in the session.
+            deleted_bout_ids: Bout IDs already deleted from disk in the session.
+            evaluate_impact_fn: Callback returning ``CVGroupImpact`` for chosen bout indices.
+            fps_for_video: Optional lookup returning video frame rate for duration seconds.
+        """
         super().__init__(parent)
         self.setObjectName("baleBatchConfirmDialog")
         self.setModal(True)
@@ -51,27 +85,18 @@ class BatchLabelConfirmDialog(QtWidgets.QDialog):
         self._source_label = source_label
         self._evaluate_impact_fn = evaluate_impact_fn
         self._reviewed_bout_ids = reviewed_bout_ids
+        self._fps_for_video = fps_for_video or (lambda _v: DEFAULT_VIDEO_FPS)
 
-        seen: set[int] = set()
-        self._all_indices: list[int] = []
-        self._pred_indices: list[int] = []
-        self._manual_indices: list[int] = []
-        self._records_by_idx: dict[int, BoutRecord] = {}
-        for idx in candidate_indices:
-            gi = int(idx)
-            if gi in seen or not (0 <= gi < len(records)):
-                continue
-            rec = records[gi]
-            if rec.bout_id in deleted_bout_ids:
-                continue
-            seen.add(gi)
-            self._all_indices.append(gi)
-            self._records_by_idx[gi] = rec
-            is_manual = rec.source == "labeled" and rec.bout_id not in unlabeled_bout_ids
-            if is_manual:
-                self._manual_indices.append(gi)
-            else:
-                self._pred_indices.append(gi)
+        self._selection = select_batch_targets(
+            records,
+            candidate_indices,
+            deleted_bout_ids=deleted_bout_ids,
+            unlabeled_bout_ids=unlabeled_bout_ids,
+        )
+        self._all_indices = self._selection.all_indices
+        self._pred_indices = self._selection.prediction_indices
+        self._manual_indices = self._selection.manual_indices
+        self._records_by_idx: dict[int, BoutRecord] = {gi: records[gi] for gi in self._all_indices}
 
         if action == "set_behavior":
             action_title = f"Mark Selected Bouts as {target_behavior}"
@@ -174,27 +199,34 @@ class BatchLabelConfirmDialog(QtWidgets.QDialog):
         Returns:
             List of record indices eligible for the active batch action.
         """
-        if self._action == "clear_label":
-            return (
-                list(self._manual_indices)
-                if self._manual_indices and self.include_manual_checkbox.isChecked()
-                else []
-            )
-        if self.include_manual_checkbox.isChecked():
-            return list(self._all_indices)
-        return list(self._pred_indices)
+        return filter_batch_action_indices(
+            self._selection,
+            self._action,
+            include_manual=self.include_manual_checkbox.isChecked(),
+        )
 
-    def _stats_for_indices(self, indices: list[int]) -> tuple[int, int, float, int]:
+    def _stats_for_indices(self, indices: list[int]) -> _BatchSelectionStats:
         """Return distinct video count, track count, total seconds, and reviewed count."""
         vids = {self._records_by_idx[i].video for i in indices}
         tracks = {
             (self._records_by_idx[i].video, int(self._records_by_idx[i].identity)) for i in indices
         }
-        tot_s = sum(int(self._records_by_idx[i].duration_frames) for i in indices) / 30.0
+        tot_s = sum(
+            frames_to_seconds(
+                int(self._records_by_idx[i].duration_frames),
+                self._fps_for_video(self._records_by_idx[i].video),
+            )
+            for i in indices
+        )
         n_seen = sum(
             1 for i in indices if self._records_by_idx[i].bout_id in self._reviewed_bout_ids
         )
-        return len(vids), len(tracks), tot_s, n_seen
+        return _BatchSelectionStats(
+            n_videos=len(vids),
+            n_tracks=len(tracks),
+            total_seconds=tot_s,
+            n_reviewed=n_seen,
+        )
 
     def _refresh_dynamic_state(self) -> None:
         """Update live counts, Apply enablement, and Dual-Class CV impact warning."""
@@ -215,32 +247,34 @@ class BatchLabelConfirmDialog(QtWidgets.QDialog):
 
         if self._action == "clear_label" and not self.include_manual_checkbox.isChecked():
             preview = list(self._manual_indices)
-            p_vids, p_tracks, p_s, p_seen = self._stats_for_indices(preview)
+            st = self._stats_for_indices(preview)
             self.summary_label.setText(
                 f"Manual labels pending confirmation: {len(preview)} bout(s) across "
-                f"{p_vids} video(s) and {p_tracks} animal track(s) ({p_s:.1f} s total)\n"
-                f"Spot-checked so far: {p_seen} of {len(preview)} bout(s)"
+                f"{st.n_videos} video(s) and {st.n_tracks} animal track(s) "
+                f"({st.total_seconds:.1f} s total)\n"
+                f"Spot-checked so far: {st.n_reviewed} of {len(preview)} bout(s)"
             )
             self.apply_btn.setText(f"Remove {len(preview)} Label(s)")
             self.apply_btn.setEnabled(False)
             impact = self._evaluate_impact_fn(preview)
         elif self._action in ("set_behavior", "set_not_behavior") and n_pred == 0 and n_manual > 0:
             preview = list(self._manual_indices)
-            p_vids, p_tracks, p_s, p_seen = self._stats_for_indices(preview)
+            st = self._stats_for_indices(preview)
             self.summary_label.setText(
                 f"Manual labels pending overwrite confirmation: {len(preview)} bout(s) across "
-                f"{p_vids} video(s) and {p_tracks} animal track(s) ({p_s:.1f} s total)\n"
-                f"Spot-checked so far: {p_seen} of {len(preview)} bout(s)"
+                f"{st.n_videos} video(s) and {st.n_tracks} animal track(s) "
+                f"({st.total_seconds:.1f} s total)\n"
+                f"Spot-checked so far: {st.n_reviewed} of {len(preview)} bout(s)"
             )
             self.apply_btn.setText(f"Apply to {len(preview)} Bout(s)")
             self.apply_btn.setEnabled(self.include_manual_checkbox.isChecked())
             impact = self._evaluate_impact_fn(eff if eff else preview)
         else:
-            n_vids, n_tracks, tot_s, n_seen = self._stats_for_indices(eff)
+            st = self._stats_for_indices(eff)
             lines = [
-                f"Bouts to update: {n_eff} bout(s) across {n_vids} video(s) and "
-                f"{n_tracks} animal track(s) ({tot_s:.1f} s total)",
-                f"Spot-checked so far: {n_seen} of {n_eff} bout(s)",
+                f"Bouts to update: {n_eff} bout(s) across {st.n_videos} video(s) and "
+                f"{st.n_tracks} animal track(s) ({st.total_seconds:.1f} s total)",
+                f"Spot-checked so far: {st.n_reviewed} of {n_eff} bout(s)",
             ]
             if self._action == "clear_label":
                 if n_pred > 0:

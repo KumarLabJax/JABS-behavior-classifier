@@ -185,6 +185,34 @@ class MenuHoverHelpController(QtCore.QObject):
         menu.aboutToShow.connect(self._on_sender_about_to_show)
         menu.installEventFilter(self)
 
+    def detach(self, menu: QtWidgets.QMenu) -> None:
+        """Detach hover-help listeners and drop ``menu`` from tracking before destruction.
+
+        Args:
+            menu: Previously attached ``QMenu`` instance about to be cleared or deleted.
+        """
+        self._attached_menus = [
+            m for m in self._attached_menus if m is not menu and _is_valid_qobj(m)
+        ]
+        if self._pending is not None and self._pending[0] is menu:
+            self.show_timer.stop()
+            self._pending = None
+        if self._active_menu is menu:
+            self.hide()
+        if not _is_valid_qobj(menu):
+            return
+        menu.setProperty("_bale_help_attached", False)
+        with contextlib.suppress(RuntimeError):
+            menu.removeEventFilter(self)
+        for sig, slot in (
+            (menu.destroyed, self._on_menu_destroyed),
+            (menu.hovered, self._on_sender_hovered),
+            (menu.aboutToHide, self._on_sender_about_to_hide),
+            (menu.aboutToShow, self._on_sender_about_to_show),
+        ):
+            with contextlib.suppress(RuntimeError):
+                sig.disconnect(slot)
+
     def _on_menu_destroyed(self, obj: object = None) -> None:
         """Remove destroyed menus from tracking lists so teardown never touches dead handles."""
         self._attached_menus = [
@@ -289,19 +317,8 @@ class MenuHoverHelpController(QtCore.QObject):
         """Disable timers and hide popovers cleanly during dialog teardown."""
         self._is_shutting_down = True
         self.hide()
-        for menu in self._attached_menus:
-            if not _is_valid_qobj(menu):
-                continue
-            with contextlib.suppress(RuntimeError):
-                menu.removeEventFilter(self)
-            for sig, slot in (
-                (menu.destroyed, self._on_menu_destroyed),
-                (menu.hovered, self._on_sender_hovered),
-                (menu.aboutToHide, self._on_sender_about_to_hide),
-                (menu.aboutToShow, self._on_sender_about_to_show),
-            ):
-                with contextlib.suppress(RuntimeError):
-                    sig.disconnect(slot)
+        for menu in list(self._attached_menus):
+            self.detach(menu)
         self._attached_menus.clear()
 
     def eventFilter(self, source: QtCore.QObject, event: QtCore.QEvent) -> bool:
