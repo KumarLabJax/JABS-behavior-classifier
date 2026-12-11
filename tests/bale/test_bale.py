@@ -4134,7 +4134,57 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
     rep_missing = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
     assert rep_missing.cv_groups_count == 0
     assert rep_missing.jabs_threshold_met is False
-    assert all(r.label_dual_class_tracks == 0 for r in rep_missing.records)
+    # Each track still has 2 classes above the threshold (None and Turn_Left), so it
+    # counts per video; only the project-wide badge needs Turn_Right somewhere.
+    assert all(r.label_dual_class_tracks == 1 for r in rep_missing.records)
+
+
+@pytest.mark.parametrize(
+    ("frames_by_class", "expected"),
+    [
+        ({"Turn_Left": 25, "Turn_Right": 25}, 1),
+        ({MULTICLASS_NONE_BEHAVIOR: 25, "Turn_Right": 25}, 1),
+        ({MULTICLASS_NONE_BEHAVIOR: 25, "Turn_Left": 25, "Turn_Right": 25}, 1),
+        ({"Turn_Left": 25}, 0),
+        ({"Turn_Left": 25, "Turn_Right": 10}, 0),
+    ],
+    ids=["two-behaviors", "none-and-one", "all-three", "one-class", "second-below-threshold"],
+)
+def test_video_screener_multiclass_track_needs_two_classes_above_threshold(
+    tmp_path: Path, frames_by_class: dict[str, int], expected: int
+) -> None:
+    """A multi-class track counts per video when 2 or more classes reach the frame threshold."""
+    proj_dir = tmp_path / "mc_track_rule"
+    anno_dir = proj_dir / "jabs" / "annotations"
+    anno_dir.mkdir(parents=True)
+    blocks: dict[str, list[dict[str, int | bool]]] = {}
+    start = 0
+    for behavior, frames in frames_by_class.items():
+        blocks[behavior] = [{"start": start, "end": start + frames - 1, "present": True}]
+        start += frames + 5
+    labels = {"0": blocks}
+    doc = {
+        "version": 1,
+        "file": "v0.mp4",
+        "num_frames": 200,
+        "labels": labels,
+        "unfragmented_labels": labels,
+    }
+    (anno_dir / "v0.json").write_text(json.dumps(doc))
+
+    proj = MagicMock()
+    proj.project_paths.project_dir = proj_dir
+    proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
+    proj.settings_manager.cv_grouping_strategy = None
+    proj.settings_manager.cv_grouping_regex = None
+    proj.settings_manager.is_video_excluded.return_value = False
+    proj.video_manager.videos = ["v0.mp4"]
+
+    rep = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
+
+    (record,) = rep.records
+    assert record.label_dual_class_tracks == expected
 
 
 def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_path: Path) -> None:
