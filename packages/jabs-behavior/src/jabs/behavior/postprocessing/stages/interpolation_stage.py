@@ -19,6 +19,13 @@ class GapInterpolationStage(PostprocessingStage):
     def apply(self, classes: np.ndarray, probabilities: np.ndarray) -> np.ndarray:
         """Apply gap interpolation to the predictions.
 
+        A gap with a predicted bout on each side is split between them, so the
+        halves take the class on their own side. A gap at the very start or end
+        of the vector has a bout on one side only, and that one class fills the
+        whole gap - there is no second class to split it against. A vector that
+        is one gap from end to end has no neighbor at all and is left unchanged,
+        since filling it would mean inventing a class rather than extending one.
+
         Args:
             classes (np.ndarray): The predicted classes.
             probabilities(np.ndarray): The predicted probabilities. (Not used in this stage.)
@@ -52,6 +59,8 @@ class GapInterpolationStage(PostprocessingStage):
               surrounding classes -- if the class on both sides of the gap is the same, the gap is filled
               with that class. If the classes differ, the gap is split between the two classes so that the
               first half matches the previous class and the second half matches the following class.
+              A short gap at the start or end of the video has predictions on one side only, so that one
+              class fills the whole gap. A video with no predictions at all is left unchanged.
             """),
             kwargs={
                 "max_interpolation_gap": KwargHelp(
