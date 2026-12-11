@@ -11,6 +11,7 @@ import numpy.typing as npt
 import shapely
 
 from jabs.core.pose_protocol import PoseLike
+from jabs.core.utils import contiguous_true_runs
 
 logger = logging.getLogger(__name__)
 
@@ -178,11 +179,9 @@ def smooth_follow_track(
     if not finite.any():
         return out
 
-    padded_mask = np.concatenate(([False], finite, [False]))
-    starts = np.flatnonzero(~padded_mask[:-1] & padded_mask[1:])
-    ends = np.flatnonzero(padded_mask[:-1] & ~padded_mask[1:])
-
-    for seg_start, seg_end in zip(starts, ends, strict=True):
+    for seg_start, seg_last in contiguous_true_runs(finite):
+        # contiguous_true_runs reports inclusive ends; slicing needs one past the last frame
+        seg_end = seg_last + 1
         med = _median_filter_segment(interpolated[seg_start:seg_end], med_window)
         if len(med) >= 2:
             steps = np.hypot(np.diff(med[:, 0]), np.diff(med[:, 1]))

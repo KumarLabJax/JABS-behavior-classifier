@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 
@@ -27,12 +27,42 @@ from jabs.core.utils import contiguous_true_runs
 from jabs.feature_extraction import DEFAULT_WINDOW_SIZE
 from jabs.project import Project, TrackLabels, VideoLabels
 
+if TYPE_CHECKING:
+    from jabs.core.pose_protocol import PoseLike
+    from jabs.project.settings_manager import SettingsManager
+
 logger = logging.getLogger(__name__)
 
 EditAction = Literal["flip", "trim", "split", "delete", "promote_prediction"]
+BatchEditAction = Literal["set_behavior", "set_not_behavior", "clear_label"]
+
+# {behavior: {video: {identity: {count_key: (positive, negative)}}}}
+MultiClassCounts: TypeAlias = dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]]
 
 MIN_DUAL_CLASS_FRAMES_PER_TRACK = Classifier.LABEL_THRESHOLD
 MIN_DUAL_CLASS_CV_TRACKS = 15
+
+
+@dataclass(frozen=True)
+class BatchBoutEditItem:
+    """Single bout target passed into `apply_batch_bout_edits` or impact evaluation."""
+
+    video: str
+    identity: int
+    behavior: str
+    start_frame: int
+    end_frame: int
+    current_is_positive: bool = True
+    source_is_predicted: bool = False
+
+
+@dataclass
+class BatchEditSnapshot:
+    """Atomic multi-bout undo/redo bundle grouping per-bout snapshots across one or more videos."""
+
+    description: str
+    snapshots: list[BoutEditSnapshot]
+    videos_written: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -54,15 +84,77 @@ class BoutEditSnapshot:
     paired_bout: BoutRecord | None = None
 
 
+@dataclass
+class _StagedVideoEdit:
+    """One video's batch edits, applied in memory and waiting to be saved.
+
+    Attributes:
+        video: Video filename.
+        video_labels: Labels with every batch edit for this video already applied.
+        pose: Pose used to load and save the labels (may be the lightweight
+            annotation pose proxy).
+        snapshots: Undo snapshot for each edited bout, in the order applied.
+    """
+
+    video: str
+    video_labels: VideoLabels
+    pose: PoseLike
+    snapshots: list[BoutEditSnapshot]
+
+
+@dataclass(frozen=True)
+class _MultiClassBaseline:
+    """Multi-class label counts and CV threshold status before an edit.
+
+    Attributes:
+        behaviors: The `None` behavior followed by every project behavior.
+        strategy: Project CV grouping strategy.
+        regex: Project CV grouping regex, if any.
+        counts_by_behavior: Label counts for non-excluded videos.
+        groups: Number of valid CV groups.
+        jabs_met: Whether JABS's minimum labeling threshold is met.
+        adr_met: Whether the dual-class CV track minimum is met.
+    """
+
+    behaviors: list[str]
+    strategy: CrossValidationGroupingStrategy
+    regex: str | None
+    counts_by_behavior: MultiClassCounts
+    groups: int
+    jabs_met: bool
+    adr_met: bool
+
+
+@dataclass(frozen=True)
+class _BinaryBaseline:
+    """Binary per-track label counts and CV threshold status before an edit.
+
+    Attributes:
+        strategy: Project CV grouping strategy.
+        regex: Project CV grouping regex, if any.
+        track_counts: `{(video, identity): (positive_frames, negative_frames)}`.
+        groups: Number of valid CV groups.
+        jabs_met: Whether JABS's minimum labeling threshold is met.
+        adr_met: Whether the dual-class CV track minimum is met.
+    """
+
+    strategy: CrossValidationGroupingStrategy
+    regex: str | None
+    track_counts: dict[tuple[str, int], tuple[int, int]]
+    groups: int
+    jabs_met: bool
+    adr_met: bool
+
+
 class BaleUndoStack:
-    """In-memory undo/redo stack for label mutations performed inside BALE."""
+    """In-memory undo/redo stack for single and batch label mutations performed inside BALE."""
 
     def __init__(self, max_depth: int = 100) -> None:
-        self._undo_stack: list[BoutEditSnapshot] = []
-        self._redo_stack: list[BoutEditSnapshot] = []
+        self._undo_stack: list[BoutEditSnapshot | BatchEditSnapshot] = []
+        self._redo_stack: list[BoutEditSnapshot | BatchEditSnapshot] = []
         self._max_depth = int(max_depth)
 
-    def push(self, snapshot: BoutEditSnapshot) -> None:
+    def push(self, snapshot: BoutEditSnapshot | BatchEditSnapshot) -> None:
         """Record a completed edit and clear the redo stack."""
         self._undo_stack.append(snapshot)
         if len(self._undo_stack) > self._max_depth:
@@ -83,20 +175,28 @@ class BaleUndoStack:
         self,
         project: Project,
         on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
-    ) -> BoutEditSnapshot | None:
-        """Revert the most recent edit on its exact touched spans and persist to disk."""
+    ) -> BoutEditSnapshot | BatchEditSnapshot | None:
+        """Revert the most recent single or batch edit on its exact touched spans and persist."""
         if not self._undo_stack:
             return None
         snap = self._undo_stack.pop()
-        _restore_snapshot_state(
-            project,
-            snap.video,
-            snap.identity,
-            touched_spans=snap.touched_spans,
-            span_slices=snap.span_slices_before,
-            fallback_blocks=snap.blocks_by_behavior_before,
-            on_video_labels_saved=on_video_labels_saved,
-        )
+        if isinstance(snap, BatchEditSnapshot):
+            _restore_batch_snapshot_state(
+                project,
+                snap.snapshots,
+                use_before=True,
+                on_video_labels_saved=on_video_labels_saved,
+            )
+        else:
+            _restore_snapshot_state(
+                project,
+                snap.video,
+                snap.identity,
+                touched_spans=snap.touched_spans,
+                span_slices=snap.span_slices_before,
+                fallback_blocks=snap.blocks_by_behavior_before,
+                on_video_labels_saved=on_video_labels_saved,
+            )
         self._redo_stack.append(snap)
         return snap
 
@@ -104,20 +204,28 @@ class BaleUndoStack:
         self,
         project: Project,
         on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
-    ) -> BoutEditSnapshot | None:
-        """Re-apply the most recently undone edit on its exact touched spans and persist."""
+    ) -> BoutEditSnapshot | BatchEditSnapshot | None:
+        """Re-apply the most recently undone single or batch edit on its touched spans."""
         if not self._redo_stack:
             return None
         snap = self._redo_stack.pop()
-        _restore_snapshot_state(
-            project,
-            snap.video,
-            snap.identity,
-            touched_spans=snap.touched_spans,
-            span_slices=snap.span_slices_after,
-            fallback_blocks=snap.blocks_by_behavior_after,
-            on_video_labels_saved=on_video_labels_saved,
-        )
+        if isinstance(snap, BatchEditSnapshot):
+            _restore_batch_snapshot_state(
+                project,
+                snap.snapshots,
+                use_before=False,
+                on_video_labels_saved=on_video_labels_saved,
+            )
+        else:
+            _restore_snapshot_state(
+                project,
+                snap.video,
+                snap.identity,
+                touched_spans=snap.touched_spans,
+                span_slices=snap.span_slices_after,
+                fallback_blocks=snap.blocks_by_behavior_after,
+                on_video_labels_saved=on_video_labels_saved,
+            )
         self._undo_stack.append(snap)
         return snap
 
@@ -203,23 +311,17 @@ def _record_session_label_diff(
                 i = j + 1
 
 
-def _restore_snapshot_state(
+def _apply_snapshot_on_video_labels(
     project: Project,
+    video_labels: VideoLabels,
     video: str,
     identity: int,
     *,
     touched_spans: list[tuple[int, int]],
     span_slices: dict[str, list[np.ndarray]],
     fallback_blocks: dict[str, list[dict[str, Any]]],
-    on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
 ) -> None:
-    """Restore scoped `[span_s, span_e]` slices (or full blocks fallback) for `(video, identity)`."""
-    vm = project.video_manager
-    pose = load_annotation_pose_proxy(project, video)
-    video_labels = vm.load_video_labels(video, pose)
-    if video_labels is None:
-        video_labels = VideoLabels(video, pose.num_frames)
-
+    """Restore one `(video, identity)` snapshot in memory onto an already-loaded `VideoLabels`."""
     ident_str = str(identity)
     eff_beh_names = (
         list(span_slices.keys())
@@ -258,7 +360,6 @@ def _restore_snapshot_state(
                 else:
                     tl.label_not_behavior(s, e)
 
-    project.save_annotations(video_labels, pose)
     restored_slices_after: dict[str, list[np.ndarray]] = {
         beh_name: [
             np.asarray(
@@ -277,8 +378,74 @@ def _restore_snapshot_state(
         current_slices_before,
         restored_slices_after,
     )
+
+
+def _restore_snapshot_state(
+    project: Project,
+    video: str,
+    identity: int,
+    *,
+    touched_spans: list[tuple[int, int]],
+    span_slices: dict[str, list[np.ndarray]],
+    fallback_blocks: dict[str, list[dict[str, Any]]],
+    on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
+) -> None:
+    """Restore scoped `[span_s, span_e]` slices (or full blocks fallback) for `(video, identity)`."""
+    vm = project.video_manager
+    pose = load_annotation_pose_proxy(project, video)
+    video_labels = vm.load_video_labels(video, pose)
+    if video_labels is None:
+        video_labels = VideoLabels(video, pose.num_frames)
+    _apply_snapshot_on_video_labels(
+        project,
+        video_labels,
+        video,
+        identity,
+        touched_spans=touched_spans,
+        span_slices=span_slices,
+        fallback_blocks=fallback_blocks,
+    )
+    project.save_annotations(video_labels, pose)
     if on_video_labels_saved is not None:
         on_video_labels_saved(video, video_labels)
+
+
+def _restore_batch_snapshot_state(
+    project: Project,
+    snapshots: Sequence[BoutEditSnapshot],
+    *,
+    use_before: bool,
+    on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
+) -> None:
+    """Restore a multi-bout batch snapshot writing each touched video annotation file once."""
+    if not snapshots:
+        return
+    vm = project.video_manager
+    by_video: dict[str, list[BoutEditSnapshot]] = {}
+    for snap in snapshots:
+        by_video.setdefault(snap.video, []).append(snap)
+
+    for video, vid_snaps in by_video.items():
+        pose = load_annotation_pose_proxy(project, video)
+        video_labels = vm.load_video_labels(video, pose)
+        if video_labels is None:
+            video_labels = VideoLabels(video, pose.num_frames)
+        ordered_snaps = reversed(vid_snaps) if use_before else vid_snaps
+        for snap in ordered_snaps:
+            _apply_snapshot_on_video_labels(
+                project,
+                video_labels,
+                snap.video,
+                snap.identity,
+                touched_spans=snap.touched_spans,
+                span_slices=snap.span_slices_before if use_before else snap.span_slices_after,
+                fallback_blocks=(
+                    snap.blocks_by_behavior_before if use_before else snap.blocks_by_behavior_after
+                ),
+            )
+        project.save_annotations(video_labels, pose)
+        if on_video_labels_saved is not None:
+            on_video_labels_saved(video, video_labels)
 
 
 def _project_cv_grouping(
@@ -709,6 +876,150 @@ def simulate_track_count_delta(
     return pos_after, neg_after
 
 
+def _mc_baseline(
+    project: Project,
+    precomputed_mc_counts_by_behavior: MultiClassCounts | None,
+) -> _MultiClassBaseline:
+    """Collect normalized baseline multi-class counts and CV threshold metrics."""
+    sm = project.settings_manager
+    strategy, regex = _project_cv_grouping(project)
+    all_behaviors = [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)]
+    counts_by_behavior = (
+        {
+            b: {
+                v: id_map
+                for v, id_map in precomputed_mc_counts_by_behavior.get(b, {}).items()
+                if not sm.is_video_excluded(v)
+            }
+            for b in all_behaviors
+        }
+        if precomputed_mc_counts_by_behavior is not None
+        else collect_multiclass_counts_by_behavior(project)
+    )
+    groups, jabs_met, adr_met = _summarize_mc_counts(
+        counts_by_behavior, all_behaviors, strategy, regex
+    )
+    return _MultiClassBaseline(
+        behaviors=all_behaviors,
+        strategy=strategy,
+        regex=regex,
+        counts_by_behavior=counts_by_behavior,
+        groups=groups,
+        jabs_met=jabs_met,
+        adr_met=adr_met,
+    )
+
+
+def _summarize_mc_counts(
+    counts_by_behavior: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]],
+    all_behaviors: list[str],
+    strategy: CrossValidationGroupingStrategy,
+    regex: str | None,
+) -> tuple[int, bool, bool]:
+    """Compute `(groups, jabs_met, adr_met)` for a multi-class count table."""
+    groups = MultiClassClassifier.count_label_threshold(
+        counts_by_behavior=counts_by_behavior,
+        behavior_names=all_behaviors,
+        cv_grouping_strategy=strategy,
+        cv_grouping_regex=regex,
+    )
+    jabs_met = MultiClassClassifier.label_threshold_met(
+        counts_by_behavior=counts_by_behavior,
+        behavior_names=all_behaviors,
+        min_groups=1,
+        cv_grouping_strategy=strategy,
+        cv_grouping_regex=regex,
+    )
+    return groups, jabs_met, groups >= MIN_DUAL_CLASS_CV_TRACKS
+
+
+def _apply_mc_count_delta(
+    sim_counts_by_beh: MultiClassCounts,
+    sm: SettingsManager,
+    video: str,
+    ident_int: int,
+    beh_name: str,
+    delta: int,
+) -> None:
+    """Apply a signed frame delta to one `(behavior, video, identity)` count bucket."""
+    if beh_name not in sim_counts_by_beh or sm.is_video_excluded(video) or delta == 0:
+        return
+    v_map = dict(sim_counts_by_beh[beh_name].get(video, {}))
+    sim_counts_by_beh[beh_name][video] = v_map
+    entry = dict(v_map.get(ident_int, {"fragmented_frame_counts": (0, 0)}))
+    old_p, old_n = entry.get("fragmented_frame_counts", (0, 0))
+    entry["fragmented_frame_counts"] = (max(0, int(old_p) + delta), int(old_n))
+    v_map[ident_int] = entry
+
+
+def _binary_baseline(
+    project: Project,
+    behavior: str,
+    precomputed_track_counts: dict[tuple[str, int], tuple[int, int]] | None,
+) -> _BinaryBaseline:
+    """Return baseline binary CV counts and summary flags for a single/batch edit check."""
+    strategy, regex = _project_cv_grouping(project)
+    if precomputed_track_counts is not None:
+        track_counts = precomputed_track_counts
+        groups, jabs_met, adr_met = summarize_cv_track_counts(
+            track_counts,
+            cv_grouping_strategy=strategy,
+            cv_grouping_regex=regex,
+        )
+    else:
+        groups, jabs_met, adr_met, track_counts = count_dual_class_cv_groups(project, behavior)
+    return _BinaryBaseline(
+        strategy=strategy,
+        regex=regex,
+        track_counts=track_counts,
+        groups=groups,
+        jabs_met=jabs_met,
+        adr_met=adr_met,
+    )
+
+
+def _build_cv_group_impact(
+    *,
+    scope_label: str,
+    before_groups: int,
+    after_groups: int,
+    jabs_before: bool,
+    jabs_after: bool,
+    adr_before: bool,
+    adr_after: bool,
+    extra_warning: str | None = None,
+    suggested_pair: BoutRecord | None = None,
+) -> CVGroupImpact:
+    """Assemble standardized `CVGroupImpact` threshold warnings and return payload."""
+    warning_msg: str | None = None
+    safe = True
+    if jabs_before and not jabs_after:
+        safe = False
+        warning_msg = (
+            f"{scope_label} drops valid CV groups ({before_groups} -> {after_groups}) or class "
+            f"frames below JABS minimum ({Classifier.LABEL_THRESHOLD})."
+        )
+    elif adr_before and not adr_after:
+        safe = False
+        warning_msg = (
+            f"{scope_label} reduces dual-class animal tracks from {before_groups} to "
+            f"{after_groups} (below Dual-Class CV rule minimum of {MIN_DUAL_CLASS_CV_TRACKS})."
+        )
+    elif extra_warning is not None:
+        warning_msg = extra_warning
+    return CVGroupImpact(
+        before_groups=before_groups,
+        after_groups=after_groups,
+        jabs_threshold_met_before=jabs_before,
+        jabs_threshold_met_after=jabs_after,
+        dual_class_cv_met_before=adr_before,
+        dual_class_cv_met_after=adr_after,
+        safe_to_apply=safe,
+        warning_message=warning_msg,
+        suggested_pairing_bout=suggested_pair,
+    )
+
+
 def evaluate_cv_group_impact(
     project: Project,
     behavior: str,
@@ -731,56 +1042,22 @@ def evaluate_cv_group_impact(
 ) -> CVGroupImpact:
     """Evaluate how a proposed bout edit affects JABS CV group invariants (`Dual-Class CV rule`)."""
     sm = project.settings_manager
-    strategy, regex = _project_cv_grouping(project)
     if sm.classifier_mode == ClassifierMode.MULTICLASS:
-        all_behaviors = [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)]
-        counts_by_behavior = (
-            {
-                b: {
-                    v: id_map
-                    for v, id_map in precomputed_mc_counts_by_behavior.get(b, {}).items()
-                    if not sm.is_video_excluded(v)
-                }
-                for b in all_behaviors
-            }
-            if precomputed_mc_counts_by_behavior is not None
-            else collect_multiclass_counts_by_behavior(project)
+        mc_base = _mc_baseline(project, precomputed_mc_counts_by_behavior)
+        before_groups, jabs_before, adr_before = (
+            mc_base.groups,
+            mc_base.jabs_met,
+            mc_base.adr_met,
         )
-        before_groups = MultiClassClassifier.count_label_threshold(
-            counts_by_behavior=counts_by_behavior,
-            behavior_names=all_behaviors,
-            cv_grouping_strategy=strategy,
-            cv_grouping_regex=regex,
-        )
-        jabs_before = MultiClassClassifier.label_threshold_met(
-            counts_by_behavior=counts_by_behavior,
-            behavior_names=all_behaviors,
-            min_groups=1,
-            cv_grouping_strategy=strategy,
-            cv_grouping_regex=regex,
-        )
-        adr_before = before_groups >= MIN_DUAL_CLASS_CV_TRACKS
-
-        # Shallow-copy outer behavior dicts and only clone `video` entries touched by this edit.
-        sim_counts_by_beh: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] = {
-            b: dict(counts_by_behavior.get(b, {})) for b in all_behaviors
+        sim_counts_by_beh: MultiClassCounts = {
+            b: dict(mc_base.counts_by_behavior.get(b, {})) for b in mc_base.behaviors
         }
         ident_int = int(identity)
         dur = max(0, int(end_frame) - int(start_frame) + 1)
         src_beh = behavior if current_is_positive else MULTICLASS_NONE_BEHAVIOR
 
-        def _delta_mc(beh_name: str, delta: int) -> None:
-            if beh_name not in sim_counts_by_beh or sm.is_video_excluded(video) or delta == 0:
-                return
-            v_map = dict(sim_counts_by_beh[beh_name].get(video, {}))
-            sim_counts_by_beh[beh_name][video] = v_map
-            entry = dict(v_map.get(ident_int, {"fragmented_frame_counts": (0, 0)}))
-            old_p, old_n = entry.get("fragmented_frame_counts", (0, 0))
-            entry["fragmented_frame_counts"] = (max(0, int(old_p) + delta), int(old_n))
-            v_map[ident_int] = entry
-
         if action == "delete":
-            _delta_mc(src_beh, -dur)
+            _apply_mc_count_delta(sim_counts_by_beh, sm, video, ident_int, src_beh, -dur)
         elif action == "flip":
             eff_new_pos = (
                 (not current_is_positive)
@@ -789,11 +1066,13 @@ def evaluate_cv_group_impact(
             )
             dest_beh = (target_behavior or behavior) if eff_new_pos else MULTICLASS_NONE_BEHAVIOR
             if dest_beh != src_beh:
-                _delta_mc(src_beh, -dur)
-                _delta_mc(dest_beh, dur)
+                _apply_mc_count_delta(sim_counts_by_beh, sm, video, ident_int, src_beh, -dur)
+                _apply_mc_count_delta(sim_counts_by_beh, sm, video, ident_int, dest_beh, dur)
         elif action == "trim" and trim_bounds is not None:
             new_dur = max(0, int(trim_bounds[1]) - int(trim_bounds[0]) + 1)
-            _delta_mc(src_beh, -max(0, dur - new_dur))
+            _apply_mc_count_delta(
+                sim_counts_by_beh, sm, video, ident_int, src_beh, -max(0, dur - new_dur)
+            )
         elif action == "split":
             gap_frames = min(3, max(0, dur - 2))
             if source_is_predicted:
@@ -801,28 +1080,21 @@ def evaluate_cv_group_impact(
                 dest_beh = (
                     (target_behavior or behavior) if eff_new_pos else MULTICLASS_NONE_BEHAVIOR
                 )
-                _delta_mc(dest_beh, max(0, dur - gap_frames))
+                _apply_mc_count_delta(
+                    sim_counts_by_beh, sm, video, ident_int, dest_beh, max(0, dur - gap_frames)
+                )
             else:
-                _delta_mc(src_beh, -gap_frames)
+                _apply_mc_count_delta(
+                    sim_counts_by_beh, sm, video, ident_int, src_beh, -gap_frames
+                )
         elif action == "promote_prediction":
             eff_new_pos = bool(target_is_positive) if target_is_positive is not None else True
             dest_beh = (target_behavior or behavior) if eff_new_pos else MULTICLASS_NONE_BEHAVIOR
-            _delta_mc(dest_beh, dur)
+            _apply_mc_count_delta(sim_counts_by_beh, sm, video, ident_int, dest_beh, dur)
 
-        after_groups = MultiClassClassifier.count_label_threshold(
-            counts_by_behavior=sim_counts_by_beh,
-            behavior_names=all_behaviors,
-            cv_grouping_strategy=strategy,
-            cv_grouping_regex=regex,
+        after_groups, jabs_after, adr_after = _summarize_mc_counts(
+            sim_counts_by_beh, mc_base.behaviors, mc_base.strategy, mc_base.regex
         )
-        jabs_after = MultiClassClassifier.label_threshold_met(
-            counts_by_behavior=sim_counts_by_beh,
-            behavior_names=all_behaviors,
-            min_groups=1,
-            cv_grouping_strategy=strategy,
-            cv_grouping_regex=regex,
-        )
-        adr_after = after_groups >= MIN_DUAL_CLASS_CV_TRACKS
         pos_after = (
             sim_counts_by_beh.get(behavior, {})
             .get(video, {})
@@ -834,23 +1106,18 @@ def evaluate_cv_group_impact(
             .get(video, {})
             .get(ident_int, {})
             .get("fragmented_frame_counts", (0, 0))[0]
-            for b in all_behaviors
+            for b in mc_base.behaviors
             if b != behavior
         )
     else:
-        if precomputed_track_counts is not None:
-            track_counts = precomputed_track_counts
-            before_groups, jabs_before, adr_before = summarize_cv_track_counts(
-                track_counts,
-                cv_grouping_strategy=strategy,
-                cv_grouping_regex=regex,
-            )
-        else:
-            before_groups, jabs_before, adr_before, track_counts = count_dual_class_cv_groups(
-                project, behavior
-            )
+        bin_base = _binary_baseline(project, behavior, precomputed_track_counts)
+        before_groups, jabs_before, adr_before = (
+            bin_base.groups,
+            bin_base.jabs_met,
+            bin_base.adr_met,
+        )
         key = (video, int(identity))
-        pos_before, neg_before = track_counts.get(key, (0, 0))
+        pos_before, neg_before = bin_base.track_counts.get(key, (0, 0))
         pos_after, neg_after = simulate_track_count_delta(
             pos_before,
             neg_before,
@@ -862,32 +1129,17 @@ def evaluate_cv_group_impact(
             trim_bounds=trim_bounds,
             source_is_predicted=source_is_predicted,
         )
-
-        sim_counts = dict(track_counts)
+        sim_counts = dict(bin_base.track_counts)
         sim_counts[key] = (pos_after, neg_after)
         after_groups, jabs_after, adr_after = summarize_cv_track_counts(
             sim_counts,
-            cv_grouping_strategy=strategy,
-            cv_grouping_regex=regex,
+            cv_grouping_strategy=bin_base.strategy,
+            cv_grouping_regex=bin_base.regex,
         )
 
-    warning_msg: str | None = None
+    extra_warning: str | None = None
     suggested_pair: BoutRecord | None = None
-    safe = True
-
-    if jabs_before and not jabs_after:
-        safe = False
-        warning_msg = (
-            f"Edit drops valid CV groups ({before_groups} -> {after_groups}) or class frames "
-            f"below JABS minimum ({Classifier.LABEL_THRESHOLD})."
-        )
-    elif adr_before and not adr_after:
-        safe = False
-        warning_msg = (
-            f"Edit reduces dual-class animal tracks from {before_groups} to {after_groups} "
-            f"(below Dual-Class CV rule minimum of {MIN_DUAL_CLASS_CV_TRACKS})."
-        )
-    elif action == "promote_prediction":
+    if action == "promote_prediction":
         if (
             pos_after >= MIN_DUAL_CLASS_FRAMES_PER_TRACK
             and neg_after < MIN_DUAL_CLASS_FRAMES_PER_TRACK
@@ -901,9 +1153,10 @@ def evaluate_cv_group_impact(
                     needed_positive=False,
                     exclude_span=(start_frame, end_frame),
                 )
-            warning_msg = (
+            extra_warning = (
                 f"Track ({video}, id={identity}) has 0 Not-{behavior} frames; "
-                "pair with a negative bout on this track so it forms a valid CV group (Dual-Class CV)."
+                "pair with a negative bout on this track so it forms a valid CV group "
+                "(Dual-Class CV)."
             )
         elif (
             neg_after >= MIN_DUAL_CLASS_FRAMES_PER_TRACK
@@ -918,21 +1171,328 @@ def evaluate_cv_group_impact(
                     needed_positive=True,
                     exclude_span=(start_frame, end_frame),
                 )
-            warning_msg = (
+            extra_warning = (
                 f"Track ({video}, id={identity}) has 0 {behavior} frames; "
-                "pair with a positive bout on this track so it forms a valid CV group (Dual-Class CV)."
+                "pair with a positive bout on this track so it forms a valid CV group "
+                "(Dual-Class CV)."
             )
 
-    return CVGroupImpact(
+    return _build_cv_group_impact(
+        scope_label="Edit",
         before_groups=before_groups,
         after_groups=after_groups,
-        jabs_threshold_met_before=jabs_before,
-        jabs_threshold_met_after=jabs_after,
-        dual_class_cv_met_before=adr_before,
-        dual_class_cv_met_after=adr_after,
-        safe_to_apply=safe,
-        warning_message=warning_msg,
-        suggested_pairing_bout=suggested_pair,
+        jabs_before=jabs_before,
+        jabs_after=jabs_after,
+        adr_before=adr_before,
+        adr_after=adr_after,
+        extra_warning=extra_warning,
+        suggested_pair=suggested_pair,
+    )
+
+
+def merge_frame_intervals(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent inclusive ``[start, end]`` frame intervals.
+
+    Args:
+        spans: Sequence of inclusive ``(start, end)`` frame intervals. Inverted intervals
+            with ``start > end`` are ignored.
+
+    Returns:
+        Sorted list of disjoint non-adjacent inclusive ``(start, end)`` intervals.
+    """
+    ordered = sorted((int(s), int(e)) for s, e in spans if int(s) <= int(e))
+    if not ordered:
+        return []
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + 1:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _map_batch_item_to_edit_action(
+    item: BatchBoutEditItem,
+    batch_action: BatchEditAction,
+    target_behavior: str | None,
+    default_behavior: str,
+) -> tuple[EditAction | None, bool | None, str]:
+    """Map one `BatchBoutEditItem` and `BatchEditAction` to single-edit simulation arguments."""
+    eff_target_beh = target_behavior or (
+        item.behavior
+        if item.behavior and item.behavior != MULTICLASS_NONE_BEHAVIOR
+        else default_behavior
+    )
+    if batch_action == "clear_label":
+        if item.source_is_predicted:
+            return None, None, eff_target_beh
+        return "delete", None, eff_target_beh
+    edit_action: EditAction = "promote_prediction" if item.source_is_predicted else "flip"
+    target_pos = batch_action == "set_behavior"
+    return edit_action, target_pos, eff_target_beh
+
+
+def evaluate_batch_cv_group_impact(
+    project: Project,
+    default_behavior: str,
+    items: Sequence[BatchBoutEditItem],
+    *,
+    batch_action: BatchEditAction,
+    target_behavior: str | None = None,
+    precomputed_track_counts: dict[tuple[str, int], tuple[int, int]] | None = None,
+    precomputed_mc_counts_by_behavior: (
+        dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] | None
+    ) = None,
+) -> CVGroupImpact:
+    """Cumulatively simulate how a batch edit affects JABS CV group invariants.
+
+    Args:
+        project: Active JABS project instance providing settings and label counts.
+        default_behavior: Active fallback behavior when an item has ``None`` or empty
+            ``behavior``.
+        items: Candidate batch bout items included in the edit.
+        batch_action: Batch operation kind (``"set_behavior"``, ``"set_not_behavior"``,
+            or ``"clear_label"``).
+        target_behavior: Destination behavior name for multi-class labeling operations.
+        precomputed_track_counts: Optional cached binary ``{(video, identity): (pos, neg)}``
+            counts to avoid extra disk scans.
+        precomputed_mc_counts_by_behavior: Optional cached multi-class count table to avoid
+            re-reading annotations.
+
+    Returns:
+        :class:`CVGroupImpact` with before/after CV group counts and safety warning details.
+    """
+    sm = project.settings_manager
+    if sm.classifier_mode == ClassifierMode.MULTICLASS:
+        mc_base = _mc_baseline(project, precomputed_mc_counts_by_behavior)
+        before_groups, jabs_before, adr_before = (
+            mc_base.groups,
+            mc_base.jabs_met,
+            mc_base.adr_met,
+        )
+        sim_counts_by_beh: MultiClassCounts = {
+            b: dict(mc_base.counts_by_behavior.get(b, {})) for b in mc_base.behaviors
+        }
+
+        grouped_mc: dict[tuple[str, int, EditAction, str, str], list[tuple[int, int]]] = {}
+        for item in items:
+            edit_act, target_pos, eff_target_beh = _map_batch_item_to_edit_action(
+                item, batch_action, target_behavior, default_behavior
+            )
+            if edit_act is None:
+                continue
+            src_beh = item.behavior if item.current_is_positive else MULTICLASS_NONE_BEHAVIOR
+            dest_beh = (
+                ""
+                if edit_act == "delete"
+                else (eff_target_beh if bool(target_pos) else MULTICLASS_NONE_BEHAVIOR)
+            )
+            g_key = (item.video, int(item.identity), edit_act, src_beh, dest_beh)
+            grouped_mc.setdefault(g_key, []).append((int(item.start_frame), int(item.end_frame)))
+
+        for (vid, ident_int, edit_act, src_beh, dest_beh), spans in grouped_mc.items():
+            for sp_s, sp_e in merge_frame_intervals(spans):
+                dur = max(0, sp_e - sp_s + 1)
+                if edit_act == "delete":
+                    _apply_mc_count_delta(sim_counts_by_beh, sm, vid, ident_int, src_beh, -dur)
+                elif edit_act == "flip":
+                    if dest_beh != src_beh:
+                        _apply_mc_count_delta(sim_counts_by_beh, sm, vid, ident_int, src_beh, -dur)
+                        _apply_mc_count_delta(sim_counts_by_beh, sm, vid, ident_int, dest_beh, dur)
+                elif edit_act == "promote_prediction":
+                    _apply_mc_count_delta(sim_counts_by_beh, sm, vid, ident_int, dest_beh, dur)
+
+        after_groups, jabs_after, adr_after = _summarize_mc_counts(
+            sim_counts_by_beh, mc_base.behaviors, mc_base.strategy, mc_base.regex
+        )
+    else:
+        bin_base = _binary_baseline(project, default_behavior, precomputed_track_counts)
+        before_groups, jabs_before, adr_before = (
+            bin_base.groups,
+            bin_base.jabs_met,
+            bin_base.adr_met,
+        )
+        sim_counts = dict(bin_base.track_counts)
+        grouped_bin: dict[
+            tuple[str, int, EditAction, bool, bool, bool | None], list[tuple[int, int]]
+        ] = {}
+        for item in items:
+            edit_act, target_pos, _eff_beh = _map_batch_item_to_edit_action(
+                item, batch_action, target_behavior, default_behavior
+            )
+            if edit_act is None:
+                continue
+            g_key = (
+                item.video,
+                int(item.identity),
+                edit_act,
+                bool(item.source_is_predicted),
+                bool(item.current_is_positive),
+                target_pos,
+            )
+            grouped_bin.setdefault(g_key, []).append((int(item.start_frame), int(item.end_frame)))
+
+        for (
+            vid,
+            ident_int,
+            edit_act,
+            src_pred,
+            cur_pos,
+            target_pos,
+        ), spans in grouped_bin.items():
+            key = (vid, ident_int)
+            for sp_s, sp_e in merge_frame_intervals(spans):
+                pos_before, neg_before = sim_counts.get(key, (0, 0))
+                sim_counts[key] = simulate_track_count_delta(
+                    pos_before,
+                    neg_before,
+                    action=edit_act,
+                    start_frame=sp_s,
+                    end_frame=sp_e,
+                    current_is_positive=cur_pos,
+                    target_is_positive=target_pos,
+                    source_is_predicted=src_pred,
+                )
+        after_groups, jabs_after, adr_after = summarize_cv_track_counts(
+            sim_counts,
+            cv_grouping_strategy=bin_base.strategy,
+            cv_grouping_regex=bin_base.regex,
+        )
+
+    return _build_cv_group_impact(
+        scope_label="Batch",
+        before_groups=before_groups,
+        after_groups=after_groups,
+        jabs_before=jabs_before,
+        jabs_after=jabs_after,
+        adr_before=adr_before,
+        adr_after=adr_after,
+    )
+
+
+def _tracked_behaviors_for_edit(
+    sm: SettingsManager,
+    is_multiclass: bool,
+    *behaviors: str | None,
+) -> list[str]:
+    """Build ordered behavior track list touched by a single or batch edit."""
+    tracked = (
+        [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)]
+        if is_multiclass
+        else list(sm.behavior_names)
+    )
+    for beh in behaviors:
+        if beh and beh not in tracked:
+            tracked.append(beh)
+    return tracked
+
+
+def _write_track_span(
+    video_labels: VideoLabels,
+    ident_str: str,
+    *,
+    is_multiclass: bool,
+    tracked_behaviors: list[str],
+    behavior: str,
+    span_s: int,
+    span_e: int,
+    is_pos: bool,
+) -> None:
+    """Assign positive/negative behavior labels onto `[span_s, span_e]` for one animal track."""
+    if is_multiclass:
+        dest_track = behavior if is_pos else MULTICLASS_NONE_BEHAVIOR
+        for other_b in tracked_behaviors:
+            tl_other = video_labels.get_track_labels(ident_str, other_b)
+            if other_b == dest_track:
+                tl_other.label_behavior(span_s, span_e)
+            else:
+                tl_other.clear_labels(span_s, span_e)
+    else:
+        tl = video_labels.get_track_labels(ident_str, behavior)
+        if is_pos:
+            tl.label_behavior(span_s, span_e)
+        else:
+            tl.label_not_behavior(span_s, span_e)
+
+
+def _clear_track_span(
+    video_labels: VideoLabels,
+    ident_str: str,
+    *,
+    is_multiclass: bool,
+    tracked_behaviors: list[str],
+    behavior: str,
+    span_s: int,
+    span_e: int,
+) -> None:
+    """Clear labels across `[span_s, span_e]` for one animal track."""
+    if is_multiclass:
+        for other_b in tracked_behaviors:
+            video_labels.get_track_labels(ident_str, other_b).clear_labels(span_s, span_e)
+    else:
+        video_labels.get_track_labels(ident_str, behavior).clear_labels(span_s, span_e)
+
+
+def _capture_track_blocks(
+    video_labels: VideoLabels,
+    ident_str: str,
+    tracked_behaviors: list[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Snapshot per-behavior label block lists for one animal identity."""
+    return {
+        b: [dict(blk) for blk in video_labels.get_track_labels(ident_str, b).get_blocks()]
+        for b in tracked_behaviors
+    }
+
+
+def _capture_span_slices(
+    video_labels: VideoLabels,
+    ident_str: str,
+    tracked_behaviors: list[str],
+    touched_spans: list[tuple[int, int]],
+) -> dict[str, list[np.ndarray]]:
+    """Copy per-frame label array slices across ``touched_spans`` for diffing/undo."""
+    return {
+        b: [
+            np.asarray(
+                video_labels.get_track_labels(ident_str, b).get_labels()[sp_s : sp_e + 1]
+            ).copy()
+            for sp_s, sp_e in touched_spans
+        ]
+        for b in tracked_behaviors
+    }
+
+
+def _build_bout_snapshot(
+    *,
+    description: str,
+    video: str,
+    identity: int,
+    video_labels: VideoLabels,
+    ident_str: str,
+    tracked_behaviors: list[str],
+    touched_spans: list[tuple[int, int]],
+    before_blocks: dict[str, list[dict[str, Any]]],
+    span_slices_before: dict[str, list[np.ndarray]],
+    paired_bout: BoutRecord | None = None,
+) -> BoutEditSnapshot:
+    """Capture post-mutation track state and construct an undoable ``BoutEditSnapshot``."""
+    span_slices_after = _capture_span_slices(
+        video_labels, ident_str, tracked_behaviors, touched_spans
+    )
+    after_blocks = _capture_track_blocks(video_labels, ident_str, tracked_behaviors)
+    return BoutEditSnapshot(
+        description=description,
+        video=video,
+        identity=identity,
+        blocks_by_behavior_before=before_blocks,
+        blocks_by_behavior_after=after_blocks,
+        touched_spans=touched_spans,
+        span_slices_before=span_slices_before,
+        span_slices_after=span_slices_after,
+        paired_bout=paired_bout,
     )
 
 
@@ -954,7 +1514,7 @@ def apply_bout_edit(
     pair_with_opposite: bool = False,
     precomputed_track_counts: dict[tuple[str, int], tuple[int, int]] | None = None,
     precomputed_impact: CVGroupImpact | None = None,
-    pose_est: Any | None = None,
+    pose_est: PoseLike | None = None,
     undo_stack: BaleUndoStack | None = None,
     on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
 ) -> BoutEditSnapshot:
@@ -968,20 +1528,8 @@ def apply_bout_edit(
         video_labels = VideoLabels(video, pose.num_frames)
 
     ident_str = str(identity)
-    tracked_behaviors = (
-        [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)]
-        if is_multiclass
-        else list(sm.behavior_names)
-    )
-    if behavior not in tracked_behaviors:
-        tracked_behaviors.append(behavior)
-    if target_behavior and target_behavior not in tracked_behaviors:
-        tracked_behaviors.append(target_behavior)
-
-    before_blocks: dict[str, list[dict[str, Any]]] = {
-        b: [dict(blk) for blk in video_labels.get_track_labels(ident_str, b).get_blocks()]
-        for b in tracked_behaviors
-    }
+    tracked_behaviors = _tracked_behaviors_for_edit(sm, is_multiclass, behavior, target_behavior)
+    before_blocks = _capture_track_blocks(video_labels, ident_str, tracked_behaviors)
 
     s = max(0, int(start_frame))
     e = min(video_labels.num_frames - 1, int(end_frame))
@@ -1014,54 +1562,59 @@ def apply_bout_edit(
         pe = min(video_labels.num_frames - 1, int(paired_bout.end_frame))
         touched_spans.append((ps, pe))
 
-    span_slices_before: dict[str, list[np.ndarray]] = {
-        b: [
-            np.asarray(
-                video_labels.get_track_labels(ident_str, b).get_labels()[sp_s : sp_e + 1]
-            ).copy()
-            for sp_s, sp_e in touched_spans
-        ]
-        for b in tracked_behaviors
-    }
-
-    def _set_span(beh: str, span_s: int, span_e: int, is_pos: bool) -> None:
-        if is_multiclass:
-            dest_track = beh if is_pos else MULTICLASS_NONE_BEHAVIOR
-            for other_b in tracked_behaviors:
-                tl_other = video_labels.get_track_labels(ident_str, other_b)
-                if other_b == dest_track:
-                    tl_other.label_behavior(span_s, span_e)
-                else:
-                    tl_other.clear_labels(span_s, span_e)
-        else:
-            tl = video_labels.get_track_labels(ident_str, beh)
-            if is_pos:
-                tl.label_behavior(span_s, span_e)
-            else:
-                tl.label_not_behavior(span_s, span_e)
-
-    def _clear_span(beh: str, span_s: int, span_e: int) -> None:
-        if is_multiclass:
-            for other_b in tracked_behaviors:
-                video_labels.get_track_labels(ident_str, other_b).clear_labels(span_s, span_e)
-        else:
-            video_labels.get_track_labels(ident_str, beh).clear_labels(span_s, span_e)
+    span_slices_before = _capture_span_slices(
+        video_labels, ident_str, tracked_behaviors, touched_spans
+    )
 
     if action == "delete":
-        _clear_span(behavior, s, e)
+        _clear_track_span(
+            video_labels,
+            ident_str,
+            is_multiclass=is_multiclass,
+            tracked_behaviors=tracked_behaviors,
+            behavior=behavior,
+            span_s=s,
+            span_e=e,
+        )
     elif action == "flip":
         new_pos = (
             (not current_is_positive) if target_is_positive is None else bool(target_is_positive)
         )
-        _set_span(eff_target_beh, s, e, new_pos)
+        _write_track_span(
+            video_labels,
+            ident_str,
+            is_multiclass=is_multiclass,
+            tracked_behaviors=tracked_behaviors,
+            behavior=eff_target_beh,
+            span_s=s,
+            span_e=e,
+            is_pos=new_pos,
+        )
     elif action == "trim":
         if trim_bounds is None:
             raise ValueError("trim_bounds=(new_start, new_end) is required for action='trim'")
         ns = max(s, int(trim_bounds[0]))
         ne = min(e, int(trim_bounds[1]))
-        _clear_span(behavior, s, e)
+        _clear_track_span(
+            video_labels,
+            ident_str,
+            is_multiclass=is_multiclass,
+            tracked_behaviors=tracked_behaviors,
+            behavior=behavior,
+            span_s=s,
+            span_e=e,
+        )
         if ns <= ne:
-            _set_span(eff_target_beh, ns, ne, current_is_positive)
+            _write_track_span(
+                video_labels,
+                ident_str,
+                is_multiclass=is_multiclass,
+                tracked_behaviors=tracked_behaviors,
+                behavior=eff_target_beh,
+                span_s=ns,
+                span_e=ne,
+                is_pos=current_is_positive,
+            )
     elif action == "split":
         sf = int(split_frame) if split_frame is not None else (s + e) // 2
         gap_s = max(s + 1, sf - 1)
@@ -1069,18 +1622,62 @@ def apply_bout_edit(
         if source_is_predicted:
             new_pos = True if target_is_positive is None else bool(target_is_positive)
             if s <= gap_s - 1:
-                _set_span(eff_target_beh, s, gap_s - 1, new_pos)
+                _write_track_span(
+                    video_labels,
+                    ident_str,
+                    is_multiclass=is_multiclass,
+                    tracked_behaviors=tracked_behaviors,
+                    behavior=eff_target_beh,
+                    span_s=s,
+                    span_e=gap_s - 1,
+                    is_pos=new_pos,
+                )
             if gap_e + 1 <= e:
-                _set_span(eff_target_beh, gap_e + 1, e, new_pos)
+                _write_track_span(
+                    video_labels,
+                    ident_str,
+                    is_multiclass=is_multiclass,
+                    tracked_behaviors=tracked_behaviors,
+                    behavior=eff_target_beh,
+                    span_s=gap_e + 1,
+                    span_e=e,
+                    is_pos=new_pos,
+                )
         if gap_s <= gap_e:
-            _clear_span(eff_target_beh if source_is_predicted else behavior, gap_s, gap_e)
+            _clear_track_span(
+                video_labels,
+                ident_str,
+                is_multiclass=is_multiclass,
+                tracked_behaviors=tracked_behaviors,
+                behavior=eff_target_beh if source_is_predicted else behavior,
+                span_s=gap_s,
+                span_e=gap_e,
+            )
     elif action == "promote_prediction":
         new_pos = True if target_is_positive is None else bool(target_is_positive)
-        _set_span(eff_target_beh, s, e, new_pos)
+        _write_track_span(
+            video_labels,
+            ident_str,
+            is_multiclass=is_multiclass,
+            tracked_behaviors=tracked_behaviors,
+            behavior=eff_target_beh,
+            span_s=s,
+            span_e=e,
+            is_pos=new_pos,
+        )
         if paired_bout is not None:
             ps = max(0, int(paired_bout.start_frame))
             pe = min(video_labels.num_frames - 1, int(paired_bout.end_frame))
-            _set_span(eff_target_beh, ps, pe, paired_bout.is_positive)
+            _write_track_span(
+                video_labels,
+                ident_str,
+                is_multiclass=is_multiclass,
+                tracked_behaviors=tracked_behaviors,
+                behavior=eff_target_beh,
+                span_s=ps,
+                span_e=pe,
+                is_pos=paired_bout.is_positive,
+            )
     else:
         raise ValueError(f"Unsupported bout edit action: {action!r}")
 
@@ -1088,15 +1685,18 @@ def apply_bout_edit(
     if on_video_labels_saved is not None:
         on_video_labels_saved(video, video_labels)
 
-    span_slices_after: dict[str, list[np.ndarray]] = {
-        b: [
-            np.asarray(
-                video_labels.get_track_labels(ident_str, b).get_labels()[sp_s : sp_e + 1]
-            ).copy()
-            for sp_s, sp_e in touched_spans
-        ]
-        for b in tracked_behaviors
-    }
+    snapshot = _build_bout_snapshot(
+        description=f"{action} on {video} id={identity} [{s}-{e}]",
+        video=video,
+        identity=identity,
+        video_labels=video_labels,
+        ident_str=ident_str,
+        tracked_behaviors=tracked_behaviors,
+        touched_spans=touched_spans,
+        before_blocks=before_blocks,
+        span_slices_before=span_slices_before,
+        paired_bout=paired_bout,
+    )
     _record_session_label_diff(
         project,
         video,
@@ -1104,25 +1704,180 @@ def apply_bout_edit(
         tracked_behaviors,
         touched_spans,
         span_slices_before,
-        span_slices_after,
-    )
-
-    after_blocks: dict[str, list[dict[str, Any]]] = {
-        b: [dict(blk) for blk in video_labels.get_track_labels(ident_str, b).get_blocks()]
-        for b in tracked_behaviors
-    }
-
-    snapshot = BoutEditSnapshot(
-        description=f"{action} on {video} id={identity} [{s}-{e}]",
-        video=video,
-        identity=identity,
-        blocks_by_behavior_before=before_blocks,
-        blocks_by_behavior_after=after_blocks,
-        touched_spans=touched_spans,
-        span_slices_before=span_slices_before,
-        span_slices_after=span_slices_after,
-        paired_bout=paired_bout,
+        snapshot.span_slices_after,
     )
     if undo_stack is not None:
         undo_stack.push(snapshot)
     return snapshot
+
+
+def apply_batch_bout_edits(
+    project: Project,
+    default_behavior: str,
+    items: Sequence[BatchBoutEditItem],
+    *,
+    batch_action: BatchEditAction,
+    target_behavior: str | None = None,
+    live_poses_by_video: dict[str, PoseLike] | None = None,
+    undo_stack: BaleUndoStack | None = None,
+    on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
+) -> BatchEditSnapshot:
+    """Apply batch bout label updates, writing once per video with atomic undo recovery.
+
+    Pass 1 validates inputs and mutates all touched videos in memory without touching
+    disk. Pass 2 persists each modified video once; if saving a later video fails, a
+    :class:`BatchEditSnapshot` covering the videos already saved is pushed to
+    ``undo_stack`` before re-raising.
+
+    Args:
+        project: Active JABS project instance.
+        default_behavior: Active fallback behavior when an item omits a behavior name.
+        items: Sequence of candidate batch bout items to update.
+        batch_action: Batch operation (``"set_behavior"``, ``"set_not_behavior"``, or
+            ``"clear_label"``).
+        target_behavior: Destination behavior name for multi-class labeling operations.
+        live_poses_by_video: Optional mapping of ``video -> PoseLike`` to reuse loaded
+            pose objects for open GUI videos.
+        undo_stack: Optional :class:`BaleUndoStack` receiving the combined undo entry.
+        on_video_labels_saved: Optional callback ``(video, video_labels)`` invoked after
+            each mutated video is written to disk.
+
+    Returns:
+        :class:`BatchEditSnapshot` describing every applied bout snapshot and written video.
+
+    Raises:
+        ValueError: If ``batch_action`` is not one of the supported batch edit actions.
+    """
+    if batch_action not in ("set_behavior", "set_not_behavior", "clear_label"):
+        raise ValueError(f"Unsupported batch edit action: {batch_action!r}")
+
+    sm = project.settings_manager
+    is_multiclass = sm.classifier_mode == ClassifierMode.MULTICLASS
+    vm = project.video_manager
+    by_video: dict[str, list[BatchBoutEditItem]] = {}
+    for item in items:
+        by_video.setdefault(item.video, []).append(item)
+
+    # Pass 1: Load and mutate all affected videos in memory before touching disk.
+    staged: list[_StagedVideoEdit] = []
+    for video, vid_items in by_video.items():
+        pose = (
+            live_poses_by_video[video]
+            if live_poses_by_video is not None and video in live_poses_by_video
+            else load_annotation_pose_proxy(project, video)
+        )
+        video_labels = vm.load_video_labels(video, pose)
+        if video_labels is None:
+            video_labels = VideoLabels(video, pose.num_frames)
+        max_f = max(0, video_labels.num_frames - 1)
+        vid_snapshots: list[BoutEditSnapshot] = []
+
+        for item in vid_items:
+            if batch_action == "clear_label" and item.source_is_predicted:
+                continue
+            s = max(0, int(item.start_frame))
+            e = min(max_f, int(item.end_frame))
+            if s > e:
+                continue
+            ident_str = str(item.identity)
+            eff_item_beh = (
+                item.behavior
+                if item.behavior and item.behavior != MULTICLASS_NONE_BEHAVIOR
+                else default_behavior
+            )
+            eff_target_beh = target_behavior or eff_item_beh
+            tracked_behaviors = _tracked_behaviors_for_edit(
+                sm, is_multiclass, eff_item_beh, eff_target_beh
+            )
+            before_blocks = _capture_track_blocks(video_labels, ident_str, tracked_behaviors)
+            touched_spans = [(s, e)]
+            span_slices_before = _capture_span_slices(
+                video_labels, ident_str, tracked_behaviors, touched_spans
+            )
+
+            if batch_action == "clear_label":
+                _clear_track_span(
+                    video_labels,
+                    ident_str,
+                    is_multiclass=is_multiclass,
+                    tracked_behaviors=tracked_behaviors,
+                    behavior=eff_item_beh,
+                    span_s=s,
+                    span_e=e,
+                )
+            else:
+                _write_track_span(
+                    video_labels,
+                    ident_str,
+                    is_multiclass=is_multiclass,
+                    tracked_behaviors=tracked_behaviors,
+                    behavior=eff_target_beh,
+                    span_s=s,
+                    span_e=e,
+                    is_pos=(batch_action == "set_behavior"),
+                )
+
+            snap = _build_bout_snapshot(
+                description=f"{batch_action} on {video} id={item.identity} [{s}-{e}]",
+                video=video,
+                identity=item.identity,
+                video_labels=video_labels,
+                ident_str=ident_str,
+                tracked_behaviors=tracked_behaviors,
+                touched_spans=touched_spans,
+                before_blocks=before_blocks,
+                span_slices_before=span_slices_before,
+            )
+            vid_snapshots.append(snap)
+
+        if vid_snapshots:
+            staged.append(
+                _StagedVideoEdit(
+                    video=video, video_labels=video_labels, pose=pose, snapshots=vid_snapshots
+                )
+            )
+
+    # Pass 2: Persist mutated videos, preserving undo recovery if a later video fails.
+    written_snapshots: list[BoutEditSnapshot] = []
+    videos_written: list[str] = []
+    try:
+        for edit in staged:
+            project.save_annotations(edit.video_labels, edit.pose)
+            for snap in edit.snapshots:
+                _record_session_label_diff(
+                    project,
+                    edit.video,
+                    snap.identity,
+                    list(snap.span_slices_before),
+                    snap.touched_spans,
+                    snap.span_slices_before,
+                    snap.span_slices_after,
+                )
+            if on_video_labels_saved is not None:
+                on_video_labels_saved(edit.video, edit.video_labels)
+            written_snapshots.extend(edit.snapshots)
+            videos_written.append(edit.video)
+    except Exception:
+        if undo_stack is not None and written_snapshots:
+            partial_snap = BatchEditSnapshot(
+                description=(
+                    f"batch {batch_action} (partial: {len(written_snapshots)} bouts "
+                    f"across {len(videos_written)} videos)"
+                ),
+                snapshots=written_snapshots,
+                videos_written=videos_written,
+            )
+            undo_stack.push(partial_snap)
+        raise
+
+    batch_snap = BatchEditSnapshot(
+        description=(
+            f"batch {batch_action} ({len(written_snapshots)} bouts across "
+            f"{len(videos_written)} videos)"
+        ),
+        snapshots=written_snapshots,
+        videos_written=videos_written,
+    )
+    if undo_stack is not None and written_snapshots:
+        undo_stack.push(batch_snap)
+    return batch_snap

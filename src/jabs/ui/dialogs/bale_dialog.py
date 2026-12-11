@@ -22,6 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import matplotlib
 import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
@@ -61,6 +62,8 @@ from jabs.bale import (
     summarize_project_videos,
 )
 from jabs.bale.relabel_guard import (
+    MIN_DUAL_CLASS_CV_TRACKS,
+    MIN_DUAL_CLASS_FRAMES_PER_TRACK,
     _project_cv_grouping,
     collect_multiclass_counts_by_behavior,
     refresh_multiclass_video_counts,
@@ -74,6 +77,53 @@ from jabs.core.enums import ClassifierMode
 from jabs.project import TrackLabels
 from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_color_map
 
+from .bale_theme import (
+    AMBER_BADGE_BG,
+    AMBER_TEXT,
+    BALE_MPL_RC,
+    BORDER_CONTROL,
+    BORDER_HAIRLINE,
+    CARD_TINT_BG,
+    CLEAR_SEL_PILL_BTN_QSS,
+    DANGER_OUTLINE_BTN_QSS,
+    DIALOG_QSS,
+    DIALOG_WINDOW_QSS,
+    FILTER_ACTIVE_TOOL_QSS,
+    FILTER_ALL_BTN_QSS,
+    FILTER_INACTIVE_TOOL_QSS,
+    FILTER_ONLY_BTN_QSS,
+    FILTER_POPUP_QSS,
+    FILTER_RESET_BTN_QSS,
+    INK_MUTED,
+    INK_PRIMARY,
+    INK_SECONDARY,
+    ISSUE_SEVERITY_STYLES,
+    NEGATIVE_ACTION_BTN_QSS,
+    PAPER_BG,
+    PLAY_CLIP_QUIET_CSS,
+    POSITIVE_ACTION_BTN_QSS,
+    RECALC_BUSY_BTN_QSS,
+    RECALC_DIRTY_BTN_QSS,
+    SAGE_ACCENT,
+    SAGE_DARK,
+    SECONDARY_ACTION_BTN_QSS,
+    SEEN_ACTIVE_BTN_QSS,
+    SELECTED_SAGE_BG,
+    SETTINGS_BTN_QSS,
+    SLATE_BLUE_ACCENT,
+    STONE_BG,
+    SUB_BAR_QSS,
+    TABLE_QSS,
+    TOP_BAR_QSS,
+    TRIAGE_CARD_PANEL_QSS,
+    UTIL_BTN_QSS,
+    IssueSeverity,
+    clear_icon_cache,
+    cv_badge_qss,
+    diagnosis_banner_qss,
+    make_monochrome_svg_icon,
+    make_sub_pill,
+)
 from .message_dialog import MessageDialog
 from .user_guide_dialog import UserGuideDialog
 
@@ -108,21 +158,20 @@ VideoQuickPillMode = Literal["all", "high_frames", "high_bouts", "zero_all", "an
 ScatterDragMode = Literal["box", "lasso", "zoom"]
 InspectorViewMode = Literal["prob", "feat", "pose", "clusters"]
 
-# Muted journal-grade styling for 50k whole-video screening buckets: (bg_hex, fg_hex, dot_hex)
-_VIDEO_BUCKET_STYLE: dict[str, tuple[str, str, str]] = {
-    "E1 High Frames & Bouts": ("#DBEAFE", "#1E3A8A", "#1E40AF"),
-    "E1 High Frames": ("#DBEAFE", "#1E40AF", "#2563EB"),
-    "E1 High Bouts": ("#E0F2FE", "#075985", "#0284C7"),
-    "E1 Chiral Asymmetry": ("#EDE9FE", "#5B21B6", "#6D28D9"),
-    "E2 Long Bout": ("#E0E7FF", "#3730A3", "#4338CA"),
-    "E3a+E3b Uncertain": ("#FEE2E2", "#991B1B", "#B91C1C"),
-    "E3a Low-Conf Beh": ("#FEE2E2", "#991B1B", "#DC2626"),
-    "E3b Near-Miss None": ("#FEF3C7", "#92400E", "#C2410C"),
-    "E4 Fragile / Disagree": ("#FCE7F3", "#9D174D", "#BE185D"),
-    "E5 Zero (+ Near-Miss)": ("#FEF3C7", "#92400E", "#D97706"),
-    "E5 Zero (High-Conf)": ("#CCFBF1", "#115E59", "#0F766E"),
-    "E5 Zero Behavior": ("#F1F5F9", "#334155", "#64748B"),
-    "Normal": ("#F8FAFC", "#475569", "#94A3B8"),
+_VIDEO_BUCKET_SEVERITY: dict[str, IssueSeverity] = {
+    "E1 High Frames & Bouts": "info",
+    "E1 High Frames": "info",
+    "E1 High Bouts": "info",
+    "E1 Chiral Asymmetry": "tag",
+    "E2 Long Bout": "info",
+    "E3a+E3b Uncertain": "error",
+    "E3a Low-Conf Beh": "error",
+    "E3b Near-Miss None": "warn",
+    "E4 Fragile / Disagree": "error",
+    "E5 Zero (+ Near-Miss)": "warn",
+    "E5 Zero (High-Conf)": "ok",
+    "E5 Zero Behavior": "neutral",
+    "Normal": "neutral",
 }
 
 _FEATURE_LABEL_REPLACEMENTS = (
@@ -192,20 +241,6 @@ def _plural(count: int, singular: str, plural: str | None = None) -> str:
     """Return natural singular/plural text (e.g. `1 bout` vs. `4 bouts`)."""
     form = singular if int(count) == 1 else (plural or f"{singular}s")
     return f"{int(count)} {form}"
-
-
-_PLAY_CLIP_PRIMARY_CSS = (
-    "QPushButton { background-color: #0F172A; color: #FFFFFF; font-weight: 700; "
-    "padding: 6px 13px; border-radius: 5px; border: none; }"
-    "QPushButton:hover { background-color: #1E293B; }"
-    "QPushButton:disabled { background-color: #CBD5E1; color: #64748B; }"
-)
-_PLAY_CLIP_SECONDARY_CSS = (
-    "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 700; "
-    "padding: 5px 11px; border-radius: 5px; border: 1.5px solid #334155; }"
-    "QPushButton:hover { background-color: #F1F5F9; }"
-    "QPushButton:disabled { background-color: #F8FAFC; color: #94A3B8; border-color: #CBD5E1; }"
-)
 
 
 def _qcolor_to_hex(color: QtGui.QColor, darken_light: bool = True) -> str:
@@ -498,10 +533,7 @@ class _FilterPopup(QtWidgets.QFrame):
             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint,
         )
         self.setObjectName("baleFilterPopup")
-        self.setStyleSheet(
-            "QFrame#baleFilterPopup { background-color: #FFFFFF; "
-            "border: 1px solid #94A3B8; border-radius: 6px; }"
-        )
+        self.setStyleSheet(FILTER_POPUP_QSS)
         self.last_closed_monotonic: float = 0.0
 
     def hideEvent(self, event: QtGui.QHideEvent) -> None:
@@ -553,11 +585,11 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
         self._scroll.setWidgetResizable(True)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._scroll.viewport().setStyleSheet("background-color: #FFFFFF;")
+        self._scroll.viewport().setStyleSheet(f"background-color: {PAPER_BG};")
         popup_layout.addWidget(self._scroll)
 
         self._panel = QtWidgets.QWidget()
-        self._panel.setStyleSheet("background-color: #FFFFFF;")
+        self._panel.setStyleSheet(f"background-color: {PAPER_BG};")
         self._panel_layout = QtWidgets.QVBoxLayout(self._panel)
         self._panel_layout.setContentsMargins(12, 10, 12, 10)
         self._panel_layout.setSpacing(6)
@@ -614,21 +646,9 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
             tooltip or "Combine behavior classes, review states, and selection cohorts"
         )
         if is_filtered:
-            self.setStyleSheet(
-                "QToolButton { background-color: #DBEAFE; color: #1E40AF; "
-                "border: 1px solid #93C5FD; border-radius: 4px; font-weight: 700; "
-                "font-size: 11.5px; padding: 2px 8px; }"
-                "QToolButton:hover { background-color: #BFDBFE; }"
-                "QToolButton::menu-indicator { image: none; }"
-            )
+            self.setStyleSheet(FILTER_ACTIVE_TOOL_QSS)
         else:
-            self.setStyleSheet(
-                "QToolButton { background-color: #FFFFFF; color: #0F172A; "
-                "border: 1px solid #CBD5E1; border-radius: 4px; font-weight: 600; "
-                "font-size: 11.5px; padding: 2px 8px; }"
-                "QToolButton:hover { background-color: #F8FAFC; }"
-                "QToolButton::menu-indicator { image: none; }"
-            )
+            self.setStyleSheet(FILTER_INACTIVE_TOOL_QSS)
 
     def sync_menu_contents(self) -> None:
         """Build rows on schema change or refresh checkmarks and counts in-place."""
@@ -731,7 +751,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
             if s_idx > 0:
                 sep = QtWidgets.QFrame(self._panel)
                 sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
-                sep.setStyleSheet("color: #E2E8F0;")
+                sep.setStyleSheet(f"color: {BORDER_HAIRLINE};")
                 self._panel_layout.addWidget(sep)
 
             hdr = QtWidgets.QHBoxLayout()
@@ -739,18 +759,13 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
             hdr.setSpacing(6)
             title_lbl = QtWidgets.QLabel(str(sec["title"]), self._panel)
             title_lbl.setStyleSheet(
-                "font-size: 10.5px; font-weight: 700; color: #64748B; letter-spacing: 0.4px;"
+                f"font-size: 10.5px; font-weight: 700; color: {INK_MUTED}; letter-spacing: 0.4px;"
             )
             hdr.addWidget(title_lbl, 1)
 
             all_btn = QtWidgets.QPushButton(str(sec.get("all_label", "All")), self._panel)
             all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            all_btn.setStyleSheet(
-                "QPushButton { padding: 1px 6px; border: 1px solid #CBD5E1; border-radius: 3px; "
-                "background: #F8FAFC; color: #334155; font-size: 10.5px; font-weight: 600; }"
-                "QPushButton:hover { background: #E2E8F0; }"
-                "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-            )
+            all_btn.setStyleSheet(FILTER_ALL_BTN_QSS)
             all_btn.setEnabled(not bool(sec["is_default"]))
             all_btn.setProperty("filter_group", group)
             all_btn.clicked.connect(self._on_section_all_clicked)
@@ -767,7 +782,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
                 chk = QtWidgets.QCheckBox(str(row["label"]), self._panel)
                 chk.setFocusPolicy(Qt.FocusPolicy.NoFocus)
                 chk.setChecked(bool(row["checked"]))
-                txt_hex = str(row.get("color") or "#0F172A")
+                txt_hex = str(row.get("color") or INK_PRIMARY)
                 chk.setStyleSheet(
                     f"QCheckBox {{ color: {txt_hex}; font-size: 11.5px; font-weight: 600; "
                     "spacing: 6px; padding: 2px 0px; }"
@@ -780,11 +795,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
 
                 only_btn = QtWidgets.QPushButton("Only", self._panel)
                 only_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-                only_btn.setStyleSheet(
-                    "QPushButton { padding: 1px 6px; border: 1px solid #E2E8F0; border-radius: 3px; "
-                    "background: #FFFFFF; color: #475569; font-size: 10.0px; font-weight: 600; }"
-                    "QPushButton:hover { background: #DBEAFE; color: #1E40AF; border-color: #93C5FD; }"
-                )
+                only_btn.setStyleSheet(FILTER_ONLY_BTN_QSS)
                 only_btn.setProperty("filter_group", group)
                 only_btn.setProperty("filter_key", r_key)
                 only_btn.clicked.connect(self._on_only_clicked)
@@ -794,7 +805,7 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
 
         footer_sep = QtWidgets.QFrame(self._panel)
         footer_sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
-        footer_sep.setStyleSheet("color: #CBD5E1;")
+        footer_sep.setStyleSheet(f"color: {BORDER_CONTROL};")
         self._panel_layout.addWidget(footer_sep)
 
         footer = QtWidgets.QHBoxLayout()
@@ -804,19 +815,14 @@ class _CategoryFilterButton(QtWidgets.QToolButton):
             f"Showing {spec['n_shown']} / {spec['n_eligible']} bouts",
             self._panel,
         )
-        summary_lbl.setStyleSheet("font-size: 11.0px; font-weight: 600; color: #475569;")
+        summary_lbl.setStyleSheet(f"font-size: 11.0px; font-weight: 600; color: {INK_SECONDARY};")
         footer.addWidget(summary_lbl, 1)
         self._footer_summary_label = summary_lbl
 
         reset_btn = QtWidgets.QPushButton("Reset All", self._panel)
         reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         reset_btn.setEnabled(bool(spec["is_filtered"]))
-        reset_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; border: 1px solid #93C5FD; border-radius: 4px; "
-            "background: #EFF6FF; color: #1E40AF; font-size: 11.0px; font-weight: 700; }"
-            "QPushButton:hover { background: #DBEAFE; }"
-            "QPushButton:disabled { color: #94A3B8; background: #F8FAFC; border-color: #E2E8F0; }"
-        )
+        reset_btn.setStyleSheet(FILTER_RESET_BTN_QSS)
         reset_btn.clicked.connect(self._on_reset_all_fn)
         footer.addWidget(reset_btn, 0)
         self._reset_btn = reset_btn
@@ -1242,17 +1248,18 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         base_dpi = 100.0
         self.figure.set_dpi(base_dpi * dpr)
         self.figure.set_size_inches(w_log / base_dpi, h_log / base_dpi, forward=False)
-        layout_key = (w_log, h_log, round(dpr, 3))
-        if self._layout_dirty or layout_key != self._last_layout_key:
-            if self._on_before_layout is not None:
-                self._on_before_layout(w_log / base_dpi)
-            with contextlib.suppress(Exception), warnings.catch_warnings():
-                warnings.simplefilter("ignore", UserWarning)
-                self.figure.tight_layout(pad=0.65)
-            self._last_layout_key = layout_key
-            self._layout_dirty = False
         try:
-            self._agg.draw()
+            with matplotlib.rc_context(BALE_MPL_RC):
+                layout_key = (w_log, h_log, round(dpr, 3))
+                if self._layout_dirty or layout_key != self._last_layout_key:
+                    if self._on_before_layout is not None:
+                        self._on_before_layout(w_log / base_dpi)
+                    with contextlib.suppress(ValueError, RuntimeError), warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        self.figure.tight_layout(pad=0.65)
+                    self._last_layout_key = layout_key
+                    self._layout_dirty = False
+                self._agg.draw()
             buf = self._agg.buffer_rgba()
             w_px, h_px = self._agg.get_width_height()
             qimg = QtGui.QImage(
@@ -1332,9 +1339,9 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
         painter.save()
         painter.setFont(font)
         painter.setBrush(QtGui.QColor(255, 255, 255, 245))
-        painter.setPen(QtGui.QPen(QtGui.QColor("#94A3B8"), 1.1))
+        painter.setPen(QtGui.QPen(QtGui.QColor(BORDER_CONTROL), 1.1))
         painter.drawRoundedRect(box_rect, 5.0, 5.0)
-        painter.setPen(QtGui.QColor("#1E293B"))
+        painter.setPen(QtGui.QColor(INK_PRIMARY))
         for i, line in enumerate(lines):
             y_text = by + pad_y + i * line_h + fm.ascent()
             painter.drawText(QtCore.QPointF(bx + pad_x, y_text), line)
@@ -1343,7 +1350,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QtGui.QColor("#FFFFFF"))
+        painter.fillRect(self.rect(), QtGui.QColor(PAPER_BG))
         if self._pixmap is not None and not self._pixmap.isNull():
             dpr_pix = max(1.0, float(self._pixmap.devicePixelRatio()))
             pix_w = float(self._pixmap.width()) / dpr_pix
@@ -1388,7 +1395,7 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
                         )
                         painter.save()
                         painter.setClipRect(ax_r)
-                        painter.fillRect(ax_r, QtGui.QColor("#FFFFFF"))
+                        painter.fillRect(ax_r, QtGui.QColor(PAPER_BG))
                         painter.drawPixmap(dst_r, self._pixmap, src_r)
                         painter.restore()
         if (
@@ -1402,18 +1409,20 @@ class _InteractiveAggCanvas(QtWidgets.QWidget):
                     path.lineTo(pt)
                 path.closeSubpath()
                 painter.fillPath(path, QtGui.QColor(30, 64, 175, 34))
-                pen = QtGui.QPen(QtGui.QColor("#1E40AF"), 1.6, Qt.PenStyle.DashLine)
+                pen = QtGui.QPen(QtGui.QColor(SLATE_BLUE_ACCENT), 1.6, Qt.PenStyle.DashLine)
                 painter.setPen(pen)
                 painter.drawPath(path)
             else:
                 rect = QtCore.QRectF(self._press_pos, self._drag_pos).normalized()
                 if rect.width() >= 5.0 and rect.height() >= 5.0:
                     if self._drag_mode == "zoom":
-                        painter.fillRect(rect, QtGui.QColor(15, 118, 110, 32))
-                        pen = QtGui.QPen(QtGui.QColor("#0F766E"), 1.6, Qt.PenStyle.DashLine)
+                        painter.fillRect(rect, QtGui.QColor(46, 107, 78, 30))
+                        pen = QtGui.QPen(QtGui.QColor(SAGE_ACCENT), 1.6, Qt.PenStyle.DashLine)
                     else:
-                        painter.fillRect(rect, QtGui.QColor(30, 64, 175, 34))
-                        pen = QtGui.QPen(QtGui.QColor("#1E40AF"), 1.5, Qt.PenStyle.DashLine)
+                        painter.fillRect(rect, QtGui.QColor(62, 92, 118, 32))
+                        pen = QtGui.QPen(
+                            QtGui.QColor(SLATE_BLUE_ACCENT), 1.5, Qt.PenStyle.DashLine
+                        )
                     painter.setPen(pen)
                     painter.drawRect(rect)
         if (
@@ -1895,53 +1904,26 @@ class BaleDialog(QtWidgets.QDialog):
     # UI Construction (Clean, Minimalist, Progressive Disclosure)
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        self.setStyleSheet(
-            """
-            QDialog { background-color: #FFFFFF; color: #0F172A; }
-            /* the dialog is light in every system appearance, so controls that would
-               otherwise take the system text color (white in dark mode) get dark text */
-            QComboBox, QPushButton, QToolButton { color: #0F172A; }
-            QComboBox:disabled, QPushButton:disabled, QToolButton:disabled { color: #94A3B8; }
-            QComboBox QAbstractItemView { color: #0F172A; background-color: #FFFFFF; }
-            QPushButton#modePill {
-                background-color: #F1F5F9;
-                color: #334155;
-                border: 1px solid #CBD5E1;
-                border-radius: 6px;
-                padding: 5px 13px;
-                font-weight: 600;
-            }
-            QPushButton#modePill:checked {
-                background-color: #1E40AF;
-                color: #FFFFFF;
-                border-color: #1E40AF;
-            }
-            QPushButton#subPill {
-                background-color: #F8FAFC;
-                color: #475569;
-                border: 1px solid #CBD5E1;
-                border-radius: 5px;
-                padding: 3px 10px;
-                font-weight: 600;
-            }
-            QPushButton#subPill:checked {
-                background-color: #0F172A;
-                color: #FFFFFF;
-                border-color: #0F172A;
-            }
-            """
-        )
+        self.setObjectName("baleDialog")
+        self.setStyleSheet(DIALOG_WINDOW_QSS)
+        outer_layout = QtWidgets.QVBoxLayout(self)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
 
-        root_layout = QtWidgets.QVBoxLayout(self)
+        self._bale_root = QtWidgets.QWidget(self)
+        self._bale_root.setObjectName("baleRoot")
+        self._bale_root.setStyleSheet(DIALOG_QSS)
+        outer_layout.addWidget(self._bale_root)
+
+        root_layout = QtWidgets.QVBoxLayout(self._bale_root)
         root_layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetDefaultConstraint)
         root_layout.setContentsMargins(10, 8, 10, 8)
         root_layout.setSpacing(6)
 
-        # 1. Clean Top Bar (Responsive Wrapping FlowLayout: Behavior + 3-Mode Pills + CV + Undo/Recalc + Options)
+        # 1. Clean Top Bar (Behavior + 3-Mode Pills + CV + Undo/Recalc + Options)
         top_bar = QtWidgets.QFrame()
-        top_bar.setStyleSheet(
-            "QFrame { background-color: #F8FAFC; border-bottom: 1px solid #E2E8F0; border-radius: 6px; }"
-        )
+        top_bar.setObjectName("baleTopBar")
+        top_bar.setStyleSheet(TOP_BAR_QSS)
         top_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Minimum,
@@ -1950,7 +1932,7 @@ class BaleDialog(QtWidgets.QDialog):
         tb.setContentsMargins(10, 6, 10, 6)
 
         beh_lbl = QtWidgets.QLabel("Behavior:")
-        beh_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        beh_lbl.setStyleSheet(f"font-weight: 700; color: {INK_PRIMARY}; border: none;")
         tb.addWidget(beh_lbl)
 
         self.behavior_combo = QtWidgets.QComboBox()
@@ -2012,21 +1994,20 @@ class BaleDialog(QtWidgets.QDialog):
         tb.addWidget(self.mode_videos_btn)
 
         self.cv_badge = QtWidgets.QLabel("CV Tracks: --")
-        self.cv_badge.setStyleSheet(
-            "padding: 4px 9px; border-radius: 5px; background-color: #E2E8F0; "
-            "color: #1E293B; font-weight: 700;"
-        )
+        self.cv_badge.setStyleSheet(cv_badge_qss("warn"))
         tb.addWidget(self.cv_badge)
 
         self.undo_btn = QtWidgets.QPushButton("↶ Undo")
         self.undo_btn.setEnabled(False)
         self.undo_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.undo_btn.setStyleSheet(UTIL_BTN_QSS)
         self.undo_btn.setToolTip("Undo last triage step or label change (⌘Z / Ctrl+Z)")
         self.undo_btn.clicked.connect(self._on_undo_clicked)
         tb.addWidget(self.undo_btn)
 
         self.recalc_btn = QtWidgets.QPushButton("↻ Recalculate")
         self.recalc_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.recalc_btn.setStyleSheet(UTIL_BTN_QSS)
         self.recalc_btn.setToolTip(
             "Re-run cross-validation diagnostic scoring & 2D map from current disk labels [R]"
         )
@@ -2037,21 +2018,13 @@ class BaleDialog(QtWidgets.QDialog):
         self.options_btn.setText("Options ▾")
         self.options_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.options_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.options_btn.setStyleSheet(
-            "QToolButton { padding: 4px 10px; border: 1px solid #CBD5E1; "
-            "border-radius: 5px; background-color: #FFFFFF; font-weight: 600; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
+        self.options_btn.setStyleSheet(SETTINGS_BTN_QSS)
         self._build_options_menu()
         tb.addWidget(self.options_btn)
 
         self.help_btn = QtWidgets.QPushButton("? Help")
         self.help_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.help_btn.setStyleSheet(
-            "QPushButton { padding: 4px 10px; border: 1px solid #CBD5E1; "
-            "border-radius: 5px; background-color: #FFFFFF; font-weight: 600; color: #1E40AF; }"
-            "QPushButton:hover { background-color: #EFF6FF; border-color: #93C5FD; }"
-        )
+        self.help_btn.setStyleSheet(UTIL_BTN_QSS)
         self.help_btn.setToolTip("Open the BALE (Bout & Label Explorer) User Guide")
         self.help_btn.clicked.connect(self._open_help_guide)
         tb.addWidget(self.help_btn)
@@ -2060,9 +2033,8 @@ class BaleDialog(QtWidgets.QDialog):
 
         # 1b. Slim Progressive-Disclosure Sub-Types Bar (Visible ONLY in 3. Sub-Types mode)
         self.subtypes_bar = QtWidgets.QFrame()
-        self.subtypes_bar.setStyleSheet(
-            "QFrame { background-color: #F1F5F9; border: none; border-radius: 5px; }"
-        )
+        self.subtypes_bar.setObjectName("baleSubBar")
+        self.subtypes_bar.setStyleSheet(SUB_BAR_QSS)
         self.subtypes_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Minimum,
@@ -2071,7 +2043,7 @@ class BaleDialog(QtWidgets.QDialog):
         stb.setContentsMargins(10, 4, 10, 4)
 
         scope_lbl = QtWidgets.QLabel("Scope:")
-        scope_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        scope_lbl.setStyleSheet(f"font-weight: 700; color: {INK_PRIMARY}; border: none;")
         stb.addWidget(scope_lbl)
 
         self.subtypes_scope_combo = QtWidgets.QComboBox()
@@ -2089,7 +2061,7 @@ class BaleDialog(QtWidgets.QDialog):
         stb.addWidget(self.subtypes_scope_combo)
 
         lens_lbl = QtWidgets.QLabel("Lens:")
-        lens_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        lens_lbl.setStyleSheet(f"font-weight: 700; color: {INK_PRIMARY}; border: none;")
         stb.addWidget(lens_lbl)
 
         self.subtypes_lens_combo = QtWidgets.QComboBox()
@@ -2130,12 +2102,14 @@ class BaleDialog(QtWidgets.QDialog):
         stb.addWidget(self.subtypes_k_combo)
 
         self.subtypes_summary_lbl = _ElidedLabel("")
-        self.subtypes_summary_lbl.setStyleSheet("color: #334155; font-size: 11.5px; border: none;")
+        self.subtypes_summary_lbl.setStyleSheet(
+            f"color: {INK_SECONDARY}; font-size: 11.5px; border: none;"
+        )
         stb.addWidget(self.subtypes_summary_lbl)
 
         self.cage_skew_badge = QtWidgets.QLabel("")
         self.cage_skew_badge.setStyleSheet(
-            "background-color: #FEF3C7; color: #92400E; border: none; "
+            f"background-color: {AMBER_BADGE_BG}; color: {AMBER_TEXT}; border: none; "
             "border-radius: 4px; padding: 2px 8px; font-weight: 700; font-size: 11px;"
         )
         self.cage_skew_badge.setVisible(False)
@@ -2146,9 +2120,8 @@ class BaleDialog(QtWidgets.QDialog):
 
         # 1c. Slim Progressive-Disclosure Whole-Video Screener Bar (Visible ONLY in 4. Videos mode)
         self.videos_bar = QtWidgets.QFrame()
-        self.videos_bar.setStyleSheet(
-            "QFrame { background-color: #F1F5F9; border: none; border-radius: 5px; }"
-        )
+        self.videos_bar.setObjectName("baleSubBar")
+        self.videos_bar.setStyleSheet(SUB_BAR_QSS)
         self.videos_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Minimum,
@@ -2157,7 +2130,7 @@ class BaleDialog(QtWidgets.QDialog):
         vtb.setContentsMargins(10, 4, 10, 4)
 
         vsrc_lbl = QtWidgets.QLabel("Source:")
-        vsrc_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        vsrc_lbl.setStyleSheet(f"font-weight: 700; color: {INK_PRIMARY}; border: none;")
         vtb.addWidget(vsrc_lbl)
 
         self.videos_source_combo = QtWidgets.QComboBox()
@@ -2175,7 +2148,7 @@ class BaleDialog(QtWidgets.QDialog):
         vtb.addWidget(self.videos_source_combo)
 
         vpre_lbl = QtWidgets.QLabel("Filter:")
-        vpre_lbl.setStyleSheet("font-weight: 700; color: #1E293B; border: none;")
+        vpre_lbl.setStyleSheet(f"font-weight: 700; color: {INK_PRIMARY}; border: none;")
         vtb.addWidget(vpre_lbl)
 
         self.videos_preset_combo = QtWidgets.QComboBox()
@@ -2206,18 +2179,17 @@ class BaleDialog(QtWidgets.QDialog):
         self.videos_preset_combo.currentIndexChanged.connect(self._on_video_preset_changed)
         vtb.addWidget(self.videos_preset_combo)
 
-        self.videos_unlabeled_btn = QtWidgets.QPushButton("Unlabeled Only")
-        self.videos_unlabeled_btn.setObjectName("subPill")
-        self.videos_unlabeled_btn.setCheckable(True)
-        self.videos_unlabeled_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.videos_unlabeled_btn.setToolTip(
-            "Restrict the video list to videos that have no human annotations yet"
+        self.videos_unlabeled_btn = make_sub_pill(
+            "Unlabeled Only",
+            tooltip="Restrict the video list to videos that have no human annotations yet",
         )
         self.videos_unlabeled_btn.toggled.connect(self._on_video_unlabeled_toggled)
         vtb.addWidget(self.videos_unlabeled_btn)
 
         self.videos_summary_lbl = _ElidedLabel("")
-        self.videos_summary_lbl.setStyleSheet("color: #334155; font-size: 11.5px; border: none;")
+        self.videos_summary_lbl.setStyleSheet(
+            f"color: {INK_SECONDARY}; font-size: 11.5px; border: none;"
+        )
         vtb.addWidget(self.videos_summary_lbl)
 
         self.videos_bar.setVisible(False)
@@ -2237,7 +2209,7 @@ class BaleDialog(QtWidgets.QDialog):
             QtWidgets.QSizePolicy.Policy.Ignored,
             QtWidgets.QSizePolicy.Policy.Preferred,
         )
-        scatter_panel.setStyleSheet("QFrame { background-color: #FFFFFF; border: none; }")
+        scatter_panel.setStyleSheet(f"QFrame {{ background-color: {STONE_BG}; border: none; }}")
         scatter_vbox = QtWidgets.QVBoxLayout(scatter_panel)
         scatter_vbox.setContentsMargins(0, 0, 4, 0)
         scatter_vbox.setSpacing(3)
@@ -2254,10 +2226,11 @@ class BaleDialog(QtWidgets.QDialog):
         self.arena_map_btn.setCheckable(True)
         self.arena_map_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.arena_map_btn.setStyleSheet(
-            "QPushButton { padding: 2px 6px; border: 1px solid #CBD5E1; border-radius: 4px; "
-            "background-color: #F8FAFC; color: #0F172A; font-weight: 600; font-size: 11.0px; }"
-            "QPushButton:checked { background-color: #CCFBF1; color: #0F766E; border-color: #5EEAD4; font-weight: 700; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
+            f"QPushButton {{ padding: 2px 6px; border: 1px solid {BORDER_CONTROL}; border-radius: 4px; "
+            f"background-color: {CARD_TINT_BG}; color: {INK_PRIMARY}; font-weight: 600; font-size: 11.0px; }}"
+            f"QPushButton:checked {{ background-color: {SELECTED_SAGE_BG}; color: {SAGE_DARK}; "
+            f"border-color: {SAGE_ACCENT}; font-weight: 700; }}"
+            f"QPushButton:hover {{ background-color: {STONE_BG}; }}"
         )
         self.arena_map_btn.setToolTip(
             "Toggle Arena Spatial Map showing where bouts happen inside the cage [A]"
@@ -2279,29 +2252,18 @@ class BaleDialog(QtWidgets.QDialog):
         self.drag_mode_group = QtWidgets.QButtonGroup(self)
         self.drag_mode_group.setExclusive(True)
 
-        self.drag_box_btn = QtWidgets.QPushButton("⬚ Box")
-        self.drag_box_btn.setObjectName("subPill")
-        self.drag_box_btn.setCheckable(True)
-        self.drag_box_btn.setChecked(True)
-        self.drag_box_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.drag_box_btn.setToolTip(
-            "Drag a rectangle to select bouts (hold Shift to add another pocket)"
+        self.drag_box_btn = make_sub_pill(
+            "⬚ Box",
+            tooltip="Drag a rectangle to select bouts (hold Shift to add another pocket)",
+            checked=True,
         )
-
-        self.drag_lasso_btn = QtWidgets.QPushButton("✎ Lasso")
-        self.drag_lasso_btn.setObjectName("subPill")
-        self.drag_lasso_btn.setCheckable(True)
-        self.drag_lasso_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.drag_lasso_btn.setToolTip(
-            "Freehand draw around curved pockets or clusters (hold Shift to add more)"
+        self.drag_lasso_btn = make_sub_pill(
+            "✎ Lasso",
+            tooltip="Freehand draw around curved pockets or clusters (hold Shift to add more)",
         )
-
-        self.drag_zoom_btn = QtWidgets.QPushButton("🔍 Zoom")
-        self.drag_zoom_btn.setObjectName("subPill")
-        self.drag_zoom_btn.setCheckable(True)
-        self.drag_zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.drag_zoom_btn.setToolTip(
-            "Drag a rectangle to zoom into dense pockets (or scroll wheel / right-drag pan)"
+        self.drag_zoom_btn = make_sub_pill(
+            "🔍 Zoom",
+            tooltip="Drag a rectangle to zoom into dense pockets (or scroll wheel / right-drag pan)",
         )
 
         self.drag_mode_group.addButton(self.drag_box_btn, 0)
@@ -2313,28 +2275,28 @@ class BaleDialog(QtWidgets.QDialog):
         map_bar.addWidget(self.drag_lasso_btn)
         map_bar.addWidget(self.drag_zoom_btn)
 
-        _zoom_btn_css = (
-            "QPushButton { padding: 2px 7px; border: 1px solid #CBD5E1; border-radius: 4px; "
-            "background-color: #FFFFFF; color: #334155; font-weight: 700; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-            "QPushButton:disabled { color: #CBD5E1; border-color: #E2E8F0; }"
-        )
-        self.map_zoom_out_btn = QtWidgets.QPushButton("\u2212")
+        self.map_zoom_out_btn = QtWidgets.QPushButton()
+        self.map_zoom_out_btn.setIcon(make_monochrome_svg_icon("zoom_out", size=14))
+        self.map_zoom_out_btn.setIconSize(QtCore.QSize(14, 14))
         self.map_zoom_out_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.map_zoom_out_btn.setStyleSheet(_zoom_btn_css)
+        self.map_zoom_out_btn.setStyleSheet(UTIL_BTN_QSS)
         self.map_zoom_out_btn.setToolTip("Zoom out on 2D map [-]")
         self.map_zoom_out_btn.clicked.connect(lambda: self._zoom_scatter_by_step(1.28))
 
-        self.map_zoom_in_btn = QtWidgets.QPushButton("+")
+        self.map_zoom_in_btn = QtWidgets.QPushButton()
+        self.map_zoom_in_btn.setIcon(make_monochrome_svg_icon("zoom_in", size=14))
+        self.map_zoom_in_btn.setIconSize(QtCore.QSize(14, 14))
         self.map_zoom_in_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.map_zoom_in_btn.setStyleSheet(_zoom_btn_css)
+        self.map_zoom_in_btn.setStyleSheet(UTIL_BTN_QSS)
         self.map_zoom_in_btn.setToolTip("Zoom in on 2D map [+]")
         self.map_zoom_in_btn.clicked.connect(lambda: self._zoom_scatter_by_step(0.76))
 
-        self.map_reset_zoom_btn = QtWidgets.QPushButton("⟲ Reset [0]")
+        self.map_reset_zoom_btn = QtWidgets.QPushButton("Reset [0]")
+        self.map_reset_zoom_btn.setIcon(make_monochrome_svg_icon("reset", size=13))
+        self.map_reset_zoom_btn.setIconSize(QtCore.QSize(13, 13))
         self.map_reset_zoom_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.map_reset_zoom_btn.setEnabled(False)
-        self.map_reset_zoom_btn.setStyleSheet(_zoom_btn_css)
+        self.map_reset_zoom_btn.setStyleSheet(UTIL_BTN_QSS)
         self.map_reset_zoom_btn.setToolTip(
             "Reset 2D map zoom to full view [0 or double-click empty background]"
         )
@@ -2343,12 +2305,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.expand_map_btn = QtWidgets.QPushButton("⤢ Expand [M]")
         self.expand_map_btn.setCheckable(True)
         self.expand_map_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.expand_map_btn.setStyleSheet(
-            "QPushButton { padding: 2px 8px; border: 1px solid #CBD5E1; border-radius: 4px; "
-            "background-color: #F8FAFC; color: #0F172A; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:checked { background-color: #DBEAFE; color: #1E40AF; border-color: #93C5FD; font-weight: 700; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.expand_map_btn.setStyleSheet(UTIL_BTN_QSS)
         self.expand_map_btn.setToolTip(
             "Expand or restore the 2D scatter map to inspect dense clusters [M]"
         )
@@ -2382,13 +2339,14 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Right Pane: Unified "Selected Bout Triage Card" (Zero nested bordered boxes!)
         card_panel = QtWidgets.QFrame()
+        card_panel.setObjectName("triageCardPanel")
         self._card_panel = card_panel
         card_panel.setMinimumWidth(260)
         card_panel.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Ignored,
             QtWidgets.QSizePolicy.Policy.Preferred,
         )
-        card_panel.setStyleSheet("QFrame { background-color: #F8FAFC; border-radius: 6px; }")
+        card_panel.setStyleSheet(TRIAGE_CARD_PANEL_QSS)
         card_vbox = QtWidgets.QVBoxLayout(card_panel)
         card_vbox.setContentsMargins(10, 8, 10, 6)
         card_vbox.setSpacing(5)
@@ -2399,16 +2357,18 @@ class BaleDialog(QtWidgets.QDialog):
         hdr_text_col = QtWidgets.QVBoxLayout()
         hdr_text_col.setSpacing(2)
         self.card_title_lbl = _ElidedLabel("Select a bout to inspect")
-        self.card_title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
+        self.card_title_lbl.setStyleSheet(
+            f"font-size: 14px; font-weight: 700; color: {INK_PRIMARY};"
+        )
         self.card_meta_lbl = _ElidedLabel("Click any row below or dot on the 2D map")
-        self.card_meta_lbl.setStyleSheet("font-size: 12px; color: #475569;")
+        self.card_meta_lbl.setStyleSheet(f"font-size: 12px; color: {INK_SECONDARY};")
         hdr_text_col.addWidget(self.card_title_lbl)
         hdr_text_col.addWidget(self.card_meta_lbl)
         hdr_row.addLayout(hdr_text_col, 1)
 
         self.play_clip_btn = QtWidgets.QPushButton("▶ Play Clip [Space]")
         self.play_clip_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.play_clip_btn.setStyleSheet(_PLAY_CLIP_PRIMARY_CSS)
+        self.play_clip_btn.setStyleSheet(PLAY_CLIP_QUIET_CSS)
         self.play_clip_btn.setToolTip(
             "Play or pause this bout clip (±10 context frames) in the JABS Video Player [Space]"
         )
@@ -2416,19 +2376,17 @@ class BaleDialog(QtWidgets.QDialog):
         hdr_row.addWidget(self.play_clip_btn)
         card_vbox.addLayout(hdr_row)
 
-        # Card Row 2: Plain-English Diagnosis Callout (Flat Cool-Grey + 3.5px Left Accent Stripe)
+        # Card Row 2: Plain-English Diagnosis Callout (Quiet Borderless Banner)
         self.diagnosis_frame = QtWidgets.QFrame()
         self.diagnosis_frame.setMinimumWidth(0)
-        self.diagnosis_frame.setStyleSheet(
-            "QFrame { background-color: #F1F5F9; border-left: 4px solid #1E40AF; border-radius: 3px; }"
-        )
+        self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss("info"))
         diag_lay = QtWidgets.QVBoxLayout(self.diagnosis_frame)
         diag_lay.setContentsMargins(10, 6, 10, 6)
         self.diagnosis_lbl = QtWidgets.QLabel("Loading bout diagnostics…")
         self.diagnosis_lbl.setWordWrap(True)
         self.diagnosis_lbl.setMinimumWidth(0)
         self.diagnosis_lbl.setStyleSheet(
-            "font-size: 12px; color: #1E293B; border: none; background: transparent;"
+            f"font-size: 12px; color: {INK_PRIMARY}; border: none; background: transparent;"
         )
         diag_lay.addWidget(self.diagnosis_lbl)
         card_vbox.addWidget(self.diagnosis_frame)
@@ -2444,7 +2402,7 @@ class BaleDialog(QtWidgets.QDialog):
         act_row.setContentsMargins(0, 0, 0, 0)
 
         self.mc_target_lbl = QtWidgets.QLabel("Assign:")
-        self.mc_target_lbl.setStyleSheet("font-weight: 600; color: #334155;")
+        self.mc_target_lbl.setStyleSheet(f"font-weight: 600; color: {INK_SECONDARY};")
         self.mc_target_lbl.setToolTip(
             "Target class saved when pressing [Z] / [1] Confirm or Switch on this bout "
             "(use top 'Behavior:' dropdown to filter the bout list)"
@@ -2467,64 +2425,38 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.primary_pos_btn = QtWidgets.QPushButton("✓ Keep [Z]")
         self.primary_pos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.primary_pos_btn.setStyleSheet(
-            "QPushButton { background-color: #15803D; color: #FFFFFF; font-weight: 700; "
-            "padding: 6px 12px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #166534; }"
-            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
-        )
+        self.primary_pos_btn.setStyleSheet(POSITIVE_ACTION_BTN_QSS)
         self.primary_pos_btn.clicked.connect(self._on_primary_action_1_clicked)
         act_row.addWidget(self.primary_pos_btn)
 
         self.secondary_neg_btn = QtWidgets.QPushButton("✗ Not-Behavior [C]")
         self.secondary_neg_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.secondary_neg_btn.setStyleSheet(
-            "QPushButton { background-color: #1D4ED8; color: #FFFFFF; font-weight: 700; "
-            "padding: 6px 12px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #1E40AF; }"
-            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
-        )
+        self.secondary_neg_btn.setStyleSheet(NEGATIVE_ACTION_BTN_QSS)
         self.secondary_neg_btn.clicked.connect(self._on_secondary_action_2_clicked)
         act_row.addWidget(self.secondary_neg_btn)
 
         self.trim_btn = QtWidgets.QPushButton("✂ Trim Ends [T]")
         self.trim_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.trim_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 600; "
-            "padding: 5px 10px; border-radius: 5px; border: 1px solid #94A3B8; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.trim_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.trim_btn.clicked.connect(self._on_trim_clicked)
         act_row.addWidget(self.trim_btn)
 
         self.split_btn = QtWidgets.QPushButton("✂ Split")
         self.split_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.split_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 600; "
-            "padding: 5px 10px; border-radius: 5px; border: 1px solid #94A3B8; }"
-        )
+        self.split_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.split_btn.clicked.connect(self._on_split_clicked)
         act_row.addWidget(self.split_btn)
 
         self.delete_btn = QtWidgets.QPushButton("○ No Label [X]")
         self.delete_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.delete_btn.setStyleSheet(
-            "QPushButton { background-color: transparent; color: #B91C1C; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #FCA5A5; }"
-            "QPushButton:hover { background-color: #FEF2F2; }"
-        )
+        self.delete_btn.setStyleSheet(DANGER_OUTLINE_BTN_QSS)
         self.delete_btn.setToolTip("Clear label / leave unlabeled [X, Delete, or Backspace]")
         self.delete_btn.clicked.connect(self._on_no_label_x_clicked)
         act_row.addWidget(self.delete_btn)
 
         self.examine_btn = QtWidgets.QPushButton("✓ Examined [V]")
         self.examine_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.examine_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F766E; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #99F6E4; }"
-            "QPushButton:hover { background-color: #F0FDFA; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
+        self.examine_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.examine_btn.setToolTip(
             "Automatically marked when viewed in JABS — click or press [V] to toggle manually (persists across restarts)"
         )
@@ -2541,12 +2473,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.video_open_btn = QtWidgets.QPushButton("▶ Open [Enter]")
         self.video_open_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_open_btn.setStyleSheet(
-            "QPushButton { background-color: #1E40AF; color: #FFFFFF; font-weight: 700; "
-            "padding: 5px 11px; border-radius: 5px; border: none; }"
-            "QPushButton:hover { background-color: #1D4ED8; }"
-            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
-        )
+        self.video_open_btn.setStyleSheet(NEGATIVE_ACTION_BTN_QSS)
         self.video_open_btn.setToolTip(
             "Load this video in the JABS Player at its focal event (or frame 0 if zero-behavior) [Enter]"
         )
@@ -2555,12 +2482,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.video_open_start_btn = QtWidgets.QPushButton("⏮ f0")
         self.video_open_start_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_open_start_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F172A; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #94A3B8; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
+        self.video_open_start_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.video_open_start_btn.setToolTip(
             "Open this video in JABS right at frame 0 to scan from the beginning"
         )
@@ -2569,12 +2491,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.video_inspect_preds_btn = QtWidgets.QPushButton("🔍 Predictions")
         self.video_inspect_preds_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_inspect_preds_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #0F766E; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #99F6E4; }"
-            "QPushButton:hover { background-color: #F0FDFA; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
+        self.video_inspect_preds_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.video_inspect_preds_btn.setToolTip(
             "Switch to 2. Review Predictions pre-filtered to this exact video"
         )
@@ -2585,12 +2502,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.video_inspect_labels_btn = QtWidgets.QPushButton("🔍 Labels")
         self.video_inspect_labels_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_inspect_labels_btn.setStyleSheet(
-            "QPushButton { background-color: #FFFFFF; color: #334155; font-weight: 600; "
-            "padding: 5px 9px; border-radius: 5px; border: 1px solid #CBD5E1; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-            "QPushButton:disabled { color: #94A3B8; border-color: #E2E8F0; }"
-        )
+        self.video_inspect_labels_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.video_inspect_labels_btn.setToolTip(
             "Switch to 1. Audit Labels pre-filtered to this exact video"
         )
@@ -2615,28 +2527,14 @@ class BaleDialog(QtWidgets.QDialog):
         plot_hdr.setContentsMargins(0, 0, 0, 0)
         self.view_group = QtWidgets.QButtonGroup(self)
         self.view_group.setExclusive(True)
-        self.view_prob_btn = QtWidgets.QPushButton("Frame Probability (Click to Scrub)")
-        self.view_prob_btn.setObjectName("subPill")
-        self.view_prob_btn.setCheckable(True)
-        self.view_prob_btn.setChecked(True)
-        self.view_prob_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.view_feat_btn = QtWidgets.QPushButton("Key Features")
-        self.view_feat_btn.setObjectName("subPill")
-        self.view_feat_btn.setCheckable(True)
-        self.view_feat_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.view_pose_btn = QtWidgets.QPushButton("Arena Path")
-        self.view_pose_btn.setObjectName("subPill")
-        self.view_pose_btn.setCheckable(True)
-        self.view_pose_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self.view_clusters_btn = QtWidgets.QPushButton("Cluster Profiles (η²)")
-        self.view_clusters_btn.setObjectName("subPill")
-        self.view_clusters_btn.setCheckable(True)
-        self.view_clusters_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.view_clusters_btn.setVisible(False)
-        self.view_clusters_btn.setToolTip(
-            "View top ANOVA η² features per cluster; click any cluster row to select it"
+        self.view_prob_btn = make_sub_pill("Frame Probability (Click to Scrub)", checked=True)
+        self.view_feat_btn = make_sub_pill("Key Features")
+        self.view_pose_btn = make_sub_pill("Arena Path")
+        self.view_clusters_btn = make_sub_pill(
+            "Cluster Profiles (η²)",
+            tooltip="View top ANOVA η² features per cluster; click any cluster row to select it",
         )
+        self.view_clusters_btn.setVisible(False)
 
         self.view_group.addButton(self.view_prob_btn, 0)
         self.view_group.addButton(self.view_feat_btn, 1)
@@ -2682,31 +2580,17 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.qfilter_group = QtWidgets.QButtonGroup(self)
         self.qfilter_group.setExclusive(True)
-        self.qf_needs_btn = QtWidgets.QPushButton("Needs Review (0)")
-        self.qf_needs_btn.setObjectName("subPill")
-        self.qf_needs_btn.setCheckable(True)
-        self.qf_needs_btn.setChecked(True)
-        self.qf_needs_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self.qf_halos_btn = QtWidgets.QPushButton("Label Edges (0)")
-        self.qf_halos_btn.setObjectName("subPill")
-        self.qf_halos_btn.setCheckable(True)
-        self.qf_halos_btn.setVisible(False)
-        self.qf_halos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.qf_halos_btn.setToolTip(
-            "Predicted boundary/halo fragments touching or within Window Size of an existing manual label "
-            "(useful for refining bout beginnings and ends)"
+        self.qf_needs_btn = make_sub_pill("Needs Review (0)", checked=True)
+        self.qf_halos_btn = make_sub_pill(
+            "Label Edges (0)",
+            tooltip=(
+                "Predicted boundary/halo fragments touching or within Window Size of an existing "
+                "manual label (useful for refining bout beginnings and ends)"
+            ),
         )
-
-        self.qf_all_btn = QtWidgets.QPushButton("All Bouts (0)")
-        self.qf_all_btn.setObjectName("subPill")
-        self.qf_all_btn.setCheckable(True)
-        self.qf_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self.qf_done_btn = QtWidgets.QPushButton("Reviewed ✓ (0)")
-        self.qf_done_btn.setObjectName("subPill")
-        self.qf_done_btn.setCheckable(True)
-        self.qf_done_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.qf_halos_btn.setVisible(False)
+        self.qf_all_btn = make_sub_pill("All Bouts (0)")
+        self.qf_done_btn = make_sub_pill("Reviewed ✓ (0)")
 
         self.qfilter_group.addButton(self.qf_needs_btn, 0)
         self.qfilter_group.addButton(self.qf_all_btn, 1)
@@ -2734,12 +2618,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.quick_select_btn.setText("⚡ Quick Select ▾")
         self.quick_select_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.quick_select_btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.quick_select_btn.setStyleSheet(
-            "QToolButton { padding: 4px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #FFFFFF; color: #0F172A; font-weight: 600; font-size: 11.5px; }"
-            "QToolButton:hover { background-color: #F8FAFC; }"
-            "QToolButton::menu-indicator { image: none; }"
-        )
+        self.quick_select_btn.setStyleSheet(SETTINGS_BTN_QSS)
         self.quick_select_btn.setToolTip(
             "Select smart cohorts for review: borderline probability, short flickers, clusters, current video, or animal track"
         )
@@ -2750,12 +2629,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.similar_btn = QtWidgets.QPushButton("🎯 Similar [N]")
         self.similar_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.similar_btn.setStyleSheet(
-            "QPushButton { padding: 4px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #FFFFFF; color: #0F172A; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F8FAFC; }"
-            "QPushButton:disabled { color: #94A3B8; }"
-        )
+        self.similar_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.similar_btn.setToolTip(
             "Select the 15 bouts kinematically closest to the currently inspected bout [N]"
         )
@@ -2765,10 +2639,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.clear_box_btn = QtWidgets.QPushButton("✕ Clear Selection")
         self.clear_box_btn.setVisible(False)
         self.clear_box_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.clear_box_btn.setStyleSheet(
-            "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-            "padding: 3px 9px; border-radius: 5px; border: 1px solid #93C5FD; }"
-        )
+        self.clear_box_btn.setStyleSheet(CLEAR_SEL_PILL_BTN_QSS)
         self.clear_box_btn.setToolTip("Clear active map/cohort selection [Esc]")
         self.clear_box_btn.clicked.connect(self._on_clear_box_filter)
         qbar.addWidget(self.clear_box_btn)
@@ -2784,11 +2655,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.send_queue_btn = QtWidgets.QPushButton("⇄ Send to JABS")
         self.send_queue_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.send_queue_btn.setStyleSheet(
-            "QPushButton { padding: 3px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #F8FAFC; color: #1E293B; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.send_queue_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.send_queue_btn.setToolTip(
             "Load the active table queue into JABS's bottom < Prev | Next > Search Bar"
         )
@@ -2805,42 +2672,25 @@ class BaleDialog(QtWidgets.QDialog):
         self.vfilter_group = QtWidgets.QButtonGroup(self)
         self.vfilter_group.setExclusive(True)
 
-        self.vf_all_btn = QtWidgets.QPushButton("All Videos (0)")
-        self.vf_all_btn.setObjectName("subPill")
-        self.vf_all_btn.setCheckable(True)
-        self.vf_all_btn.setChecked(True)
-        self.vf_all_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        self.vf_high_frames_btn = QtWidgets.QPushButton("Most Frames (0)")
-        self.vf_high_frames_btn.setObjectName("subPill")
-        self.vf_high_frames_btn.setCheckable(True)
-        self.vf_high_frames_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.vf_high_frames_btn.setToolTip(
-            "Videos with the highest total behavior frames / % time across the whole video (50k E1)"
+        self.vf_all_btn = make_sub_pill("All Videos (0)", checked=True)
+        self.vf_high_frames_btn = make_sub_pill(
+            "Most Frames (0)",
+            tooltip="Videos with the highest total behavior frames / % time across the whole video (50k E1)",
         )
-
-        self.vf_high_bouts_btn = QtWidgets.QPushButton("Most Bouts (0)")
-        self.vf_high_bouts_btn.setObjectName("subPill")
-        self.vf_high_bouts_btn.setCheckable(True)
-        self.vf_high_bouts_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.vf_high_bouts_btn.setToolTip(
-            "Videos with the highest total behavior bout count across the whole video (50k E1)"
+        self.vf_high_bouts_btn = make_sub_pill(
+            "Most Bouts (0)",
+            tooltip="Videos with the highest total behavior bout count across the whole video (50k E1)",
         )
-
-        self.vf_zero_btn = QtWidgets.QPushButton("Zero Beh (0)")
-        self.vf_zero_btn.setObjectName("subPill")
-        self.vf_zero_btn.setCheckable(True)
-        self.vf_zero_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.vf_zero_btn.setToolTip(
-            "Videos with 0 behavior frames and 0 behavior bouts (50k E5 zero controls & missed-bout check)"
+        self.vf_zero_btn = make_sub_pill(
+            "Zero Beh (0)",
+            tooltip="Videos with 0 behavior frames and 0 behavior bouts (50k E5 zero controls & missed-bout check)",
         )
-
-        self.vf_outliers_btn = QtWidgets.QPushButton("50k Outliers (0)")
-        self.vf_outliers_btn.setObjectName("subPill")
-        self.vf_outliers_btn.setCheckable(True)
-        self.vf_outliers_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.vf_outliers_btn.setToolTip(
-            "All videos flagged by any 50k screening outlier bucket (E1-E4: high rate, long bout, E3a/E3b uncertainty, fragile)"
+        self.vf_outliers_btn = make_sub_pill(
+            "50k Outliers (0)",
+            tooltip=(
+                "All videos flagged by any 50k screening outlier bucket (E1-E4: high rate, "
+                "long bout, E3a/E3b uncertainty, fragile)"
+            ),
         )
 
         self.vfilter_group.addButton(self.vf_all_btn, 0)
@@ -2859,10 +2709,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_clear_sel_btn = QtWidgets.QPushButton("✕ Clear Map Selection")
         self.video_clear_sel_btn.setVisible(False)
         self.video_clear_sel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.video_clear_sel_btn.setStyleSheet(
-            "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-            "padding: 3px 9px; border-radius: 5px; border: 1px solid #93C5FD; }"
-        )
+        self.video_clear_sel_btn.setStyleSheet(CLEAR_SEL_PILL_BTN_QSS)
         self.video_clear_sel_btn.setToolTip("Clear active 2D video map selection [Esc]")
         self.video_clear_sel_btn.clicked.connect(self._on_clear_video_map_selection)
         vqbar.addWidget(self.video_clear_sel_btn)
@@ -2878,11 +2725,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.send_videos_btn = QtWidgets.QPushButton("⇄ Send to JABS")
         self.send_videos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.send_videos_btn.setStyleSheet(
-            "QPushButton { padding: 3px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #F8FAFC; color: #1E293B; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.send_videos_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.send_videos_btn.setToolTip(
             "Load the currently displayed videos (in table sort order) into JABS's bottom < Prev | Next > Search Bar"
         )
@@ -2891,11 +2734,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.export_videos_btn = QtWidgets.QPushButton("⬇ Export CSV")
         self.export_videos_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.export_videos_btn.setStyleSheet(
-            "QPushButton { padding: 3px 9px; border: 1px solid #CBD5E1; border-radius: 5px; "
-            "background-color: #FFFFFF; color: #1E293B; font-weight: 600; font-size: 11.5px; }"
-            "QPushButton:hover { background-color: #F1F5F9; }"
-        )
+        self.export_videos_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
         self.export_videos_btn.setToolTip(
             "Export the whole-video summary table & 50k screening buckets to CSV"
         )
@@ -2926,12 +2765,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
-        self.table.setStyleSheet(
-            "QTableWidget { border: 1px solid #E2E8F0; gridline-color: #F1F5F9; font-size: 12px; }"
-            "QHeaderView::section { background-color: #F8FAFC; color: #1E293B; font-weight: 700; "
-            "border: none; border-bottom: 1.5px solid #CBD5E1; padding: 5px 8px; }"
-            "QHeaderView::section:hover { background-color: #EFF6FF; }"
-        )
+        self.table.setStyleSheet(TABLE_QSS)
         hdr = self.table.horizontalHeader()
         hdr.setStretchLastSection(False)
         hdr.setSectionsClickable(True)
@@ -2984,12 +2818,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_table.verticalHeader().setDefaultSectionSize(25)
         self.video_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.video_table.customContextMenuRequested.connect(self._on_video_table_context_menu)
-        self.video_table.setStyleSheet(
-            "QTableWidget { border: 1px solid #E2E8F0; gridline-color: #F1F5F9; font-size: 12px; }"
-            "QHeaderView::section { background-color: #F8FAFC; color: #1E293B; font-weight: 700; "
-            "border: none; border-bottom: 1.5px solid #CBD5E1; padding: 4px 7px; }"
-            "QHeaderView::section:hover { background-color: #EFF6FF; }"
-        )
+        self.video_table.setStyleSheet(TABLE_QSS)
         vhdr = self.video_table.horizontalHeader()
         vhdr.setStretchLastSection(False)
         vhdr.setSectionsClickable(True)
@@ -3022,7 +2851,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         self.status_summary_label = _ElidedLabel("")
         self.status_summary_label.setStyleSheet(
-            "color: #1E40AF; font-size: 11.5px; font-weight: 600;"
+            f"color: {SLATE_BLUE_ACCENT}; font-size: 11.5px; font-weight: 600;"
         )
         footer_bar.addWidget(self.status_summary_label, 1)
 
@@ -3032,7 +2861,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.shortcut_hint_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         )
-        self.shortcut_hint_label.setStyleSheet("color: #475569; font-size: 11.5px;")
+        self.shortcut_hint_label.setStyleSheet(f"color: {INK_SECONDARY}; font-size: 11.5px;")
         footer_bar.addWidget(self.shortcut_hint_label, 1)
 
         root_layout.addLayout(footer_bar)
@@ -3213,6 +3042,7 @@ class BaleDialog(QtWidgets.QDialog):
                     popup.hide()
         self.scatter_canvas.dispose()
         self.insp_canvas.dispose()
+        clear_icon_cache()
         for worker in (self._active_worker, self._spatial_worker, self._video_worker):
             if worker is not None:
                 if hasattr(worker, "cancel_event"):
@@ -3762,7 +3592,7 @@ class BaleDialog(QtWidgets.QDialog):
             self.insp_canvas._interactive_x_scrub = True
             self.insp_canvas._interactive_y_pick = False
             self.play_clip_btn.setText("▶ Play Focal [Space]")
-            self.play_clip_btn.setStyleSheet(_PLAY_CLIP_SECONDARY_CSS)
+            self.play_clip_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
             self._update_recalc_button_badge()
             self.shortcut_hint_label.setText(
                 "Keys: ↑/↓ Video • Enter Open • Space Play Focal • Click Timeline Scrub • M Expand • R Rescan"
@@ -3771,7 +3601,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
 
         self.play_clip_btn.setText("▶ Play Clip [Space]")
-        self.play_clip_btn.setStyleSheet(_PLAY_CLIP_PRIMARY_CSS)
+        self.play_clip_btn.setStyleSheet(PLAY_CLIP_QUIET_CSS)
         self._update_recalc_button_badge()
         self.shortcut_hint_label.setText(
             "Keys: ↑/↓ Bout • Space Play/Pause • Z Beh • X No Label • C Not • V Examined • N Similar • A Arena • M Expand • ⌘Z Undo"
@@ -4796,18 +4626,15 @@ class BaleDialog(QtWidgets.QDialog):
             if self._video_worker is not None:
                 self.recalc_btn.setEnabled(False)
                 self.recalc_btn.setText("Scanning…")
-                self.recalc_btn.setStyleSheet("")
+                self.recalc_btn.setStyleSheet(RECALC_BUSY_BTN_QSS)
             elif self._external_labels_dirty:
                 self.recalc_btn.setEnabled(True)
                 self.recalc_btn.setText("↻ Rescan (Updated)")
-                self.recalc_btn.setStyleSheet(
-                    "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-                    "padding: 4px 10px; border-radius: 5px; border: 1px solid #93C5FD; }"
-                )
+                self.recalc_btn.setStyleSheet(RECALC_DIRTY_BTN_QSS)
             else:
                 self.recalc_btn.setEnabled(True)
                 self.recalc_btn.setText("↻ Rescan")
-                self.recalc_btn.setStyleSheet("")
+                self.recalc_btn.setStyleSheet(UTIL_BTN_QSS)
             return
 
         self.recalc_btn.setToolTip(
@@ -4816,7 +4643,7 @@ class BaleDialog(QtWidgets.QDialog):
         if self._active_worker is not None:
             self.recalc_btn.setEnabled(False)
             self.recalc_btn.setText("Computing…")
-            self.recalc_btn.setStyleSheet("")
+            self.recalc_btn.setStyleSheet(RECALC_BUSY_BTN_QSS)
             return
         self.recalc_btn.setEnabled(True)
         if self._pending_recalc_count > 0 or self._external_labels_dirty:
@@ -4826,38 +4653,29 @@ class BaleDialog(QtWidgets.QDialog):
                 else " (Updated)"
             )
             self.recalc_btn.setText(f"↻ Recalculate{tag}")
-            self.recalc_btn.setStyleSheet(
-                "QPushButton { background-color: #DBEAFE; color: #1E40AF; font-weight: 700; "
-                "padding: 4px 10px; border-radius: 5px; border: 1px solid #93C5FD; }"
-            )
+            self.recalc_btn.setStyleSheet(RECALC_DIRTY_BTN_QSS)
         else:
             self.recalc_btn.setText("↻ Recalculate")
-            self.recalc_btn.setStyleSheet("")
+            self.recalc_btn.setStyleSheet(UTIL_BTN_QSS)
 
     def _update_cv_badge_from_counts(
         self, cv_groups: int, jabs_met: bool, dual_class_cv_met: bool
     ) -> None:
+        min_tracks = MIN_DUAL_CLASS_CV_TRACKS
+        min_frames = MIN_DUAL_CLASS_FRAMES_PER_TRACK
         if dual_class_cv_met:
             self.cv_badge.setText(f"✓ {cv_groups} CV Tracks")
-            self.cv_badge.setStyleSheet(
-                "padding: 4px 9px; border-radius: 5px; background-color: #DCFCE7; "
-                "color: #166534; font-weight: 700;"
-            )
+            self.cv_badge.setStyleSheet(cv_badge_qss("ok"))
         elif jabs_met:
-            self.cv_badge.setText(f"⚠ {cv_groups}/15 CV Tracks")
-            self.cv_badge.setStyleSheet(
-                "padding: 4px 9px; border-radius: 5px; background-color: #FEF3C7; "
-                "color: #92400E; font-weight: 700;"
-            )
+            self.cv_badge.setText(f"⚠ {cv_groups}/{min_tracks} CV Tracks")
+            self.cv_badge.setStyleSheet(cv_badge_qss("warn"))
         else:
             self.cv_badge.setText(f"✗ {cv_groups} CV Tracks")
-            self.cv_badge.setStyleSheet(
-                "padding: 4px 9px; border-radius: 5px; background-color: #FEE2E2; "
-                "color: #991B1B; font-weight: 700;"
-            )
+            self.cv_badge.setStyleSheet(cv_badge_qss("error"))
         self.cv_badge.setToolTip(
-            f"{cv_groups} CV group(s) contain ≥20 labeled frames of each class.\n"
-            "JABS requires ≥20 frames per class in ≥2 groups to Train; ≥15 dual-class groups recommended (Dual-Class CV)."
+            f"{cv_groups} CV group(s) contain ≥{min_frames} labeled frames of each class.\n"
+            f"JABS requires ≥{min_frames} frames per class in ≥2 groups to Train; "
+            f"≥{min_tracks} dual-class groups recommended (Dual-Class CV)."
         )
 
     def _skipped_cache_notice(self, report: BaleReport | None) -> str | None:
@@ -5074,8 +4892,8 @@ class BaleDialog(QtWidgets.QDialog):
             )
         )
 
-    def _describe_bout_issue(self, b_idx: int) -> tuple[str, str, str, str]:
-        """Return `(issue_badge, suggested_fix, plain_diagnosis, accent_hex)` for `b_idx`."""
+    def _describe_bout_issue(self, b_idx: int) -> tuple[str, str, str, IssueSeverity]:
+        """Return `(issue_badge, suggested_fix, plain_diagnosis, severity)` for `b_idx`."""
         assert self._report is not None
         rec = self._report.feature_matrix.records[b_idx]
         diag = self._report.diagnostics
@@ -5093,13 +4911,13 @@ class BaleDialog(QtWidgets.QDialog):
                     "○ No Label",
                     saved_txt,
                     f"{saved_txt}. Saved as examined for this project — press [V] to unmark or [Z]/[C] to label.",
-                    "#475569",
+                    "neutral",
                 )
             return (
                 "✓ Saved",
                 saved_txt,
                 f"{saved_txt}. Annotation saved to disk and synced with the JABS timeline.",
-                "#15803D",
+                "ok",
             )
 
         conf = float(diag.confusion_scores[b_idx])
@@ -5161,7 +4979,7 @@ class BaleDialog(QtWidgets.QDialog):
                     f"Predicted boundary/halo fragment ({rec.duration_frames}f / {rec.duration_frames / 30.0:.2f}s, "
                     f"{dist_txt}, mean P={mean_p:.2f}). Useful for refining bout beginnings & ends — "
                     f"press [Z] to extend {rec.class_name}, [X] for No Label, [C] for {opp_name}, or [V] to mark Examined.",
-                    "#7C3AED",
+                    "tag",
                 )
             if conf >= 0.65 and knn_dis >= 0.50:
                 alt_knn = knn_alt or opp_name
@@ -5175,7 +4993,7 @@ class BaleDialog(QtWidgets.QDialog):
                     fix_txt,
                     f"Suspect prediction \u2014 predicted {rec.class_name} (mean P={mean_p:.2f}), "
                     f"but {round(knn_dis * 7)}/7 nearest human-labeled bouts are {alt_knn}.",
-                    "#B91C1C",
+                    "error",
                 )
             if rec.postproc_fragility >= 0.35:
                 return (
@@ -5183,7 +5001,7 @@ class BaleDialog(QtWidgets.QDialog):
                     "Play Clip & Confirm [Z] or Split",
                     f"Post-processing stitched across raw frame dropouts ({int(rec.postproc_fragility * 100)}% gap frames). "
                     "Play clip [Space] to verify whether this is one continuous bout.",
-                    "#D97706",
+                    "warn",
                 )
             if float(diag.ood_scores[b_idx]) >= 0.85:
                 return (
@@ -5191,7 +5009,7 @@ class BaleDialog(QtWidgets.QDialog):
                     "Confirm [Z], No Label [X], or Reject [C]",
                     f"Unusual kinematics outside current training coverage ({feat_snippet}). "
                     "Labeling this bout will expand classifier generalization.",
-                    "#D97706",
+                    "warn",
                 )
             alt_pred = oof_alt or knn_alt
             uncertain_diag = (
@@ -5205,7 +5023,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"Uncertain ({round(conf * 100)}%)",
                 f"Confirm {rec.class_name} [Z], Skip [X], or Not [C]",
                 uncertain_diag,
-                "#1E40AF",
+                "info",
             )
 
         # Labeled bout in Sub-Types mode
@@ -5222,14 +5040,14 @@ class BaleDialog(QtWidgets.QDialog):
                     "Play Clip to Inspect",
                     f"Kinematic outlier ({votes}/5 metrics) in Sub-Type Cluster C{cid}. "
                     f"Deviates most on {feat_snippet}.",
-                    "#D97706",
+                    "warn",
                 )
             return (
                 f"Cluster C{cid}",
                 f"Sub-type signature: {c_desc[:42]}",
                 f"Assigned to behavioral Sub-Type Cluster C{cid} (of {emb.optimal_k}). "
                 f"Defining kinematics: {c_desc}.",
-                "#0F766E",
+                "ok",
             )
 
         # Labeled bout in Audit mode
@@ -5248,7 +5066,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"Likely mislabeled ({round(conf * 100)}% disagreement) \u2014 out-of-fold classifier "
                 f"and {round(knn_dis * 7)}/7 similar bouts indicate {target_lbl}. "
                 f"{fix_hint}, clear [X], or keep {rec.class_name}.",
-                "#B91C1C",
+                "error",
             )
         if trim is not None and trans >= 0.50:
             keep_key = "Z" if rec.is_positive else "C"
@@ -5257,7 +5075,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"Trim to {trim[0]}\u2013{trim[1]} [T]",
                 f"Sloppy start/end boundary \u2014 frames outside {trim[0]}\u2013{trim[1]} match the opposite state. "
                 f"Press [T] to trim cleanly to {trim[0]}\u2013{trim[1]}, or [{keep_key}] to keep as-is.",
-                "#D97706",
+                "warn",
             )
         if split_f is not None and trans >= 0.50:
             keep_key = "Z" if rec.is_positive else "C"
@@ -5266,7 +5084,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"Split @ frame {split_f}",
                 f"Merged two-state bout \u2014 behavior shifts sharply near frame {split_f}. "
                 f"Click Split to separate at frame {split_f}, or [{keep_key}] to keep as-is.",
-                "#D97706",
+                "warn",
             )
         if conf >= 0.55:
             target_lbl = mc_alt if mc_alt else (opp_name if rec.is_positive else beh)
@@ -5275,7 +5093,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"Keep {rec.class_name} or Switch ({target_lbl})",
                 f"Borderline grey-zone bout ({round(conf * 100)}% classifier doubt; nearest class: {target_lbl}). "
                 f"Play clip [Space] to keep {rec.class_name} or switch to {target_lbl}.",
-                "#D97706",
+                "warn",
             )
         if votes >= 4:
             keep_key = "Z" if rec.is_positive else "C"
@@ -5284,13 +5102,13 @@ class BaleDialog(QtWidgets.QDialog):
                 f"Keep [{keep_key}] after verifying clip",
                 f"Unusual posture/kinematics ({votes}/5 outlier votes: {feat_snippet}), "
                 f"though classifier agrees with the label. Play clip [Space] and press [{keep_key}] to keep.",
-                "#D97706",
+                "warn",
             )
         return (
             "Clean",
             "No change needed",
             f"Consistent {rec.class_name} bout ({round((1.0 - conf) * 100)}% out-of-fold agreement, Cluster C{cid}).",
-            "#0F766E",
+            "ok",
         )
 
     # ------------------------------------------------------------------
@@ -5554,31 +5372,27 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         """Populate or refresh a single table row in-place with typed sort keys (`< 0.2 ms`)."""
         rec = records[b_idx]
-        issue_badge, suggested_fix, plain_diag, accent_hex = self._describe_bout_issue(b_idx)
+        issue_badge, suggested_fix, plain_diag, severity = self._describe_bout_issue(b_idx)
         prio_score = float(self._bout_priority_score(b_idx))
 
         # Col 0: Priority / Issue (UserRole = b_idx; _SORT_KEY_ROLE = numeric priority)
         it_issue = _SortableTableItem(issue_badge, sort_key=(prio_score, -int(rec.bout_id)))
         it_issue.setData(Qt.ItemDataRole.UserRole, b_idx)
         it_issue.setToolTip(plain_diag)
+        row_sev: IssueSeverity | None = None
         if rec.bout_id in self._unlabeled_bout_ids or rec.source == "unlabeled":
-            it_issue.setBackground(QtGui.QColor("#F1F5F9"))
-            it_issue.setForeground(QtGui.QColor("#475569"))
+            row_sev = "neutral"
         elif (
             rec.bout_id in self._reviewed_bout_ids
             and rec.bout_id not in self._examined_only_bout_ids
         ):
-            it_issue.setBackground(QtGui.QColor("#DCFCE7"))
-            it_issue.setForeground(QtGui.QColor("#166534"))
-        elif accent_hex == "#7C3AED":
-            it_issue.setBackground(QtGui.QColor("#F3E8FF"))
-            it_issue.setForeground(QtGui.QColor("#5B21B6"))
-        elif accent_hex == "#B91C1C":
-            it_issue.setBackground(QtGui.QColor("#FEE2E2"))
-            it_issue.setForeground(QtGui.QColor("#991B1B"))
-        elif accent_hex == "#D97706":
-            it_issue.setBackground(QtGui.QColor("#FEF3C7"))
-            it_issue.setForeground(QtGui.QColor("#92400E"))
+            row_sev = "ok"
+        elif severity in ("tag", "error", "warn"):
+            row_sev = severity
+        if row_sev is not None:
+            sev_style = ISSUE_SEVERITY_STYLES[row_sev]
+            it_issue.setBackground(QtGui.QColor(sev_style.bg_hex))
+            it_issue.setForeground(QtGui.QColor(sev_style.text_hex))
         self.table.setItem(row_idx, 0, it_issue)
 
         # Col 1: Current State with matching JABS color symbol
@@ -6870,9 +6684,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "No bout selected. Pick a bout on the left to inspect its timeline "
                 "and jump the JABS video player to that clip."
             )
-            self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #F8FAFC; border-left: 4px solid #64748B; border-radius: 3px; }"
-            )
+            self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss("neutral"))
         elif (
             self._mode == "predict"
             and self._report is not None
@@ -6887,9 +6699,7 @@ class BaleDialog(QtWidgets.QDialog):
                 f"0 unannotated predicted bouts were found for {scope_lbl} in jabs/predictions/*.h5. "
                 "Run JABS prediction or switch Behavior / Workflow mode."
             )
-            self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #F8FAFC; border-left: 4px solid #64748B; border-radius: 3px; }"
-            )
+            self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss("neutral"))
         else:
             self.card_title_lbl.setText("No bouts in current filter")
             self.card_meta_lbl.setText("Switch to 'All Bouts' below or clear the search filter")
@@ -6897,9 +6707,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "Zero bouts match the active filter. If 'Needs Review (0)' is empty, "
                 "all bouts in this mode look clean!"
             )
-            self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #DCFCE7; border-left: 4px solid #15803D; border-radius: 3px; }"
-            )
+            self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss("ok"))
         self.play_clip_btn.setEnabled(False)
         self.mc_target_lbl.setVisible(False)
         self.target_pos_combo.setVisible(False)
@@ -6973,17 +6781,10 @@ class BaleDialog(QtWidgets.QDialog):
         self.card_meta_lbl.setToolTip(rec.video)
         self.play_clip_btn.setEnabled(True)
 
-        _, _, plain_diag, accent_hex = self._describe_bout_issue(b_idx)
+        _, _, plain_diag, severity = self._describe_bout_issue(b_idx)
         if rec.bout_id in self._examined_only_bout_ids:
             plain_diag = f"{plain_diag} (✓ Examined — press [V] or click table tag to unmark.)"
-        bg_hex = (
-            "#FEF2F2"
-            if accent_hex == "#B91C1C"
-            else ("#FFFBEB" if accent_hex == "#D97706" else "#F1F5F9")
-        )
-        self.diagnosis_frame.setStyleSheet(
-            f"QFrame {{ background-color: {bg_hex}; border-left: 4px solid {accent_hex}; border-radius: 3px; }}"
-        )
+        self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss(severity))
         self.diagnosis_lbl.setText(plain_diag)
 
         # Update persistent Examined toggle button across all 3 modes
@@ -6992,21 +6793,13 @@ class BaleDialog(QtWidgets.QDialog):
         self.examine_btn.setEnabled(True)
         if is_already_reviewed:
             self.examine_btn.setText("↺ Unmark [V]")
-            self.examine_btn.setStyleSheet(
-                "QPushButton { background-color: #ECFDF5; color: #065F46; font-weight: 700; "
-                "padding: 5px 9px; border-radius: 5px; border: 1px solid #6EE7B7; }"
-                "QPushButton:hover { background-color: #D1FAE5; }"
-            )
+            self.examine_btn.setStyleSheet(SEEN_ACTIVE_BTN_QSS)
             self.examine_btn.setToolTip(
                 "Clear persistent Examined flag so this bout returns to Needs Review [Key: V]"
             )
         else:
             self.examine_btn.setText("✓ Examined [V]")
-            self.examine_btn.setStyleSheet(
-                "QPushButton { background-color: #FFFFFF; color: #0F766E; font-weight: 600; "
-                "padding: 5px 9px; border-radius: 5px; border: 1px solid #99F6E4; }"
-                "QPushButton:hover { background-color: #F0FDFA; }"
-            )
+            self.examine_btn.setStyleSheet(SECONDARY_ACTION_BTN_QSS)
             self.examine_btn.setToolTip(
                 "Automatically marked when viewed in JABS — click or press [V] to mark/unmark manually (persists across restarts)"
             )
@@ -7406,18 +7199,9 @@ class BaleDialog(QtWidgets.QDialog):
     def _sync_zoom_reset_button(self) -> None:
         is_zoomed = self._scatter_view_limits is not None
         self.map_reset_zoom_btn.setEnabled(is_zoomed)
-        if is_zoomed:
-            self.map_reset_zoom_btn.setStyleSheet(
-                "QPushButton { padding: 2px 7px; border: 1px solid #93C5FD; border-radius: 4px; "
-                "background-color: #DBEAFE; color: #1E40AF; font-weight: 700; font-size: 11.5px; }"
-                "QPushButton:hover { background-color: #BFDBFE; }"
-            )
-        else:
-            self.map_reset_zoom_btn.setStyleSheet(
-                "QPushButton { padding: 2px 7px; border: 1px solid #CBD5E1; border-radius: 4px; "
-                "background-color: #FFFFFF; color: #334155; font-weight: 700; font-size: 11.5px; }"
-                "QPushButton:disabled { color: #CBD5E1; border-color: #E2E8F0; }"
-            )
+        self.map_reset_zoom_btn.setStyleSheet(
+            CLEAR_SEL_PILL_BTN_QSS if is_zoomed else UTIL_BTN_QSS
+        )
 
     def _apply_scatter_zoom_limits(
         self,
@@ -10020,9 +9804,8 @@ class BaleDialog(QtWidgets.QDialog):
                 self.video_table.setItem(row_idx, 0, it_vid)
 
                 # Col 1: Screening Bucket (subtle tint reserved exclusively for this status column)
-                bg_hex, fg_hex, _ = _VIDEO_BUCKET_STYLE.get(
-                    rec.primary_bucket, ("#F8FAFC", "#475569", "#94A3B8")
-                )
+                bkt_sev = _VIDEO_BUCKET_SEVERITY.get(rec.primary_bucket, "neutral")
+                sev_style = ISSUE_SEVERITY_STYLES[bkt_sev]
                 it_bkt = _SortableTableItem(
                     rec.primary_bucket,
                     sort_key=(
@@ -10031,8 +9814,8 @@ class BaleDialog(QtWidgets.QDialog):
                         rec.active_bouts(src),
                     ),
                 )
-                it_bkt.setBackground(QtGui.QColor(bg_hex))
-                it_bkt.setForeground(QtGui.QColor(fg_hex))
+                it_bkt.setBackground(QtGui.QColor(sev_style.bg_hex))
+                it_bkt.setForeground(QtGui.QColor(sev_style.text_hex))
                 bfont = it_bkt.font()
                 bfont.setBold(rec.primary_bucket != "Normal")
                 it_bkt.setFont(bfont)
@@ -10720,9 +10503,7 @@ class BaleDialog(QtWidgets.QDialog):
                 "Zero videos match the active filter. Switch to 'All Videos' "
                 "or uncheck 'Unlabeled Only' to inspect the full project."
             )
-            self.diagnosis_frame.setStyleSheet(
-                "QFrame { background-color: #F8FAFC; border-left: 4px solid #64748B; border-radius: 3px; }"
-            )
+            self.diagnosis_frame.setStyleSheet(diagnosis_banner_qss("neutral"))
             self.play_clip_btn.setEnabled(False)
             self.video_open_btn.setEnabled(False)
             self.video_open_start_btn.setEnabled(False)
@@ -10798,11 +10579,8 @@ class BaleDialog(QtWidgets.QDialog):
         line1 = " • ".join(line1_parts) if line1_parts else "Whole-video summary ready"
         line2 = f"{lbl_summary}  •  {focal_summary}"
 
-        bg_hex, _fg_hex, accent_hex = _VIDEO_BUCKET_STYLE.get(
-            rec.primary_bucket, ("#F1F5F9", "#1E293B", "#1E40AF")
-        )
         self.diagnosis_frame.setStyleSheet(
-            f"QFrame {{ background-color: {bg_hex}; border-left: 4px solid {accent_hex}; border-radius: 3px; }}"
+            diagnosis_banner_qss(_VIDEO_BUCKET_SEVERITY.get(rec.primary_bucket, "info"))
         )
         self.diagnosis_lbl.setText(f"{line1}\n{line2}")
 

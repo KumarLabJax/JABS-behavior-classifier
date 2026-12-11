@@ -42,11 +42,17 @@ def qc_input(
     corners: npt.NDArray[np.float64] | None = None,
     fecal_boli: FecalBoli | None = None,
     frame_count: int | None = None,
+    points: npt.NDArray[np.float32] | None = None,
+    skeleton: str | None = "jabs.mouse12",
+    points_skeleton: str | None = "jabs.mouse12",
 ) -> QCInput:
     """Build a QC input around a ``(frame, keypoint)`` confidence array.
 
     ``corners`` defaults to the first ``corner_count`` points of :data:`ARENA`,
-    and ``frame_count`` to the confidence's length.
+    and ``frame_count`` to the confidence's length. ``points`` are identity 0's
+    ``(frame, keypoint, 2)`` ``(x, y)`` pose points, and ``skeleton`` is
+    recorded only when there is confidence, ``points_skeleton`` only when there
+    are points.
     """
     if frame_count is None:
         frame_count = 0 if confidence is None else confidence.shape[0]
@@ -58,6 +64,9 @@ def qc_input(
         point_valid=point_valid,
         corners=ARENA[:corner_count] if corners is None else corners,
         fecal_boli=fecal_boli,
+        skeleton=skeleton if confidence is not None else None,
+        points=points,
+        points_skeleton=points_skeleton if points is not None else None,
     )
 
 
@@ -96,8 +105,11 @@ def write_single_pose(
     boli: FecalBoli | None = None,
     with_confidence: bool = True,
     coord_order: str = "xy",
+    points: npt.NDArray[np.float32] | None = None,
+    points_coord_order: str = "xy",
+    skeleton: str = "jabs.mouse12",
 ) -> Path:
-    """Write a pose file with confidence, point_valid and, optionally, corners.
+    """Write a pose file with confidence, point_valid and, optionally, points and corners.
 
     Args:
         path: Where to write it.
@@ -113,6 +125,11 @@ def write_single_pose(
         coord_order: The corners' and fecal-boli points' declared coordinate
             order; their data is written as given, so ``"yx"`` data must be
             passed in ``(y, x)``.
+        points: ``(frame, slot, keypoint, coord)`` pose points, or None for no
+            ``jabs.pose.points`` component.
+        points_coord_order: The pose points' declared coordinate order; written
+            as given, like ``coord_order``.
+        skeleton: The id the pose components' skeleton is stored under.
 
     Returns:
         The path.
@@ -128,10 +145,23 @@ def write_single_pose(
             axes=("frame", "slot", "keypoint"),
             data=point_valid,
             missing={"policy": "none"},
-            skeleton="jabs.mouse12",
+            skeleton=skeleton,
             provenance="jabs.pose",
         )
     ]
+    if points is not None:
+        components.append(
+            Component(
+                id="jabs.pose.points",
+                axes=("frame", "slot", "keypoint", "coord"),
+                data=points,
+                missing={"policy": "nan"},
+                units="pixel",
+                coord_order=points_coord_order,
+                skeleton=skeleton,
+                provenance="jabs.pose",
+            )
+        )
     if with_confidence:
         components.append(
             Component(
@@ -140,7 +170,7 @@ def write_single_pose(
                 data=confidence,
                 missing={"policy": "none"},
                 units="unitless",
-                skeleton="jabs.mouse12",
+                skeleton=skeleton,
                 provenance="jabs.pose",
             )
         )
@@ -188,7 +218,7 @@ def write_single_pose(
     pose_file = PoseFile(
         dimensions={"frame": frames, "slot": slots, "identity": identities},
         video=VideoInfo(frame_count=frames, width=800, height=800, fps=fps),
-        skeletons={"jabs.mouse12": MOUSE12},
+        skeletons={skeleton: MOUSE12},
         components=tuple(components),
         provenance=build_sample_pose_file().provenance,
     )

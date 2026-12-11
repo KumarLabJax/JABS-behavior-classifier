@@ -517,8 +517,17 @@ def test_qc_verdict_has_the_umask_mode(tmp_path: Path) -> None:
         (["--fecal-boli-max-outside", "0.1"], "--fecal-boli"),
         (["--fecal-boli-max-decrease", "3"], "--fecal-boli"),
         (["--corners", "--corners-max-deviation", "0.1"], "--corners-aspect-ratio"),
+        (["--max-label-candidates", "5"], "--label-candidates"),
+        (["--label-candidates-skip-seconds", "60"], "--label-candidates"),
     ],
-    ids=["interval", "max-outside", "max-decrease", "max-deviation"],
+    ids=[
+        "interval",
+        "max-outside",
+        "max-decrease",
+        "max-deviation",
+        "max-label-candidates",
+        "label-candidates-skip",
+    ],
 )
 def test_qc_options_without_their_check_exit_2(
     tmp_path: Path, extra: list[str], message: str, capsys: pytest.CaptureFixture[str]
@@ -563,3 +572,94 @@ def test_qc_leaves_the_umask_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert main(["qc", str(pose), "-o", str(tmp_path / "qc_verdict.json")]) == 0
 
     assert calls == []
+
+
+def _pose_with_points(path: Path) -> Path:
+    """Write a 600-frame pose with points and two separate partial-loss events."""
+    frames = 600
+    confidence = np.full((frames, 1, KEYPOINTS), 0.9, dtype=np.float32)
+    confidence[100:130, 0, :2] = 0.1
+    confidence[450, 0, 6:] = 0.1
+    points = np.zeros((frames, 1, KEYPOINTS, 2), dtype=np.float32)
+    points[..., 0] = 200.0
+    points[..., 1] = 300.0
+    return write_single_pose(path, frames=frames, confidence=confidence, points=points)
+
+
+def test_qc_label_candidates(tmp_path: Path) -> None:
+    """``--label-candidates`` adds ranked candidates; ``--max-label-candidates`` bounds them."""
+    pose = _pose_with_points(tmp_path / "pose.h5")
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out), "--label-candidates"]) == 0
+    candidates = json.loads(out.read_text(), parse_constant=pytest.fail)["metrics"][
+        "label_candidates"
+    ]
+    assert [candidate["frame"] for candidate in candidates] == [450, 100]
+    assert candidates[0]["predictions"]["0"]["points"][0] == [200.0, 300.0]
+
+    assert (
+        main(
+            ["qc", str(pose), "-o", str(out), "--label-candidates", "--max-label-candidates", "1"]
+        )
+        == 0
+    )
+    assert len(json.loads(out.read_text())["metrics"]["label_candidates"]) == 1
+
+    skip = ["--label-candidates", "--label-candidates-skip-seconds", "10"]
+    assert main(["qc", str(pose), "-o", str(out), *skip]) == 0
+    assert [c["frame"] for c in json.loads(out.read_text())["metrics"]["label_candidates"]] == [
+        450
+    ]
+
+
+def test_qc_without_label_candidates_has_no_key(tmp_path: Path) -> None:
+    """Without the flag the verdict has no ``label_candidates``."""
+    pose = _pose_with_points(tmp_path / "pose.h5")
+    out = tmp_path / "qc_verdict.json"
+
+    assert main(["qc", str(pose), "-o", str(out)]) == 0
+
+    assert "label_candidates" not in json.loads(out.read_text())["metrics"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "many"])
+def test_qc_bad_max_label_candidates_exits_2(tmp_path: Path, value: str) -> None:
+    """``--max-label-candidates`` must be a positive integer."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(
+            [
+                "qc",
+                str(pose),
+                "-o",
+                str(tmp_path / "v.json"),
+                "--label-candidates",
+                "--max-label-candidates",
+                value,
+            ]
+        )
+
+    assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "soon"])
+def test_qc_bad_label_candidates_skip_exits_2(tmp_path: Path, value: str) -> None:
+    """``--label-candidates-skip-seconds`` must be a non-negative, finite number."""
+    pose = write_single_pose(tmp_path / "pose.h5")
+
+    with pytest.raises(SystemExit) as excinfo:
+        main(
+            [
+                "qc",
+                str(pose),
+                "-o",
+                str(tmp_path / "v.json"),
+                "--label-candidates",
+                "--label-candidates-skip-seconds",
+                value,
+            ]
+        )
+
+    assert excinfo.value.code == 2

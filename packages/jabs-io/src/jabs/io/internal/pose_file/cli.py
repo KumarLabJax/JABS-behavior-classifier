@@ -9,6 +9,7 @@
         [--corners [--corners-aspect-ratio R [--corners-max-deviation F]]]
         [--fecal-boli [--fecal-boli-interval N] [--fecal-boli-max-outside F]
         [--fecal-boli-max-decrease N]]
+        [--label-candidates [--max-label-candidates N] [--label-candidates-skip-seconds S]]
 
 Exit codes: 0 on success, 1 when a conversion is refused, a file has a
 validation error, or ``qc`` cannot read its input, 2 on a usage error
@@ -45,6 +46,7 @@ from jabs.io.internal.pose_file.qc import (
     DEFAULT_THRESHOLD,
     CornerLimits,
     FecalBoliLimits,
+    LabelCandidateLimits,
     PoseQCError,
     qc_pose_file,
 )
@@ -103,6 +105,17 @@ def _fraction(text: str) -> float:
         raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
     if not 0 <= value <= 1:
         raise argparse.ArgumentTypeError(f"{text!r} is not in [0, 1]")
+    return value
+
+
+def _non_negative_float(text: str) -> float:
+    """Parse a non-negative, finite number option value."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a non-negative, finite number")
     return value
 
 
@@ -257,6 +270,35 @@ def _parser() -> argparse.ArgumentParser:
             f"to the next (default: {limits.max_count_decrease})"
         ),
     )
+    candidate_limits = LabelCandidateLimits()
+    qc.add_argument(
+        "--label-candidates",
+        action="store_true",
+        help=(
+            "also list frames worth labeling, best first, each with the pose's prediction "
+            "(metrics.label_candidates)"
+        ),
+    )
+    qc.add_argument(
+        "--max-label-candidates",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "with --label-candidates, list at most this many frames "
+            f"(default: {candidate_limits.max_candidates})"
+        ),
+    )
+    qc.add_argument(
+        "--label-candidates-skip-seconds",
+        type=_non_negative_float,
+        default=None,
+        metavar="S",
+        help=(
+            "with --label-candidates, take no frame from the first S seconds, e.g. while "
+            f"the mouse is placed (default: {candidate_limits.skip_seconds:g})"
+        ),
+    )
     return parser
 
 
@@ -353,8 +395,22 @@ def _qc(args: argparse.Namespace) -> int:
             if args.corners
             else None
         )
+        candidates = (
+            LabelCandidateLimits(
+                **_given(
+                    max_candidates=args.max_label_candidates,
+                    skip_seconds=args.label_candidates_skip_seconds,
+                )
+            )
+            if args.label_candidates
+            else None
+        )
         verdict = qc_pose_file(
-            args.path, threshold=args.threshold, corners=corners, fecal_boli=fecal_boli
+            args.path,
+            threshold=args.threshold,
+            corners=corners,
+            fecal_boli=fecal_boli,
+            candidates=candidates,
         )
         _write_json(verdict, output)
     except (PoseQCError, PoseFileError, NotImplementedError, OSError) as error:
@@ -395,6 +451,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not args.fecal_boli and any(option is not None for option in boli_options):
             parser.error("--fecal-boli-* options need --fecal-boli")
+        candidate_options = (args.max_label_candidates, args.label_candidates_skip_seconds)
+        if not args.label_candidates and any(option is not None for option in candidate_options):
+            parser.error(
+                "--max-label-candidates and --label-candidates-skip-seconds need "
+                "--label-candidates"
+            )
     if args.command == "convert":
         return _convert(args)
     if args.command == "qc":

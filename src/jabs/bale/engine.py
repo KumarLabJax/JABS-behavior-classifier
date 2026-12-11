@@ -12,6 +12,7 @@ from jabs.core.enums import ClassifierMode
 
 from .bout_extractor import collect_labeled_bout_records, extract_bout_feature_matrix
 from .clustering_and_embedding import compute_clustering_and_embedding
+from .comment_tags import load_project_comment_annotations
 from .models import BaleReport, FeatureLens, RepresentationSpace, SubtypeScope
 from .outlier_and_confusion import compute_confusion_and_outliers
 from .prediction_extractor import collect_predicted_bout_records
@@ -198,6 +199,7 @@ def run_bale(
         precomputed_mc_counts_by_behavior=mc_counts_by_behavior,
     )
     timings_ms["cv_guard_ms"] = (time.perf_counter() - t_stage) * 1000.0
+    video_comment_annotations = load_project_comment_annotations(project)
     timings_ms["total_ms"] = (time.perf_counter() - t0) * 1000.0
 
     return BaleReport(
@@ -217,6 +219,7 @@ def run_bale(
         spatial=spatial_res,
         cv_grouping_regex=cv_grouping_regex,
         mc_counts_by_behavior=mc_counts_by_behavior,
+        video_comment_annotations=video_comment_annotations,
     )
 
 
@@ -300,4 +303,5 @@ def recompute_embedding_only(
         spatial=report.spatial,
         cv_grouping_regex=report.cv_grouping_regex,
         mc_counts_by_behavior=report.mc_counts_by_behavior,
+        video_comment_annotations=report.video_comment_annotations,
     )
