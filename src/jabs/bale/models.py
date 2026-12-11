@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+
+if TYPE_CHECKING:
+    from .comment_tags import VideoCommentAnnotation
 
 BoutSource = Literal["labeled", "predicted"]
 RepresentationSpace = Literal["classifier", "unsupervised", "rf_proximity"]
@@ -35,6 +38,8 @@ class BoutRecord:
     postproc_fragility: float = 0.0
     origin_source: BoutSource | None = None
     origin_behavior: str = ""
+    origin_class_name: str = ""
+    origin_is_positive: bool | None = None
     is_label_halo: bool = False
     halo_side: Literal["before", "after", "between", ""] = ""
     halo_distance_frames: int | None = None
@@ -44,6 +49,10 @@ class BoutRecord:
             self.origin_source = self.source
         if not self.origin_behavior:
             self.origin_behavior = self.behavior
+        if not self.origin_class_name:
+            self.origin_class_name = self.class_name
+        if self.origin_is_positive is None:
+            self.origin_is_positive = self.is_positive
 
     @property
     def track_key(self) -> tuple[str, int]:
@@ -175,6 +184,9 @@ class BaleReport:
     cv_grouping_regex: str | None = None
     mc_counts_by_behavior: dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]] | None = (
         None
+    )
+    video_comment_annotations: dict[str, list[VideoCommentAnnotation]] = field(
+        default_factory=dict
     )
 
     def to_dataframe(self, exclude_bout_ids: set[int] | None = None) -> pd.DataFrame:

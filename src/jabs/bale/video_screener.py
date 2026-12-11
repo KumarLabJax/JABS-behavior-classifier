@@ -14,18 +14,20 @@ import math
 import re
 import threading
 import time
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import numpy as np
 import pandas as pd
 
+from jabs.classifier.classifier_utils import LABEL_THRESHOLD as _DUAL_CLASS_FRAME_THRESHOLD
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils import contiguous_true_runs
-from jabs.io.annotations import read_document
+from jabs.project.project import count_behavior_label_blocks
 from jabs.project.track_labels import TrackLabels
 
 from .bout_extractor import (
@@ -33,7 +35,20 @@ from .bout_extractor import (
     resolve_project_video_name,
     strip_known_video_suffix,
 )
+from .comment_tags import (
+    UNTAGGED_FILTER_KEY,
+    VideoCommentAnnotation,
+    build_comment_search_text,
+    load_project_annotation_docs,
+    load_project_comment_annotations,
+    matches_tag_filter,
+)
 from .prediction_extractor import _lookup_identity_arr
+from .relabel_guard import (
+    _project_cv_grouping,
+    summarize_cv_track_counts,
+    summarize_multiclass_counts_by_behavior,
+)
 
 if TYPE_CHECKING:
     from jabs.project import Project
@@ -41,6 +56,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 VideoMetricSource = Literal["predictions", "labels", "predictions_unlabeled"]
+MultiClassCounts: TypeAlias = dict[str, dict[str, dict[int, dict[str, tuple[int, int]]]]]
 VideoScreeningPreset = Literal[
     "all",
     "any_outlier",
@@ -54,6 +70,7 @@ VideoScreeningPreset = Literal[
     "zero_high_conf",
     "unlabeled_with_behavior",
     "labeled_only",
+    "has_comment",
 ]
 
 _DEFAULT_CAGE_RE = re.compile(r"(cage_\d+)", re.IGNORECASE)
@@ -132,30 +149,53 @@ class VideoSummaryRecord:
     # identity -> {class_name: [(s, e), ...]}
     pred_by_class: dict[int, dict[str, list[tuple[int, int]]]] = field(default_factory=dict)
 
+    # Timeline comments & #hashtag annotations attached to this video
+    comment_tags: tuple[str, ...] = ()
+    comment_annotations: tuple[VideoCommentAnnotation, ...] = ()
+    comment_search_text: str = ""
+
     def focal_event_for(
         self,
         preset: VideoScreeningPreset = "all",
         source: VideoMetricSource = "predictions",
+        *,
+        active_tags: set[str] | None = None,
     ) -> VideoFocalEvent:
         """Return the most relevant `(identity, start, end, reason)` anchor for `preset`."""
+        if active_tags:
+            real_tags = active_tags - {UNTAGGED_FILTER_KEY}
+            if real_tags:
+                for ann in self.comment_annotations:
+                    if any(t in real_tags for t in ann.hashtags):
+                        return VideoFocalEvent(
+                            ann.identity if ann.identity is not None else 0,
+                            ann.start,
+                            ann.end,
+                            f"#{ann.tag} ({ann.end - ann.start + 1}f)",
+                        )
+
         if source == "labels":
             if "label" in self.focal_events:
                 return self.focal_events["label"]
+            if "comment" in self.focal_events:
+                return self.focal_events["comment"]
             return VideoFocalEvent(0, 0, 0, "Video start (no human labels)")
 
         key_order: list[str] = []
-        if preset == "low_conf_none":
+        if preset == "has_comment":
+            key_order = ["comment", "default", "low_conf_pos", "low_conf_none", "longest", "label"]
+        elif preset == "low_conf_none":
             key_order = ["low_conf_none", "low_conf_pos", "longest", "default"]
         elif preset == "low_conf_pos":
             key_order = ["low_conf_pos", "low_conf_none", "longest", "default"]
         elif preset == "long_bout":
             key_order = ["longest", "default"]
         elif preset in ("zero_all", "zero_high_conf"):
-            key_order = ["low_conf_none", "label", "default"]
+            key_order = ["low_conf_none", "label", "comment", "default"]
         elif preset == "labeled_only":
             key_order = ["label", "default"]
         else:
-            key_order = ["default", "low_conf_pos", "low_conf_none", "longest", "label"]
+            key_order = ["default", "low_conf_pos", "low_conf_none", "longest", "label", "comment"]
 
         for k in key_order:
             ev = self.focal_events.get(k)
@@ -212,6 +252,9 @@ class VideoScreenerReport:
     has_any_labels: bool
     elapsed_ms: float = 0.0
     thresholds: dict[str, float] = field(default_factory=dict)
+    cv_groups_count: int = 0
+    jabs_threshold_met: bool = False
+    dual_class_cv_met: bool = False
 
     def to_dataframe(self, source: VideoMetricSource = "predictions") -> pd.DataFrame:
         """Export whole-video summary metrics and 50k screening buckets as a DataFrame."""
@@ -277,6 +320,7 @@ class VideoScreenerReport:
                     "primary_bucket": rec.primary_bucket,
                     "outlier_tags": ", ".join(rec.outlier_tags),
                     "outlier_score": round(float(rec.outlier_score), 4),
+                    "hashtags": " ".join(f"#{t}" for t in rec.comment_tags),
                 }
             )
         return pd.DataFrame(rows)
@@ -287,6 +331,10 @@ def _load_video_annotation_details(
     behavior: str | None,
     is_multiclass: bool,
     include_all_multiclass: bool,
+    *,
+    comment_out: dict[str, list[VideoCommentAnnotation]] | None = None,
+    mc_counts_out: MultiClassCounts | None = None,
+    binary_cv_counts_out: dict[tuple[str, int], tuple[int, int]] | None = None,
 ) -> dict[str, dict[int, dict[str, Any]]]:
     """Return per-video, per-identity human label spans and frame counts.
 
@@ -297,15 +345,40 @@ def _load_video_annotation_details(
             "num_frames": int,
         }`
     """
-    project_dir = Path(project.project_paths.project_dir)
-    anno_dir = project_dir / "jabs" / "annotations"
     sm = project.settings_manager
     behavior_names = list(sm.behavior_names)
     eff_beh = behavior or (behavior_names[0] if behavior_names else "")
+    all_mc_behaviors = [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
 
     details: dict[str, dict[int, dict[str, Any]]] = {}
 
+    def _accumulate_fragmented_cv_counts(video_name: str, label_dict: Any) -> None:
+        """Record CV-eligible counts from fragmented `doc['labels']` matching `Project.load_counts`."""
+        if not isinstance(label_dict, dict):
+            return
+        for id_str, beh_map in label_dict.items():
+            try:
+                ident = int(id_str)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(beh_map, dict):
+                continue
+            if is_multiclass:
+                if mc_counts_out is None:
+                    continue
+                for b_key in all_mc_behaviors:
+                    (pos_f, neg_f), _ = count_behavior_label_blocks(beh_map, b_key)
+                    if pos_f > 0 or neg_f > 0:
+                        mc_counts_out.setdefault(b_key, {}).setdefault(video_name, {})[ident] = {
+                            "fragmented_frame_counts": (int(pos_f), int(neg_f))
+                        }
+            elif binary_cv_counts_out is not None and eff_beh:
+                (pos_f, neg_f), _ = count_behavior_label_blocks(beh_map, eff_beh)
+                if pos_f > 0 or neg_f > 0:
+                    binary_cv_counts_out[(video_name, ident)] = (int(pos_f), int(neg_f))
+
     def _merge_label_dict(video_name: str, label_dict: Any, num_frames: int) -> None:
+        """Merge positive and negative spans from `label_dict` into `details`."""
         if not isinstance(label_dict, dict):
             return
         vid_map = details.setdefault(video_name, {})
@@ -357,60 +430,57 @@ def _load_video_annotation_details(
                         else:
                             entry["neg_spans"].append((s, e))
 
+    anno_docs = load_project_annotation_docs(project)
     seen_json_videos: set[str] = set()
-    if anno_dir.is_dir():
-        for anno_path in sorted(anno_dir.glob("*.json")):
-            # Fast-skip excluded videos before parsing JSON on disk
-            cand_name = resolve_project_video_name(project, anno_path.name)
-            if sm.is_video_excluded(cand_name):
-                continue
-            doc = read_document(anno_path)
-            if not doc:
-                continue
-            video_name = resolve_project_video_name(project, anno_path.name, doc=doc)
-            if sm.is_video_excluded(video_name):
-                continue
-            seen_json_videos.add(video_name)
-            n_frames = int(doc.get("num_frames") or 0)
-            lbl_dict = doc.get("unfragmented_labels") or doc.get("labels") or {}
-            _merge_label_dict(video_name, lbl_dict, n_frames)
+    for video_name, doc in sorted(anno_docs.items()):
+        seen_json_videos.add(video_name)
+        n_frames = int(doc.get("num_frames") or 0)
+        lbl_dict = doc.get("unfragmented_labels") or doc.get("labels") or {}
+        _merge_label_dict(video_name, lbl_dict, n_frames)
+        # CV threshold readiness must use fragmented `doc["labels"]`, matching Project.load_counts.
+        _accumulate_fragmented_cv_counts(video_name, doc.get("labels") or {})
+    if comment_out is not None:
+        comment_out.update(load_project_comment_annotations(project, docs=anno_docs))
 
     # Also inspect live/synthetic VideoManager labels if JSON files were not written
-    try:
-        vm = getattr(project, "video_manager", None)
-        load_vl = getattr(vm, "load_video_labels", None) if vm is not None else None
-        raw_videos = getattr(vm, "videos", None) if vm is not None else None
-        if callable(load_vl) and isinstance(raw_videos, list | tuple | set):
-            from jabs.project.video_manager import VideoManager
+    vm = getattr(project, "video_manager", None)
+    load_vl = getattr(vm, "load_video_labels", None) if vm is not None else None
+    raw_videos = getattr(vm, "videos", None) if vm is not None else None
+    if callable(load_vl) and isinstance(raw_videos, list | tuple | set):
+        from jabs.project.video_manager import VideoManager
 
-            is_real_vm = isinstance(vm, VideoManager)
-            for v in raw_videos:
-                v_name = Path(str(v)).name
-                if is_real_vm and v_name in seen_json_videos:
-                    continue
-                try:
-                    vl = load_vl(v_name)
-                except Exception:
-                    continue
-                if vl is None or not hasattr(vl, "iter_identity_behavior_labels"):
-                    continue
-                live_dict: dict[str, dict[str, list[dict[str, Any]]]] = {}
-                # Frame count comes from the VideoLabels, which is what the JSON path
-                # reads too. TrackLabels exposes no frame count, so asking the tracks
-                # for one always yielded 0 and left every live-labeled video with
-                # num_frames == 0.
-                n_frames = int(getattr(vl, "num_frames", 0) or 0)
-                try:
-                    for id_str, beh_key, tl in vl.iter_identity_behavior_labels():
-                        blocks = tl.get_blocks()
-                        if blocks:
-                            live_dict.setdefault(str(id_str), {})[str(beh_key)] = blocks
-                except Exception:
-                    continue
-                if live_dict:
-                    _merge_label_dict(v_name, live_dict, n_frames)
-    except Exception:
-        pass
+        is_real_vm = isinstance(vm, VideoManager)
+        for v in raw_videos:
+            v_name = Path(str(v)).name
+            if is_real_vm and v_name in seen_json_videos:
+                continue
+            try:
+                vl = load_vl(v_name)
+            except (OSError, KeyError, ValueError, RuntimeError):
+                logger.warning("Failed to load live labels for video %s", v_name, exc_info=True)
+                continue
+            if vl is None or not hasattr(vl, "iter_identity_behavior_labels"):
+                continue
+            live_dict: dict[str, dict[str, list[dict[str, Any]]]] = {}
+            # Frame count comes from the VideoLabels, which is what the JSON path
+            # reads too. TrackLabels exposes no frame count, so asking the tracks
+            # for one always yielded 0 and left every live-labeled video with
+            # num_frames == 0.
+            n_frames = int(getattr(vl, "num_frames", 0) or 0)
+            try:
+                for id_str, beh_key, tl in vl.iter_identity_behavior_labels():
+                    blocks = tl.get_blocks()
+                    if blocks:
+                        live_dict.setdefault(str(id_str), {})[str(beh_key)] = blocks
+            except (AttributeError, ValueError, RuntimeError):
+                logger.warning(
+                    "Failed to iterate identity behavior labels for %s", v_name, exc_info=True
+                )
+                continue
+            if live_dict:
+                _merge_label_dict(v_name, live_dict, n_frames)
+                if v_name not in seen_json_videos:
+                    _accumulate_fragmented_cv_counts(v_name, live_dict)
 
     # Deduplicate & sort spans cleanly
     for vid_map in details.values():
@@ -421,6 +491,7 @@ def _load_video_annotation_details(
 
 
 def _spans_to_mask(spans: list[tuple[int, int]], n_frames: int) -> np.ndarray:
+    """Convert inclusive `(start, end)` intervals to a boolean array of length `n_frames`."""
     mask = np.zeros(max(0, int(n_frames)), dtype=bool)
     for s, e in spans:
         lo = max(0, int(s))
@@ -719,16 +790,28 @@ def filter_video_records(
     source: VideoMetricSource = "predictions",
     unlabeled_only: bool = False,
     text_query: str = "",
+    tags: set[str] | None = None,
+    unseen_only: bool = False,
+    seen_videos: AbstractSet[str] | None = None,
+    pinned_todo_videos: AbstractSet[str] | None = None,
 ) -> list[VideoSummaryRecord]:
-    """Filter `records` by 50k screening preset, unlabeled toggle, and text search."""
+    """Filter `records` by screening preset, unlabeled/unseen status, tags, and search."""
     q = text_query.strip().lower()
     out: list[VideoSummaryRecord] = []
     use_pred = source != "labels"
     has_any_e1_frames = any("E1_high_frames" in r.outlier_tags for r in records)
     has_any_e1_bouts = any("E1_high_bouts" in r.outlier_tags for r in records)
+    seen_set = seen_videos or set()
+    pinned_set = pinned_todo_videos or set()
 
     for rec in records:
+        if unseen_only:
+            v_base = Path(str(rec.video)).name
+            if v_base in seen_set and v_base not in pinned_set:
+                continue
         if unlabeled_only and rec.has_labels:
+            continue
+        if not matches_tag_filter(rec.comment_tags, tags):
             continue
         if q:
             hay = " ".join(
@@ -737,12 +820,13 @@ def filter_video_records(
                     rec.cage.lower(),
                     rec.primary_bucket.lower(),
                     " ".join(t.lower() for t in rec.outlier_tags),
+                    rec.comment_search_text,
                 )
             )
             if q not in hay:
                 continue
 
-        tags = set(rec.outlier_tags)
+        outlier_tags = set(rec.outlier_tags)
         f_val = rec.active_frames(source)
         b_val = rec.active_bouts(source)
         is_zero = f_val <= 0 and b_val <= 0
@@ -755,7 +839,7 @@ def filter_video_records(
             keep = True
         elif preset == "any_outlier":
             keep = bool(
-                tags
+                outlier_tags
                 & {
                     "E1_high_frames",
                     "E1_high_bouts",
@@ -769,17 +853,21 @@ def filter_video_records(
                 }
             )
         elif preset == "high_frames":
-            keep = "E1_high_frames" in tags or (f_val > 0 and not has_any_e1_frames)
+            keep = "E1_high_frames" in outlier_tags or (f_val > 0 and not has_any_e1_frames)
         elif preset == "high_bouts":
-            keep = "E1_high_bouts" in tags or (b_val > 0 and not has_any_e1_bouts)
+            keep = "E1_high_bouts" in outlier_tags or (b_val > 0 and not has_any_e1_bouts)
         elif preset == "long_bout":
-            keep = "E2_long_bout" in tags
+            keep = "E2_long_bout" in outlier_tags
         elif preset == "low_conf_pos":
-            keep = use_pred and ("E3a_low_conf_pos" in tags or rec.pred_low_conf_pos_bouts > 0)
+            keep = use_pred and (
+                "E3a_low_conf_pos" in outlier_tags or rec.pred_low_conf_pos_bouts > 0
+            )
         elif preset == "low_conf_none":
-            keep = use_pred and ("E3b_low_conf_none" in tags or rec.pred_low_conf_none_spans > 0)
+            keep = use_pred and (
+                "E3b_low_conf_none" in outlier_tags or rec.pred_low_conf_none_spans > 0
+            )
         elif preset == "fragile":
-            keep = use_pred and any(t.startswith("E4_") for t in tags)
+            keep = use_pred and any(t.startswith("E4_") for t in outlier_tags)
         elif preset == "zero_all":
             keep = is_zero
         elif preset == "zero_high_conf":
@@ -788,7 +876,7 @@ def filter_video_records(
                 and is_zero
                 and rec.has_predictions
                 and rec.pred_low_conf_none_spans == 0
-                and not any(t.startswith("E4_") for t in tags)
+                and not any(t.startswith("E4_") for t in outlier_tags)
                 and math.isfinite(rec.pred_mean_none_prob)
                 and rec.pred_mean_none_prob >= 0.90
             )
@@ -796,6 +884,8 @@ def filter_video_records(
             keep = (not rec.has_labels) and (rec.pred_pos_frames > 0 or rec.pred_bout_count > 0)
         elif preset == "labeled_only":
             keep = rec.has_labels
+        elif preset == "has_comment":
+            keep = bool(rec.comment_tags)
         else:
             keep = True
 
@@ -842,6 +932,7 @@ def summarize_project_videos(
     seen_stems: set[str] = set()
 
     def _add_video(v_name: str) -> None:
+        """Register one non-excluded video filename unless its stem is already listed."""
         if not v_name or sm.is_video_excluded(v_name):
             return
         stem = strip_known_video_suffix(v_name)
@@ -850,19 +941,32 @@ def summarize_project_videos(
         seen_stems.add(stem)
         all_videos_ordered.append(v_name)
 
-    try:
-        for v in getattr(project.video_manager, "videos", []) or []:
+    vm_obj = getattr(project, "video_manager", None)
+    raw_vm_videos = getattr(vm_obj, "videos", None) if vm_obj is not None else None
+    if isinstance(raw_vm_videos, list | tuple | set):
+        for v in raw_vm_videos:
             _add_video(Path(str(v)).name)
-    except Exception:
-        pass
 
+    comment_anns_by_video: dict[str, list[VideoCommentAnnotation]] = {}
+    all_mc_behaviors = (
+        [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)] if is_multiclass else []
+    )
+    mc_counts_by_behavior: MultiClassCounts | None = {} if is_multiclass else None
+    binary_cv_counts_raw: dict[tuple[str, int], tuple[int, int]] | None = (
+        None if is_multiclass else {}
+    )
     anno_details = _load_video_annotation_details(
         project,
         active_behavior if not eff_all_mc else None,
         is_multiclass,
         eff_all_mc,
+        comment_out=comment_anns_by_video,
+        mc_counts_out=mc_counts_by_behavior,
+        binary_cv_counts_out=binary_cv_counts_raw,
     )
     for v_name in sorted(anno_details.keys()):
+        _add_video(v_name)
+    for v_name in sorted(comment_anns_by_video.keys()):
         _add_video(v_name)
 
     pred_dir = project_dir / "jabs" / "predictions"
@@ -876,6 +980,11 @@ def summarize_project_videos(
     all_videos_ordered.sort()
 
     records: list[VideoSummaryRecord] = []
+    cv_track_counts: dict[tuple[str, int], tuple[int, int]] = (
+        {k: counts for k, counts in binary_cv_counts_raw.items() if not sm.is_video_excluded(k[0])}
+        if binary_cv_counts_raw is not None
+        else {}
+    )
     has_any_preds = False
     has_any_labels = False
 
@@ -888,6 +997,28 @@ def summarize_project_videos(
         )
         vid_stem = strip_known_video_suffix(video_name)
         vid_anno = anno_details.get(video_name, {})
+        v_comments = comment_anns_by_video.get(video_name, [])
+        if v_comments:
+            rec.comment_annotations = tuple(v_comments)
+            seen_ctags: set[str] = set()
+            ordered_ctags: list[str] = []
+            for ann in v_comments:
+                for ht in ann.hashtags:
+                    if ht not in seen_ctags:
+                        seen_ctags.add(ht)
+                        ordered_ctags.append(ht)
+            rec.comment_tags = tuple(ordered_ctags)
+            rec.comment_search_text = build_comment_search_text(v_comments)
+            first_ann = v_comments[0]
+            rec.focal_events["comment"] = VideoFocalEvent(
+                first_ann.identity if first_ann.identity is not None else 0,
+                first_ann.start,
+                first_ann.end,
+                f"#{first_ann.tag} ({first_ann.end - first_ann.start + 1}f)",
+            )
+            max_comment_end = max(int(ann.end) + 1 for ann in v_comments)
+            if max_comment_end > rec.max_track_frames:
+                rec.max_track_frames = max_comment_end
 
         # Track-level human label accumulation
         label_identities: set[int] = set()
@@ -908,7 +1039,26 @@ def summarize_project_videos(
             rec.label_neg_frames += neg_f
             rec.label_pos_bouts += len(pos_spans)
             rec.label_neg_bouts += len(neg_spans)
-            if pos_f >= 10 and neg_f >= 10:
+            if is_multiclass and mc_counts_by_behavior is not None:
+                is_cv_track = bool(all_mc_behaviors) and all(
+                    mc_counts_by_behavior.get(b_name, {})
+                    .get(video_name, {})
+                    .get(int(ident), {})
+                    .get("fragmented_frame_counts", (0, 0))[0]
+                    >= _DUAL_CLASS_FRAME_THRESHOLD
+                    for b_name in all_mc_behaviors
+                )
+            else:
+                frag_pos, frag_neg = (
+                    binary_cv_counts_raw.get((video_name, int(ident)), (0, 0))
+                    if binary_cv_counts_raw is not None
+                    else (0, 0)
+                )
+                is_cv_track = (
+                    frag_pos >= _DUAL_CLASS_FRAME_THRESHOLD
+                    and frag_neg >= _DUAL_CLASS_FRAME_THRESHOLD
+                )
+            if is_cv_track:
                 rec.label_dual_class_tracks += 1
             if pos_spans:
                 longest_s, longest_e = max(pos_spans, key=lambda se: se[1] - se[0] + 1)
@@ -981,7 +1131,10 @@ def summarize_project_videos(
                     preds_dict, probs_dict, post_dict, class_names = (
                         project.prediction_manager.load_multiclass_predictions(video_name)
                     )
-                except Exception:
+                except (OSError, KeyError, ValueError, RuntimeError):
+                    logger.debug(
+                        "No multiclass predictions readable for %s", video_name, exc_info=True
+                    )
                     preds_dict = {}
 
                 if preds_dict and class_names:
@@ -1259,7 +1412,13 @@ def summarize_project_videos(
                     preds_dict_b, probs_dict_b, post_dict_b = (
                         project.prediction_manager.load_predictions(video_name, active_behavior)
                     )
-                except Exception:
+                except (OSError, KeyError, ValueError, RuntimeError):
+                    logger.debug(
+                        "No binary predictions readable for %s (%s)",
+                        video_name,
+                        active_behavior,
+                        exc_info=True,
+                    )
                     preds_dict_b = {}
 
                 if preds_dict_b:
@@ -1511,8 +1670,8 @@ def summarize_project_videos(
                 f"Near-miss Not-Behavior span (P(None)={mpn:.2f}, {b_e - b_s + 1}f)",
             )
 
-        # Default jump anchor: prioritize low-conf Behavior -> Near-miss None -> Longest bout -> Label -> Frame 0
-        for pref_k in ("low_conf_pos", "low_conf_none", "longest", "label"):
+        # Default jump anchor: prioritize low-conf Behavior -> Near-miss None -> Longest bout -> Label -> Comment -> Frame 0
+        for pref_k in ("low_conf_pos", "low_conf_none", "longest", "label", "comment"):
             if pref_k in rec.focal_events:
                 rec.focal_events["default"] = rec.focal_events[pref_k]
                 break
@@ -1528,6 +1687,19 @@ def summarize_project_videos(
     if eff_source != "labels" and not has_any_preds and has_any_labels:
         eff_source = "labels"
     thresholds = classify_video_outliers(records, source=eff_source)
+    if is_multiclass and mc_counts_by_behavior is not None:
+        cv_groups_count, jabs_threshold_met, dual_class_cv_met, _ = (
+            summarize_multiclass_counts_by_behavior(
+                project, active_behavior, mc_counts_by_behavior
+            )
+        )
+    else:
+        cv_strategy, cv_regex = _project_cv_grouping(project)
+        cv_groups_count, jabs_threshold_met, dual_class_cv_met = summarize_cv_track_counts(
+            cv_track_counts,
+            cv_grouping_strategy=cv_strategy,
+            cv_grouping_regex=cv_regex,
+        )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return VideoScreenerReport(
@@ -1541,4 +1713,39 @@ def summarize_project_videos(
         has_any_labels=has_any_labels,
         elapsed_ms=elapsed_ms,
         thresholds=thresholds,
+        cv_groups_count=cv_groups_count,
+        jabs_threshold_met=jabs_threshold_met,
+        dual_class_cv_met=dual_class_cv_met,
     )
+
+
+def collect_video_panel_spans(
+    rec: VideoSummaryRecord,
+    *,
+    source: VideoMetricSource = "predictions",
+) -> list[tuple[int, int, int, str]]:
+    """Collect sorted ``(identity, start_frame, end_frame, kind)`` spans shown on a video panel.
+
+    Args:
+        rec: Whole-video screening record holding track spans and comment annotations.
+        source: Active metric view (``"labels"`` omits predicted spans; ``"predictions"``
+            and ``"predictions_unlabeled"`` include both predicted and labeled spans).
+
+    Returns:
+        Sorted list of ``(identity, start_frame, end_frame, kind)`` tuples ready for
+        TSV clipboard export.
+    """
+    spans: list[tuple[int, int, int, str]] = []
+    for ident, sp in sorted(rec.track_spans.items()):
+        if source != "labels":
+            for s, e in sp.get("pred_pos", []):
+                spans.append((int(ident), int(s), int(e), "Predicted"))
+        for s, e in sp.get("label_pos", []):
+            spans.append((int(ident), int(s), int(e), "Pos Label"))
+        for s, e in sp.get("label_neg", []):
+            spans.append((int(ident), int(s), int(e), "Neg Label"))
+    for ann in rec.comment_annotations:
+        ident_val = int(ann.identity) if ann.identity is not None else 0
+        spans.append((ident_val, int(ann.start), int(ann.end), "Comment"))
+    spans.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return spans

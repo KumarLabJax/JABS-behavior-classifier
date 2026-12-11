@@ -14,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 
 from jabs.bale.models import BaleReport
+from jabs.bale.plot_style import BALE_MPL_RC
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -328,11 +329,12 @@ def draw_arena_static_landmarks(
         ax.plot(
             pts[:, 0],
             pts[:, 1],
-            color="#D97706",
+            color="#475569",
+            linestyle="--",
             linewidth=1.8,
             marker="s" if len(hopper) < 3 else None,
             markersize=5.0,
-            alpha=0.9,
+            alpha=0.92,
             zorder=1.5,
             label="Food Hopper",
         )
@@ -357,11 +359,12 @@ def export_bale_summary_figure(
     out_png: Path | str,
     out_svg: Path | str | None = None,
     projection: str = "pca",
+    exclude_bout_ids: set[int] | None = None,
 ) -> tuple[Path, Path]:
     """Export a publication-grade 4-panel BALE (Bout & Label Explorer) summary figure (`.png` + `.svg`).
 
     Follows the restrained scientific design system:
-    - Compact `14.0 x 8.8 in` canvas with large `Arial`/`Helvetica` typography
+    - Compact `14.0 x 8.8 in` canvas with the shared cross-platform `BALE_MPL_RC` font stack
     - Editable vector `<text>` elements in `.svg` (`svg.fonttype = 'none'`, `pdf.fonttype = 42`)
     - Restrained Navy (`#1E40AF`), Slate Teal (`#0F766E`), and Crimson (`#B91C1C`) palette
     """
@@ -370,9 +373,8 @@ def export_bale_summary_figure(
     png_path.parent.mkdir(parents=True, exist_ok=True)
     svg_path.parent.mkdir(parents=True, exist_ok=True)
 
-    rc_overrides = {
-        "font.family": "sans-serif",
-        "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+    rc_overrides: dict[str, object] = {
+        **BALE_MPL_RC,
         "font.size": 12.0,
         "axes.titlesize": 14.5,
         "axes.titleweight": "bold",
@@ -392,7 +394,20 @@ def export_bale_summary_figure(
     fm = report.feature_matrix
     diag = report.diagnostics
     emb = report.embedding
-    records = fm.records
+    all_records = fm.records
+    n_all = len(all_records)
+    excl_ids = exclude_bout_ids or set()
+    keep_mask = np.array([r.bout_id not in excl_ids for r in all_records], dtype=bool)
+    records = [r for r, keep in zip(all_records, keep_mask, strict=True) if keep]
+    conf_scores = _filter_aligned_array(
+        diag.confusion_scores, keep_mask, n_all, "confusion_scores"
+    )
+    out_scores = _filter_aligned_array(diag.outlier_scores, keep_mask, n_all, "outlier_scores")
+    trans_scores = _filter_aligned_array(
+        diag.transition_scores, keep_mask, n_all, "transition_scores"
+    )
+    cluster_labels = _filter_aligned_array(emb.cluster_labels, keep_mask, n_all, "cluster_labels")
+    beh_title = "All Classes" if report.include_all_multiclass else report.behavior
 
     import matplotlib
     from matplotlib.backends.backend_agg import FigureCanvasAgg
@@ -407,7 +422,7 @@ def export_bale_summary_figure(
         n_labeled = sum(1 for r in records if r.source == "labeled")
         n_pred = sum(1 for r in records if r.source == "predicted")
         fig.suptitle(
-            f"BALE - Bout & Label Explorer — {report.behavior} "
+            f"BALE - Bout & Label Explorer — {beh_title} "
             f"({n_labeled} Labeled, {n_pred} Predicted | {report.cv_groups_count} CV Groups)",
             y=0.965,
             color="#0F172A",
@@ -419,7 +434,7 @@ def export_bale_summary_figure(
         if is_spatial:
             sp = report.spatial
             assert sp is not None
-            coords = sp.coords_xy
+            coords = _filter_aligned_array(sp.coords_xy, keep_mask, n_all, "spatial.coords_xy")
             unit_lbl = "normalized" if sp.normalized else "px"
             xlab, ylab = f"Arena X ({unit_lbl})", f"Arena Y ({unit_lbl})"
             w_bound = sp.frame_width or 1.0
@@ -437,13 +452,19 @@ def export_bale_summary_figure(
                 )
             draw_arena_static_landmarks(ax_a, sp.static_objects)
         elif projection == "tsne" and emb.coords_tsne_2d is not None:
-            coords = emb.coords_tsne_2d
+            coords = _filter_aligned_array(
+                emb.coords_tsne_2d, keep_mask, n_all, "emb.coords_tsne_2d"
+            )
             xlab, ylab = "t-SNE Dim 1", "t-SNE Dim 2"
         elif projection == "mds" and emb.coords_mds_2d is not None:
-            coords = emb.coords_mds_2d
+            coords = _filter_aligned_array(
+                emb.coords_mds_2d, keep_mask, n_all, "emb.coords_mds_2d"
+            )
             xlab, ylab = "MDS / PCoA Axis 1", "MDS / PCoA Axis 2"
         else:
-            coords = emb.coords_pca_2d
+            coords = _filter_aligned_array(
+                emb.coords_pca_2d, keep_mask, n_all, "emb.coords_pca_2d"
+            )
             v1, v2 = emb.pca_explained_variance_ratio
             xlab = f"PC1 ({v1 * 100:.1f}% var)"
             ylab = f"PC2 ({v2 * 100:.1f}% var)"
@@ -455,7 +476,7 @@ def export_bale_summary_figure(
         )
         is_pos = np.array([r.is_positive for r in records], dtype=bool)
         is_pred = np.array([r.source == "predicted" for r in records], dtype=bool)
-        is_suspect = diag.confusion_scores >= 0.70
+        is_suspect = conf_scores >= 0.70
 
         lbl_pos = finite_xy & (~is_pred) & is_pos
         lbl_neg = finite_xy & (~is_pred) & (~is_pos)
@@ -468,7 +489,7 @@ def export_bale_summary_figure(
                 alpha=0.82,
                 edgecolors="#FFFFFF",
                 linewidths=0.6,
-                label=f"Labeled {report.behavior} (n={int(np.sum(lbl_pos))})",
+                label=f"Labeled {beh_title} (n={int(np.sum(lbl_pos))})",
             )
         if np.any(lbl_neg):
             ax_a.scatter(
@@ -515,7 +536,8 @@ def export_bale_summary_figure(
             ax_a.set_xlim(0.0, w_bound)
             ax_a.set_ylim(h_bound, 0.0)
             ax_a.set_aspect("equal", adjustable="box")
-            n_mapped = int(np.sum(sp.valid_mask))
+            sp_valid = _filter_aligned_array(sp.valid_mask, keep_mask, n_all, "spatial.valid_mask")
+            n_mapped = int(np.sum(sp_valid))
             ax_a.set_title(
                 f"A. Arena Spatial Map ({n_mapped}/{len(records)} mapped)",
                 loc="left",
@@ -547,8 +569,8 @@ def export_bale_summary_figure(
 
         if np.any(~is_pred):
             ax_b.scatter(
-                diag.confusion_scores[~is_pred],
-                diag.outlier_scores[~is_pred],
+                conf_scores[~is_pred],
+                out_scores[~is_pred],
                 c=np.where(is_pos[~is_pred], "#1E40AF", "#0F766E"),
                 s=44,
                 alpha=0.80,
@@ -558,8 +580,8 @@ def export_bale_summary_figure(
             )
         if np.any(is_pred):
             ax_b.scatter(
-                diag.confusion_scores[is_pred],
-                diag.outlier_scores[is_pred],
+                conf_scores[is_pred],
+                out_scores[is_pred],
                 facecolors="#FEE2E2",
                 edgecolors="#B91C1C",
                 marker="^",
@@ -636,7 +658,22 @@ def export_bale_summary_figure(
         # Panel D: Sub-Type Cluster Feature Profile (or Transition Score Histogram)
         ax_d = axes[1, 1]
         if emb.cluster_z_matrix is not None and emb.cluster_z_matrix.size > 0:
-            zmat = emb.cluster_z_matrix[:, : min(6, emb.cluster_z_matrix.shape[1])]
+            raw_zmat = emb.cluster_z_matrix[:, : min(6, emb.cluster_z_matrix.shape[1])]
+            all_unique_cl = sorted(int(c) for c in np.unique(emb.cluster_labels))[
+                : raw_zmat.shape[0]
+            ]
+            active_rows = [
+                (r_i, c_id, int(np.sum(cluster_labels == c_id)))
+                for r_i, c_id in enumerate(all_unique_cl)
+                if int(np.sum(cluster_labels == c_id)) > 0
+            ]
+        else:
+            raw_zmat = np.empty((0, 0), dtype=np.float32)
+            active_rows = []
+
+        if active_rows:
+            kept_row_idx = [r_i for r_i, _c_id, _cnt in active_rows]
+            zmat = raw_zmat[kept_row_idx, :]
             fnames = [
                 _format_feature_name(n, max_len=22)
                 for n in emb.cluster_z_feature_names[: zmat.shape[1]]
@@ -648,11 +685,7 @@ def export_bale_summary_figure(
                 vmax=2.5,
                 aspect="auto",
             )
-            unique_cl = sorted(np.unique(emb.cluster_labels))
-            cl_labels_y = [
-                f"C{c_id} (n={int(np.sum(emb.cluster_labels == c_id))})"
-                for c_id in unique_cl[: zmat.shape[0]]
-            ]
+            cl_labels_y = [f"C{c_id} (n={cnt})" for _r_i, c_id, cnt in active_rows]
             ax_d.set_yticks(range(zmat.shape[0]))
             ax_d.set_yticklabels(cl_labels_y)
             ax_d.set_xticks(range(len(fnames)))
@@ -672,13 +705,13 @@ def export_bale_summary_figure(
                         color=txt_color,
                     )
             ax_d.set_title(
-                f"D. Sub-Type Cluster Profiles (k={emb.optimal_k}, Sil={emb.silhouette:.2f})",
+                f"D. Sub-Type Cluster Profiles (k={len(active_rows)}, Sil={emb.silhouette:.2f})",
                 loc="left",
                 color="#0F172A",
             )
             fig.colorbar(im, ax=ax_d, fraction=0.04, pad=0.03, label="Median Z-Score")
         else:
-            ax_d.hist(diag.transition_scores, bins=15, color="#475569", edgecolor="#FFFFFF")
+            ax_d.hist(trans_scores, bins=15, color="#475569", edgecolor="#FFFFFF")
             ax_d.set_title(
                 "D. Boundary Slop / Transition Score Distribution", loc="left", color="#0F172A"
             )
@@ -691,3 +724,15 @@ def export_bale_summary_figure(
         fig.savefig(svg_path, bbox_inches="tight")
 
     return png_path, svg_path
+
+
+def _filter_aligned_array(
+    arr: np.ndarray, keep_mask: np.ndarray, expected_len: int, name: str
+) -> np.ndarray:
+    """Slice `arr` by `keep_mask` or raise `ValueError` when length mismatches `expected_len`."""
+    arr_np = np.asarray(arr)
+    if len(arr_np) != expected_len:
+        raise ValueError(
+            f"{name} length ({len(arr_np)}) does not match bout records length ({expected_len})"
+        )
+    return arr_np[keep_mask]
