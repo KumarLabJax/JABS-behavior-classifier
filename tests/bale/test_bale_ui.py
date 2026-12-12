@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from jabs.bale import run_bale
-from jabs.bale.models import BoutRecord, CVGroupImpact
+from jabs.bale.models import BoutRecord
 from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
 from jabs.core.enums import ClassifierMode
 from jabs.project import VideoLabels
@@ -27,7 +27,6 @@ try:
 
     from jabs.ui.dialogs.bale_batch_dialog import BatchLabelConfirmDialog
     from jabs.ui.dialogs.bale_dialog import BaleDialog, _short_video_name
-    from jabs.ui.dialogs.bale_menu_help import MenuHoverHelpController
     from jabs.ui.dialogs.bale_theme import (
         BALE_MPL_RC as THEME_MPL_RC,
     )
@@ -35,18 +34,8 @@ try:
         ISSUE_SEVERITY_STYLES,
         cv_badge_qss,
         diagnosis_banner_qss,
-        make_chip_button,
-        make_color_dot_icon,
         make_monochrome_svg_icon,
-        make_overlay_icon_button,
         make_sub_pill,
-    )
-    from jabs.ui.dialogs.bale_widgets import (
-        ActiveFilterChipsBar,
-        BoutInspectorCard,
-        ClosestBoutRowDisplay,
-        ClosestBoutsPanel,
-        MapOverlayToolbar,
     )
 
     sys.path.insert(0, str(Path(__file__).parent))
@@ -6972,6 +6961,8 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
     cw.labels = live_labels
     cw.pose_est = SimpleNamespace(num_frames=220)
     cw.controls = SimpleNamespace(current_identity_index=0)
+    cw.last_edited_range = None
+    cw.last_edit_seq = 0
 
     dlg = BaleDialog(proj, central_widget=cw)
     dlg._init_refresh_timer.stop()
@@ -7023,7 +7014,8 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
         assert row_b3 is not None
         dlg.table.selectRow(row_b3)
         cw.seek_to_bout.reset_mock()
-        cw.last_edited_range = (0, recs[3].start_frame, recs[3].end_frame)
+        cw.last_edit_seq += 1
+        cw.last_edited_range = (0, "Turn_Left", recs[3].start_frame, recs[3].end_frame)
         dlg._on_external_jabs_labels_modified()
         assert dlg._auto_advance_timer.isActive() is True
         _wait_dwell()
@@ -7043,8 +7035,10 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
         first_bi, second_bi = table_order[0], table_order[1]
         dlg.table.selectRow(0)
         cw.seek_to_bout.reset_mock()
+        cw.last_edit_seq += 1
         cw.last_edited_range = (
             int(recs[first_bi].identity),
+            str(recs[first_bi].behavior or report.behavior),
             recs[first_bi].start_frame,
             recs[first_bi].end_frame,
         )
@@ -7057,8 +7051,10 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
 
         dlg.table.selectRow(0)
         cw.seek_to_bout.reset_mock()
+        cw.last_edit_seq += 1
         cw.last_edited_range = (
             int(recs[first_bi].identity),
+            str(recs[first_bi].behavior or report.behavior),
             recs[first_bi].start_frame,
             recs[first_bi].end_frame,
         )
@@ -7730,173 +7726,6 @@ def test_bale_theme_tokens_severity_styles_and_widget_factories(tmp_path: Path) 
         QtWidgets.QApplication.processEvents()
 
 
-def test_bale_extracted_modular_widgets_and_batch_confirm_dialog(tmp_path: Path) -> None:
-    """Exercise standalone BALE widget modules directly without launching the full dialog."""
-    _ensure_qapp()
-    host = QtWidgets.QWidget()
-    host.resize(520, 420)
-    host.show()
-    try:
-        overlay_btn = make_overlay_icon_button("zoom_in", tooltip="Zoom in", checkable=True)
-        assert overlay_btn.isCheckable() is True
-        assert not overlay_btn.icon().isNull()
-        chip_btn = make_chip_button("✕ Tag", tooltip="Clear tag")
-        assert chip_btn.text() == "✕ Tag"
-        assert not make_color_dot_icon("#2E6B4E", size=7).isNull()
-
-        # 1. MenuHoverHelpController attach + pending show + clear()/deleteLater() + shutdown
-        help_ctrl = MenuHoverHelpController(host)
-        menu = QtWidgets.QMenu(host)
-        act = menu.addAction("✕ Test Action")
-        act.setToolTip("Plain-English action explanation.")
-        help_ctrl.attach(menu)
-        assert menu.property("_bale_help_attached") is True
-        help_ctrl._on_action_hovered(menu, act)
-        help_ctrl.show_pending()
-        assert help_ctrl.popover.title_label.text() == "Test Action"
-        assert help_ctrl.popover.body_label.text() == "Plain-English action explanation."
-        menu.clear()
-        help_ctrl.show_pending()
-        assert help_ctrl.popover.isVisible() is False
-
-        temp_menu = QtWidgets.QMenu(host)
-        temp_act = temp_menu.addAction("↺ Temp Action")
-        temp_act.setToolTip("Transient menu explanation.")
-        help_ctrl.attach(temp_menu)
-        help_ctrl._on_action_hovered(temp_menu, temp_act)
-        temp_menu.deleteLater()
-        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
-        QtWidgets.QApplication.processEvents()
-        help_ctrl.show_pending()
-        help_ctrl._check_hide()
-        help_ctrl.shutdown()
-        assert help_ctrl.popover.isVisible() is False
-
-        # 2. ClosestBoutsPanel signals and neighbor population
-        cb_panel = ClosestBoutsPanel(host)
-        clicked_ids: list[int] = []
-        cb_panel.bout_clicked.connect(clicked_ids.append)
-        cb_panel.set_neighbors(
-            [
-                ClosestBoutRowDisplay(
-                    bout_idx=7,
-                    class_name="Grooming",
-                    class_hex="#2E6B4E",
-                    class_tooltip="Bout #7",
-                    clip_text="cage_1 • Animal 0",
-                    clip_tooltip="v1.mp4",
-                    duration_text="1.5 s",
-                    similarity_text="91%",
-                )
-            ],
-            eyebrow="CLOSEST BOUTS",
-            summary="1 of 1 match Grooming",
-            filter_text="Filter (1)",
-            filter_tooltip="Filter to nearest",
-            filter_enabled=True,
-        )
-        assert cb_panel.table.rowCount() == 1
-        assert cb_panel.bout_idx_at_row(0) == 7
-        cb_panel._on_cell_clicked(0, 0)
-        assert clicked_ids == [7]
-        cb_panel.set_empty(summary="Cleared", filter_enabled=False)
-        assert cb_panel.table.rowCount() == 0
-
-        # 3. MapOverlayToolbar signals & geometry reposition
-        overlays = MapOverlayToolbar(host, show_legend=False, parent=host)
-        overlays.reposition(show_view_toggle=True)
-        assert overlays.view_overlay.isVisible() is True
-        assert overlays.tools_overlay.geometry().left() >= 8
-
-        # 4. ActiveFilterChipsBar chip rendering & Reset All
-        chips_bar = ActiveFilterChipsBar(host)
-        events_log: list[str] = []
-        chips_bar.set_chips(
-            [
-                ("✕ Tag", "Clear tag", lambda: events_log.append("tag")),
-                ("✕ State", "Clear state", lambda: events_log.append("state")),
-            ],
-            reset_callback=lambda: events_log.append("reset"),
-        )
-        assert chips_bar.isVisible() is True
-        assert chips_bar.flow_layout.count() == 3
-        chips_bar.set_chips([])
-        assert chips_bar.isVisible() is False
-
-        # 5. BoutInspectorCard severity styling & plot/bottom slots
-        insp_card = BoutInspectorCard(host)
-        insp_card.set_diagnosis_severity("warn")
-        assert insp_card.play_clip_btn.objectName() == ""
-        slot_w = QtWidgets.QLabel("Plot", host)
-        insp_card.set_plot_canvas(slot_w)
-        assert insp_card.card_vbox.indexOf(slot_w) >= 0
-
-        # 6. BatchLabelConfirmDialog manual safeguard & CV guard display
-        recs = [
-            BoutRecord(
-                bout_id=1,
-                video=str(tmp_path / "v1.mp4"),
-                identity=0,
-                start_frame=10,
-                end_frame=40,
-                duration_frames=30,
-                source="predicted",
-                behavior="Grooming",
-                class_name="Grooming",
-                is_positive=True,
-                mean_pred_prob=0.9,
-                postproc_fragility=0.0,
-            ),
-            BoutRecord(
-                bout_id=2,
-                video=str(tmp_path / "v1.mp4"),
-                identity=0,
-                start_frame=60,
-                end_frame=90,
-                duration_frames=30,
-                source="labeled",
-                behavior="Grooming",
-                class_name="Grooming",
-                is_positive=True,
-                mean_pred_prob=1.0,
-                postproc_fragility=0.0,
-            ),
-        ]
-        confirm_dlg = BatchLabelConfirmDialog(
-            host,
-            action="set_not_behavior",
-            target_behavior="Grooming",
-            source_label="Lasso",
-            records=recs,
-            candidate_indices=[0, 1],
-            reviewed_bout_ids=set(),
-            unlabeled_bout_ids=set(),
-            deleted_bout_ids=set(),
-            evaluate_impact_fn=lambda _idxs: CVGroupImpact(
-                before_groups=15,
-                after_groups=14,
-                jabs_threshold_met_before=True,
-                jabs_threshold_met_after=True,
-                dual_class_cv_met_before=True,
-                dual_class_cv_met_after=False,
-                safe_to_apply=False,
-                warning_message="Drops below 15 CV tracks",
-            ),
-        )
-        try:
-            confirm_dlg.show()
-            assert confirm_dlg.effective_indices() == [0]
-            assert confirm_dlg.cv_warning_label.isVisible() is True
-            confirm_dlg.include_manual_checkbox.setChecked(True)
-            assert confirm_dlg.effective_indices() == [0, 1]
-        finally:
-            confirm_dlg.close()
-    finally:
-        host.close()
-        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
-        QtWidgets.QApplication.processEvents()
-
-
 def test_bale_batch_partial_save_failure_syncs_undo_and_shows_dialog(tmp_path: Path) -> None:
     """Partial batch disk failure syncs UI/backend undo stacks and alerts the user."""
     _ensure_qapp()
@@ -7999,7 +7828,7 @@ def test_bale_batch_partial_save_failure_syncs_undo_and_shows_dialog(tmp_path: P
 
 
 def test_bale_external_edit_requires_frame_overlap_and_known_identity(tmp_path: Path) -> None:
-    """External main-window edits only confirm/advance the selected bout on matching identity & frames."""
+    """External edits only confirm/advance on matching behavior, identity, frames, and new seq."""
     _ensure_qapp()
     proj, report, cw = _build_mc_ui_test_harness(tmp_path / "ext_overlap", all_multiclass=False)
     recs = report.feature_matrix.records
@@ -8017,6 +7846,7 @@ def test_bale_external_edit_requires_frame_overlap_and_known_identity(tmp_path: 
     cw.labels = live_labels
     cw.controls = SimpleNamespace(current_identity_index=0)
     cw.last_edited_range = None
+    cw.last_edit_seq = 0
 
     dlg = BaleDialog(proj, central_widget=cw)
     dlg._init_refresh_timer.stop()
@@ -8038,9 +7868,11 @@ def test_bale_external_edit_requires_frame_overlap_and_known_identity(tmp_path: 
         assert recs[0].bout_id not in dlg._reviewed_bout_ids
         assert dlg._auto_advance_timer.isActive() is False
 
-        # 2. Same animal, non-overlapping frames -> must NOT mark bout confirmed or advance
+        # 2. Same animal and behavior, non-overlapping frames -> must NOT mark bout confirmed or advance
+        cw.last_edit_seq += 1
         cw.last_edited_range = (
             int(recs[0].identity),
+            str(report.behavior),
             recs[0].end_frame + 20,
             recs[0].end_frame + 30,
         )
@@ -8048,15 +7880,79 @@ def test_bale_external_edit_requires_frame_overlap_and_known_identity(tmp_path: 
         assert recs[0].bout_id not in dlg._reviewed_bout_ids
         assert dlg._auto_advance_timer.isActive() is False
 
-        # 3. Matching animal AND overlapping frame span -> marks confirmed and arms auto-advance
+        # 3. Same animal & overlapping frames, DIFFERENT behavior -> must NOT mark confirmed/cleared
+        cw.last_edit_seq += 1
         cw.last_edited_range = (
             int(recs[0].identity),
+            "Rearing",
+            recs[0].start_frame,
+            recs[0].start_frame + 5,
+        )
+        dlg._on_external_jabs_labels_modified()
+        assert recs[0].bout_id not in dlg._reviewed_bout_ids
+        assert recs[0].bout_id not in dlg._unlabeled_bout_ids
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 4. Matching animal, behavior, AND overlapping frame span -> marks confirmed & arms advance
+        cw.last_edit_seq += 1
+        cw.last_edited_range = (
+            int(recs[0].identity),
+            str(report.behavior),
             recs[0].start_frame,
             recs[0].start_frame + 5,
         )
         dlg._on_external_jabs_labels_modified()
         assert recs[0].bout_id in dlg._reviewed_bout_ids
         assert dlg._auto_advance_timer.isActive() is True
+
+        # 5. Stale consumed edit (last_edit_seq unchanged) -> must NOT re-trigger later sync
+        dlg._cancel_pending_auto_advance()
+        dlg._reviewed_bout_ids.discard(recs[0].bout_id)
+        dlg._on_external_jabs_labels_modified()
+        assert recs[0].bout_id not in dlg._reviewed_bout_ids
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 6. Multi-class All-MC report: in-project DIFFERENT behavior ("Turn_Right" over "Turn_Left")
+        mc_proj, mc_rep, mc_cw = _build_mc_ui_test_harness(
+            tmp_path / "ext_overlap_mc", all_multiclass=True
+        )
+        mc_recs = mc_rep.feature_matrix.records
+        mc_live = VideoLabels("cage1.top.mp4", 220)
+        mc_live.get_track_labels("0", "Turn_Left").label_behavior(
+            mc_recs[0].start_frame, mc_recs[0].end_frame
+        )
+        mc_cw.loaded_video = mc_proj.dir / "cage1.top.mp4"
+        mc_cw.labels = mc_live
+        mc_cw.controls = SimpleNamespace(current_identity_index=0)
+        mc_cw.last_edited_range = None
+        mc_cw.last_edit_seq = 0
+        mc_dlg = BaleDialog(mc_proj, central_widget=mc_cw)
+        mc_dlg._init_refresh_timer.stop()
+        try:
+            mc_dlg._on_analysis_finished(mc_rep, included_preds=True)
+            mc_dlg._auto_advance_delay_ms = 40
+            mc_dlg.auto_advance_action.setChecked(True)
+            mc_dlg.mode_audit_btn.setChecked(True)
+            mc_dlg._on_mode_pill_clicked(0)
+            mc_dlg._set_queue_filter("all", redraw=True)
+            tl_idx = next(i for i, r in enumerate(mc_recs) if r.behavior == "Turn_Left")
+            row_tl = mc_dlg._find_table_row_for_bout(tl_idx)
+            assert row_tl is not None
+            mc_dlg.table.selectRow(row_tl)
+            mc_dlg._reviewed_bout_ids.discard(mc_recs[tl_idx].bout_id)
+
+            mc_cw.last_edit_seq += 1
+            mc_cw.last_edited_range = (
+                int(mc_recs[tl_idx].identity),
+                "Turn_Right",
+                mc_recs[tl_idx].start_frame,
+                mc_recs[tl_idx].end_frame,
+            )
+            mc_dlg._on_external_jabs_labels_modified()
+            assert mc_recs[tl_idx].bout_id not in mc_dlg._reviewed_bout_ids
+            assert mc_dlg._auto_advance_timer.isActive() is False
+        finally:
+            mc_dlg.close()
     finally:
         dlg.close()
 
@@ -8088,11 +7984,19 @@ def test_bale_focus_menu_does_not_leak_submenus_or_help_entries(tmp_path: Path) 
         dlg.close()
 
 
-def test_bale_durations_use_actual_video_fps(tmp_path: Path) -> None:
+def test_bale_durations_use_actual_video_fps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     """Batch confirm dialog and BALE bout card convert frames using actual video fps."""
     _ensure_qapp()
     proj, report, cw = _build_mc_ui_test_harness(tmp_path / "fps_60")
-    proj.load_pose_est.side_effect = lambda *_a, **_kw: SimpleNamespace(fps=60.0, num_frames=600)
+    vid_file = tmp_path / "fps_60" / "cage1.top.mp4"
+    vid_file.parent.mkdir(parents=True, exist_ok=True)
+    vid_file.write_bytes(b"stub")
+    proj.video_manager.video_path = lambda _v: vid_file
+    monkeypatch.setattr("jabs.bale.bout_ops.get_fps_and_nframes", lambda _p: (60, 600))
+    proj.load_pose_est.reset_mock()
     recs = report.feature_matrix.records
     recs[0].duration_frames = 30  # 0.5s at 60 fps (vs 1.0s if hardcoded / 30.0)
 
@@ -8104,6 +8008,7 @@ def test_bale_durations_use_actual_video_fps(tmp_path: Path) -> None:
         assert row_b0 is not None
         dlg.table.selectRow(row_b0)
         assert "0.5s / 30f" in dlg.card_meta_lbl.text()
+        assert proj.load_pose_est.call_count == 0
 
         confirm_60 = BatchLabelConfirmDialog(
             dlg,

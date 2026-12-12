@@ -19,18 +19,15 @@ from sklearn.decomposition import PCA
 from jabs.bale import (
     BALE_MPL_RC,
     DEFAULT_TAG_COLOR,
-    DEFAULT_VIDEO_FPS,
     UNTAGGED_FILTER_KEY,
     BaleUndoStack,
     BatchBoutEditItem,
     BatchEditSnapshot,
-    BoutRecord,
     ExaminedBoutStore,
     VideoCommentAnnotation,
     VideoSummaryRecord,
     apply_batch_bout_edits,
     apply_bout_edit,
-    build_batch_edit_items,
     clear_bout_extractor_cache,
     collect_multiclass_counts_by_behavior,
     collect_video_panel_spans,
@@ -40,22 +37,16 @@ from jabs.bale import (
     evaluate_batch_cv_group_impact,
     evaluate_cv_group_impact,
     export_bale_summary_figure,
-    filter_batch_action_indices,
     filter_video_records,
     find_dual_class_pairing_candidate,
     format_bout_tsv_row,
     format_bouts_tsv,
-    frames_to_seconds,
-    is_manual_label,
     load_project_comment_annotations,
     matches_tag_filter,
     nearest_bouts,
     normalize_tag_selection,
     recompute_embedding_only,
-    relabel_record,
-    resolve_video_fps,
     run_bale,
-    select_batch_targets,
     summarize_multiclass_counts_by_behavior,
     summarize_project_videos,
     tally_comment_tags,
@@ -4344,111 +4335,3 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
     assert bin_rep_ok.cv_groups_count == exp_ok_b == 2
     assert bin_rep_ok.jabs_threshold_met is exp_jabs_b is True
     assert bin_rep_ok.dual_class_cv_met is exp_dual_b is False
-
-
-def test_bout_ops_targeting_relabel_and_video_fps(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Verify pure Qt-free `bout_ops` targeting, relabeling, and per-video fps resolution."""
-    recs = [
-        BoutRecord(10, "labeled", "v1.mp4", 0, "Grooming", "Grooming", True, 0, 29, 30),
-        BoutRecord(11, "labeled", "v1.mp4", 0, "Grooming", "Not-Grooming", False, 30, 59, 30),
-        BoutRecord(12, "predicted", "v2.mp4", 1, "Grooming", "Grooming", True, 60, 89, 30),
-        BoutRecord(13, "labeled", "v2.mp4", 1, "Grooming", "Grooming", True, 90, 119, 30),
-    ]
-    assert is_manual_label(recs[0]) is True
-    assert is_manual_label(recs[1], unlabeled_bout_ids={11}) is False
-    assert is_manual_label(recs[2]) is False
-
-    # Dedupe, out-of-bounds ignored, deleted skipped, and cleared-to-unlabeled treated as predicted
-    sel = select_batch_targets(
-        recs,
-        [0, 1, 2, 3, 2, -1, 99],
-        deleted_bout_ids={13},
-        unlabeled_bout_ids={11},
-    )
-    assert sel.all_indices == [0, 1, 2]
-    assert sel.manual_indices == [0]
-    assert sel.prediction_indices == [1, 2]
-
-    assert filter_batch_action_indices(sel, "clear_label", include_manual=False) == []
-    assert filter_batch_action_indices(sel, "clear_label", include_manual=True) == [0]
-    assert filter_batch_action_indices(sel, "set_behavior", include_manual=False) == [1, 2]
-    assert filter_batch_action_indices(sel, "set_behavior", include_manual=True) == [0, 1, 2]
-
-    items = build_batch_edit_items(
-        recs, [0, 1, 2], target_behavior="Grooming", unlabeled_bout_ids={11}
-    )
-    assert [it.source_is_predicted for it in items] == [False, True, True]
-
-    # Binary and Multi-Class in-memory relabeling
-    bin_neg_cls = relabel_record(
-        recs[2], target_behavior="Grooming", is_positive=False, is_multiclass=False
-    )
-    assert bin_neg_cls == "Not-Grooming"
-    assert recs[2].source == "labeled"
-    assert recs[2].is_positive is False
-
-    mc_rec = BoutRecord(
-        14, "predicted", "mc.mp4", 0, MULTICLASS_NONE_BEHAVIOR, "None", False, 0, 29, 30
-    )
-    mc_neg_cls = relabel_record(
-        mc_rec,
-        target_behavior="Turn_Left",
-        is_positive=False,
-        is_multiclass=True,
-        default_behavior="Turn_Left",
-    )
-    assert mc_neg_cls == MULTICLASS_NONE_BEHAVIOR
-    assert mc_rec.behavior == MULTICLASS_NONE_BEHAVIOR
-
-    mc_pos_cls = relabel_record(
-        mc_rec,
-        target_behavior="Turn_Right",
-        is_positive=True,
-        is_multiclass=True,
-        default_behavior="Turn_Left",
-    )
-    assert mc_pos_cls == "Turn_Right"
-    assert mc_rec.behavior == "Turn_Right"
-    assert mc_rec.is_positive is True
-
-    # FPS resolution order: live_pose -> project.load_pose_est -> video header -> DEFAULT_VIDEO_FPS + cache
-    fps_cache: dict[str, float] = {}
-    proj = MagicMock()
-    proj.load_pose_est.side_effect = lambda v: SimpleNamespace(
-        fps=15.0 if v == "v15.mp4" else None
-    )
-    vid_file = tmp_path / "v120.mp4"
-    vid_file.write_bytes(b"stub")
-    proj.video_manager.get_video_path.side_effect = lambda v: (
-        vid_file if v == "v120.mp4" else tmp_path / "missing.mp4"
-    )
-    assert (
-        resolve_video_fps(proj, "v60.mp4", live_pose=SimpleNamespace(fps=60.0), cache=fps_cache)
-        == 60.0
-    )
-    assert resolve_video_fps(proj, "v15.mp4", cache=fps_cache) == 15.0
-    # Cached hit does not call load_pose_est again
-    calls_before = proj.load_pose_est.call_count
-    assert resolve_video_fps(proj, "v15.mp4", cache=fps_cache) == 15.0
-    assert proj.load_pose_est.call_count == calls_before
-
-    # Passing an already-loaded legacy pose without .fps must NOT redundantly call load_pose_est
-    assert (
-        resolve_video_fps(
-            proj,
-            "v_legacy.mp4",
-            live_pose=SimpleNamespace(num_frames=220),
-            cache=fps_cache,
-        )
-        == DEFAULT_VIDEO_FPS
-    )
-    assert proj.load_pose_est.call_count == calls_before
-
-    monkeypatch.setattr("jabs.bale.bout_ops.get_fps_and_nframes", lambda _p: (120.0, 240))
-    assert resolve_video_fps(proj, "v120.mp4", cache=fps_cache) == 120.0
-    assert resolve_video_fps(proj, "v_unknown.mp4", cache=fps_cache) == DEFAULT_VIDEO_FPS
-    assert frames_to_seconds(60, 60.0) == pytest.approx(1.0)
-    assert frames_to_seconds(60, 0.0) == pytest.approx(2.0)

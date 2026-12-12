@@ -13,6 +13,9 @@ from typing import TYPE_CHECKING
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
+from jabs.io.internal.pose_file import ComponentReader, PoseFileError
+from jabs.pose_estimation.discovery import is_unified_pose_file
+from jabs.pose_estimation.errors import PoseOpenError
 from jabs.video_reader.utilities import get_fps_and_nframes
 
 from .models import BoutRecord
@@ -226,9 +229,10 @@ def resolve_video_fps(
 ) -> float:
     """Resolve actual recording frame rate for ``video``, falling back to ``DEFAULT_VIDEO_FPS``.
 
-    Checks ``cache`` first, then live in-memory pose metadata, saved pose HDF5 metadata
-    via ``project.load_pose_est`` (only when ``live_pose`` is not provided), and finally
-    video stream headers via ``get_fps_and_nframes``.
+    Checks ``cache`` first, then live in-memory pose metadata, unified pose manifest
+    metadata via ``ComponentReader`` (only when ``live_pose`` is not provided, without
+    loading keypoint arrays), and finally video stream headers via
+    ``video_manager.video_path`` and ``get_fps_and_nframes``.
 
     Args:
         project: Active JABS ``Project`` owning the recording.
@@ -246,24 +250,39 @@ def resolve_video_fps(
             return cached
 
     fps = _positive_finite_fps(getattr(live_pose, "fps", None))
-    if fps is None and live_pose is None and project is not None:
-        load_pose = getattr(project, "load_pose_est", None)
-        if callable(load_pose):
+    vm = getattr(project, "video_manager", None) if project is not None else None
+    if fps is None and live_pose is None and vm is not None:
+        get_pose_path = getattr(vm, "get_cached_pose_path", None)
+        if callable(get_pose_path):
             try:
-                pose = load_pose(v_name)
-                fps = _positive_finite_fps(getattr(pose, "fps", None))
-            except (OSError, KeyError, ValueError, RuntimeError, AttributeError):
-                logger.debug("Could not read pose fps for %s", v_name, exc_info=True)
+                raw_pose = get_pose_path(v_name)
+                if raw_pose is not None:
+                    pose_path = Path(str(raw_pose))
+                    if pose_path.is_file() and is_unified_pose_file(pose_path):
+                        with ComponentReader(pose_path) as reader:
+                            video_meta = reader.manifest.get("video") or {}
+                            fps = _positive_finite_fps(video_meta.get("fps"))
+            except (
+                PoseOpenError,
+                PoseFileError,
+                OSError,
+                KeyError,
+                ValueError,
+                RuntimeError,
+                AttributeError,
+            ):
+                logger.debug("Could not read pose manifest fps for %s", v_name, exc_info=True)
 
-    if fps is None and project is not None:
-        vm = getattr(project, "video_manager", None)
-        get_video_path = getattr(vm, "get_video_path", None) if vm is not None else None
-        if callable(get_video_path):
+    if fps is None and vm is not None:
+        video_path_fn = getattr(vm, "video_path", None)
+        if callable(video_path_fn):
             try:
-                vid_path = Path(str(get_video_path(v_name)))
-                if vid_path.is_file():
-                    raw_fps, _ = get_fps_and_nframes(str(vid_path))
-                    fps = _positive_finite_fps(raw_fps)
+                raw_vid = video_path_fn(v_name)
+                if raw_vid is not None:
+                    vid_path = Path(str(raw_vid))
+                    if vid_path.is_file():
+                        raw_fps, _ = get_fps_and_nframes(str(vid_path))
+                        fps = _positive_finite_fps(raw_fps)
             except (OSError, KeyError, ValueError, RuntimeError, AttributeError):
                 logger.debug("Could not read video stream fps for %s", v_name, exc_info=True)
 

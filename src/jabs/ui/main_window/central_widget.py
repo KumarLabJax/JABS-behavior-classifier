@@ -196,7 +196,8 @@ class CentralWidget(QtWidgets.QWidget):
         self._loaded_video = None
         self._project: Project | None = None
         self._labels: VideoLabels | None = None
-        self._last_edited_range: tuple[int, int, int] | None = None
+        self._last_edited_range: tuple[int, str, int, int] | None = None
+        self._last_edit_seq: int = 0
         self._prediction_list = None
         self._probability_list = None
         self._pose_est: PoseLike | None = None
@@ -324,14 +325,24 @@ class CentralWidget(QtWidgets.QWidget):
         return self._pose_est
 
     @property
-    def last_edited_range(self) -> tuple[int, int, int] | None:
-        """Return the ``(identity, start_frame, end_frame)`` of the most recent manual edit.
+    def last_edited_range(self) -> tuple[int, str, int, int] | None:
+        """Return ``(identity, behavior, start_frame, end_frame)`` of the latest manual edit.
 
         Returns:
-            Tuple ``(identity, start_frame, end_frame)`` for the latest label mutation, or
-            ``None`` if no manual edit has occurred for the currently loaded video.
+            Tuple ``(identity, behavior, start_frame, end_frame)`` for the latest label
+            mutation, or ``None`` if no manual edit has occurred for the current video.
         """
         return self._last_edited_range
+
+    @property
+    def last_edit_seq(self) -> int:
+        """Return a monotonic counter incremented on every manual label edit."""
+        return self._last_edit_seq
+
+    def _record_last_edit(self, identity: int, behavior: str, start: int, end: int) -> None:
+        """Record the most recent manual label edit and advance its monotonic version."""
+        self._last_edited_range = (int(identity), str(behavior), int(start), int(end))
+        self._last_edit_seq += 1
 
     @property
     def overlay_annotations_enabled(self) -> bool:
@@ -1024,7 +1035,7 @@ class CentralWidget(QtWidgets.QWidget):
             start,
             end,
         )
-        self._last_edited_range = (int(identity_index), int(start), int(end))
+        self._record_last_edit(identity_index, current_behavior, start, end)
         self._label_button_common()
 
     def _label_not_behavior(self) -> None:
@@ -1047,7 +1058,7 @@ class CentralWidget(QtWidgets.QWidget):
             start,
             end,
         )
-        self._last_edited_range = (int(identity_index), int(start), int(end))
+        self._record_last_edit(identity_index, behavior_key, start, end)
         self._label_button_common()
 
     def _clear_behavior_label(self) -> None:
@@ -1062,7 +1073,7 @@ class CentralWidget(QtWidgets.QWidget):
             end,
         )
         self._get_label_track().clear_labels(start, end)
-        self._last_edited_range = (int(identity_index), int(start), int(end))
+        self._record_last_edit(identity_index, self._controls.current_behavior, start, end)
         self._label_button_common()
 
     def _label_button_common(self) -> None:

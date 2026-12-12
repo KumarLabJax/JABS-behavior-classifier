@@ -1893,6 +1893,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._video_fps_cache: dict[str, float] = {}
         self._insp_video_fps: float = DEFAULT_VIDEO_FPS
         self._quick_select_submenus: list[QtWidgets.QMenu] = []
+        self._consumed_central_edit_seq: int = 0
+        self._consumed_central_edit_range: tuple[int, str, int, int] | None = None
+        self._consume_central_edit()
 
         # Fast in-place triage state (< 25 ms per edit without cold 5-fold CV reload)
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
@@ -3347,13 +3350,28 @@ class BaleDialog(QtWidgets.QDialog):
         cw = self._central_widget
         return getattr(cw, "pose_est", None) if cw is not None else None
 
-    def _cw_last_edited_range(self) -> tuple[int, int, int] | None:
+    def _cw_last_edited_range(self) -> tuple[int, str, int, int] | None:
         """Return public ``CentralWidget.last_edited_range`` when available."""
         cw = self._central_widget
         edited = getattr(cw, "last_edited_range", None) if cw is not None else None
-        if isinstance(edited, tuple) and len(edited) == 3:
-            return (int(edited[0]), int(edited[1]), int(edited[2]))
+        if isinstance(edited, tuple) and len(edited) == 4:
+            return (int(edited[0]), str(edited[1]), int(edited[2]), int(edited[3]))
         return None
+
+    def _cw_last_edit_seq(self) -> int | None:
+        """Return public ``CentralWidget.last_edit_seq`` when available."""
+        cw = self._central_widget
+        seq = getattr(cw, "last_edit_seq", None) if cw is not None else None
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return int(seq)
+        return None
+
+    def _consume_central_edit(self) -> None:
+        """Mark the latest central-widget manual edit as consumed by BALE."""
+        edit_seq = self._cw_last_edit_seq()
+        if edit_seq is not None and edit_seq > self._consumed_central_edit_seq:
+            self._consumed_central_edit_seq = edit_seq
+        self._consumed_central_edit_range = self._cw_last_edited_range()
 
     def _video_fps(self, video: str) -> float:
         """Resolve and cache actual fps for ``video`` (falling back to 30.0 if unavailable)."""
@@ -3377,15 +3395,39 @@ class BaleDialog(QtWidgets.QDialog):
             self._live_annotation_signatures[loaded_name] = sig
 
     def _is_external_edit_on_selected_bout(self, rec: BoutRecord, loaded_name: str) -> bool:
-        """Return True only when the latest main-window edit matches video, identity, and frames."""
-        if Path(rec.video).name != loaded_name:
+        """Return True only when an unconsumed main-window edit matches bout identity, behavior, and frames."""
+        if self._report is None or Path(rec.video).name != loaded_name:
             return False
         edited = self._cw_last_edited_range()
         if edited is None:
             return False
-        ed_ident, ed_start, ed_end = edited
+        edit_seq = self._cw_last_edit_seq()
+        if edit_seq is not None:
+            if edit_seq <= self._consumed_central_edit_seq:
+                return False
+        elif edited == self._consumed_central_edit_range:
+            return False
+        ed_ident, ed_behavior, ed_start, ed_end = edited
         if int(ed_ident) != int(rec.identity):
             return False
+        if self._report.is_multiclass:
+            valid_behaviors = {
+                MULTICLASS_NONE_BEHAVIOR,
+                *list(self._project.settings_manager.behavior_names),
+            }
+            expected_beh = (
+                rec.behavior or getattr(rec, "origin_behavior", "") or self._report.behavior
+            )
+            if (
+                not ed_behavior
+                or ed_behavior not in valid_behaviors
+                or (expected_beh and ed_behavior != expected_beh)
+            ):
+                return False
+        else:
+            expected_beh = self._report.behavior or rec.behavior
+            if not ed_behavior or ed_behavior != expected_beh:
+                return False
         return int(ed_start) <= int(rec.end_frame) and int(ed_end) >= int(rec.start_frame)
 
     def _sync_bouts_from_central_labels(self) -> int:
@@ -3568,6 +3610,7 @@ class BaleDialog(QtWidgets.QDialog):
                     )
                 changed_indices.append(cur_idx)
 
+        self._consume_central_edit()
         if not changed_indices:
             self._last_external_sync_auto_advanced = False
             return 0
@@ -5395,6 +5438,7 @@ class BaleDialog(QtWidgets.QDialog):
             )
 
         self._report = report
+        self._consume_central_edit()
         self._sync_subtypes_bar_from_report()
         self._report_includes_predictions = included_preds
         self._examined_store.load()
