@@ -40,7 +40,7 @@ _SYSTEM_ANNOTATION_TAGS: frozenset[str] = frozenset(
 )
 
 _HASHTAG_TOKEN_RE = re.compile(
-    rf"(?:^|(?<=\s)|(?<=[(\[{{,;]))#([A-Za-z0-9_-]{{1,{MAX_TAG_LEN}}})\b"
+    rf"(?:^|(?<=\s)|(?<=[(\[{{,;]))#(?=[0-9_-]*[A-Za-z])([A-Za-z0-9_-]{{1,{MAX_TAG_LEN}}})\b"
 )
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -93,7 +93,7 @@ def normalize_comment_tag(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     norm = raw.strip().lstrip("#").strip().lower()
-    if not norm or norm in _SYSTEM_ANNOTATION_TAGS:
+    if not norm or norm in _SYSTEM_ANNOTATION_TAGS or not any(c.isalpha() for c in norm):
         return ""
     return norm
 

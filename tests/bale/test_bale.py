@@ -3502,6 +3502,22 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
                 "identity": 0,
             },
             {
+                "start": 450,
+                "end": 465,
+                "tag": "note",
+                "color": "#475569",
+                "description": "#22 [Drug] #1 #02 #1-2 clip check #2a_check",
+                "identity": 0,
+            },
+            {
+                "start": 470,
+                "end": 480,
+                "tag": "40",
+                "color": "#475569",
+                "description": "#03 pure numeric tag should drop",
+                "identity": 0,
+            },
+            {
                 "start": True,
                 "end": 50,
                 "tag": "bad_bool",
@@ -3510,11 +3526,15 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
         ]
     }
     parsed = extract_comment_annotations_from_doc(doc)
-    assert len(parsed) == 2
+    assert len(parsed) == 4
     assert parsed[0].hashtags == ("s1_huddle_sleep_fp",)
     assert parsed[0].identity == 1
     assert parsed[1].tag == "s5_role_ambiguity"
     assert parsed[1].hashtags == ("s5_role_ambiguity",)
+    assert parsed[2].tag == "2a_check"
+    assert parsed[2].hashtags == ("2a_check",)
+    assert parsed[3].tag == "note"
+    assert parsed[3].hashtags == ("note",)
     assert "huddle pile check" in build_comment_search_text(parsed)
     assert "#s5_role_ambiguity" in build_comment_search_text(parsed)
     compact, multi = format_comment_summary(parsed, bout_identity=0, bout_start=295, bout_end=355)
