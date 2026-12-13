@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from ui_continuum_fixtures import (
     StubBinaryProject,
+    StubCentralWidget,
     StubProject,
     ensure_qapp,
     make_buffer_for_record,
@@ -31,7 +32,6 @@ from jabs.project import Project
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import Qt
-    from ui_continuum_fixtures import StubCentralWidget
 
     from jabs.ui.colors import NOT_BEHAVIOR_COLOR, make_behavior_color_map
     from jabs.ui.continuum.dialog import BoutContinuumDialog

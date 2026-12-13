@@ -261,6 +261,11 @@ if QT_AVAILABLE:
             """Record external label sync calls."""
             self.sync_calls.append((video_name, updated_labels))
 
+else:
+
+    class StubCentralWidget:  # type: ignore[no-redef]
+        """Fallback stub when PySide6 is unavailable."""
+
 
 def ensure_qapp() -> object:
     """Return existing QApplication or create one offscreen."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
 from jabs.continuum.models import ReviewDensity
@@ -270,7 +270,11 @@ class ViewSettingsPopover(QtWidgets.QFrame):
         """Stop internal debounce timer during shutdown."""
         self._buffer_debounce.stop()
 
-    def hideEvent(self, event) -> None:
-        """Notify the owner button to uncheck when the popup closes."""
+    def hideEvent(self, event: QtGui.QHideEvent) -> None:
+        """Notify the owner button to uncheck when the popup closes.
+
+        Args:
+            event: Qt hide event.
+        """
         super().hideEvent(event)
         self.closed.emit()
