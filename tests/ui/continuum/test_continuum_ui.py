@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -22,11 +23,13 @@ from ui_continuum_fixtures import (
     make_ui_bundle,
 )
 
-from jabs.bale.models import BoutRecord
+from jabs.bale.clustering_and_embedding import compute_clustering_and_embedding
+from jabs.bale.models import BaleReport, BoutRecord
 from jabs.bale.relabel_guard import CVGroupImpact
 from jabs.bale.tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
-from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort
+from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort, ContinuumSelectionResult
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import ClassifierMode
 from jabs.project import Project
 
 try:
@@ -35,14 +38,17 @@ try:
 
     from jabs.ui.colors import NOT_BEHAVIOR_COLOR, make_behavior_color_map
     from jabs.ui.continuum.dialog import BoutContinuumDialog
-    from jabs.ui.continuum.relabel_controller import RelabelController
+    from jabs.ui.continuum.relabel_controller import ContinuumUndoEntry, RelabelController
+    from jabs.ui.continuum.row_tab import VerticalRowTab
     from jabs.ui.continuum.theme import build_behavior_colors, quiet_class_color
     from jabs.ui.continuum.tile_widget import BoutTileWidget, compute_zoom_source_rect
     from jabs.ui.continuum.view_state import (
         compute_next_selection,
+        format_axis_banner,
         format_selected_info,
         resolve_animal_id,
     )
+    from jabs.ui.dialogs.bale_dialog import BaleDialog
     from jabs.ui.main_window.central_widget import CentralWidget
     from jabs.ui.main_window.main_window import MainWindow
     from jabs.ui.main_window.menu_builder import MenuBuilder
@@ -309,7 +315,9 @@ def test_relabel_controller_multiclass_binary_delete_and_undo_failure(
             cb(kwargs["video"], object())
         return object()
 
-    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: fake_stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: fake_stack
+    )
     monkeypatch.setattr(
         "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
         lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
@@ -673,7 +681,9 @@ def test_multiselect_batch_actions_and_filter_all_behaviors(
         stack.n += 1
         return object()
 
-    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: stack
+    )
     monkeypatch.setattr(
         "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
         lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
@@ -834,7 +844,9 @@ def test_partial_batch_write_failure_syncs_undo_and_tile_menu_states(
             stack.items.append(["v1.mp4"])
         raise OSError("disk full on v2.mp4")
 
-    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: stack
+    )
     monkeypatch.setattr(
         "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
         lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
@@ -1043,7 +1055,9 @@ def test_bottom_bar_relabel_dropdown_single_batch_blind_and_clear(
         stack.n += 1
         return object()
 
-    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: stack
+    )
     monkeypatch.setattr(
         "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
         lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
@@ -1112,3 +1126,337 @@ def test_bottom_bar_relabel_dropdown_single_batch_blind_and_clear(
     assert pbar.relabel_text == "Relabel"
     assert pbar.is_relabel_enabled is False
     dlg.close()
+
+
+def test_binary_second_behavior_targeting_and_neighbors_pill_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binary 2nd behavior routes cleanly to Startle/Not-Startle and Neighbors pill unchecks/exits."""
+    ensure_qapp()
+
+    class _TwoBehBinarySm:
+        classifier_mode = ClassifierMode.BINARY
+        behavior_names = ("HTR", "Startle")
+
+    class _TwoBehBinaryProj:
+        settings_manager = _TwoBehBinarySm()
+
+    startle_recs = [
+        BoutRecord(
+            bout_id=i,
+            source="labeled",
+            video=f"v{i}.mp4",
+            identity=0,
+            behavior="Startle",
+            class_name="Startle" if i % 2 == 0 else "Not-Startle",
+            is_positive=(i % 2 == 0),
+            start_frame=10 + i * 20,
+            end_frame=18 + i * 20,
+            duration_frames=9,
+            mean_pred_prob=1.0,
+        )
+        for i in range(8)
+    ]
+    cohort, _ = make_fake_cohort_and_buffers(n_rows=2, n_cols=4)
+    cohort = ContinuumCohort(
+        records=startle_recs,
+        X_std=cohort.X_std[:8],
+        feature_names=cohort.feature_names,
+        available_classes=["Startle", "Not-Startle"],
+        is_multiclass=False,
+        skipped_stale_cache_count=0,
+    )
+    buffers = [make_buffer_for_record(i, r) for i, r in enumerate(startle_recs)]
+    _patch_workers(monkeypatch, cohort, buffers)
+
+    central = StubCentralWidget()
+    central.behavior = "Startle"
+    dlg = BoutContinuumDialog(
+        cast(Project, _TwoBehBinaryProj()),
+        central_widget=cast(CentralWidget, central),
+        initial_behavior="Startle",
+    )
+    assert dlg._relabel_ctrl.available_relabel_targets() == ["Startle", "Not-Startle"]
+    dlg._on_cohort_loaded(cohort)
+    dlg._on_clips_ready(buffers)
+
+    # Enter Neighbors mode -> all 3 segmented mode pills must uncheck so clicking any exits
+    dlg._on_tile_neighbors_requested(0)
+    assert dlg.view_state.view_mode == "neighbors"
+    assert dlg.controls_bar.active_mode == "neighbors"
+    assert not any(btn.isChecked() for btn in dlg.controls_bar._mode_buttons.values())
+
+    # Clicking Grid pill exits Neighbors mode directly into Grid ("rows")
+    dlg.controls_bar._mode_buttons["rows"].click()
+    assert dlg.view_state.view_mode == "rows"
+    assert dlg.controls_bar._mode_buttons["rows"].isChecked() is True
+    dlg.close()
+
+
+def test_blind_mode_masks_row_tabs_context_checkmarks_and_axis_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blind Mode conceals behavior names in VerticalRowTab, context menu checks, and banners."""
+    ensure_qapp()
+    tab = VerticalRowTab(1)
+    tab.set_row_data(
+        behavior_name="Startle",
+        slice_suffix="1-5",
+        accent_color=QtGui.QColor("#FF0000"),
+        available_classes=["BodyTwitch", "Startle"],
+        class_counts={"BodyTwitch": 8, "Startle": 12},
+        color_for_class=lambda _c: QtGui.QColor("#FF0000"),
+        blind=True,
+    )
+    assert "Startle" not in tab.display_label()
+    assert tab.display_label() == "Row 2  1-5"
+    assert "Startle" not in tab.toolTip()
+    tab._open_behavior_menu()  # No-op when blind=True
+
+    cohort, buffers = make_fake_cohort_and_buffers(n_rows=2, n_cols=4)
+    _patch_workers(monkeypatch, cohort, buffers)
+    tile = BoutTileWidget(0)
+    tile.set_buffer(buffers[0], QtGui.QColor("#FF0000"))
+    tile.set_relabel_options(["BodyTwitch", "Startle"], can_undo=False, can_redo=False)
+    tile.set_blind(True)
+    menu, _dispatch = tile._build_context_menu()
+    try:
+        rel_menu = next(a.menu() for a in menu.actions() if a.menu() is not None)
+        assert not any(act.isChecked() for act in rel_menu.actions())
+    finally:
+        menu.deleteLater()
+
+    sel = ContinuumSelectionResult(
+        samples=[b.sample for b in buffers],
+        class_a="BodyTwitch",
+        class_b="Startle",
+        mode="continuum",
+        focus_band="border_zone",
+        cohort_size_a=4,
+        cohort_size_b=4,
+        anchor_bout_index=None,
+    )
+    banner = format_axis_banner(sel, "shared_axis", lens_key="intrinsic", blind_mode=True)
+    assert "BodyTwitch" not in banner and "Startle" not in banner
+    assert "Blind" in banner
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    dlg._on_cohort_loaded(cohort)
+    dlg._on_clips_ready(buffers)
+    dlg._set_blind_mode(True)
+    assert "Blind" in dlg.grid_panel._axis_banner.text()
+    assert "BodyTwitch" not in dlg.grid_panel._axis_banner.text()
+    dlg.close()
+
+
+def test_cold_launch_show_in_bale_preserves_and_selects_target_bout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cold-launch select_bout_by_location queues across initial refresh and selects row on finish."""
+    ensure_qapp()
+    bundle = make_ui_bundle(scope="labeled_only", n_per_class=4, classes=("BodyTwitch", "Startle"))
+    target_rec = bundle.feature_matrix.records[5]
+    proj_dir = tmp_path / "cold_bale"
+    (proj_dir / "jabs" / "annotations").mkdir(parents=True)
+
+    class _ColdSm:
+        classifier_mode = ClassifierMode.MULTICLASS
+        behavior_names = ("BodyTwitch", "Startle")
+
+        def is_video_excluded(self, _v: str) -> bool:
+            return False
+
+    cold_proj = SimpleNamespace(
+        settings_manager=_ColdSm(),
+        project_paths=SimpleNamespace(project_dir=proj_dir),
+        video_manager=SimpleNamespace(
+            videos=sorted({r.video for r in bundle.feature_matrix.records}),
+            get_cached_pose_path=lambda _v: None,
+            pose_path=lambda _v: None,
+        ),
+        prediction_manager=None,
+    )
+
+    monkeypatch.setattr(
+        "jabs.ui.dialogs.bale_dialog._ExplorerComputeTask",
+        lambda *_a, **_kw: SimpleNamespace(
+            signals=SimpleNamespace(
+                finished=SimpleNamespace(connect=lambda _cb: None),
+                error=SimpleNamespace(connect=lambda _cb: None),
+                disconnect=lambda *_a: None,
+            )
+        ),
+    )
+
+    bale_dlg = BaleDialog(cast(Project, cold_proj))
+    bale_dlg._init_refresh_timer.stop()
+    bale_dlg._thread_pool = cast(QtCore.QThreadPool, SimpleNamespace(start=lambda _w: None))
+    try:
+        assert bale_dlg.is_closing is False
+        assert bale_dlg.project is cold_proj
+        assert bale_dlg._report is None
+
+        # Cold launch while _report is None queues _reselect_bout_key_on_finish
+        ok = bale_dlg.select_bout_by_location(
+            target_rec.video,
+            target_rec.identity,
+            target_rec.start_frame,
+            target_rec.end_frame,
+            bring_to_front=True,
+        )
+        assert ok is True
+        expected_key = (
+            target_rec.video,
+            int(target_rec.identity),
+            int(target_rec.start_frame),
+            int(target_rec.end_frame),
+        )
+        assert bale_dlg._reselect_bout_key_on_finish == expected_key
+
+        # Triggering refresh_analysis() while _report is still None must preserve the queued key
+        bale_dlg.refresh_analysis()
+        assert bale_dlg._reselect_bout_key_on_finish == expected_key
+
+        bale_dlg._proj_method = "pca"
+        bale_dlg._queue_filter = "all"
+        emb = compute_clustering_and_embedding(
+            bundle.feature_matrix,
+            bundle.diagnostics,
+            space="classifier",
+            subtype_scope="all_labeled",
+            feature_lens="all",
+            compute_tsne=False,
+            compute_mds=False,
+        )
+        report = BaleReport(
+            project_dir=str(proj_dir),
+            behavior="BodyTwitch",
+            is_multiclass=True,
+            space="classifier",
+            feature_matrix=bundle.feature_matrix,
+            diagnostics=bundle.diagnostics,
+            embedding=emb,
+            cv_groups_count=2,
+            jabs_threshold_met=True,
+            dual_class_cv_met=True,
+            timings_ms={"total_ms": 4.0},
+            include_all_multiclass=True,
+        )
+        bale_dlg._on_analysis_finished(report, False)
+
+        assert bale_dlg._reselect_bout_key_on_finish is None
+        assert bale_dlg._selected_bout_idx == 5
+        sel_rows = bale_dlg.table.selectionModel().selectedRows()
+        assert sel_rows
+        sel_it = bale_dlg.table.item(sel_rows[0].row(), 0)
+        assert sel_it is not None and sel_it.data(Qt.ItemDataRole.UserRole) == 5
+    finally:
+        bale_dlg.close()
+
+
+def test_relabel_controller_partial_batch_undo_and_redo_split(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial 2nd-video failure during undo/redo keeps failed video on source stack cleanly."""
+    ensure_qapp()
+    rec1 = BoutRecord(0, "labeled", "v1.mp4", 0, "Startle", "Startle", True, 10, 18, 9)
+    rec2 = BoutRecord(1, "labeled", "v2.mp4", 0, "Startle", "Startle", True, 20, 28, 9)
+    fail_on_v2 = True
+
+    class _SplitStack:
+        def __init__(self) -> None:
+            self.undo_snaps: list[list[str]] = [["v1.mp4", "v2.mp4"]]
+            self.redo_snaps: list[list[str]] = []
+
+        @property
+        def can_undo(self) -> bool:
+            return bool(self.undo_snaps)
+
+        @property
+        def can_redo(self) -> bool:
+            return bool(self.redo_snaps)
+
+        def undo(self, _proj: object, on_video_labels_saved: object = None) -> object:
+            vids = list(self.undo_snaps[-1])
+            done: list[str] = []
+            for v in vids:
+                if fail_on_v2 and v == "v2.mp4":
+                    self.undo_snaps[-1] = ["v2.mp4"]
+                    self.redo_snaps.append(done)
+                    raise OSError("disk full on v2.mp4 undo")
+                if callable(on_video_labels_saved):
+                    on_video_labels_saved(v, object())
+                done.append(v)
+            self.undo_snaps.pop()
+            self.redo_snaps.append(done)
+            return done
+
+        def redo(self, _proj: object, on_video_labels_saved: object = None) -> object:
+            vids = list(self.redo_snaps[-1])
+            for v in vids:
+                if callable(on_video_labels_saved):
+                    on_video_labels_saved(v, object())
+            self.redo_snaps.pop()
+            self.undo_snaps.append(vids)
+            return vids
+
+    split_stack = _SplitStack()
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: split_stack
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.MessageDialog.warning", lambda *_a, **_kw: None
+    )
+    ctrl = RelabelController(cast(Project, StubProject()))
+
+    rec1.class_name = "BodyTwitch"
+    rec1.behavior = "BodyTwitch"
+    rec2.class_name = "BodyTwitch"
+    rec2.behavior = "BodyTwitch"
+    ctrl._undo_entries.append(
+        [
+            ContinuumUndoEntry(
+                0,
+                rec1,
+                "labeled",
+                "Startle",
+                "Startle",
+                True,
+                False,
+                "labeled",
+                "BodyTwitch",
+                "BodyTwitch",
+                True,
+                False,
+            ),
+            ContinuumUndoEntry(
+                1,
+                rec2,
+                "labeled",
+                "Startle",
+                "Startle",
+                True,
+                False,
+                "labeled",
+                "BodyTwitch",
+                "BodyTwitch",
+                True,
+                False,
+            ),
+        ]
+    )
+
+    parent = QtWidgets.QWidget()
+    try:
+        restored = ctrl.undo(parent)
+        assert [e.record.video for e in restored] == ["v1.mp4"]
+        assert rec1.class_name == "Startle"
+        assert rec2.class_name == "BodyTwitch"
+        assert [e.record.video for e in ctrl._undo_entries[-1]] == ["v2.mp4"]
+        assert [e.record.video for e in ctrl._redo_entries[-1]] == ["v1.mp4"]
+        # Redo v1.mp4 cleanly moves it back onto undo stack
+        reapplied = ctrl.redo(parent)
+        assert [e.record.video for e in reapplied] == ["v1.mp4"]
+        assert rec1.class_name == "BodyTwitch"
+    finally:
+        parent.deleteLater()

@@ -702,26 +702,22 @@ class MenuHandlers:
 
         existing = getattr(self.window, "_bale_dialog", None)
         if existing is not None:
-            try:
-                same_proj = existing._project is self.window._project
-                is_closing = bool(getattr(existing, "_is_closing", False))
-            except RuntimeError:
+            if not shiboken6.isValid(existing):
                 existing = None
                 self.window._bale_dialog = None
-                same_proj = False
-                is_closing = False
-            if existing is not None and same_proj and not is_closing:
-                existing.show()
-                if existing.isMinimized():
-                    existing.showNormal()
-                existing.raise_()
-                existing.activateWindow()
-                return
-            if existing is not None and is_closing:
-                self.window._bale_dialog = None
-            elif existing is not None:
-                existing.close()
-                existing.deleteLater()
+            else:
+                same_proj = existing.project is self.window._project
+                is_closing = existing.is_closing
+                if same_proj and not is_closing:
+                    existing.show()
+                    if existing.isMinimized():
+                        existing.showNormal()
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+                if not is_closing:
+                    existing.close()
+                    existing.deleteLater()
                 self.window._bale_dialog = None
 
         dialog = BaleDialog(
@@ -761,9 +757,12 @@ class MenuHandlers:
                 existing.deleteLater()
             self.window.continuum_dialog = None
 
+        cw_beh = getattr(self.window._central_widget, "behavior", None)
+        initial_behavior = cw_beh if isinstance(cw_beh, str) and cw_beh.strip() else None
         dialog = BoutContinuumDialog(
             self.window._project,
             central_widget=self.window._central_widget,
+            initial_behavior=initial_behavior,
             parent=None,
         )
 
@@ -786,9 +785,9 @@ class MenuHandlers:
             return
         if not (shiboken6.isValid(bale) and shiboken6.isValid(bv)):
             return
-        if getattr(bale, "_is_closing", False) or bv.is_closing:
+        if bale.is_closing or bv.is_closing:
             return
-        if getattr(bale, "_project", None) is not bv.project:
+        if bale.project is not bv.project:
             return
         if self._bale_bv_linked_pair == (bale, bv):
             return
@@ -802,11 +801,7 @@ class MenuHandlers:
     ) -> None:
         """Highlight the corresponding row in open BALE without stealing focus."""
         bale = getattr(self.window, "_bale_dialog", None)
-        if (
-            bale is not None
-            and shiboken6.isValid(bale)
-            and not getattr(bale, "_is_closing", False)
-        ):
+        if bale is not None and shiboken6.isValid(bale) and not bale.is_closing:
             bale.select_bout_by_location(
                 video, identity, start_frame, end_frame, bring_to_front=False
             )
@@ -818,7 +813,7 @@ class MenuHandlers:
         self.open_bale_dialog()
         bale = getattr(self.window, "_bale_dialog", None)
         bv = getattr(self.window, "continuum_dialog", None)
-        if bale is None or not shiboken6.isValid(bale) or getattr(bale, "_is_closing", False):
+        if bale is None or not shiboken6.isValid(bale) or bale.is_closing:
             return
         found = bale.select_bout_by_location(
             video, identity, start_frame, end_frame, bring_to_front=True

@@ -109,13 +109,14 @@ def _find_overlapping_manual_label(
             except (KeyError, TypeError, ValueError):
                 continue
             if b_start <= end_frame and b_end >= start_frame:
-                is_pos = bool(blk.get("present", True))
-                if is_pos:
-                    cls_name = beh_name
-                elif is_multiclass:
-                    cls_name = MULTICLASS_NONE_BEHAVIOR
+                if is_multiclass:
+                    if not blk.get("present", False):
+                        continue
+                    is_pos = beh_name != MULTICLASS_NONE_BEHAVIOR
+                    cls_name = beh_name if is_pos else MULTICLASS_NONE_BEHAVIOR
                 else:
-                    cls_name = f"Not-{beh_name}"
+                    is_pos = bool(blk.get("present", True))
+                    cls_name = beh_name if is_pos else f"Not-{beh_name}"
                 return beh_name, cls_name, is_pos
     return None
 
@@ -164,12 +165,7 @@ def _infer_bookmark_prediction(
                 mean_probs = np.mean(sl, axis=0)
                 peak_probs = np.max(sl, axis=0)
                 pos_indices = [
-                    idx
-                    for idx, name in enumerate(cls_names)
-                    if idx >= 1 or name != MULTICLASS_NONE_BEHAVIOR
-                ]
-                pos_indices = [
-                    idx for idx in pos_indices if cls_names[idx] != MULTICLASS_NONE_BEHAVIOR
+                    idx for idx, name in enumerate(cls_names) if name != MULTICLASS_NONE_BEHAVIOR
                 ]
                 if pos_indices:
                     best_idx = max(
@@ -226,8 +222,8 @@ def _infer_bookmark_prediction(
             )
     return _BookmarkPrediction(
         behavior=eff_behavior,
-        class_name=eff_behavior,
-        is_positive=True,
+        class_name=f"Not-{eff_behavior}",
+        is_positive=False,
         mean_pred_prob=float("nan"),
     )
 

@@ -24,6 +24,7 @@ from jabs.continuum.models import (
     CohortScope,
     ContinuumCohort,
     ContinuumCohortBundle,
+    ContinuumSelectionResult,
     ContinuumViewMode,
     EmbeddingOrderMethod,
     ReviewPageMeta,
@@ -33,16 +34,22 @@ from jabs.continuum.ordering import select_continuum_samples
 from jabs.continuum.representation import resolve_effective_lens, resolve_effective_order
 from jabs.ui.dialogs.message_dialog import MessageDialog
 
-from .controls import ContinuumControlsBar
+from .controls import ZOOM_OPTIONS, ContinuumControlsBar
 from .grid_panel import ContinuumGridPanel
 from .playback_bar import ContinuumPlaybackBar
 from .playback_controller import PlaybackController
 from .relabel_controller import RelabelController
-from .shortcuts import handle_continuum_key_press, wire_dialog_signals
+from .shortcuts import (
+    ContinuumKeyHandlers,
+    ContinuumSignalHandlers,
+    handle_continuum_key_press,
+    wire_dialog_signals,
+)
 from .theme import build_behavior_colors, continuum_stylesheet
 from .tile_widget import BoutTileWidget
 from .view_state import (
     DialogViewState,
+    any_selected_unflagged,
     build_clipboard_payload,
     clear_spinbox_focus,
     compute_class_counts,
@@ -50,11 +57,14 @@ from .view_state import (
     find_matching_cohort_bout,
     find_matching_slot,
     format_axis_banner,
-    format_scope_summary,
+    format_empty_selection_message,
     format_selected_info,
+    format_status_summary,
     plan_review_jump,
     scope_loading_message,
     short_video_name,
+    step_zoom_value,
+    union_available_classes,
 )
 from .worker_coordinator import ContinuumWorkerCoordinator
 
@@ -76,6 +86,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         project: Project,
         *,
         central_widget: CentralWidget | None = None,
+        initial_behavior: str | None = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         """Initialize the non-modal Bout-Visualizer (BV) window.
@@ -84,6 +95,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             project: Loaded JABS ``Project`` instance.
             central_widget: Optional ``CentralWidget`` used for ``seek_to_bout`` jumps
                 and live label synchronization.
+            initial_behavior: Optional target behavior name for Binary projects.
             parent: Optional parent widget (defaults to ``None`` for independent window).
         """
         super().__init__(parent)
@@ -94,10 +106,21 @@ class BoutContinuumDialog(QtWidgets.QDialog):
 
         self._project = project
         self._central_widget = central_widget
+        eff_beh = initial_behavior
+        if not eff_beh and central_widget is not None:
+            cw_beh = getattr(central_widget, "behavior", None)
+            if isinstance(cw_beh, str) and cw_beh.strip():
+                eff_beh = cw_beh.strip()
+        self._target_behavior: str | None = (
+            eff_beh.strip()
+            if isinstance(eff_beh, str) and eff_beh.strip() and eff_beh.strip() != "None"
+            else None
+        )
         self._is_closing = False
         self._bundle: ContinuumCohortBundle | None = None
         self._cohort: ContinuumCohort | None = None
         self._last_review_meta: ReviewPageMeta | None = None
+        self._last_selection: ContinuumSelectionResult | None = None
         self._pending_filter_key: str | None = None
         self._buffers_by_slot: dict[int, TileFrameBuffer] = {}
         self._color_map = build_behavior_colors(project)
@@ -118,6 +141,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._relabel_ctrl = RelabelController(
             project,
             central_widget=central_widget,
+            target_behavior=self._target_behavior,
             suppress_self_signal=lambda flag: setattr(
                 self._state, "ignoring_self_label_signal", bool(flag)
             ),
@@ -193,7 +217,106 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._playback_bar = ContinuumPlaybackBar(self)
         root.addWidget(self._playback_bar)
 
-        wire_dialog_signals(self)
+        self._key_handlers = ContinuumKeyHandlers(
+            undo=lambda: self._on_history_step(redo=False),
+            redo=lambda: self._on_history_step(redo=True),
+            select_all=self._select_all_visible,
+            clear_selection=self._clear_multi_selection,
+            set_arena_peek=self._set_arena_peek,
+            toggle_play=self._playback_ctrl.toggle_play,
+            step_frames=self._step_frames,
+            step_page=self._step_review_page,
+            toggle_blind=lambda: self._set_blind_mode(not self._state.blind_mode),
+            toggle_alignment=lambda: self._controls_bar.set_alignment_mode(
+                "spine_locked" if self._state.alignment_mode == "onset_12h" else "onset_12h"
+            ),
+            toggle_sync=lambda: self._controls_bar.set_sync_mode(
+                "onset" if self._state.sync_mode == "peak_motion" else "peak_motion"
+            ),
+            show_neighbors=lambda: self._on_tile_neighbors_requested(self._state.selected_slot),
+            resample=lambda: self._apply_state_refresh(
+                resample_seed=self._state.resample_seed + 1
+            ),
+            toggle_flag=lambda: (
+                self._on_batch_flag(
+                    any_selected_unflagged(
+                        self._buffers_by_slot,
+                        self._state.selected_slots,
+                        self._state.flagged_bouts,
+                    )
+                )
+                if len(self._state.selected_slots) >= 2
+                else self._on_tile_flag_toggled(self._state.selected_slot)
+            ),
+            step_zoom=lambda delta: self._set_zoom(
+                step_zoom_value(self._state.zoom, delta, ZOOM_OPTIONS)
+            ),
+            reset_zoom=lambda: self._set_zoom(1.0),
+            jump_to_selected=lambda: self._on_tile_double_clicked(self._state.selected_slot),
+        )
+        signal_handlers = ContinuumSignalHandlers(
+            on_behavior_scope_changed=lambda reset: self._on_behavior_scope_changed(
+                reset_page=reset
+            ),
+            on_view_mode_changed=self._on_view_mode_changed,
+            refresh_selection_and_clips=self._refresh_selection_and_clips,
+            apply_state_refresh=self._apply_state_refresh,
+            on_scope_changed=self._on_scope_changed,
+            on_filter_changed=self._on_filter_changed,
+            on_metric_changed=lambda lens, order: self._on_metric_changed(
+                lens_key=lens, order_method=order
+            ),
+            on_fixed_tile_size_toggled=lambda fixed: (
+                self._grid_panel.set_fixed_tile_size(fixed)
+                if self._state.view_mode == "review"
+                else None
+            ),
+            on_resample_requested=lambda: self._apply_state_refresh(
+                resample_seed=self._state.resample_seed + 1
+            ),
+            on_refresh_requested=lambda: self._load_cohort_async(force_reload=True),
+            on_tile_clicked=self._on_tile_clicked,
+            on_tile_double_clicked=self._on_tile_double_clicked,
+            on_show_in_bale=self._emit_show_in_bale,
+            on_tile_neighbors=self._on_tile_neighbors_requested,
+            on_tile_flag=self._on_tile_flag_toggled,
+            on_zoom_changed=self._set_zoom,
+            on_blind_toggled=self._set_blind_mode,
+            on_arena_peek_toggled=self._set_arena_peek,
+            copy_clip_info=lambda slots, video_only: self._copy_clip_info(
+                slots, video_only=video_only
+            ),
+            on_tile_edit=self._on_tile_edit,
+            batch_slots=lambda: sorted(self._state.selected_slots),
+            on_batch_flag=self._on_batch_flag,
+            select_all_visible=self._select_all_visible,
+            clear_multi_selection=self._clear_multi_selection,
+            on_history_step=lambda redo: self._on_history_step(redo=redo),
+            toggle_play=self._playback_ctrl.toggle_play,
+            step_frames=self._step_frames,
+            set_speed=self._playback_ctrl.set_speed,
+            scrub_fraction=self._playback_ctrl.scrub_fraction,
+            selected_slot=lambda: self._state.selected_slot,
+            exit_neighbors_mode=self._exit_neighbors_mode,
+            step_review_page=self._step_review_page,
+        )
+        wire_dialog_signals(
+            self._controls_bar,
+            self._grid_panel,
+            self._playback_bar,
+            self._playback_ctrl,
+            signal_handlers,
+        )
+
+    def _emit_show_in_bale(self, slot_index: int) -> None:
+        """Emit ``show_in_bale_requested`` for the bout currently displayed in ``slot_index``."""
+        buf = self._buffers_by_slot.get(slot_index)
+        if buf is None:
+            return
+        rec = buf.sample.record
+        self.show_in_bale_requested.emit(
+            rec.video, int(rec.identity), int(rec.start_frame), int(rec.end_frame)
+        )
 
     def _load_cohort_async(self, *, force_reload: bool = False) -> None:
         """Start background cohort bundle loading or reuse cached scope bundle."""
@@ -203,7 +326,9 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._controls_bar.set_busy(True, scope_loading_message(self._state.scope))
         self._grid_panel.set_all_loading(True)
         self._controls_bar.set_status_text("Scanning project bouts...")
-        self._coordinator.start_cohort_load(self._state.scope, force_reload=force_reload)
+        self._coordinator.start_cohort_load(
+            self._state.scope, behavior=self._target_behavior, force_reload=force_reload
+        )
 
     def _rebuild_active_representation(self) -> None:
         """Materialize or retrieve cached ``ContinuumCohort`` for active BALE lens/order."""
@@ -276,11 +401,20 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         return self._color_map.get(cls_name, QtGui.QColor("#38BDF8"))
 
     def _refresh_class_counts(self) -> None:
-        """Propagate live class bout counts to controls and vertical grid rails."""
+        """Propagate live class bout counts and newly populated classes to controls and grid."""
         if self._cohort is None:
             return
         counts = compute_class_counts(self._cohort, self._relabel_ctrl.deleted_bout_ids)
-        self._controls_bar.set_classes(self._cohort.available_classes, counts)
+        classes, changed = union_available_classes(
+            self._cohort.available_classes,
+            counts,
+            is_multiclass=self._cohort.is_multiclass,
+        )
+        if changed:
+            self._cohort.available_classes.clear()
+            self._cohort.available_classes.extend(classes)
+            self._grid_panel.set_available_classes(classes)
+        self._controls_bar.set_classes(classes, counts)
         self._grid_panel.set_class_metadata(counts, self._color_for_class)
 
     def _refresh_filter_options(self) -> None:
@@ -384,6 +518,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         else:
             self._playback_bar.set_review_page_state(visible=False)
 
+        self._last_selection = selection
         self._grid_panel.set_axis_banner_visible(not is_review or not selection.samples)
         self._grid_panel.set_axis_banner(
             format_axis_banner(
@@ -391,22 +526,17 @@ class BoutContinuumDialog(QtWidgets.QDialog):
                 self._state.paired_order,
                 lens_key=self._state.lens_key,
                 filter_label=self._controls_bar.filter_label(),
+                blind_mode=self._state.blind_mode,
             )
         )
         if not selection.samples:
-            if self._state.scope == "preds_only" and not self._cohort.records:
-                msg = "No predicted bouts found in this project. Run predictions in JABS first."
-            elif self._state.scope == "bookmarks" and not self._cohort.records:
-                msg = "No timeline bookmarks or #hashtags found in this project."
-            elif self._state.filter_key != "all":
-                scope_txt = (
-                    f"{_scope_lbl} "
-                    if _scope_lbl and _scope_lbl not in ("All Behaviors", "All Classes", "Cohort")
-                    else ""
-                )
-                msg = f"No {scope_txt}bouts match filter '{self._controls_bar.filter_label()}'."
-            else:
-                msg = "No bouts found for selected classes."
+            msg = format_empty_selection_message(
+                scope=self._state.scope,
+                cohort=self._cohort,
+                filter_key=self._state.filter_key,
+                filter_label=self._controls_bar.filter_label(),
+                scope_label=_scope_lbl,
+            )
             self._apply_empty_selection(msg)
             return
 
@@ -606,32 +736,24 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         )
         if self._cohort is None:
             return
-        parts: list[str] = []
-        if self._state.blind_mode:
-            parts.append("Blind ON")
-        if len(self._state.selected_slots) > 1:
-            parts.append(f"{len(self._state.selected_slots)} selected")
-        parts.append(format_scope_summary(self._cohort, self._state.scope))
-        if self._state.view_mode in ("rows", "paired"):
-            n_rows, _ = self._controls_bar.grid_shape()
-            if n_rows == 2 and self._state.paired_order == "matched_twins":
-                parts.append("Matched Twins")
-        if self._last_review_meta is not None and self._state.view_mode == "review":
-            m = self._last_review_meta
-            parts.append(f"{m.start_rank}-{m.end_rank} of {m.total_bouts}")
-        else:
-            parts.append(f"{len(self._buffers_by_slot)} tiles")
-        parts.append(
-            f"Span {self._playback_ctrl.min_rel_sec:+.1f}..{self._playback_ctrl.max_rel_sec:+.1f}s"
+        n_rows, _ = self._controls_bar.grid_shape()
+        status_txt, footnote_txt = format_status_summary(
+            self._cohort,
+            scope=self._state.scope,
+            view_mode=self._state.view_mode,
+            paired_order=self._state.paired_order,
+            n_rows=n_rows,
+            n_tiles=len(self._buffers_by_slot),
+            selected_count=len(self._state.selected_slots),
+            blind_mode=self._state.blind_mode,
+            last_review_meta=self._last_review_meta,
+            min_rel_sec=self._playback_ctrl.min_rel_sec,
+            max_rel_sec=self._playback_ctrl.max_rel_sec,
+            zoom=self._state.zoom,
+            cache_bytes=self._clip_cache.size_bytes,
         )
-        if abs(self._state.zoom - 1.0) > 1e-6:
-            parts.append(f"Zoom {self._state.zoom:g}x")
-        cache_mb = self._clip_cache.size_bytes / (1024.0 * 1024.0)
-        self._controls_bar.set_status_text(" \u00b7 ".join(parts))
-        self._controls_bar.set_view_footnote(
-            f"Cache {cache_mb:.0f}/300 MB \u00b7 "
-            f"Span {self._playback_ctrl.min_rel_sec:+.1f}..{self._playback_ctrl.max_rel_sec:+.1f}s"
-        )
+        self._controls_bar.set_status_text(status_txt)
+        self._controls_bar.set_view_footnote(footnote_txt)
 
     def _step_frames(self, delta_frames: int) -> None:
         """Pause playback and step all tiles together by ``delta_frames``."""
@@ -656,8 +778,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         if mode not in ("review", "continuum", "rows", "paired"):
             return
         self._state.view_mode = cast(ContinuumViewMode, mode)
-        if mode != "neighbors":
-            self._state.pre_neighbors_mode = self._state.view_mode
+        self._state.pre_neighbors_mode = self._state.view_mode
         self._state.order_method = self._controls_bar.selected_order
         self._state.review_page = 0
         self._rebuild_active_representation()
@@ -724,10 +845,20 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._update_selected_and_status()
 
     def _set_blind_mode(self, enabled: bool) -> None:
-        """Show or hide class colors and labels across all tiles."""
+        """Show or hide class colors and labels across all tiles and axis banners."""
         self._state.blind_mode = bool(enabled)
         self._controls_bar.set_blind(self._state.blind_mode)
         self._grid_panel.set_blind(self._state.blind_mode)
+        if self._last_selection is not None:
+            self._grid_panel.set_axis_banner(
+                format_axis_banner(
+                    self._last_selection,
+                    self._state.paired_order,
+                    lens_key=self._state.lens_key,
+                    filter_label=self._controls_bar.filter_label(),
+                    blind_mode=self._state.blind_mode,
+                )
+            )
         self._sync_selection_visuals()
         self._update_selected_and_status()
 
@@ -913,13 +1044,16 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             self._state.pre_neighbors_mode = self._state.view_mode
         self._state.neighbor_anchor_idx = buf.sample.bout_index
         self._state.view_mode = "neighbors"
+        self._controls_bar.set_view_mode("neighbors", emit_signal=False)
+        self._refresh_filter_options()
         self._refresh_selection_and_clips()
 
     def _exit_neighbors_mode(self) -> None:
         """Return cleanly from Neighbors view to the prior top-level mode."""
         target = self._state.pre_neighbors_mode
         self._state.view_mode = target
-        self._controls_bar.set_view_mode(target)
+        self._controls_bar.set_view_mode(target, emit_signal=False)
+        self._refresh_filter_options()
         self._refresh_selection_and_clips()
 
     def _on_tile_flag_toggled(self, slot_index: int) -> None:
@@ -1045,7 +1179,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         """Delegate playback, zoom, paging, undo/redo, blind calibration, and peek keys."""
-        if not handle_continuum_key_press(self, event):
+        if not handle_continuum_key_press(self.focusWidget(), self._key_handlers, event):
             super().keyPressEvent(event)
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
@@ -1085,7 +1219,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._is_closing = True
         self._playback_ctrl.shutdown()
         self._controls_bar.stop_timers()
-        self._coordinator.shutdown()
+        drained = self._coordinator.shutdown()
 
         if self._labels_signal_connected and self._central_widget is not None:
             try:
@@ -1097,5 +1231,6 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._buffers_by_slot.clear()
         self._ext_id_cache.clear()
         self._grid_panel.clear_all()
-        self._clip_cache.clear()
+        if drained:
+            self._clip_cache.clear()
         super().closeEvent(event)

@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _ViewCacheKey: TypeAlias = tuple[CohortScope, BvLensKey, bool, bool]
+_DRAINING_WORKERS: set[QtCore.QRunnable] = set()
 
 
 class ContinuumWorkerCoordinator(QtCore.QObject):
@@ -93,16 +94,32 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
         self._bundle_cache.clear()
         self._cohort_view_cache.clear()
 
+    def _track_worker(
+        self, req_id: int, worker: ContinuumCohortWorker | ContinuumClipWorker
+    ) -> None:
+        """Register an active runnable and release draining refs upon completion."""
+        self._active_workers[req_id] = worker
+
+        def _release_draining(*_args: object, w: QtCore.QRunnable = worker) -> None:
+            """Drop draining reference once worker emits terminal signal."""
+            _DRAINING_WORKERS.discard(w)
+
+        worker.signals.finished.connect(_release_draining)
+        worker.signals.error.connect(_release_draining)
+        worker.signals.cancelled.connect(_release_draining)
+
     def start_cohort_load(
         self,
         scope: CohortScope,
         *,
+        behavior: str | None = None,
         force_reload: bool = False,
     ) -> bool:
         """Load or serve from cache the ``ContinuumCohortBundle`` for ``scope``.
 
         Args:
             scope: Target bout provenance scope.
+            behavior: Optional target behavior name for multi-behavior Binary projects.
             force_reload: When ``True``, bypass and clear all cached bundles.
 
         Returns:
@@ -119,11 +136,11 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
             return True
 
         assert self._cancel_event is not None
-        worker = ContinuumCohortWorker(req_id, self._project, scope, None, self._cancel_event)
+        worker = ContinuumCohortWorker(req_id, self._project, scope, behavior, self._cancel_event)
         worker.signals.finished.connect(self._on_cohort_worker_finished)
         worker.signals.error.connect(self._on_worker_error)
         worker.signals.cancelled.connect(self._on_worker_cancelled)
-        self._active_workers[req_id] = worker
+        self._track_worker(req_id, worker)
         self._pool.start(worker)
         return False
 
@@ -218,19 +235,29 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
         worker.signals.finished.connect(self._on_clip_worker_finished)
         worker.signals.error.connect(self._on_worker_error)
         worker.signals.cancelled.connect(self._on_worker_cancelled)
-        self._active_workers[req_id] = worker
+        self._track_worker(req_id, worker)
         self._pool.start(worker)
         return req_id
 
-    def shutdown(self) -> None:
-        """Cancel active workers, wait briefly for exit, and release caches."""
+    def shutdown(self) -> bool:
+        """Cancel active workers, wait briefly for exit, and preserve draining refs if busy.
+
+        Returns:
+            ``True`` if all worker threads finished cleanly before timeout, else ``False``.
+        """
         self._is_closing = True
         if self._cancel_event is not None:
             self._cancel_event.set()
         self._pool.clear()
-        self._pool.waitForDone(2000)
-        self._active_workers.clear()
+        finished = bool(self._pool.waitForDone(2000))
+        if finished:
+            self._active_workers.clear()
+        else:
+            for worker in self._active_workers.values():
+                _DRAINING_WORKERS.add(worker)
+            self._active_workers.clear()
         self.invalidate_cohort_cache()
+        return finished
 
     def _on_cohort_worker_finished(self, request_id: int, bundle_obj: object) -> None:
         """Cache loaded cohort bundle and emit ``cohort_ready`` when request matches."""

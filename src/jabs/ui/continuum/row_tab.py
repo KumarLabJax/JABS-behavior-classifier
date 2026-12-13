@@ -83,6 +83,9 @@ class VerticalRowTab(QtWidgets.QAbstractButton):
         Returns:
             Formatted behavior label with total count or slice-of-total indicator.
         """
+        if self._blind:
+            base = f"Row {self._row_index + 1}"
+            return f"{base}  {self._slice_suffix}" if self._slice_suffix else base
         if not self._behavior_name:
             return "--"
         cnt = self._class_counts.get(self._behavior_name)
@@ -123,18 +126,21 @@ class VerticalRowTab(QtWidgets.QAbstractButton):
         self._class_counts = dict(class_counts)
         self._color_for_class = color_for_class
         self._blind = bool(blind)
-        cnt = self._class_counts.get(behavior_name)
-        if slice_suffix and cnt is not None:
-            note = f" (showing {slice_suffix} of {cnt} bouts)"
-        elif cnt is not None:
-            note = f" ({cnt} bouts total)"
-        elif slice_suffix:
-            note = f" ({slice_suffix})"
+        if self._blind:
+            self.setToolTip(f"Row {self._row_index + 1} (Blind mode)")
         else:
-            note = ""
-        self.setToolTip(
-            f"Row {self._row_index + 1}: {behavior_name or 'Unset'}{note} - click to change"
-        )
+            cnt = self._class_counts.get(behavior_name)
+            if slice_suffix and cnt is not None:
+                note = f" (showing {slice_suffix} of {cnt} bouts)"
+            elif cnt is not None:
+                note = f" ({cnt} bouts total)"
+            elif slice_suffix:
+                note = f" ({slice_suffix})"
+            else:
+                note = ""
+            self.setToolTip(
+                f"Row {self._row_index + 1}: {behavior_name or 'Unset'}{note} - click to change"
+            )
         self.update()
 
     def enterEvent(self, event: QtGui.QEnterEvent) -> None:
@@ -159,7 +165,7 @@ class VerticalRowTab(QtWidgets.QAbstractButton):
 
     def _open_behavior_menu(self) -> None:
         """Open dark class selector menu anchored cleanly to the right of the tab."""
-        if not self._available_classes:
+        if self._blind or not self._available_classes:
             return
         menu = QtWidgets.QMenu(self)
         actions: dict[QtGui.QAction, str] = {}
@@ -235,7 +241,7 @@ class VerticalRowTab(QtWidgets.QAbstractButton):
             suffix = f" ({cnt})"
 
         full_w = fm.horizontalAdvance(display_name)
-        if self._behavior_name and suffix and full_w <= avail_len:
+        if not self._blind and self._behavior_name and suffix and full_w <= avail_len:
             name_w = fm.horizontalAdvance(self._behavior_name)
             suf_w = fm.horizontalAdvance(suffix)
             start_x = max(0, (avail_len - (name_w + suf_w)) // 2)

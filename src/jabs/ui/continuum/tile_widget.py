@@ -534,8 +534,9 @@ class BoutTileWidget(QtWidgets.QWidget):
             menu.addMenu(rel_menu)
             for target_cls in self._relabel_targets:
                 act = rel_menu.addAction(target_cls)
-                act.setCheckable(True)
-                act.setChecked(is_manual and target_cls == rec.class_name)
+                if not self._blind:
+                    act.setCheckable(True)
+                    act.setChecked(is_manual and target_cls == rec.class_name)
                 relabel_actions[act] = target_cls
             if not self._relabel_targets:
                 rel_menu.setEnabled(False)

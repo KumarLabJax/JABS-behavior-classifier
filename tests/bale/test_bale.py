@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import h5py
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -23,6 +24,8 @@ from jabs.bale import (
     BaleUndoStack,
     BatchBoutEditItem,
     BatchEditSnapshot,
+    BoutFeatureMatrix,
+    BoutRecord,
     ExaminedBoutStore,
     VideoCommentAnnotation,
     VideoSummaryRecord,
@@ -46,7 +49,9 @@ from jabs.bale import (
     nearest_bouts,
     normalize_tag_selection,
     recompute_embedding_only,
+    resolve_video_animal_id,
     run_bale,
+    scale_bale_feature_matrix,
     summarize_multiclass_counts_by_behavior,
     summarize_project_videos,
     tally_comment_tags,
@@ -61,6 +66,15 @@ from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_be
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.io.annotations import LocalAnnotationStore
+from jabs.io.internal.pose_file import (
+    Component,
+    HistoryEntry,
+    PoseFile,
+    Provenance,
+    VideoInfo,
+    write_pose_file,
+)
+from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
 from jabs.project import Project, TrackLabels, VideoLabels
 
 
@@ -4355,3 +4369,176 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
     assert bin_rep_ok.cv_groups_count == exp_ok_b == 2
     assert bin_rep_ok.jabs_threshold_met is exp_jabs_b is True
     assert bin_rep_ok.dual_class_cv_met is exp_dual_b is False
+
+
+def test_bale_undo_stack_partial_batch_undo_and_redo_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Partial 2nd-video failure during undo/redo splits BatchEditSnapshot cleanly across stacks."""
+    proj, _ = _build_synthetic_explorer_project(tmp_path / "split_batch_proj")
+    v1, v2 = proj.video_manager.videos[0], proj.video_manager.videos[1]
+    undo_stack = BaleUndoStack(max_depth=200)
+    items = [
+        BatchBoutEditItem(
+            video=v1,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+        BatchBoutEditItem(
+            video=v2,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+    ]
+    apply_batch_bout_edits(
+        proj,
+        "Grooming",
+        items,
+        batch_action="set_not_behavior",
+        undo_stack=undo_stack,
+    )
+    assert undo_stack.can_undo and not undo_stack.can_redo
+
+    orig_save = proj.save_annotations
+    fail_video: list[str] = [v2]
+
+    def _flaky_save(video_labels: VideoLabels, pose: object) -> None:
+        if fail_video and video_labels.filename == fail_video[0]:
+            raise OSError(f"simulated write failure on {video_labels.filename}")
+        orig_save(video_labels, pose)
+
+    monkeypatch.setattr(proj, "save_annotations", _flaky_save)
+
+    # 1. Partial failure on 2nd video during undo: v1 moves to redo, v2 stays on undo
+    with pytest.raises(OSError, match="simulated write failure"):
+        undo_stack.undo(proj)
+    assert undo_stack.can_undo and undo_stack.can_redo
+    assert undo_stack._undo_stack[-1].snapshots[0].video == v2
+    assert undo_stack._redo_stack[-1].snapshots[0].video == v1
+
+    # 2. Zero-saved failure leaves pending v2 intact on undo stack
+    with pytest.raises(OSError, match="simulated write failure"):
+        undo_stack.undo(proj)
+    assert undo_stack._undo_stack[-1].snapshots[0].video == v2
+    assert len(undo_stack._redo_stack) == 1
+
+    # 3. Clear failure, undo v2 cleanly, then test partial failure on redo (fail v2 again)
+    fail_video.clear()
+    undo_stack.undo(proj)
+    assert not undo_stack.can_undo and undo_stack.can_redo
+
+    fail_video.append(v2)
+    # First redo entry on top is v2 -> zero-saved leaves redo intact; swap order or test top:
+    # _redo_stack has [v1, v2], so top is v2; fail on v1 after redoing v2!
+    fail_video[0] = v1
+    undo_stack.redo(proj)  # Redoes single-video top (v2) cleanly!
+    assert undo_stack.can_undo and undo_stack.can_redo
+    with pytest.raises(OSError, match="simulated write failure"):
+        undo_stack.redo(proj)
+    assert undo_stack._redo_stack[-1].snapshots[0].video == v1
+
+
+def test_scale_bale_feature_matrix_and_resolve_video_animal_id_unified_legacy(
+    tmp_path: Path,
+) -> None:
+    """Verify scale_bale_feature_matrix weights and resolve_video_animal_id unified+legacy."""
+    recs = [
+        BoutRecord(i, "labeled", "v0.mp4", 0, "HTR", "HTR", i < 2, 10 + i * 20, 20 + i * 20, 11)
+        for i in range(4)
+    ]
+    X = np.array(
+        [
+            [1.0, 10.0],
+            [2.0, 20.0],
+            [5.0, 50.0],
+            [6.0, 60.0],
+        ],
+        dtype=np.float32,
+    )
+    fm = BoutFeatureMatrix(
+        records=recs,
+        X_bout=X,
+        stat_names=["head_speed_mean", "body_length_mean"],
+        base_feature_names=["head_speed", "body_length"],
+        stat_to_base_idx=np.array([0, 1], dtype=np.int32),
+    )
+    weights = np.array([4.0, 0.25], dtype=np.float32)
+    scaled = scale_bale_feature_matrix(
+        fm,
+        stat_feature_weights=weights,
+        feature_lens="all",
+        space="classifier",
+    )
+    assert scaled.X_repr.shape == (4, 2)
+    assert np.allclose(scaled.X_repr, scaled.X_scaled * np.sqrt(weights)[None, :])
+
+    # Legacy HDF5 external_identity_mapping vs unified jabs.identity.external_ids
+    legacy_h5 = tmp_path / "legacy_pose_est_v6.h5"
+    with h5py.File(legacy_h5, "w") as h5f:
+        h5f.create_dataset(
+            "poseest/external_identity_mapping",
+            data=np.array([b"CageA_M0", b"CageA_M1"]),
+        )
+
+    unified_h5 = tmp_path / "unified_pose.h5"
+    pts = np.zeros((4, 2, 12, 2), dtype=np.float32)
+    valid = np.ones((4, 2, 12), dtype=bool)
+    pf = PoseFile(
+        dimensions={"frame": 4, "slot": 2, "identity": 2},
+        video=VideoInfo(frame_count=4, fps=30.0, cm_per_pixel=0.1),
+        skeletons={JABS_MOUSE12: jabs_mouse12()},
+        components=(
+            Component(
+                id="jabs.pose.points",
+                axes=("frame", "slot", "keypoint", "coord"),
+                data=pts,
+                missing={"policy": "nan"},
+                units="pixel",
+                coord_order="xy",
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.point_valid",
+                axes=("frame", "slot", "keypoint"),
+                data=valid,
+                missing={"policy": "none"},
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.slot_occupied",
+                axes=("frame", "slot"),
+                data=np.ones((4, 2), dtype=bool),
+                missing={"policy": "none"},
+            ),
+            Component(
+                id="jabs.identity.external_ids",
+                axes=("identity",),
+                data=np.array(["Unified_M0", "Unified_M1"], dtype=object),
+                missing={"policy": "none"},
+            ),
+        ),
+        provenance=Provenance(
+            history=(
+                HistoryEntry(
+                    operation="infer", tool="test", version="1", time="2026-12-13T00:00:00Z"
+                ),
+            )
+        ),
+    )
+    write_pose_file(pf, unified_h5, created="2026-12-13T00:00:00Z")
+
+    vm = MagicMock()
+    vm.get_cached_pose_path.side_effect = lambda v: legacy_h5 if v == "legacy.mp4" else unified_h5
+    proj = SimpleNamespace(video_manager=vm)
+    cache: dict[str, list[str] | None] = {}
+    assert resolve_video_animal_id(proj, "legacy.mp4", 1, ext_id_cache=cache) == "CageA_M1"
+    assert resolve_video_animal_id(proj, "unified.mp4", 0, ext_id_cache=cache) == "Unified_M0"
+    assert resolve_video_animal_id(proj, "unified.mp4", 9, ext_id_cache=cache) == "9"

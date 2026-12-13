@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import h5py
 import numpy as np
 import numpy.typing as npt
 from PySide6 import QtWidgets
 
+from jabs.bale.bout_ops import resolve_video_animal_id
 from jabs.bale.models import BoutRecord
 from jabs.bale.tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
 from jabs.continuum.filters import compute_filter_mask
@@ -30,11 +30,13 @@ from jabs.continuum.models import (
     EmbeddingOrderMethod,
     FocusBand,
     PairedOrderMode,
+    ReviewPageMeta,
     TemporalSyncMode,
     TileFrameBuffer,
 )
 from jabs.continuum.ordering import compute_order_scores
 from jabs.continuum.representation import lens_spec_for, order_spec_for
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 
 if TYPE_CHECKING:
     from jabs.project import Project
@@ -81,6 +83,7 @@ def format_axis_banner(
     *,
     lens_key: BvLensKey,
     filter_label: str = "",
+    blind_mode: bool = False,
 ) -> str:
     """Format plain-English directional banner above the Y x X tile grid.
 
@@ -89,6 +92,7 @@ def format_axis_banner(
         paired_order: Active row pairing mode when two rows are shown.
         lens_key: Active BALE feature lens key.
         filter_label: Optional active BALE problem or hashtag filter text.
+        blind_mode: When True, conceal all behavior and class names in the banner.
 
     Returns:
         Compact plain-English summary line describing the active axis and mode.
@@ -98,6 +102,17 @@ def format_axis_banner(
     suffix_filter = (
         f"  [{filter_label}]" if filter_label and not filter_label.startswith("All ") else ""
     )
+    if blind_mode:
+        if selection.mode == "review":
+            if selection.review_meta is not None and selection.review_meta.total_bouts == 0:
+                return f"Review (Blind mode) (0 bouts){suffix_filter}"
+            return f"Review (Blind mode){suffix_filter}"
+        if selection.mode in ("rows", "paired"):
+            return f"Behavior Grid (Blind mode){suffix_filter}"
+        if selection.mode == "neighbors":
+            return f"Nearest Neighbors (#1 Anchor, Blind mode) \u00b7 {lens_lbl}{suffix_filter}"
+        return f"Blind Comparison \u00b7 {lens_lbl}{suffix_filter}"
+
     if selection.mode == "review" and selection.review_meta is not None:
         m = selection.review_meta
         if m.total_bouts == 0:
@@ -275,40 +290,6 @@ def short_video_name(video: str) -> str:
     return f"{stem[:33]}..."
 
 
-def _read_video_external_identities(
-    project: Project,
-    video: str,
-    ext_id_cache: dict[str, list[str] | None],
-) -> list[str] | None:
-    """Read ``poseest/external_identity_mapping`` from a pose HDF5 with caching."""
-    if video in ext_id_cache:
-        return ext_id_cache[video]
-    ext_ids: list[str] | None = None
-    vm = getattr(project, "video_manager", None)
-    pose_path: object = None
-    if vm is not None:
-        if hasattr(vm, "get_cached_pose_path"):
-            pose_path = vm.get_cached_pose_path(video)
-        elif hasattr(vm, "pose_path"):
-            pose_path = vm.pose_path(video)
-    if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
-        try:
-            with h5py.File(pose_path, "r") as pose_h5:
-                if "poseest/external_identity_mapping" in pose_h5:
-                    raw_ids = pose_h5["poseest/external_identity_mapping"][:]
-                    if np.issubdtype(raw_ids.dtype, np.integer):
-                        ext_ids = [str(x) for x in raw_ids.tolist()]
-                    else:
-                        ext_ids = [
-                            x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                            for x in raw_ids.tolist()
-                        ]
-        except (OSError, KeyError, ValueError, RuntimeError):
-            ext_ids = None
-    ext_id_cache[video] = ext_ids
-    return ext_ids
-
-
 def resolve_animal_id(
     project: Project,
     video: str,
@@ -329,21 +310,20 @@ def resolve_animal_id(
     Returns:
         Canonical animal ID string (without prefix).
     """
-    idx = int(identity)
+    loaded_name: str | None = None
+    pose_live = None
     if central_widget is not None:
-        loaded = getattr(central_widget, "loaded_video", None)
+        raw_loaded = getattr(central_widget, "loaded_video", None)
+        loaded_name = str(raw_loaded) if raw_loaded is not None else None
         pose_live = getattr(central_widget, "pose_est", None)
-        if loaded is not None and pose_live is not None and Path(loaded).name == Path(video).name:
-            try:
-                raw_disp = pose_live.identity_index_to_display(idx)
-                if isinstance(raw_disp, str | int | np.integer) and str(raw_disp).strip():
-                    return str(raw_disp).strip().removeprefix("Animal ")
-            except (AttributeError, IndexError, ValueError):
-                pass
-    ext_ids = _read_video_external_identities(project, video, ext_id_cache)
-    if ext_ids and 0 <= idx < len(ext_ids) and str(ext_ids[idx]).strip():
-        return str(ext_ids[idx]).strip().removeprefix("Animal ")
-    return str(idx)
+    return resolve_video_animal_id(
+        project,
+        video,
+        identity,
+        ext_id_cache=ext_id_cache,
+        pose_live=pose_live,
+        loaded_video_name=loaded_name,
+    )
 
 
 def format_bout_clipboard_tsv(rec: BoutRecord, animal_id: str) -> str:
@@ -669,3 +649,170 @@ def plan_review_jump(
         filter_mask=filter_mask,
     )
     return next_filter, next_beh, page_idx
+
+
+def step_zoom_value(
+    current_zoom: float,
+    delta: int,
+    options: Sequence[float],
+) -> float:
+    """Return next clamped zoom preset from ``options`` around ``current_zoom``.
+
+    Args:
+        current_zoom: Active global zoom multiplier.
+        delta: Index step direction (``-1`` zoom out, ``+1`` zoom in).
+        options: Sorted sequence of available preset zoom factors.
+
+    Returns:
+        Selected zoom multiplier from ``options``.
+    """
+    cur_idx = min(range(len(options)), key=lambda i: abs(options[i] - current_zoom))
+    nxt_idx = min(max(0, cur_idx + int(delta)), len(options) - 1)
+    return float(options[nxt_idx])
+
+
+def union_available_classes(
+    existing: Sequence[str],
+    counts: Mapping[str, int],
+    *,
+    is_multiclass: bool,
+) -> tuple[list[str], bool]:
+    """Union existing ordered classes with any newly populated class keys.
+
+    Args:
+        existing: Currently ordered available class names.
+        counts: Live per-class bout counts.
+        is_multiclass: Whether the project is Multi-Class (keeps ``None`` last).
+
+    Returns:
+        Tuple ``(classes, changed)`` with updated ordered class list and change flag.
+    """
+    classes = list(existing)
+    seen = set(classes)
+    extra = [cls_name for cls_name in counts if cls_name not in seen and counts[cls_name] > 0]
+    if not extra:
+        return classes, False
+    if is_multiclass and MULTICLASS_NONE_BEHAVIOR in classes:
+        classes = [
+            *[c for c in classes if c != MULTICLASS_NONE_BEHAVIOR],
+            *extra,
+            MULTICLASS_NONE_BEHAVIOR,
+        ]
+    else:
+        classes = [*classes, *extra]
+    return classes, True
+
+
+def any_selected_unflagged(
+    buffers_by_slot: Mapping[int, TileFrameBuffer],
+    selected_slots: AbstractSet[int],
+    flagged_bouts: AbstractSet[int],
+) -> bool:
+    """Return True if any valid selected tile slot is not currently flagged.
+
+    Args:
+        buffers_by_slot: Active slot index to tile buffer mapping.
+        selected_slots: Currently selected slot indices.
+        flagged_bouts: Set of flagged bout indices.
+
+    Returns:
+        ``True`` if at least one selected slot is unflagged, else ``False``.
+    """
+    return any(
+        buffers_by_slot[s].sample.bout_index not in flagged_bouts
+        for s in selected_slots
+        if s in buffers_by_slot
+    )
+
+
+def format_status_summary(
+    cohort: ContinuumCohort,
+    *,
+    scope: CohortScope,
+    view_mode: ContinuumViewMode,
+    paired_order: PairedOrderMode,
+    n_rows: int,
+    n_tiles: int,
+    selected_count: int,
+    blind_mode: bool,
+    last_review_meta: ReviewPageMeta | None,
+    min_rel_sec: float,
+    max_rel_sec: float,
+    zoom: float,
+    cache_bytes: int,
+) -> tuple[str, str]:
+    """Format top toolbar status summary and View popover cache/span footnote.
+
+    Args:
+        cohort: Loaded ``ContinuumCohort``.
+        scope: Active provenance scope.
+        view_mode: Current display mode.
+        paired_order: Active row pairing mode.
+        n_rows: Current grid row count.
+        n_tiles: Number of populated tile slots.
+        selected_count: Number of currently selected slots.
+        blind_mode: Whether Blind mode is active.
+        last_review_meta: Latest Review page metadata, if in Review mode.
+        min_rel_sec: Minimum relative clip timestamp in seconds.
+        max_rel_sec: Maximum relative clip timestamp in seconds.
+        zoom: Current global tile zoom multiplier.
+        cache_bytes: Occupied byte count in ``ClipBufferCache``.
+
+    Returns:
+        Tuple ``(status_text, view_footnote)``.
+    """
+    parts: list[str] = []
+    if blind_mode:
+        parts.append("Blind ON")
+    if selected_count > 1:
+        parts.append(f"{selected_count} selected")
+    parts.append(format_scope_summary(cohort, scope))
+    if view_mode in ("rows", "paired") and n_rows == 2 and paired_order == "matched_twins":
+        parts.append("Matched Twins")
+    if last_review_meta is not None and view_mode == "review":
+        parts.append(
+            f"{last_review_meta.start_rank}-{last_review_meta.end_rank} "
+            f"of {last_review_meta.total_bouts}"
+        )
+    else:
+        parts.append(f"{n_tiles} tiles")
+    parts.append(f"Span {min_rel_sec:+.1f}..{max_rel_sec:+.1f}s")
+    if abs(zoom - 1.0) > 1e-6:
+        parts.append(f"Zoom {zoom:g}x")
+    cache_mb = cache_bytes / (1024.0 * 1024.0)
+    footnote = f"Cache {cache_mb:.0f}/300 MB \u00b7 Span {min_rel_sec:+.1f}..{max_rel_sec:+.1f}s"
+    return " \u00b7 ".join(parts), footnote
+
+
+def format_empty_selection_message(
+    *,
+    scope: CohortScope,
+    cohort: ContinuumCohort,
+    filter_key: str,
+    filter_label: str,
+    scope_label: str,
+) -> str:
+    """Build plain-English empty-state message explaining why 0 bouts matched.
+
+    Args:
+        scope: Active provenance scope.
+        cohort: Loaded ``ContinuumCohort``.
+        filter_key: Active BALE triage or hashtag filter key.
+        filter_label: Formatted filter display label.
+        scope_label: Formatted behavior scope label.
+
+    Returns:
+        Human-readable explanation string shown on toolbar and footer.
+    """
+    if scope == "preds_only" and not cohort.records:
+        return "No predicted bouts found in this project. Run predictions in JABS first."
+    if scope == "bookmarks" and not cohort.records:
+        return "No timeline bookmarks or #hashtags found in this project."
+    if filter_key != "all":
+        scope_txt = (
+            f"{scope_label} "
+            if scope_label and scope_label not in ("All Behaviors", "All Classes", "Cohort")
+            else ""
+        )
+        return f"No {scope_txt}bouts match filter '{filter_label}'."
+    return "No bouts found for selected classes."

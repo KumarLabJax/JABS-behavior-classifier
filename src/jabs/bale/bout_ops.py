@@ -5,15 +5,18 @@ from __future__ import annotations
 import logging
 import math
 import numbers
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import h5py
+import numpy as np
+
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
-from jabs.io.internal.pose_file import ComponentReader, PoseFileError
+from jabs.io.internal.pose_file import ComponentReader, NotAPoseFileError, PoseFileError
 from jabs.pose_estimation.discovery import is_unified_pose_file
 from jabs.pose_estimation.errors import PoseOpenError
 from jabs.video_reader.utilities import get_fps_and_nframes
@@ -304,3 +307,104 @@ def frames_to_seconds(frames: int | float, fps: float) -> float:
     """
     eff_fps = _positive_finite_fps(fps) or DEFAULT_VIDEO_FPS
     return float(frames) / eff_fps
+
+
+def _decode_identity_array(raw_ids: object) -> list[str]:
+    """Decode raw HDF5 or unified identity arrays into normalized strings."""
+    arr = np.asarray(raw_ids)
+    if np.issubdtype(arr.dtype, np.integer):
+        return [str(x) for x in arr.tolist()]
+    return [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in arr.tolist()]
+
+
+def _read_video_external_identities(
+    project: Project | None,
+    video: str,
+    ext_id_cache: MutableMapping[str, list[str] | None] | None,
+) -> list[str] | None:
+    """Read unified ``jabs.identity.external_ids`` or legacy HDF5 identity mapping."""
+    if ext_id_cache is not None and video in ext_id_cache:
+        return ext_id_cache[video]
+    ext_ids: list[str] | None = None
+    vm = getattr(project, "video_manager", None) if project is not None else None
+    pose_path: object = None
+    if vm is not None:
+        if hasattr(vm, "get_cached_pose_path"):
+            pose_path = vm.get_cached_pose_path(video)
+        elif hasattr(vm, "pose_path"):
+            pose_path = vm.pose_path(video)
+    if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
+        pose_file = Path(pose_path)
+        try:
+            read_legacy = not is_unified_pose_file(pose_file)
+            if not read_legacy:
+                try:
+                    with ComponentReader(pose_file) as reader:
+                        ext_ids = _decode_identity_array(reader.read("jabs.identity.external_ids"))
+                except NotAPoseFileError:
+                    read_legacy = True
+            if read_legacy:
+                with h5py.File(pose_file, "r") as pose_h5:
+                    if "poseest/external_identity_mapping" in pose_h5:
+                        ext_ids = _decode_identity_array(
+                            pose_h5["poseest/external_identity_mapping"][:]
+                        )
+        except (
+            PoseOpenError,
+            PoseFileError,
+            OSError,
+            KeyError,
+            ValueError,
+            RuntimeError,
+            AttributeError,
+            UnicodeDecodeError,
+        ):
+            logger.debug("Could not read external identity mapping for %s", video, exc_info=True)
+            ext_ids = None
+    if ext_id_cache is not None:
+        ext_id_cache[video] = ext_ids
+    return ext_ids
+
+
+def resolve_video_animal_id(
+    project: Project | None,
+    video: str,
+    identity: int,
+    *,
+    ext_id_cache: MutableMapping[str, list[str] | None] | None = None,
+    pose_live: PoseLike | None = None,
+    loaded_video_name: str | None = None,
+) -> str:
+    """Resolve canonical animal ID string matching JABS and BALE clipboard exports.
+
+    Checks live in-memory pose metadata first when ``loaded_video_name`` matches
+    ``video``, then reads either unified ``jabs.identity.external_ids`` or legacy
+    ``poseest/external_identity_mapping`` from the pose file with optional caching.
+
+    Args:
+        project: Active JABS ``Project`` owning pose file metadata.
+        video: Video filename or path string associated with the track.
+        identity: Zero-based animal identity index.
+        ext_id_cache: Optional per-dialog cache mapping video names to decoded ID lists.
+        pose_live: Optional live loaded ``PoseLike`` object in the main window.
+        loaded_video_name: Filename of the video currently open in ``pose_live``.
+
+    Returns:
+        Canonical animal ID string without any leading ``"Animal "`` prefix.
+    """
+    idx = int(identity)
+    if (
+        loaded_video_name is not None
+        and pose_live is not None
+        and Path(loaded_video_name).name == Path(video).name
+    ):
+        try:
+            raw_disp = pose_live.identity_index_to_display(idx)
+            if isinstance(raw_disp, str | int | np.integer) and str(raw_disp).strip():
+                return str(raw_disp).strip().removeprefix("Animal ")
+        except (AttributeError, IndexError, ValueError):
+            pass
+    ext_ids = _read_video_external_identities(project, video, ext_id_cache)
+    if ext_ids and 0 <= idx < len(ext_ids) and str(ext_ids[idx]).strip():
+        return str(ext_ids[idx]).strip().removeprefix("Animal ")
+    return str(idx)

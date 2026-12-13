@@ -77,10 +77,11 @@ from jabs.bale import (
     normalize_tag_selection,
     recompute_embedding_only,
     relabel_record,
+    resolve_video_animal_id,
     resolve_video_fps,
     run_bale,
+    scale_bale_feature_matrix,
     select_batch_targets,
-    select_feature_lens_mask,
     simulate_track_count_delta,
     summarize_cv_track_counts,
     summarize_project_videos,
@@ -2040,6 +2041,16 @@ class BaleDialog(QtWidgets.QDialog):
         self._busy_spinner_timer.setInterval(80)
         self._busy_spinner_timer.timeout.connect(self._on_busy_spinner_tick)
 
+    @property
+    def project(self) -> Project:
+        """Loaded JABS project bound to this BALE window."""
+        return self._project
+
+    @property
+    def is_closing(self) -> bool:
+        """Return ``True`` once window shutdown has started."""
+        return self._is_closing
+
     def _apply_default_splitter_sizes(
         self, total_w: int | None = None, total_h: int | None = None
     ) -> None:
@@ -3751,62 +3762,20 @@ class BaleDialog(QtWidgets.QDialog):
         else:
             self.status_summary_label.setText("Timeline labels updated — click ↻ (R) to rescore.")
 
-    def _video_external_identities(self, video: str) -> list[str] | None:
-        """Read `/poseest/external_identity_mapping` header (< 0.05 ms) without loading full keypoints."""
-        if video in self._video_ext_id_cache:
-            return self._video_ext_id_cache[video]
-        ext_ids: list[str] | None = None
-        try:
-            vm = getattr(self._project, "video_manager", None)
-            pose_path = None
-            if vm is not None:
-                if hasattr(vm, "get_cached_pose_path"):
-                    pose_path = vm.get_cached_pose_path(video)
-                elif hasattr(vm, "pose_path"):
-                    pose_path = vm.pose_path(video)
-            if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
-                import h5py
-
-                with h5py.File(pose_path, "r") as pose_h5:
-                    if "poseest/external_identity_mapping" in pose_h5:
-                        raw_ids = pose_h5["poseest/external_identity_mapping"][:]
-                        if np.issubdtype(raw_ids.dtype, np.integer):
-                            ext_ids = [str(x) for x in raw_ids.tolist()]
-                        else:
-                            ext_ids = [
-                                x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                                for x in raw_ids.tolist()
-                            ]
-        except Exception:
-            ext_ids = None
-        self._video_ext_id_cache[video] = ext_ids
-        return ext_ids
-
     def _resolve_animal_id(self, video: str, identity: int) -> str:
         """Resolve canonical animal ID string (without prefix) for display and TSV export."""
         idx = int(identity)
         key = (video, idx)
         loaded_name = self._loaded_video_name()
         pose_live = self._cw_pose_est()
-        if loaded_name is not None and pose_live is not None and loaded_name == Path(video).name:
-            try:
-                raw_disp = pose_live.identity_index_to_display(idx)
-                if isinstance(raw_disp, str | int | np.integer) and str(raw_disp).strip():
-                    raw_id = str(raw_disp).strip()
-                    self._identity_label_cache[key] = raw_id
-                    return raw_id
-            except (AttributeError, IndexError, ValueError):
-                pass
-        cached = self._identity_label_cache.get(key)
-        if cached is not None:
-            return cached.removeprefix("Animal ")
-        disp = str(idx)
-        try:
-            ext_ids = self._video_external_identities(video)
-            if ext_ids and 0 <= idx < len(ext_ids) and str(ext_ids[idx]).strip():
-                disp = str(ext_ids[idx]).strip()
-        except (OSError, KeyError, ValueError):
-            disp = str(idx)
+        disp = resolve_video_animal_id(
+            self._project,
+            video,
+            idx,
+            ext_id_cache=self._video_ext_id_cache,
+            pose_live=pose_live,
+            loaded_video_name=loaded_name,
+        )
         self._identity_label_cache[key] = disp
         return disp
 
@@ -5375,20 +5344,19 @@ class BaleDialog(QtWidgets.QDialog):
         active_beh = behaviors[0] if include_all_mc else str(beh_data or behaviors[0])
         beh_label = "All Classes" if include_all_mc else active_beh
 
-        if (
-            self._report is not None
-            and self._selected_bout_idx is not None
-            and 0 <= self._selected_bout_idx < len(self._report.feature_matrix.records)
-        ):
-            sel_rec = self._report.feature_matrix.records[self._selected_bout_idx]
-            self._reselect_bout_key_on_finish = (
-                sel_rec.video,
-                int(sel_rec.identity),
-                int(sel_rec.start_frame),
-                int(sel_rec.end_frame),
-            )
-        else:
-            self._reselect_bout_key_on_finish = None
+        if self._report is not None:
+            if self._selected_bout_idx is not None and 0 <= self._selected_bout_idx < len(
+                self._report.feature_matrix.records
+            ):
+                sel_rec = self._report.feature_matrix.records[self._selected_bout_idx]
+                self._reselect_bout_key_on_finish = (
+                    sel_rec.video,
+                    int(sel_rec.identity),
+                    int(sel_rec.start_frame),
+                    int(sel_rec.end_frame),
+                )
+            else:
+                self._reselect_bout_key_on_finish = None
 
         include_preds = self._mode == "predict" or self._report_includes_predictions
         space = self._effective_space()
@@ -5491,17 +5459,24 @@ class BaleDialog(QtWidgets.QDialog):
         reselect_key = self._reselect_bout_key_on_finish
         self._reselect_bout_key_on_finish = None
         if reselect_key is not None:
+            target_name = Path(reselect_key[0]).name
             matched_idx: int | None = None
+            overlap_idx: int | None = None
             for i, r in enumerate(report.feature_matrix.records):
-                if (
-                    r.video,
-                    int(r.identity),
-                    int(r.start_frame),
-                    int(r.end_frame),
-                ) == reselect_key:
+                if Path(r.video).name != target_name or int(r.identity) != int(reselect_key[1]):
+                    continue
+                if int(r.start_frame) == int(reselect_key[2]) and int(r.end_frame) == int(
+                    reselect_key[3]
+                ):
                     matched_idx = i
                     break
-            self._selected_bout_idx = matched_idx
+                if (
+                    overlap_idx is None
+                    and int(r.start_frame) <= int(reselect_key[3])
+                    and int(r.end_frame) >= int(reselect_key[2])
+                ):
+                    overlap_idx = i
+            self._selected_bout_idx = matched_idx if matched_idx is not None else overlap_idx
         self._ui_undo_history.clear()
         self._undo_stack = BaleUndoStack(max_depth=200)
         self._update_undo_button()
@@ -5559,6 +5534,8 @@ class BaleDialog(QtWidgets.QDialog):
             self._sync_projection_controls()
             spatial_fallback_note = "Arena coordinates unavailable - showing Similarity map"
         self._draw_scatter()
+        if reselect_key is not None and self._mode != "videos":
+            self.select_bout_by_location(*reselect_key, bring_to_front=False)
 
         n_tot = len(self._mode_eligible_indices())
         total_ms = report.timings_ms.get("total_ms", 0.0)
@@ -6899,8 +6876,22 @@ class BaleDialog(QtWidgets.QDialog):
         Returns:
             ``True`` if a matching row is visible and selected, else ``False``.
         """
-        if self._is_closing or self._report is None:
+        if self._is_closing:
             return False
+        if self._report is None:
+            self._reselect_bout_key_on_finish = (
+                video,
+                int(identity),
+                int(start_frame),
+                int(end_frame),
+            )
+            if bring_to_front:
+                self.show()
+                if self.isMinimized():
+                    self.showNormal()
+                self.raise_()
+                self.activateWindow()
+            return True
         target_name = Path(video).name
         recs = self._report.feature_matrix.records
         exact_row: int | None = None
@@ -9110,46 +9101,17 @@ class BaleDialog(QtWidgets.QDialog):
             return self._repr_matrix_cache[2]
 
         fm = self._report.feature_matrix
-        X_bout = fm.X_bout
-        n_bouts, n_stats = X_bout.shape
-        if n_bouts == 0:
+        if fm.X_bout.shape[0] == 0:
             empty = np.zeros((0, 1), dtype=np.float32)
             self._repr_matrix_cache = (cache_key_id, cache_key, empty)
             return empty
 
-        X_clean = np.nan_to_num(X_bout, nan=0.0, posinf=0.0, neginf=0.0)
-        lens_mask = select_feature_lens_mask(fm.stat_names, lens)
-        std_mask = lens_mask & (np.std(X_clean, axis=0) > 1e-8)
-        if not np.any(std_mask):
-            std_mask = lens_mask
-        if not np.any(std_mask):
-            std_mask = np.ones(n_stats, dtype=bool)
-        X_sub = X_clean[:, std_mask]
-        s_sorted = np.sort(X_sub, axis=0)
-        med = (
-            s_sorted[n_bouts // 2]
-            if (n_bouts % 2 == 1)
-            else 0.5 * (s_sorted[n_bouts // 2 - 1] + s_sorted[n_bouts // 2])
-        )
-        q25 = s_sorted[int(0.25 * max(0, n_bouts - 1))]
-        q75 = s_sorted[int(0.75 * max(0, n_bouts - 1))]
-        scale = np.maximum((q75 - q25) / 1.3489795, 0.5 * np.std(X_sub, axis=0))
-        robust_sd = np.where(scale > 1e-5, scale, 1.0).astype(np.float32)
-        X_scaled = np.clip(
-            np.nan_to_num(
-                (X_sub - med[None, :]) / robust_sd[None, :],
-                nan=0.0,
-                posinf=0.0,
-                neginf=0.0,
-            ),
-            -3.5,
-            3.5,
-        ).astype(np.float32)
-        if space in ("classifier", "rf_proximity") or lens == "classifier_weighted":
-            w_act = self._report.diagnostics.stat_feature_weights[std_mask]
-            X_repr = X_scaled * np.sqrt(np.maximum(w_act, 1e-6))[None, :]
-        else:
-            X_repr = X_scaled
+        X_repr = scale_bale_feature_matrix(
+            fm,
+            stat_feature_weights=self._report.diagnostics.stat_feature_weights,
+            feature_lens=lens,
+            space=space,
+        ).X_repr
         self._repr_matrix_cache = (cache_key_id, cache_key, X_repr)
         return X_repr
 

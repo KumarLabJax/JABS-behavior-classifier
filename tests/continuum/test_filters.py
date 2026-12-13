@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -16,6 +17,7 @@ from jabs.continuum.cohort import (
     load_cohort_bundle,
     standardize_bout_features,
 )
+from jabs.continuum.egocentric import compute_egocentric_transforms, compute_peak_motion_frame
 from jabs.continuum.filters import (
     build_filter_options,
     compute_behavior_scope_mask,
@@ -26,6 +28,7 @@ from jabs.continuum.filters import (
 from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort
 from jabs.continuum.ordering import select_continuum_samples, select_review_page
 from jabs.core.enums import ClassifierMode
+from jabs.pose_estimation import open_pose_file
 from jabs.project import Project
 
 
@@ -390,3 +393,142 @@ def test_collect_bookmarked_bout_records_and_bookmarks_bundle(
     assert len(bundle.feature_matrix.records) == 3
     tags_set = {t for ts in bundle.comment_tags_by_bout for t in ts}
     assert "r2_rare_mining" in tags_set
+
+
+def test_bookmark_mc_none_present_false_labels_fallback_and_binary_unpredicted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bookmarks honor MC None/present=False, empty unfragmented fallback, and Binary negative fallback."""
+    mc_docs = {
+        "v_none.mp4": {
+            "unfragmented_labels": {
+                "0": {
+                    "Startle": [{"start": 10, "end": 18, "present": False}],
+                    "None": [{"start": 10, "end": 18, "present": True}],
+                }
+            }
+        },
+        "v_fallback.mp4": {
+            "unfragmented_labels": {},
+            "labels": {
+                "0": {
+                    "BodyTwitch": [{"start": 20, "end": 28, "present": True}],
+                }
+            },
+        },
+    }
+    mc_anns = {
+        "v_none.mp4": [
+            VideoCommentAnnotation(
+                start=11,
+                end=15,
+                tag="check_none",
+                hashtags=("check_none",),
+                description="#check_none",
+                identity=0,
+            )
+        ],
+        "v_fallback.mp4": [
+            VideoCommentAnnotation(
+                start=21,
+                end=26,
+                tag="check_lbl",
+                hashtags=("check_lbl",),
+                description="#check_lbl",
+                identity=0,
+            )
+        ],
+    }
+
+    class _McSm:
+        classifier_mode = ClassifierMode.MULTICLASS
+        behavior_names = ("BodyTwitch", "Startle")
+
+    class _EmptyPm:
+        def load_multiclass_predictions(self, _video: str):
+            return None
+
+        def load_predictions(self, _video: str, _beh: str):
+            return None
+
+    class _McVm:
+        videos = ("v_none.mp4", "v_fallback.mp4")
+
+    class _McProj:
+        settings_manager = _McSm()
+        prediction_manager = _EmptyPm()
+        video_manager = _McVm()
+
+    monkeypatch.setattr("jabs.continuum.cohort.load_project_annotation_docs", lambda _p: mc_docs)
+    monkeypatch.setattr(
+        "jabs.continuum.cohort.load_project_comment_annotations",
+        lambda _p, docs=None: mc_anns,
+    )
+    mc_recs = collect_bookmarked_bout_records(cast(Project, _McProj()))
+    by_vid = {r.video: r for r in mc_recs}
+    assert by_vid["v_none.mp4"].source == "labeled"
+    assert by_vid["v_none.mp4"].class_name == "None"
+    assert by_vid["v_none.mp4"].is_positive is False
+    assert by_vid["v_fallback.mp4"].source == "labeled"
+    assert by_vid["v_fallback.mp4"].class_name == "BodyTwitch"
+    assert by_vid["v_fallback.mp4"].is_positive is True
+
+    # Binary project with no predictions falls back to Not-<behavior>, is_positive=False
+    class _BinSm:
+        classifier_mode = ClassifierMode.BINARY
+        behavior_names = ("HTR",)
+
+    class _BinVm:
+        videos = ("v_unpred.mp4",)
+
+    class _BinProj:
+        settings_manager = _BinSm()
+        prediction_manager = _EmptyPm()
+        video_manager = _BinVm()
+
+    bin_docs = {"v_unpred.mp4": {"unfragmented_labels": {"0": {}}}}
+    bin_anns = {
+        "v_unpred.mp4": [
+            VideoCommentAnnotation(
+                start=5,
+                end=9,
+                tag="unpred",
+                hashtags=("unpred",),
+                description="#unpred",
+                identity=0,
+            )
+        ]
+    }
+    monkeypatch.setattr("jabs.continuum.cohort.load_project_annotation_docs", lambda _p: bin_docs)
+    monkeypatch.setattr(
+        "jabs.continuum.cohort.load_project_comment_annotations",
+        lambda _p, docs=None: bin_anns,
+    )
+    bin_recs = collect_bookmarked_bout_records(cast(Project, _BinProj()), behavior="HTR")
+    assert len(bin_recs) == 1
+    assert bin_recs[0].source == "predicted"
+    assert bin_recs[0].class_name == "Not-HTR"
+    assert bin_recs[0].is_positive is False
+
+
+def test_real_sample_pose_v6_egocentric_and_peak_motion_smoke() -> None:
+    """Real sample_pose_est_v6.h5 opens cleanly through BV peak-motion and egocentric transforms."""
+    pose_path = Path(__file__).resolve().parents[1] / "data" / "sample_pose_est_v6.h5"
+    assert pose_path.is_file()
+    with open_pose_file(pose_path) as pose:
+        assert pose.num_frames > 25
+        fps = float(getattr(pose, "fps", 30.0) or 30.0)
+        anchor = compute_peak_motion_frame(pose, 0, 5, 20, sync_mode="peak_motion", fps=fps)
+        assert 5 <= anchor <= 20
+        transforms = compute_egocentric_transforms(
+            pose,
+            0,
+            list(range(2, 24)),
+            bout_start_frame=5,
+            bout_end_frame=20,
+            alignment_mode="onset_12h",
+            crop_size_px=160.0,
+            anchor_frame=anchor,
+        )
+        assert len(transforms) == 22
+        assert any(t.valid for t in transforms)

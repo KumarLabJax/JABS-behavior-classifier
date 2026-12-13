@@ -171,34 +171,87 @@ class BaleUndoStack:
         """Return True if an undone edit is available on the redo stack."""
         return len(self._redo_stack) > 0
 
+    def _run_stack_transition(
+        self,
+        source_stack: list[BoutEditSnapshot | BatchEditSnapshot],
+        dest_stack: list[BoutEditSnapshot | BatchEditSnapshot],
+        *,
+        project: Project,
+        use_before: bool,
+        on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
+    ) -> BoutEditSnapshot | BatchEditSnapshot | None:
+        """Execute one undo or redo transition, peeking first and splitting partial batches."""
+        if not source_stack:
+            return None
+        snap = source_stack[-1]
+        saved_videos: set[str] = set()
+
+        def _track_saved(video_name: str, video_labels: VideoLabels) -> None:
+            saved_videos.add(video_name)
+            if on_video_labels_saved is not None:
+                on_video_labels_saved(video_name, video_labels)
+
+        try:
+            if isinstance(snap, BatchEditSnapshot):
+                _restore_batch_snapshot_state(
+                    project,
+                    snap.snapshots,
+                    use_before=use_before,
+                    on_video_labels_saved=_track_saved,
+                )
+            else:
+                _restore_snapshot_state(
+                    project,
+                    snap.video,
+                    snap.identity,
+                    touched_spans=snap.touched_spans,
+                    span_slices=snap.span_slices_before if use_before else snap.span_slices_after,
+                    fallback_blocks=(
+                        snap.blocks_by_behavior_before
+                        if use_before
+                        else snap.blocks_by_behavior_after
+                    ),
+                    on_video_labels_saved=_track_saved,
+                )
+        except Exception:
+            if isinstance(snap, BatchEditSnapshot) and saved_videos:
+                done_snaps = [s for s in snap.snapshots if s.video in saved_videos]
+                pending_snaps = [s for s in snap.snapshots if s.video not in saved_videos]
+                if pending_snaps:
+                    source_stack[-1] = BatchEditSnapshot(
+                        description=snap.description,
+                        snapshots=pending_snaps,
+                        videos_written=sorted({s.video for s in pending_snaps}),
+                    )
+                else:
+                    source_stack.pop()
+                if done_snaps:
+                    dest_stack.append(
+                        BatchEditSnapshot(
+                            description=snap.description,
+                            snapshots=done_snaps,
+                            videos_written=sorted(saved_videos),
+                        )
+                    )
+            raise
+
+        source_stack.pop()
+        dest_stack.append(snap)
+        return snap
+
     def undo(
         self,
         project: Project,
         on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
     ) -> BoutEditSnapshot | BatchEditSnapshot | None:
         """Revert the most recent single or batch edit on its exact touched spans and persist."""
-        if not self._undo_stack:
-            return None
-        snap = self._undo_stack.pop()
-        if isinstance(snap, BatchEditSnapshot):
-            _restore_batch_snapshot_state(
-                project,
-                snap.snapshots,
-                use_before=True,
-                on_video_labels_saved=on_video_labels_saved,
-            )
-        else:
-            _restore_snapshot_state(
-                project,
-                snap.video,
-                snap.identity,
-                touched_spans=snap.touched_spans,
-                span_slices=snap.span_slices_before,
-                fallback_blocks=snap.blocks_by_behavior_before,
-                on_video_labels_saved=on_video_labels_saved,
-            )
-        self._redo_stack.append(snap)
-        return snap
+        return self._run_stack_transition(
+            self._undo_stack,
+            self._redo_stack,
+            project=project,
+            use_before=True,
+            on_video_labels_saved=on_video_labels_saved,
+        )
 
     def redo(
         self,
@@ -206,28 +259,13 @@ class BaleUndoStack:
         on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
     ) -> BoutEditSnapshot | BatchEditSnapshot | None:
         """Re-apply the most recently undone single or batch edit on its touched spans."""
-        if not self._redo_stack:
-            return None
-        snap = self._redo_stack.pop()
-        if isinstance(snap, BatchEditSnapshot):
-            _restore_batch_snapshot_state(
-                project,
-                snap.snapshots,
-                use_before=False,
-                on_video_labels_saved=on_video_labels_saved,
-            )
-        else:
-            _restore_snapshot_state(
-                project,
-                snap.video,
-                snap.identity,
-                touched_spans=snap.touched_spans,
-                span_slices=snap.span_slices_after,
-                fallback_blocks=snap.blocks_by_behavior_after,
-                on_video_labels_saved=on_video_labels_saved,
-            )
-        self._undo_stack.append(snap)
-        return snap
+        return self._run_stack_transition(
+            self._redo_stack,
+            self._undo_stack,
+            project=project,
+            use_before=False,
+            on_video_labels_saved=on_video_labels_saved,
+        )
 
 
 def _apply_label_array_slice(

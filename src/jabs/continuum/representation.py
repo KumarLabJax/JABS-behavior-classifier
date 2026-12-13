@@ -11,7 +11,10 @@ import numpy.typing as npt
 
 from jabs.bale.clustering_and_embedding import (
     compute_clustering_and_embedding,
-    select_feature_lens_mask,
+    scale_bale_feature_matrix,
+)
+from jabs.bale.clustering_and_embedding import (
+    standardize_bout_features as standardize_bout_features,
 )
 from jabs.bale.models import (
     BoutFeatureMatrix,
@@ -31,7 +34,6 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
-_BALE_IQR_DIVISOR = 1.3489795
 _CLIP_SD = 3.5
 
 
@@ -85,42 +87,7 @@ _ORDER_BY_KEY: MappingProxyType[EmbeddingOrderMethod, OrderSpec] = MappingProxyT
 )
 
 
-def standardize_bout_features(
-    X: npt.NDArray[np.float64] | npt.NDArray[np.float32],
-    clip_sd: float = _CLIP_SD,
-) -> npt.NDArray[np.float64]:
-    """Robustly standardize a bout feature matrix using BALE median/(IQR, 0.5*std) scaling.
-
-    Args:
-        X: Raw bout feature matrix of shape ``(n_bouts, n_features)``.
-        clip_sd: Symmetric Winsorization bound applied after scaling.
-
-    Returns:
-        Standardized ``float64`` array of shape ``(n_bouts, n_features)`` with
-        non-finite entries imputed to ``0.0``.
-    """
-    arr = np.asarray(X, dtype=np.float64)
-    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
-        return np.zeros((arr.shape[0] if arr.ndim >= 1 else 0, 0), dtype=np.float64)
-
-    n_bouts = arr.shape[0]
-    clean = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    sorted_x = np.sort(clean, axis=0)
-    med = (
-        sorted_x[n_bouts // 2]
-        if (n_bouts % 2 == 1)
-        else 0.5 * (sorted_x[n_bouts // 2 - 1] + sorted_x[n_bouts // 2])
-    )
-    q25 = sorted_x[int(0.25 * max(0, n_bouts - 1))]
-    q75 = sorted_x[int(0.75 * max(0, n_bouts - 1))]
-    std_col = np.std(clean, axis=0)
-    scale = np.maximum((q75 - q25) / _BALE_IQR_DIVISOR, 0.5 * std_col)
-    robust_sd = np.where(scale > 1e-5, scale, 1.0)
-
-    out = np.nan_to_num(
-        (clean - med[None, :]) / robust_sd[None, :], nan=0.0, posinf=0.0, neginf=0.0
-    )
-    return np.clip(out, -float(clip_sd), float(clip_sd))
+# standardize_bout_features is imported from jabs.bale.clustering_and_embedding and re-exported.
 
 
 def lens_spec_for(key: BvLensKey) -> LensSpec:
@@ -246,35 +213,16 @@ def build_bale_scaled_matrix(
     Returns:
         Tuple ``(X_repr, kept_feature_names)`` with shape ``(n_bouts, n_active_dims)``.
     """
-    X_bout = feature_matrix.X_bout
-    n_bouts, n_stats = X_bout.shape
-    if n_bouts == 0 or n_stats == 0:
-        return np.zeros((n_bouts, 0), dtype=np.float32), []
-
-    X_clean = np.nan_to_num(X_bout, nan=0.0, posinf=0.0, neginf=0.0)
-    lens_mask = select_feature_lens_mask(feature_matrix.stat_names, feature_lens)
-    std_mask = lens_mask & (np.std(X_clean, axis=0) > 1e-8)
-    if not np.any(std_mask):
-        std_mask = lens_mask
-    if not np.any(std_mask):
-        std_mask = np.ones(n_stats, dtype=bool)
-
-    active_idx = np.flatnonzero(std_mask)
-    X_scaled = standardize_bout_features(X_clean[:, active_idx], clip_sd=_CLIP_SD).astype(
-        np.float32
+    scaled = scale_bale_feature_matrix(
+        feature_matrix,
+        stat_feature_weights=diagnostics.stat_feature_weights,
+        feature_lens=feature_lens,
+        space=space,
+        clip_sd=_CLIP_SD,
     )
-
-    use_rf_weights = (
-        space in ("classifier", "rf_proximity") or feature_lens == "classifier_weighted"
-    )
-    if use_rf_weights and len(diagnostics.stat_feature_weights) >= n_stats:
-        w_active = np.asarray(diagnostics.stat_feature_weights, dtype=np.float32)[active_idx]
-        X_repr = (X_scaled * np.sqrt(np.maximum(w_active, 1e-6))[None, :]).astype(np.float32)
-    else:
-        X_repr = X_scaled
-
+    active_idx = np.flatnonzero(scaled.std_mask)
     kept_names = [feature_matrix.stat_names[int(i)] for i in active_idx]
-    return X_repr, kept_names
+    return scaled.X_repr, kept_names
 
 
 def build_representation_view(

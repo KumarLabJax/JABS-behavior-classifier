@@ -1,259 +1,276 @@
-"""Keyboard shortcut dispatcher for Bout-Visualizer (BV)."""
+"""Keyboard shortcut dispatcher and signal wiring for Bout-Visualizer (BV)."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING
 
 from PySide6 import QtGui, QtWidgets
 from PySide6.QtCore import Qt
 
 from jabs.continuum.models import BufferWindowConfig
 
-from .controls import ZOOM_OPTIONS
-
-if TYPE_CHECKING:
-    from .dialog import BoutContinuumDialog
-
-
-def _step_zoom(dialog: BoutContinuumDialog, delta: int) -> None:
-    """Step tile zoom up or down along ``ZOOM_OPTIONS``."""
-    cur_zoom = dialog.view_state.zoom
-    cur_idx = min(range(len(ZOOM_OPTIONS)), key=lambda i: abs(ZOOM_OPTIONS[i] - cur_zoom))
-    nxt_idx = min(max(0, cur_idx + delta), len(ZOOM_OPTIONS) - 1)
-    dialog._set_zoom(ZOOM_OPTIONS[nxt_idx])
+from .controls import ContinuumControlsBar
+from .grid_panel import ContinuumGridPanel
+from .playback_bar import ContinuumPlaybackBar
+from .playback_controller import PlaybackController
 
 
-def _toggle_flag(dialog: BoutContinuumDialog) -> None:
-    """Flag or unflag either the multi-selection batch or the single focused tile."""
-    state = dialog.view_state
-    if len(state.selected_slots) >= 2:
-        any_unflagged = any(
-            dialog._buffers_by_slot[s].sample.bout_index not in state.flagged_bouts
-            for s in state.selected_slots
-            if s in dialog._buffers_by_slot
-        )
-        dialog._on_batch_flag(any_unflagged)
-        return
-    dialog._on_tile_flag_toggled(state.selected_slot)
+@dataclass(frozen=True)
+class ContinuumKeyHandlers:
+    """Public callback bundle decoupling key bindings from ``BoutContinuumDialog``."""
+
+    undo: Callable[[], None]
+    redo: Callable[[], None]
+    select_all: Callable[[], None]
+    clear_selection: Callable[[], None]
+    set_arena_peek: Callable[[bool], None]
+    toggle_play: Callable[[], None]
+    step_frames: Callable[[int], None]
+    step_page: Callable[[int], None]
+    toggle_blind: Callable[[], None]
+    toggle_alignment: Callable[[], None]
+    toggle_sync: Callable[[], None]
+    show_neighbors: Callable[[], None]
+    resample: Callable[[], None]
+    toggle_flag: Callable[[], None]
+    step_zoom: Callable[[int], None]
+    reset_zoom: Callable[[], None]
+    jump_to_selected: Callable[[], None]
 
 
-def _toggle_alignment(dialog: BoutContinuumDialog) -> None:
-    """Toggle between 12 o'clock onset anchoring and per-frame spine-locked alignment."""
-    nxt = "spine_locked" if dialog.view_state.alignment_mode == "onset_12h" else "onset_12h"
-    dialog.controls_bar.set_alignment_mode(nxt)
+@dataclass(frozen=True)
+class ContinuumSignalHandlers:
+    """Public callback bundle decoupling signal wiring from ``BoutContinuumDialog``."""
+
+    on_behavior_scope_changed: Callable[[bool], None]
+    on_view_mode_changed: Callable[[str], None]
+    refresh_selection_and_clips: Callable[[], None]
+    apply_state_refresh: Callable[..., None]
+    on_scope_changed: Callable[[str], None]
+    on_filter_changed: Callable[[str], None]
+    on_metric_changed: Callable[[str | None, str | None], None]
+    on_fixed_tile_size_toggled: Callable[[bool], None]
+    on_resample_requested: Callable[[], None]
+    on_refresh_requested: Callable[[], None]
+    on_tile_clicked: Callable[[int, int], None]
+    on_tile_double_clicked: Callable[[int], None]
+    on_show_in_bale: Callable[[int], None]
+    on_tile_neighbors: Callable[[int], None]
+    on_tile_flag: Callable[[int], None]
+    on_zoom_changed: Callable[[float], None]
+    on_blind_toggled: Callable[[bool], None]
+    on_arena_peek_toggled: Callable[[bool], None]
+    copy_clip_info: Callable[[list[int], bool], None]
+    on_tile_edit: Callable[[list[int], str | None], None]
+    batch_slots: Callable[[], list[int]]
+    on_batch_flag: Callable[[bool], None]
+    select_all_visible: Callable[[], None]
+    clear_multi_selection: Callable[[], None]
+    on_history_step: Callable[[bool], None]
+    toggle_play: Callable[[], None]
+    step_frames: Callable[[int], None]
+    set_speed: Callable[[float], None]
+    scrub_fraction: Callable[[float], None]
+    selected_slot: Callable[[], int]
+    exit_neighbors_mode: Callable[[], None]
+    step_review_page: Callable[[int], None]
 
 
-def _toggle_sync(dialog: BoutContinuumDialog) -> None:
-    """Toggle temporal alignment between peak impulse and bout onset."""
-    nxt = "onset" if dialog.view_state.sync_mode == "peak_motion" else "peak_motion"
-    dialog.controls_bar.set_sync_mode(nxt)
-
-
-_KeyHandler = Callable[["BoutContinuumDialog"], None]
+_KeyHandler = Callable[[ContinuumKeyHandlers], None]
 _KEY_ACTIONS: MappingProxyType[int, _KeyHandler] = MappingProxyType(
     {
-        Qt.Key.Key_Escape: lambda dlg: dlg._clear_multi_selection(),
-        Qt.Key.Key_Space: lambda dlg: dlg._playback_ctrl.toggle_play(),
-        Qt.Key.Key_Left: lambda dlg: dlg._step_frames(-1),
-        Qt.Key.Key_Right: lambda dlg: dlg._step_frames(1),
-        Qt.Key.Key_PageUp: lambda dlg: dlg._step_review_page(-1),
-        Qt.Key.Key_BracketLeft: lambda dlg: dlg._step_review_page(-1),
-        Qt.Key.Key_PageDown: lambda dlg: dlg._step_review_page(1),
-        Qt.Key.Key_BracketRight: lambda dlg: dlg._step_review_page(1),
-        Qt.Key.Key_B: lambda dlg: dlg._set_blind_mode(not dlg.view_state.blind_mode),
-        Qt.Key.Key_S: _toggle_alignment,
-        Qt.Key.Key_T: _toggle_sync,
-        Qt.Key.Key_N: lambda dlg: dlg._on_tile_neighbors_requested(dlg.view_state.selected_slot),
-        Qt.Key.Key_R: lambda dlg: dlg._apply_state_refresh(
-            resample_seed=dlg.view_state.resample_seed + 1
-        ),
-        Qt.Key.Key_F: _toggle_flag,
-        Qt.Key.Key_Plus: lambda dlg: _step_zoom(dlg, 1),
-        Qt.Key.Key_Equal: lambda dlg: _step_zoom(dlg, 1),
-        Qt.Key.Key_Minus: lambda dlg: _step_zoom(dlg, -1),
-        Qt.Key.Key_0: lambda dlg: dlg._set_zoom(1.0),
-        Qt.Key.Key_Return: lambda dlg: dlg._on_tile_double_clicked(dlg.view_state.selected_slot),
-        Qt.Key.Key_Enter: lambda dlg: dlg._on_tile_double_clicked(dlg.view_state.selected_slot),
+        Qt.Key.Key_Escape: lambda h: h.clear_selection(),
+        Qt.Key.Key_Space: lambda h: h.toggle_play(),
+        Qt.Key.Key_Left: lambda h: h.step_frames(-1),
+        Qt.Key.Key_Right: lambda h: h.step_frames(1),
+        Qt.Key.Key_PageUp: lambda h: h.step_page(-1),
+        Qt.Key.Key_BracketLeft: lambda h: h.step_page(-1),
+        Qt.Key.Key_PageDown: lambda h: h.step_page(1),
+        Qt.Key.Key_BracketRight: lambda h: h.step_page(1),
+        Qt.Key.Key_B: lambda h: h.toggle_blind(),
+        Qt.Key.Key_S: lambda h: h.toggle_alignment(),
+        Qt.Key.Key_T: lambda h: h.toggle_sync(),
+        Qt.Key.Key_N: lambda h: h.show_neighbors(),
+        Qt.Key.Key_R: lambda h: h.resample(),
+        Qt.Key.Key_F: lambda h: h.toggle_flag(),
+        Qt.Key.Key_Plus: lambda h: h.step_zoom(1),
+        Qt.Key.Key_Equal: lambda h: h.step_zoom(1),
+        Qt.Key.Key_Minus: lambda h: h.step_zoom(-1),
+        Qt.Key.Key_0: lambda h: h.reset_zoom(),
+        Qt.Key.Key_Return: lambda h: h.jump_to_selected(),
+        Qt.Key.Key_Enter: lambda h: h.jump_to_selected(),
     }
 )
 
 
-def handle_continuum_key_press(dialog: BoutContinuumDialog, event: QtGui.QKeyEvent) -> bool:
+def handle_continuum_key_press(
+    focus_widget: QtWidgets.QWidget | None,
+    handlers: ContinuumKeyHandlers,
+    event: QtGui.QKeyEvent,
+) -> bool:
     """Dispatch Bout-Visualizer keyboard shortcuts cleanly outside active spinboxes.
 
     Args:
-        dialog: Active :class:`BoutContinuumDialog` window.
+        focus_widget: Currently focused child widget inside the dialog, if any.
+        handlers: Public callback bundle for executing shortcut actions.
         event: Incoming Qt key press event.
 
     Returns:
         ``True`` if the key event was handled and accepted, else ``False``.
     """
-    if isinstance(dialog.focusWidget(), QtWidgets.QAbstractSpinBox):
+    if isinstance(focus_widget, QtWidgets.QAbstractSpinBox):
         return False
 
     if event.matches(QtGui.QKeySequence.StandardKey.Undo):
-        dialog._on_history_step(redo=False)
+        handlers.undo()
         event.accept()
         return True
     if event.matches(QtGui.QKeySequence.StandardKey.Redo):
-        dialog._on_history_step(redo=True)
+        handlers.redo()
         event.accept()
         return True
     if event.matches(QtGui.QKeySequence.StandardKey.SelectAll):
-        dialog._select_all_visible()
+        handlers.select_all()
         event.accept()
         return True
 
     key = event.key()
     if key == Qt.Key.Key_A:
         if not event.isAutoRepeat():
-            dialog._set_arena_peek(True)
+            handlers.set_arena_peek(True)
         event.accept()
         return True
 
     handler = _KEY_ACTIONS.get(key)
     if handler is None:
         return False
-    handler(dialog)
+    handler(handlers)
     event.accept()
     return True
 
 
-def emit_show_in_bale(dialog: BoutContinuumDialog, slot_index: int) -> None:
-    """Emit ``show_in_bale_requested`` with the selected slot bout location.
-
-    Args:
-        dialog: Active :class:`BoutContinuumDialog` window.
-        slot_index: Zero-based tile slot index whose bout should be highlighted in BALE.
-    """
-    buf = dialog._buffers_by_slot.get(slot_index)
-    if buf is None:
-        return
-    rec = buf.sample.record
-    dialog.show_in_bale_requested.emit(
-        rec.video, int(rec.identity), int(rec.start_frame), int(rec.end_frame)
-    )
-
-
-def wire_dialog_signals(dialog: BoutContinuumDialog) -> None:
+def wire_dialog_signals(
+    controls_bar: ContinuumControlsBar,
+    grid_panel: ContinuumGridPanel,
+    playback_bar: ContinuumPlaybackBar,
+    playback_ctrl: PlaybackController,
+    handlers: ContinuumSignalHandlers,
+) -> None:
     """Connect controls bar, tile grid, playback bar, and controller signals.
 
     Args:
-        dialog: Owning :class:`BoutContinuumDialog` with child panels instantiated.
+        controls_bar: Top toolbar widget.
+        grid_panel: Tile grid container widget.
+        playback_bar: Bottom playback and Review pager strip.
+        playback_ctrl: Synchronized playback timer controller.
+        handlers: Public callback bundle invoked by panel signals.
     """
-    bar = dialog._controls_bar
-    bar.classes_changed.connect(lambda _a, _b: dialog._on_behavior_scope_changed(reset_page=False))
-    bar.view_mode_changed.connect(dialog._on_view_mode_changed)
-    bar.grid_shape_changed.connect(lambda _r, _c: dialog._refresh_selection_and_clips())
-    bar.focus_band_changed.connect(
-        lambda v: dialog._apply_state_refresh(
+    controls_bar.classes_changed.connect(lambda _a, _b: handlers.on_behavior_scope_changed(False))
+    controls_bar.view_mode_changed.connect(handlers.on_view_mode_changed)
+    controls_bar.grid_shape_changed.connect(lambda _r, _c: handlers.refresh_selection_and_clips())
+    controls_bar.focus_band_changed.connect(
+        lambda v: handlers.apply_state_refresh(
             focus_band=v if v in ("border_zone", "full_spectrum", "all_classes_tour") else None
         )
     )
-    bar.alignment_changed.connect(
-        lambda v: dialog._apply_state_refresh(
+    controls_bar.alignment_changed.connect(
+        lambda v: handlers.apply_state_refresh(
             alignment_mode=v if v in ("onset_12h", "spine_locked") else None
         )
     )
-    bar.sync_changed.connect(
-        lambda v: dialog._apply_state_refresh(
+    controls_bar.sync_changed.connect(
+        lambda v: handlers.apply_state_refresh(
             sync_mode=v if v in ("peak_motion", "onset") else None
         )
     )
-    bar.scope_changed.connect(dialog._on_scope_changed)
-    bar.filter_changed.connect(dialog._on_filter_changed)
-    bar.lens_changed.connect(lambda v: dialog._on_metric_changed(lens_key=v))
-    bar.order_changed.connect(lambda v: dialog._on_metric_changed(order_method=v))
-    bar.review_behavior_changed.connect(
-        lambda _b: dialog._on_behavior_scope_changed(reset_page=True)
+    controls_bar.scope_changed.connect(handlers.on_scope_changed)
+    controls_bar.filter_changed.connect(handlers.on_filter_changed)
+    controls_bar.lens_changed.connect(lambda v: handlers.on_metric_changed(v, None))
+    controls_bar.order_changed.connect(lambda v: handlers.on_metric_changed(None, v))
+    controls_bar.review_behavior_changed.connect(
+        lambda _b: handlers.on_behavior_scope_changed(True)
     )
-    bar.review_density_changed.connect(lambda _v: dialog._apply_state_refresh(review_page=0))
-    bar.fixed_tile_size_toggled.connect(
-        lambda fixed: (
-            dialog._grid_panel.set_fixed_tile_size(fixed)
-            if dialog._state.view_mode == "review"
-            else None
+    controls_bar.review_density_changed.connect(
+        lambda _v: handlers.apply_state_refresh(review_page=0)
+    )
+    controls_bar.fixed_tile_size_toggled.connect(handlers.on_fixed_tile_size_toggled)
+    controls_bar.order_reversed_toggled.connect(
+        lambda checked: handlers.apply_state_refresh(
+            review_descending=bool(checked), review_page=0
         )
     )
-    bar.order_reversed_toggled.connect(
-        lambda checked: dialog._apply_state_refresh(review_descending=bool(checked), review_page=0)
-    )
-    bar.matched_twins_toggled.connect(
-        lambda checked: dialog._apply_state_refresh(
+    controls_bar.matched_twins_toggled.connect(
+        lambda checked: handlers.apply_state_refresh(
             paired_order="matched_twins" if checked else "shared_axis"
         )
     )
-    bar.buffer_window_changed.connect(
-        lambda pre, post: dialog._apply_state_refresh(
+    controls_bar.buffer_window_changed.connect(
+        lambda pre, post: handlers.apply_state_refresh(
             window_cfg=BufferWindowConfig(pre_seconds=pre, post_seconds=post)
         )
     )
-    bar.zoom_changed.connect(dialog._set_zoom)
-    bar.blind_toggled.connect(dialog._set_blind_mode)
-    bar.arena_peek_toggled.connect(dialog._set_arena_peek)
-    bar.resample_requested.connect(
-        lambda: dialog._apply_state_refresh(resample_seed=dialog._state.resample_seed + 1)
-    )
-    bar.refresh_requested.connect(lambda: dialog._load_cohort_async(force_reload=True))
+    controls_bar.zoom_changed.connect(handlers.on_zoom_changed)
+    controls_bar.blind_toggled.connect(handlers.on_blind_toggled)
+    controls_bar.arena_peek_toggled.connect(handlers.on_arena_peek_toggled)
+    controls_bar.resample_requested.connect(handlers.on_resample_requested)
+    controls_bar.refresh_requested.connect(handlers.on_refresh_requested)
 
-    grid = dialog._grid_panel
-    grid.row_behaviors_changed.connect(
-        lambda _rows: dialog._on_behavior_scope_changed(reset_page=False)
+    grid_panel.row_behaviors_changed.connect(
+        lambda _rows: handlers.on_behavior_scope_changed(False)
     )
-    grid.tile_clicked_with_modifiers.connect(dialog._on_tile_clicked)
-    grid.tile_double_clicked.connect(dialog._on_tile_double_clicked)
-    grid.tile_show_in_bale_requested.connect(lambda slot: emit_show_in_bale(dialog, slot))
-    grid.tile_neighbors_requested.connect(dialog._on_tile_neighbors_requested)
-    grid.tile_flag_toggled.connect(dialog._on_tile_flag_toggled)
-    grid.tile_copy_info_requested.connect(
-        lambda slot: dialog._copy_clip_info([slot], video_only=False)
+    grid_panel.tile_clicked_with_modifiers.connect(handlers.on_tile_clicked)
+    grid_panel.tile_double_clicked.connect(handlers.on_tile_double_clicked)
+    grid_panel.tile_show_in_bale_requested.connect(handlers.on_show_in_bale)
+    grid_panel.tile_neighbors_requested.connect(handlers.on_tile_neighbors)
+    grid_panel.tile_flag_toggled.connect(handlers.on_tile_flag)
+    grid_panel.tile_copy_info_requested.connect(
+        lambda slot: handlers.copy_clip_info([slot], False)
     )
-    grid.tile_copy_video_name_requested.connect(
-        lambda slot: dialog._copy_clip_info([slot], video_only=True)
+    grid_panel.tile_copy_video_name_requested.connect(
+        lambda slot: handlers.copy_clip_info([slot], True)
     )
-    grid.tile_relabel_requested.connect(lambda slot, cls: dialog._on_tile_edit([slot], cls))
-    grid.tile_delete_requested.connect(lambda slot: dialog._on_tile_edit([slot], None))
-    grid.batch_relabel_requested.connect(
-        lambda cls: dialog._on_tile_edit(sorted(dialog._state.selected_slots), cls)
+    grid_panel.tile_relabel_requested.connect(lambda slot, cls: handlers.on_tile_edit([slot], cls))
+    grid_panel.tile_delete_requested.connect(lambda slot: handlers.on_tile_edit([slot], None))
+    grid_panel.batch_relabel_requested.connect(
+        lambda cls: handlers.on_tile_edit(handlers.batch_slots(), cls)
     )
-    grid.batch_delete_requested.connect(
-        lambda: dialog._on_tile_edit(sorted(dialog._state.selected_slots), None)
+    grid_panel.batch_delete_requested.connect(
+        lambda: handlers.on_tile_edit(handlers.batch_slots(), None)
     )
-    grid.batch_flag_requested.connect(dialog._on_batch_flag)
-    grid.batch_copy_info_requested.connect(
-        lambda: dialog._copy_clip_info(sorted(dialog._state.selected_slots), video_only=False)
+    grid_panel.batch_flag_requested.connect(handlers.on_batch_flag)
+    grid_panel.batch_copy_info_requested.connect(
+        lambda: handlers.copy_clip_info(handlers.batch_slots(), False)
     )
-    grid.batch_copy_videos_requested.connect(
-        lambda: dialog._copy_clip_info(sorted(dialog._state.selected_slots), video_only=True)
+    grid_panel.batch_copy_videos_requested.connect(
+        lambda: handlers.copy_clip_info(handlers.batch_slots(), True)
     )
-    grid.select_all_requested.connect(dialog._select_all_visible)
-    grid.clear_selection_requested.connect(dialog._clear_multi_selection)
-    grid.undo_requested.connect(lambda: dialog._on_history_step(redo=False))
-    grid.redo_requested.connect(lambda: dialog._on_history_step(redo=True))
+    grid_panel.select_all_requested.connect(handlers.select_all_visible)
+    grid_panel.clear_selection_requested.connect(handlers.clear_multi_selection)
+    grid_panel.undo_requested.connect(lambda: handlers.on_history_step(False))
+    grid_panel.redo_requested.connect(lambda: handlers.on_history_step(True))
 
-    pbar = dialog._playback_bar
-    dialog._playback_ctrl.playing_changed.connect(pbar.set_playing)
-    pbar.play_toggled.connect(dialog._playback_ctrl.toggle_play)
-    pbar.step_requested.connect(dialog._step_frames)
-    pbar.speed_changed.connect(dialog._playback_ctrl.set_speed)
-    pbar.scrub_fraction_moved.connect(dialog._playback_ctrl.scrub_fraction)
-    pbar.undo_requested.connect(lambda: dialog._on_history_step(redo=False))
-    pbar.redo_requested.connect(lambda: dialog._on_history_step(redo=True))
-    pbar.relabel_requested.connect(
-        lambda cls: dialog._on_tile_edit(sorted(dialog._state.selected_slots), cls)
+    playback_ctrl.playing_changed.connect(playback_bar.set_playing)
+    playback_bar.play_toggled.connect(handlers.toggle_play)
+    playback_bar.step_requested.connect(handlers.step_frames)
+    playback_bar.speed_changed.connect(handlers.set_speed)
+    playback_bar.scrub_fraction_moved.connect(handlers.scrub_fraction)
+    playback_bar.undo_requested.connect(lambda: handlers.on_history_step(False))
+    playback_bar.redo_requested.connect(lambda: handlers.on_history_step(True))
+    playback_bar.relabel_requested.connect(
+        lambda cls: handlers.on_tile_edit(handlers.batch_slots(), cls)
     )
-    pbar.clear_label_requested.connect(
-        lambda: dialog._on_tile_edit(sorted(dialog._state.selected_slots), None)
+    playback_bar.clear_label_requested.connect(
+        lambda: handlers.on_tile_edit(handlers.batch_slots(), None)
     )
-    pbar.flag_requested.connect(lambda: dialog._on_tile_flag_toggled(dialog._state.selected_slot))
-    pbar.neighbors_requested.connect(
-        lambda: dialog._on_tile_neighbors_requested(dialog._state.selected_slot)
+    playback_bar.flag_requested.connect(lambda: handlers.on_tile_flag(handlers.selected_slot()))
+    playback_bar.neighbors_requested.connect(
+        lambda: handlers.on_tile_neighbors(handlers.selected_slot())
     )
-    pbar.back_from_neighbors_requested.connect(dialog._exit_neighbors_mode)
-    pbar.prev_page_requested.connect(lambda: dialog._step_review_page(-1))
-    pbar.next_page_requested.connect(lambda: dialog._step_review_page(1))
-    pbar.jump_requested.connect(
-        lambda: dialog._on_tile_double_clicked(dialog._state.selected_slot)
+    playback_bar.back_from_neighbors_requested.connect(handlers.exit_neighbors_mode)
+    playback_bar.prev_page_requested.connect(lambda: handlers.step_review_page(-1))
+    playback_bar.next_page_requested.connect(lambda: handlers.step_review_page(1))
+    playback_bar.jump_requested.connect(
+        lambda: handlers.on_tile_double_clicked(handlers.selected_slot())
     )

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from PySide6 import QtWidgets
 
-from jabs.bale.bout_ops import is_manual_label, relabel_record
+from jabs.bale.bout_ops import build_batch_edit_items, is_manual_label, relabel_record
 from jabs.bale.models import BoutRecord, BoutSource
 from jabs.bale.relabel_guard import (
     BaleUndoStack,
@@ -61,6 +61,7 @@ class RelabelController:
         project: Project,
         *,
         central_widget: CentralWidget | None = None,
+        target_behavior: str | None = None,
         suppress_self_signal: Callable[[bool], None] | None = None,
     ) -> None:
         """Initialize the relabeling and undo/redo controller.
@@ -68,13 +69,19 @@ class RelabelController:
         Args:
             project: Loaded JABS ``Project`` instance.
             central_widget: Optional ``CentralWidget`` for live label and timeline sync.
+            target_behavior: Optional active target behavior for multi-behavior Binary projects.
             suppress_self_signal: Callback toggled around ``labels_modified.emit()`` so
                 the originating ``BoutContinuumDialog`` ignores its own echo.
         """
         self._project = project
         self._central_widget = central_widget
+        self._target_behavior = (
+            target_behavior.strip()
+            if isinstance(target_behavior, str) and target_behavior.strip()
+            else None
+        )
         self._suppress_self_signal = suppress_self_signal
-        self._undo_stack = BaleUndoStack()
+        self._undo_stack = BaleUndoStack(max_depth=200)
         self._undo_entries: list[list[ContinuumUndoEntry]] = []
         self._redo_entries: list[list[ContinuumUndoEntry]] = []
         self._deleted_bout_ids: set[int] = set()
@@ -99,7 +106,7 @@ class RelabelController:
         self._deleted_bout_ids.clear()
         self._undo_entries.clear()
         self._redo_entries.clear()
-        self._undo_stack = BaleUndoStack()
+        self._undo_stack = BaleUndoStack(max_depth=200)
 
     def available_relabel_targets(self) -> list[str]:
         """Return ordered class labels available in the right-click Relabel menu.
@@ -112,13 +119,21 @@ class RelabelController:
         names = [b for b in sm.behavior_names if b != MULTICLASS_NONE_BEHAVIOR]
         if sm.classifier_mode == ClassifierMode.MULTICLASS:
             return [*names, MULTICLASS_NONE_BEHAVIOR]
-        if names:
-            return [names[0], f"Not-{names[0]}"]
+        beh = self._default_behavior()
+        if beh:
+            return [beh, f"Not-{beh}"]
         return []
 
     def _default_behavior(self) -> str:
-        """Return the project's primary non-None behavior name."""
-        for name in self._project.settings_manager.behavior_names:
+        """Return the active target behavior (preferring configured binary target)."""
+        names = list(self._project.settings_manager.behavior_names)
+        if (
+            self._target_behavior
+            and self._target_behavior != MULTICLASS_NONE_BEHAVIOR
+            and self._target_behavior in names
+        ):
+            return self._target_behavior
+        for name in names:
             if name != MULTICLASS_NONE_BEHAVIOR:
                 return name
         return ""
@@ -410,26 +425,15 @@ class RelabelController:
         default_beh: str,
     ) -> tuple[list[BatchBoutEditItem], dict[str, PoseLike]]:
         """Build batch edit descriptors and collect live open pose objects."""
-        items: list[BatchBoutEditItem] = []
+        recs = [rec for _idx, rec in actionable]
+        items = build_batch_edit_items(
+            recs,
+            list(range(len(recs))),
+            target_behavior=default_beh,
+            unlabeled_bout_ids=self._deleted_bout_ids,
+        )
         live_poses: dict[str, PoseLike] = {}
-        for _idx, rec in actionable:
-            rec_beh = (
-                rec.behavior
-                if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
-                else default_beh
-            )
-            is_manual = is_manual_label(rec, self._deleted_bout_ids)
-            items.append(
-                BatchBoutEditItem(
-                    video=rec.video,
-                    identity=int(rec.identity),
-                    behavior=rec_beh,
-                    start_frame=int(rec.start_frame),
-                    end_frame=int(rec.end_frame),
-                    current_is_positive=bool(rec.is_positive),
-                    source_is_predicted=not is_manual,
-                )
-            )
+        for rec in recs:
             live_pose = self._live_pose_for(rec.video)
             if live_pose is not None:
                 live_poses[rec.video] = live_pose
@@ -717,6 +721,59 @@ class RelabelController:
             applied.append(entry)
         return applied
 
+    def _run_entry_transition(
+        self,
+        parent: QtWidgets.QWidget,
+        source_entries: list[list[ContinuumUndoEntry]],
+        dest_entries: list[list[ContinuumUndoEntry]],
+        *,
+        forward: bool,
+    ) -> list[ContinuumUndoEntry]:
+        """Execute undo or redo while keeping entry and BALE stacks split-safe on errors."""
+        if not source_entries:
+            return []
+        entries = source_entries[-1]
+        saved_videos: set[str] = set()
+
+        def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
+            """Track persisted video and sync labels to CentralWidget."""
+            saved_videos.add(video_name)
+            self._emit_sync(video_name, updated_labels)
+
+        try:
+            if forward:
+                self._undo_stack.redo(self._project, on_video_labels_saved=_on_saved)
+            else:
+                self._undo_stack.undo(self._project, on_video_labels_saved=_on_saved)
+        except (OSError, ValueError, RuntimeError) as exc:
+            first_vid = entries[0].record.video if entries else ""
+            action = "redo" if forward else "undo"
+            logger.exception("Bout Continuum %s failed for %s", action, first_vid)
+            updated_entries: list[ContinuumUndoEntry] = []
+            if saved_videos:
+                done_entries = [e for e in entries if e.record.video in saved_videos]
+                pending_entries = [e for e in entries if e.record.video not in saved_videos]
+                if pending_entries:
+                    source_entries[-1] = pending_entries
+                else:
+                    source_entries.pop()
+                if done_entries:
+                    updated_entries = self._apply_entry_direction(
+                        done_entries, forward=forward, video_filter=None
+                    )
+                    dest_entries.append(updated_entries)
+            MessageDialog.warning(
+                parent,
+                title=f"{action.title()} Failed",
+                message=f"Could not {action} edit on disk ({exc}). Click Refresh to resync.",
+            )
+            return updated_entries
+
+        source_entries.pop()
+        updated_entries = self._apply_entry_direction(entries, forward=forward, video_filter=None)
+        dest_entries.append(updated_entries)
+        return updated_entries
+
     def undo(self, parent: QtWidgets.QWidget) -> list[ContinuumUndoEntry]:
         """Undo the most recent single or batch edit while keeping stacks synchronized.
 
@@ -728,34 +785,12 @@ class RelabelController:
         """
         if not self.can_undo:
             return []
-        entries = self._undo_entries.pop()
-        saved_videos: set[str] = set()
-
-        def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
-            """Track undone video and sync labels to CentralWidget."""
-            saved_videos.add(video_name)
-            self._emit_sync(video_name, updated_labels)
-
-        try:
-            self._undo_stack.undo(self._project, on_video_labels_saved=_on_saved)
-        except (OSError, ValueError, RuntimeError) as exc:
-            first_vid = entries[0].record.video if entries else ""
-            logger.exception("Bout Continuum undo failed for %s", first_vid)
-            restored = (
-                self._apply_entry_direction(entries, forward=False, video_filter=saved_videos)
-                if saved_videos
-                else []
-            )
-            MessageDialog.warning(
-                parent,
-                title="Undo Failed",
-                message=f"Could not undo edit on disk ({exc}). Click Refresh to resync.",
-            )
-            return restored
-
-        restored = self._apply_entry_direction(entries, forward=False, video_filter=None)
-        self._redo_entries.append(restored)
-        return restored
+        return self._run_entry_transition(
+            parent,
+            self._undo_entries,
+            self._redo_entries,
+            forward=False,
+        )
 
     def redo(self, parent: QtWidgets.QWidget) -> list[ContinuumUndoEntry]:
         """Re-apply the most recently undone single or batch edit cleanly.
@@ -768,31 +803,9 @@ class RelabelController:
         """
         if not self.can_redo:
             return []
-        entries = self._redo_entries.pop()
-        saved_videos: set[str] = set()
-
-        def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
-            """Track redone video and sync labels to CentralWidget."""
-            saved_videos.add(video_name)
-            self._emit_sync(video_name, updated_labels)
-
-        try:
-            self._undo_stack.redo(self._project, on_video_labels_saved=_on_saved)
-        except (OSError, ValueError, RuntimeError) as exc:
-            first_vid = entries[0].record.video if entries else ""
-            logger.exception("Bout Continuum redo failed for %s", first_vid)
-            reapplied = (
-                self._apply_entry_direction(entries, forward=True, video_filter=saved_videos)
-                if saved_videos
-                else []
-            )
-            MessageDialog.warning(
-                parent,
-                title="Redo Failed",
-                message=f"Could not redo edit on disk ({exc}). Click Refresh to resync.",
-            )
-            return reapplied
-
-        reapplied = self._apply_entry_direction(entries, forward=True, video_filter=None)
-        self._undo_entries.append(reapplied)
-        return reapplied
+        return self._run_entry_transition(
+            parent,
+            self._redo_entries,
+            self._undo_entries,
+            forward=True,
+        )

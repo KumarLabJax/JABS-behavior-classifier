@@ -208,6 +208,7 @@ class ContinuumControlsBar(QtWidgets.QWidget):
 
         mode_group = QtWidgets.QButtonGroup(track)
         mode_group.setExclusive(True)
+        self._mode_group = mode_group
         self._mode_buttons: dict[str, QtWidgets.QPushButton] = {}
         for mode_key, label in (
             ("review", "Review"),
@@ -582,9 +583,23 @@ class ContinuumControlsBar(QtWidgets.QWidget):
         """Select ``mode`` in the segmented mode switcher, optionally emitting signals.
 
         Args:
-            mode: Target view mode key (``"review"``, ``"continuum"``, ``"rows"``).
+            mode: Target view mode key (``"review"``, ``"continuum"``, ``"rows"``,
+                or ``"neighbors"``).
             emit_signal: Whether to emit ``view_mode_changed`` after selecting.
         """
+        if mode == "neighbors":
+            self._mode_group.setExclusive(False)
+            for btn in self._mode_buttons.values():
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.blockSignals(False)
+            self._mode_group.setExclusive(True)
+            self._active_mode_key = "neighbors"
+            self._sync_mode_visibility()
+            if emit_signal:
+                self.view_mode_changed.emit("neighbors")
+            return
+
         eff = "rows" if mode == "paired" else mode
         btn = self._mode_buttons.get(eff)
         if btn is not None:
