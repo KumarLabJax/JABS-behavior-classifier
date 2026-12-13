@@ -48,6 +48,7 @@ class MenuReferences:
     # Tool menu actions
     behavior_search: QtGui.QAction
     bale: QtGui.QAction
+    bout_continuum: QtGui.QAction
     postprocessing_settings: QtGui.QAction
 
     # View menu actions
@@ -329,6 +330,16 @@ class MenuBuilder:
         bale.triggered.connect(self.handlers.open_bale_dialog)
         menu.addAction(bale)
 
+        # Bout-Visualizer (BV) visual comparison action
+        bout_continuum = QtGui.QAction("Bout-&Visualizer (BV)\u2026", self.main_window)
+        bout_continuum.setShortcut(QtGui.QKeySequence("Ctrl+Shift+K"))
+        bout_continuum.setStatusTip(
+            "Open Bout-Visualizer (BV) to compare egocentrically aligned bouts side by side"
+        )
+        bout_continuum.setEnabled(False)
+        bout_continuum.triggered.connect(self.handlers.open_bout_continuum_dialog)
+        menu.addAction(bout_continuum)
+
         # Postprocessing Dialog action
         postprocessing_action = QtGui.QAction("Prediction Postprocessing", self.main_window)
         postprocessing_action.setStatusTip("Open Postprocessing Settings Dialog")
@@ -339,6 +350,7 @@ class MenuBuilder:
         return {
             "behavior_search": behavior_search,
             "bale": bale,
+            "bout_continuum": bout_continuum,
             "postprocessing_settings": postprocessing_action,
         }
 

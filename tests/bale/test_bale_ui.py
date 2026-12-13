@@ -5563,6 +5563,33 @@ def test_bale_hashtag_and_comment_filtering_across_videos_and_bouts(tmp_path: Pa
         assert dlg.card_tags_lbl.isVisible()
         assert "#s1_huddle_sleep_fp" in dlg.card_tags_lbl.text()
 
+        # Sticky zero-match hashtag: class filter with 0 matches shows 0 rows & retains tag selection;
+        # zero-count tag remains sticky at count 0 and checked in the Filter popup.
+        dlg._set_category_filters(classes={"neg"}, redraw=True)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_tag_filters == {"s1_huddle_sleep_fp"}
+        assert dlg.table.rowCount() == 0
+
+        dlg._set_category_filters(classes=None, tags={"r2_remaining"}, redraw=True)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_tag_filters == {"r2_remaining"}
+        assert dlg.table.rowCount() == 0
+        zero_tag_sec = next(
+            s for s in dlg._build_category_filter_spec()["sections"] if s["group"] == "tag"
+        )
+        r2_zero = next(r for r in zero_tag_sec["rows"] if r["key"] == "r2_remaining")
+        assert r2_zero["count"] == 0 and r2_zero["checked"] is True
+
+        dlg._set_category_filters(classes=None, tags={"s1_huddle_sleep_fp"}, redraw=True)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.table.rowCount() == 1
+        assert dlg._selected_tag_filters == {"s1_huddle_sleep_fp"}
+
+        # Behavior switch preserves active tag selection
+        dlg._on_behavior_combo_changed()
+        assert dlg._selected_tag_filters == {"s1_huddle_sleep_fp"}
+        dlg._selected_tag_filters = None
+
         # Non-overlapping bouts on the same tagged video remain eligible under UNTAGGED_FILTER_KEY
         dlg._on_filter_item_soloed("tag", UNTAGGED_FILTER_KEY)
         QtWidgets.QApplication.processEvents()

@@ -109,6 +109,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._progress_dialog = None
         self._user_guide_window = None
         self._bale_dialog = None
+        self.continuum_dialog = None
         self._previous_identity_overlay_mode = PlayerWidget.IdentityOverlayMode.FLOATING
 
         # Use the pre-created process pool (created before Qt to avoid fork+threads issues)
@@ -260,6 +261,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._bale_dialog.close()
             self._bale_dialog.deleteLater()
             self._bale_dialog = None
+        if self.continuum_dialog is not None:
+            self.continuum_dialog.close()
+            self.continuum_dialog.deleteLater()
+            self.continuum_dialog = None
         self._project = None
 
         session_tracking_enabled = bool(
@@ -421,6 +426,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._menu_refs.clear_feature_cache.setEnabled(True)
         self._menu_refs.behavior_search.setEnabled(True)
         self._menu_refs.bale.setEnabled(True)
+        self._menu_refs.bout_continuum.setEnabled(True)
         self._menu_refs.postprocessing_settings.setEnabled(True)
 
         # update the recent project menu
@@ -691,6 +697,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._bale_dialog.close()
             self._bale_dialog.deleteLater()
             self._bale_dialog = None
+        if self.continuum_dialog is not None:
+            self.continuum_dialog.close()
+            self.continuum_dialog.deleteLater()
+            self.continuum_dialog = None
 
         # drop any queued rescan first so the finished thread does not start one
         self._feature_cache_scan_pending = False

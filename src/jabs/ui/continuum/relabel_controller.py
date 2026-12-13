@@ -1,0 +1,798 @@
+"""O(1) relabeling, deletion, CV-impact guarding, and Undo/Redo controller for Bout Continuum."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from PySide6 import QtWidgets
+
+from jabs.bale.bout_ops import is_manual_label, relabel_record
+from jabs.bale.models import BoutRecord, BoutSource
+from jabs.bale.relabel_guard import (
+    BaleUndoStack,
+    BatchBoutEditItem,
+    BatchEditAction,
+    EditAction,
+    apply_batch_bout_edits,
+    apply_bout_edit,
+    evaluate_batch_cv_group_impact,
+    evaluate_cv_group_impact,
+)
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import ClassifierMode
+from jabs.ui.dialogs.message_dialog import MessageDialog
+
+if TYPE_CHECKING:
+    from jabs.core.pose_protocol import PoseLike
+    from jabs.core.video_labels import VideoLabels
+    from jabs.project import Project
+    from jabs.ui.main_window.central_widget import CentralWidget
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ContinuumUndoEntry:
+    """In-memory BoutRecord snapshot paired 1-to-1 with a BaleUndoStack entry."""
+
+    bout_index: int
+    record: BoutRecord
+    old_source: BoutSource
+    old_behavior: str
+    old_class_name: str
+    old_is_positive: bool
+    was_deleted: bool
+    new_source: BoutSource
+    new_behavior: str
+    new_class_name: str
+    new_is_positive: bool
+    now_deleted: bool
+
+
+class RelabelController:
+    """Applies guarded JABS annotation edits and syncs CentralWidget + open BALE windows."""
+
+    def __init__(
+        self,
+        project: Project,
+        *,
+        central_widget: CentralWidget | None = None,
+        suppress_self_signal: Callable[[bool], None] | None = None,
+    ) -> None:
+        """Initialize the relabeling and undo/redo controller.
+
+        Args:
+            project: Loaded JABS ``Project`` instance.
+            central_widget: Optional ``CentralWidget`` for live label and timeline sync.
+            suppress_self_signal: Callback toggled around ``labels_modified.emit()`` so
+                the originating ``BoutContinuumDialog`` ignores its own echo.
+        """
+        self._project = project
+        self._central_widget = central_widget
+        self._suppress_self_signal = suppress_self_signal
+        self._undo_stack = BaleUndoStack()
+        self._undo_entries: list[list[ContinuumUndoEntry]] = []
+        self._redo_entries: list[list[ContinuumUndoEntry]] = []
+        self._deleted_bout_ids: set[int] = set()
+
+    @property
+    def can_undo(self) -> bool:
+        """Return True when an edit can be undone."""
+        return bool(self._undo_entries) and self._undo_stack.can_undo
+
+    @property
+    def can_redo(self) -> bool:
+        """Return True when an undone edit can be re-applied."""
+        return bool(self._redo_entries) and self._undo_stack.can_redo
+
+    @property
+    def deleted_bout_ids(self) -> frozenset[int]:
+        """Set of manual bout IDs deleted from disk in this session."""
+        return frozenset(self._deleted_bout_ids)
+
+    def reset_for_reloaded_cohort(self) -> None:
+        """Clear session-scoped bout ID and undo state when the cohort reloads from disk."""
+        self._deleted_bout_ids.clear()
+        self._undo_entries.clear()
+        self._redo_entries.clear()
+        self._undo_stack = BaleUndoStack()
+
+    def available_relabel_targets(self) -> list[str]:
+        """Return ordered class labels available in the right-click Relabel menu.
+
+        Returns:
+            List of behavior class names followed by ``"None"`` (multiclass) or
+            ``"Not-<behavior>"`` (binary).
+        """
+        sm = self._project.settings_manager
+        names = [b for b in sm.behavior_names if b != MULTICLASS_NONE_BEHAVIOR]
+        if sm.classifier_mode == ClassifierMode.MULTICLASS:
+            return [*names, MULTICLASS_NONE_BEHAVIOR]
+        if names:
+            return [names[0], f"Not-{names[0]}"]
+        return []
+
+    def _default_behavior(self) -> str:
+        """Return the project's primary non-None behavior name."""
+        for name in self._project.settings_manager.behavior_names:
+            if name != MULTICLASS_NONE_BEHAVIOR:
+                return name
+        return ""
+
+    def _live_pose_for(self, video_name: str) -> PoseLike | None:
+        """Return open CentralWidget PoseLike when ``video_name`` is currently loaded."""
+        cw = self._central_widget
+        if cw is None or cw.loaded_video is None or cw.pose_est is None:
+            return None
+        if Path(cw.loaded_video).name == Path(video_name).name:
+            return cw.pose_est
+        return None
+
+    def _execute_bout_edit(
+        self,
+        parent: QtWidgets.QWidget,
+        *,
+        behavior: str,
+        rec: BoutRecord,
+        action: EditAction,
+        target_is_positive: bool | None,
+        target_behavior: str | None,
+        source_is_predicted: bool,
+        failure_title: str,
+        failure_action_text: str,
+    ) -> bool:
+        """Check CV impact, write bout edit with undo entry, and report failures cleanly."""
+        if not self._confirm_cv_impact(
+            parent,
+            behavior=behavior,
+            rec=rec,
+            action=action,
+            target_is_positive=target_is_positive,
+            target_behavior=target_behavior,
+            source_is_predicted=source_is_predicted,
+        ):
+            return False
+        try:
+            apply_bout_edit(
+                self._project,
+                behavior,
+                video=rec.video,
+                identity=rec.identity,
+                action=action,
+                start_frame=rec.start_frame,
+                end_frame=rec.end_frame,
+                current_is_positive=rec.is_positive,
+                target_is_positive=target_is_positive,
+                target_behavior=target_behavior,
+                source_is_predicted=source_is_predicted,
+                pose_est=self._live_pose_for(rec.video),
+                undo_stack=self._undo_stack,
+                on_video_labels_saved=self._emit_sync,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.exception("Bout Continuum %s failed for %s", failure_action_text, rec.video)
+            MessageDialog.warning(
+                parent,
+                title=failure_title,
+                message=f"Could not {failure_action_text} for {rec.video}: {exc}",
+            )
+            return False
+        return True
+
+    def _broadcast_labels_modified(self) -> None:
+        """Emit ``labels_modified`` once while suppressing our own reload echo."""
+        cw = self._central_widget
+        if cw is None:
+            return
+        if self._suppress_self_signal is not None:
+            self._suppress_self_signal(True)
+        try:
+            cw.labels_modified.emit()
+        finally:
+            if self._suppress_self_signal is not None:
+                self._suppress_self_signal(False)
+
+    def _emit_sync(self, video_name: str, updated_labels: VideoLabels) -> None:
+        """Update CentralWidget counts/timeline and notify open companion windows."""
+        cw = self._central_widget
+        if cw is None:
+            return
+        cw.sync_external_video_labels(video_name, updated_labels)
+        self._broadcast_labels_modified()
+
+    def _confirm_cv_impact(
+        self,
+        parent: QtWidgets.QWidget,
+        *,
+        behavior: str,
+        rec: BoutRecord,
+        action: EditAction,
+        target_is_positive: bool | None,
+        target_behavior: str | None,
+        source_is_predicted: bool,
+    ) -> bool:
+        """Check Dual-Class CV impact and ask user confirmation only if invariants drop."""
+        impact = evaluate_cv_group_impact(
+            self._project,
+            behavior,
+            video=rec.video,
+            identity=rec.identity,
+            action=action,
+            start_frame=rec.start_frame,
+            end_frame=rec.end_frame,
+            current_is_positive=rec.is_positive,
+            target_is_positive=target_is_positive,
+            target_behavior=target_behavior,
+            source_is_predicted=source_is_predicted,
+            find_pairing_candidate=False,
+        )
+        if impact.safe_to_apply or not impact.warning_message:
+            return True
+        return MessageDialog.confirm(
+            parent,
+            title="Confirm Label Edit",
+            message=impact.warning_message,
+        )
+
+    def apply_relabel(
+        self,
+        bout_index: int,
+        rec: BoutRecord,
+        target_class: str,
+        parent: QtWidgets.QWidget,
+    ) -> bool:
+        """Relabel or promote ``rec`` to ``target_class`` with CV checking and undo support.
+
+        Args:
+            bout_index: Index of ``rec`` inside the active ``ContinuumCohort``.
+            rec: Mutable ``BoutRecord`` for the clicked tile.
+            target_class: Chosen destination label (class name, ``"None"``, or ``"Not-<beh>"``).
+            parent: Parent widget for CV confirmation or error dialogs.
+
+        Returns:
+            ``True`` if the label changed and was written to disk, else ``False``.
+        """
+        was_deleted = rec.bout_id in self._deleted_bout_ids
+        is_manual = is_manual_label(rec, self._deleted_bout_ids)
+        if is_manual and rec.class_name == target_class:
+            return False
+
+        sm = self._project.settings_manager
+        is_multiclass = sm.classifier_mode == ClassifierMode.MULTICLASS
+        default_beh = self._default_behavior()
+        old_beh = (
+            rec.behavior
+            if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+            else default_beh
+        )
+        if not old_beh:
+            return False
+
+        if is_multiclass:
+            target_is_pos = target_class != MULTICLASS_NONE_BEHAVIOR
+            target_beh = target_class if target_is_pos else old_beh
+        else:
+            target_is_pos = not target_class.startswith("Not-")
+            target_beh = default_beh
+
+        action: EditAction = "promote_prediction" if not is_manual else "flip"
+        old_source = rec.source
+        old_behavior = rec.behavior
+        old_class = rec.class_name
+        old_pos = rec.is_positive
+
+        if not self._execute_bout_edit(
+            parent,
+            behavior=old_beh,
+            rec=rec,
+            action=action,
+            target_is_positive=target_is_pos,
+            target_behavior=target_beh,
+            source_is_predicted=not is_manual,
+            failure_title="Relabel Failed",
+            failure_action_text="save label edit",
+        ):
+            return False
+
+        relabel_record(
+            rec,
+            target_behavior=target_beh,
+            is_positive=target_is_pos,
+            is_multiclass=is_multiclass,
+            default_behavior=default_beh,
+        )
+        self._deleted_bout_ids.discard(rec.bout_id)
+        self._undo_entries.append(
+            [
+                ContinuumUndoEntry(
+                    bout_index=bout_index,
+                    record=rec,
+                    old_source=old_source,
+                    old_behavior=old_behavior,
+                    old_class_name=old_class,
+                    old_is_positive=old_pos,
+                    was_deleted=was_deleted,
+                    new_source=rec.source,
+                    new_behavior=rec.behavior,
+                    new_class_name=rec.class_name,
+                    new_is_positive=rec.is_positive,
+                    now_deleted=False,
+                )
+            ]
+        )
+        self._redo_entries.clear()
+        return True
+
+    def apply_delete(
+        self,
+        bout_index: int,
+        rec: BoutRecord,
+        parent: QtWidgets.QWidget,
+    ) -> bool:
+        """Delete a manual label on ``rec``, restoring prediction state or marking cleared.
+
+        Args:
+            bout_index: Index of ``rec`` inside the active ``ContinuumCohort``.
+            rec: Mutable ``BoutRecord`` for the clicked tile.
+            parent: Parent widget for CV confirmation or error dialogs.
+
+        Returns:
+            ``True`` if the label was deleted from disk, else ``False``.
+        """
+        if not is_manual_label(rec, self._deleted_bout_ids):
+            return False
+
+        default_beh = self._default_behavior()
+        old_beh = (
+            rec.behavior
+            if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+            else default_beh
+        )
+        if not old_beh:
+            return False
+
+        old_source = rec.source
+        old_behavior = rec.behavior
+        old_class = rec.class_name
+        old_pos = rec.is_positive
+
+        if not self._execute_bout_edit(
+            parent,
+            behavior=old_beh,
+            rec=rec,
+            action="delete",
+            target_is_positive=None,
+            target_behavior=None,
+            source_is_predicted=False,
+            failure_title="Delete Label Failed",
+            failure_action_text="delete label",
+        ):
+            return False
+
+        if rec.origin_source == "predicted":
+            rec.source = "predicted"
+            rec.behavior = rec.origin_behavior
+            rec.class_name = rec.origin_class_name
+            rec.is_positive = bool(rec.origin_is_positive)
+            now_deleted = False
+        else:
+            self._deleted_bout_ids.add(rec.bout_id)
+            now_deleted = True
+
+        self._undo_entries.append(
+            [
+                ContinuumUndoEntry(
+                    bout_index=bout_index,
+                    record=rec,
+                    old_source=old_source,
+                    old_behavior=old_behavior,
+                    old_class_name=old_class,
+                    old_is_positive=old_pos,
+                    was_deleted=False,
+                    new_source=rec.source,
+                    new_behavior=rec.behavior,
+                    new_class_name=rec.class_name,
+                    new_is_positive=rec.is_positive,
+                    now_deleted=now_deleted,
+                )
+            ]
+        )
+        self._redo_entries.clear()
+        return True
+
+    def _build_batch_items(
+        self,
+        actionable: list[tuple[int, BoutRecord]],
+        default_beh: str,
+    ) -> tuple[list[BatchBoutEditItem], dict[str, PoseLike]]:
+        """Build batch edit descriptors and collect live open pose objects."""
+        items: list[BatchBoutEditItem] = []
+        live_poses: dict[str, PoseLike] = {}
+        for _idx, rec in actionable:
+            rec_beh = (
+                rec.behavior
+                if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+                else default_beh
+            )
+            is_manual = is_manual_label(rec, self._deleted_bout_ids)
+            items.append(
+                BatchBoutEditItem(
+                    video=rec.video,
+                    identity=int(rec.identity),
+                    behavior=rec_beh,
+                    start_frame=int(rec.start_frame),
+                    end_frame=int(rec.end_frame),
+                    current_is_positive=bool(rec.is_positive),
+                    source_is_predicted=not is_manual,
+                )
+            )
+            live_pose = self._live_pose_for(rec.video)
+            if live_pose is not None:
+                live_poses[rec.video] = live_pose
+        return items, live_poses
+
+    def _confirm_batch_cv_impact(
+        self,
+        parent: QtWidgets.QWidget,
+        default_beh: str,
+        items: list[BatchBoutEditItem],
+        *,
+        batch_action: BatchEditAction,
+        target_behavior: str | None,
+    ) -> bool:
+        """Validate Dual-Class CV impact across a batch and confirm with user if needed."""
+        impact = evaluate_batch_cv_group_impact(
+            self._project,
+            default_beh,
+            items,
+            batch_action=batch_action,
+            target_behavior=target_behavior,
+        )
+        if impact.safe_to_apply or not impact.warning_message:
+            return True
+        return MessageDialog.confirm(
+            parent,
+            title="Confirm Batch Label Edit",
+            message=impact.warning_message,
+        )
+
+    def _commit_in_memory_batch(
+        self,
+        actionable: list[tuple[int, BoutRecord]],
+        *,
+        written_videos: set[str] | None,
+        batch_action: BatchEditAction,
+        target_behavior: str | None,
+        is_positive: bool | None,
+        default_beh: str,
+    ) -> list[BoutRecord]:
+        """Update committed in-memory records and append matching Undo entries."""
+        sm = self._project.settings_manager
+        is_mc = sm.classifier_mode == ClassifierMode.MULTICLASS
+        group_entries: list[ContinuumUndoEntry] = []
+        edited: list[BoutRecord] = []
+        for idx, rec in actionable:
+            if written_videos is not None and rec.video not in written_videos:
+                continue
+            was_del = rec.bout_id in self._deleted_bout_ids
+            old_src, old_beh_v, old_cls, old_pos_v = (
+                rec.source,
+                rec.behavior,
+                rec.class_name,
+                rec.is_positive,
+            )
+            if batch_action == "clear_label":
+                if rec.origin_source == "predicted":
+                    rec.source = "predicted"
+                    rec.behavior = rec.origin_behavior
+                    rec.class_name = rec.origin_class_name
+                    rec.is_positive = bool(rec.origin_is_positive)
+                    now_del = False
+                else:
+                    self._deleted_bout_ids.add(rec.bout_id)
+                    now_del = True
+            else:
+                eff_tgt_beh = target_behavior or default_beh
+                relabel_record(
+                    rec,
+                    target_behavior=eff_tgt_beh,
+                    is_positive=bool(is_positive),
+                    is_multiclass=is_mc,
+                    default_behavior=default_beh,
+                )
+                self._deleted_bout_ids.discard(rec.bout_id)
+                now_del = False
+            group_entries.append(
+                ContinuumUndoEntry(
+                    bout_index=idx,
+                    record=rec,
+                    old_source=old_src,
+                    old_behavior=old_beh_v,
+                    old_class_name=old_cls,
+                    old_is_positive=old_pos_v,
+                    was_deleted=was_del,
+                    new_source=rec.source,
+                    new_behavior=rec.behavior,
+                    new_class_name=rec.class_name,
+                    new_is_positive=rec.is_positive,
+                    now_deleted=now_del,
+                )
+            )
+            edited.append(rec)
+        if group_entries:
+            self._undo_entries.append(group_entries)
+            self._redo_entries.clear()
+        return edited
+
+    def _run_batch_edit(
+        self,
+        actionable: list[tuple[int, BoutRecord]],
+        *,
+        batch_action: BatchEditAction,
+        target_behavior: str | None,
+        is_positive: bool | None,
+        parent: QtWidgets.QWidget,
+        failure_title: str,
+    ) -> list[BoutRecord]:
+        """Validate batch CV impact, apply disk writes once per video, and record one undo step."""
+        if not actionable:
+            return []
+        default_beh = self._default_behavior()
+        if not default_beh:
+            return []
+
+        items, live_poses = self._build_batch_items(actionable, default_beh)
+        if not self._confirm_batch_cv_impact(
+            parent,
+            default_beh,
+            items,
+            batch_action=batch_action,
+            target_behavior=target_behavior,
+        ):
+            return []
+
+        cw = self._central_widget
+        written_videos: set[str] = set()
+
+        def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
+            """Track saved video and propagate label edits to CentralWidget."""
+            written_videos.add(video_name)
+            if cw is not None:
+                cw.sync_external_video_labels(video_name, updated_labels)
+
+        try:
+            apply_batch_bout_edits(
+                self._project,
+                default_beh,
+                items,
+                batch_action=batch_action,
+                target_behavior=target_behavior,
+                live_poses_by_video=live_poses or None,
+                undo_stack=self._undo_stack,
+                on_video_labels_saved=_on_saved,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            logger.exception("Bout Continuum batch %s failed", batch_action)
+            partial_edited: list[BoutRecord] = []
+            if written_videos:
+                partial_edited = self._commit_in_memory_batch(
+                    actionable,
+                    written_videos=written_videos,
+                    batch_action=batch_action,
+                    target_behavior=target_behavior,
+                    is_positive=is_positive,
+                    default_beh=default_beh,
+                )
+                self._broadcast_labels_modified()
+                msg = (
+                    f"Saved changes for {len(written_videos)} video(s) before an error "
+                    f"stopped remaining writes: {exc}"
+                )
+            else:
+                msg = f"Could not apply batch edit across selected clips: {exc}"
+            MessageDialog.warning(parent, title=failure_title, message=msg)
+            return partial_edited
+
+        self._broadcast_labels_modified()
+        return self._commit_in_memory_batch(
+            actionable,
+            written_videos=None,
+            batch_action=batch_action,
+            target_behavior=target_behavior,
+            is_positive=is_positive,
+            default_beh=default_beh,
+        )
+
+    def apply_batch_relabel(
+        self,
+        bouts: Sequence[tuple[int, BoutRecord]],
+        target_class: str,
+        parent: QtWidgets.QWidget,
+    ) -> list[BoutRecord]:
+        """Relabel or promote multiple selected bouts together in one guarded Undo step.
+
+        Args:
+            bouts: Ordered pairs ``(bout_index, record)`` for selected tiles.
+            target_class: Destination behavior, ``"None"``, or ``"Not-<behavior>"``.
+            parent: Parent widget for CV confirmation or failure dialogs.
+
+        Returns:
+            List of updated ``BoutRecord`` objects (empty when no-op or cancelled).
+        """
+        seen_ids: set[int] = set()
+        actionable: list[tuple[int, BoutRecord]] = []
+        for idx, rec in bouts:
+            if rec.bout_id in seen_ids:
+                continue
+            seen_ids.add(rec.bout_id)
+            if is_manual_label(rec, self._deleted_bout_ids) and rec.class_name == target_class:
+                continue
+            actionable.append((idx, rec))
+        if not actionable:
+            return []
+
+        sm = self._project.settings_manager
+        is_mc = sm.classifier_mode == ClassifierMode.MULTICLASS
+        default_beh = self._default_behavior()
+        if is_mc:
+            target_is_pos = target_class != MULTICLASS_NONE_BEHAVIOR
+            batch_act: BatchEditAction = "set_behavior" if target_is_pos else "set_not_behavior"
+            tgt_beh: str | None = target_class if target_is_pos else None
+        else:
+            target_is_pos = not target_class.startswith("Not-")
+            batch_act = "set_behavior" if target_is_pos else "set_not_behavior"
+            tgt_beh = default_beh
+        return self._run_batch_edit(
+            actionable,
+            batch_action=batch_act,
+            target_behavior=tgt_beh,
+            is_positive=target_is_pos,
+            parent=parent,
+            failure_title="Batch Relabel Failed",
+        )
+
+    def apply_batch_delete(
+        self,
+        bouts: Sequence[tuple[int, BoutRecord]],
+        parent: QtWidgets.QWidget,
+    ) -> list[BoutRecord]:
+        """Clear manual labels across all selected manual bouts in one Undo step.
+
+        Args:
+            bouts: Ordered pairs ``(bout_index, record)`` for selected tiles.
+            parent: Parent widget for CV confirmation or failure dialogs.
+
+        Returns:
+            List of updated ``BoutRecord`` objects (empty when none had manual labels).
+        """
+        seen_ids: set[int] = set()
+        actionable: list[tuple[int, BoutRecord]] = []
+        for idx, rec in bouts:
+            if rec.bout_id in seen_ids:
+                continue
+            seen_ids.add(rec.bout_id)
+            if is_manual_label(rec, self._deleted_bout_ids):
+                actionable.append((idx, rec))
+        return self._run_batch_edit(
+            actionable,
+            batch_action="clear_label",
+            target_behavior=None,
+            is_positive=None,
+            parent=parent,
+            failure_title="Batch Delete Failed",
+        )
+
+    def _apply_entry_direction(
+        self,
+        entries: list[ContinuumUndoEntry],
+        *,
+        forward: bool,
+        video_filter: set[str] | None,
+    ) -> list[ContinuumUndoEntry]:
+        """Restore or re-apply in-memory bout snapshots for ``video_filter`` (or all)."""
+        applied: list[ContinuumUndoEntry] = []
+        for entry in entries:
+            if video_filter is not None and entry.record.video not in video_filter:
+                continue
+            if forward:
+                entry.record.source = entry.new_source
+                entry.record.behavior = entry.new_behavior
+                entry.record.class_name = entry.new_class_name
+                entry.record.is_positive = entry.new_is_positive
+                deleted_after = entry.now_deleted
+            else:
+                entry.record.source = entry.old_source
+                entry.record.behavior = entry.old_behavior
+                entry.record.class_name = entry.old_class_name
+                entry.record.is_positive = entry.old_is_positive
+                deleted_after = entry.was_deleted
+            if deleted_after:
+                self._deleted_bout_ids.add(entry.record.bout_id)
+            else:
+                self._deleted_bout_ids.discard(entry.record.bout_id)
+            applied.append(entry)
+        return applied
+
+    def undo(self, parent: QtWidgets.QWidget) -> list[ContinuumUndoEntry]:
+        """Undo the most recent single or batch edit while keeping stacks synchronized.
+
+        Args:
+            parent: Parent widget for failure warnings.
+
+        Returns:
+            List of restored ``ContinuumUndoEntry`` snapshots (empty if failed or no-op).
+        """
+        if not self.can_undo:
+            return []
+        entries = self._undo_entries.pop()
+        saved_videos: set[str] = set()
+
+        def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
+            """Track undone video and sync labels to CentralWidget."""
+            saved_videos.add(video_name)
+            self._emit_sync(video_name, updated_labels)
+
+        try:
+            self._undo_stack.undo(self._project, on_video_labels_saved=_on_saved)
+        except (OSError, ValueError, RuntimeError) as exc:
+            first_vid = entries[0].record.video if entries else ""
+            logger.exception("Bout Continuum undo failed for %s", first_vid)
+            restored = (
+                self._apply_entry_direction(entries, forward=False, video_filter=saved_videos)
+                if saved_videos
+                else []
+            )
+            MessageDialog.warning(
+                parent,
+                title="Undo Failed",
+                message=f"Could not undo edit on disk ({exc}). Click Refresh to resync.",
+            )
+            return restored
+
+        restored = self._apply_entry_direction(entries, forward=False, video_filter=None)
+        self._redo_entries.append(restored)
+        return restored
+
+    def redo(self, parent: QtWidgets.QWidget) -> list[ContinuumUndoEntry]:
+        """Re-apply the most recently undone single or batch edit cleanly.
+
+        Args:
+            parent: Parent widget for failure warnings.
+
+        Returns:
+            List of re-applied ``ContinuumUndoEntry`` snapshots (empty if failed or no-op).
+        """
+        if not self.can_redo:
+            return []
+        entries = self._redo_entries.pop()
+        saved_videos: set[str] = set()
+
+        def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
+            """Track redone video and sync labels to CentralWidget."""
+            saved_videos.add(video_name)
+            self._emit_sync(video_name, updated_labels)
+
+        try:
+            self._undo_stack.redo(self._project, on_video_labels_saved=_on_saved)
+        except (OSError, ValueError, RuntimeError) as exc:
+            first_vid = entries[0].record.video if entries else ""
+            logger.exception("Bout Continuum redo failed for %s", first_vid)
+            reapplied = (
+                self._apply_entry_direction(entries, forward=True, video_filter=saved_videos)
+                if saved_videos
+                else []
+            )
+            MessageDialog.warning(
+                parent,
+                title="Redo Failed",
+                message=f"Could not redo edit on disk ({exc}). Click Refresh to resync.",
+            )
+            return reapplied
+
+        reapplied = self._apply_entry_direction(entries, forward=True, video_filter=None)
+        self._undo_entries.append(reapplied)
+        return reapplied

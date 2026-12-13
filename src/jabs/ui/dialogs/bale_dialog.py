@@ -1839,6 +1839,7 @@ class BaleDialog(QtWidgets.QDialog):
     """Simplified, fast non-modal companion window for triaging labels & predictions in JABS."""
 
     _AUTO_ADVANCE_DELAY_MS: int = 400
+    bout_focus_changed = QtCore.Signal(str, int, int, int)
 
     def __init__(
         self,
@@ -1959,6 +1960,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._queued_refresh: bool = False
         self._is_closing: bool = False
         self._suppress_auto_seek: bool = False
+        self._suppress_external_bout_signal: bool = False
         self._pending_click_already_sought_row: int | None = None
         self._pending_bring_main_window_to_front: bool = False
         self._standalone_help_dialog: UserGuideDialog | None = None
@@ -4049,9 +4051,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._pinned_todo_video_names.clear()
         self._selected_class_filters = None
         self._selected_state_filters = None
-        self._selected_tag_filters = None
         self._selected_cohort_filters = None
-        self._selected_video_tag_filters = None
         self._refresh_category_filter_buttons()
         self._refresh_video_tag_filter_button()
         self._refresh_target_pos_combo()
@@ -4884,7 +4884,7 @@ class BaleDialog(QtWidgets.QDialog):
         return rows
 
     def _available_tag_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
-        """Build Hashtags & Comments rows across ``eligible`` bouts; empty if none exist."""
+        """Build Hashtags & Comments rows across ``eligible`` bouts, seeding active tags."""
         if self._report is None:
             return []
         records = self._report.feature_matrix.records
@@ -4894,7 +4894,24 @@ class BaleDialog(QtWidgets.QDialog):
             tags = [ht for ann in anns for ht in ann.hashtags]
             cmap = {ht: ann.color for ann in anns for ht in ann.hashtags}
             items.append((tags, cmap))
-        counts, colors, untagged_cnt = tally_comment_tags(items, default_color=DEFAULT_TAG_COLOR)
+        seed_tags: list[tuple[str, str]] = []
+        if self._selected_tag_filters:
+            known_colors = {
+                ht: ann.color
+                for anns in (
+                    getattr(self._report, "video_comment_annotations", None) or {}
+                ).values()
+                for ann in anns
+                for ht in ann.hashtags
+            }
+            seed_tags = [
+                (tag, known_colors.get(tag, DEFAULT_TAG_COLOR))
+                for tag in sorted(self._selected_tag_filters)
+                if tag != UNTAGGED_FILTER_KEY
+            ]
+        counts, colors, untagged_cnt = tally_comment_tags(
+            items, seed_tags=seed_tags, default_color=DEFAULT_TAG_COLOR
+        )
         return self._build_tag_rows_from_tally(
             counts, colors, untagged_cnt, self._selected_tag_filters
         )
@@ -5160,7 +5177,11 @@ class BaleDialog(QtWidgets.QDialog):
             if tags is None:
                 self._selected_tag_filters = None
             elif self._report is not None:
-                all_tag_keys = {str(r["key"]) for r in self._available_tag_rows(eligible)}
+                all_tag_keys = {str(r["key"]) for r in self._available_tag_rows(eligible)} | {
+                    str(t) for t in tags if t
+                }
+                if tags:
+                    all_tag_keys.add(UNTAGGED_FILTER_KEY)
                 self._selected_tag_filters = normalize_tag_selection(tags, all_tag_keys)
             else:
                 self._selected_tag_filters = set(tags)
@@ -6841,6 +6862,89 @@ class BaleDialog(QtWidgets.QDialog):
         if it is not None:
             tbl.scrollToItem(it, QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible)
 
+    def _emit_external_bout_focus(self, b_idx: int) -> None:
+        """Emit ``bout_focus_changed`` for companion windows unless suppressed."""
+        if (
+            self._suppress_external_bout_signal
+            or self._report is None
+            or not (0 <= b_idx < len(self._report.feature_matrix.records))
+        ):
+            return
+        sel_rec = self._report.feature_matrix.records[b_idx]
+        self.bout_focus_changed.emit(
+            sel_rec.video,
+            int(sel_rec.identity),
+            int(sel_rec.start_frame),
+            int(sel_rec.end_frame),
+        )
+
+    def select_bout_by_location(
+        self,
+        video: str,
+        identity: int,
+        start_frame: int,
+        end_frame: int,
+        *,
+        bring_to_front: bool = False,
+    ) -> bool:
+        """Select and scroll to the bout matching ``(video, identity, start_frame, end_frame)``.
+
+        Args:
+            video: Video filename or path.
+            identity: Zero-based animal identity index.
+            start_frame: Inclusive start frame index.
+            end_frame: Inclusive end frame index.
+            bring_to_front: When ``True``, show and raise the BALE dialog.
+
+        Returns:
+            ``True`` if a matching row is visible and selected, else ``False``.
+        """
+        if self._is_closing or self._report is None:
+            return False
+        target_name = Path(video).name
+        recs = self._report.feature_matrix.records
+        exact_row: int | None = None
+        overlap_row: int | None = None
+        for row in range(self.table.rowCount()):
+            it = self.table.item(row, 0)
+            if it is None:
+                continue
+            b_idx = it.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(b_idx, int) or not (0 <= b_idx < len(recs)):
+                continue
+            rec = recs[b_idx]
+            if Path(rec.video).name != target_name or int(rec.identity) != int(identity):
+                continue
+            if int(rec.start_frame) == int(start_frame) and int(rec.end_frame) == int(end_frame):
+                exact_row = row
+                break
+            if (
+                overlap_row is None
+                and int(rec.start_frame) <= int(end_frame)
+                and int(rec.end_frame) >= int(start_frame)
+            ):
+                overlap_row = row
+
+        matched_row = exact_row if exact_row is not None else overlap_row
+        if matched_row is None:
+            return False
+        prev_ext = self._suppress_external_bout_signal
+        prev_seek = self._suppress_auto_seek
+        self._suppress_external_bout_signal = True
+        self._suppress_auto_seek = True
+        try:
+            self._select_and_scroll_row(self.table, matched_row)
+        finally:
+            self._suppress_auto_seek = prev_seek
+            self._suppress_external_bout_signal = prev_ext
+        if bring_to_front:
+            self.show()
+            if self.isMinimized():
+                self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        return True
+
     def _sync_selected_bout_to_main_window_if_enabled(
         self, *, force_explicit: bool = False
     ) -> None:
@@ -7073,6 +7177,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._scrubbed_frame = None
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         skip_seek_for_click = (
             self._table_mouse_press_col == 4
             or self._table_mouse_press_btn == Qt.MouseButton.RightButton
@@ -7121,6 +7226,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._scrubbed_frame = None
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         if self.auto_seek_action.isChecked():
             rec = self._report.feature_matrix.records[b_idx]
             self._seek_bout_in_main_window(
@@ -8909,6 +9015,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.blockSignals(False)
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         if seek_and_mark and self.auto_seek_action.isChecked():
             self._seek_bout_in_main_window(
                 self._report.feature_matrix.records[b_idx],

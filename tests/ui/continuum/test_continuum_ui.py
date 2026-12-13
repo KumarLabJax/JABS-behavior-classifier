@@ -1,0 +1,1114 @@
+"""Offscreen Qt UI tests for 3-mode Bout-Visualizer (BV), BALE metric sync, and editing."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import replace
+from pathlib import Path
+from typing import cast
+
+import numpy as np
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from ui_continuum_fixtures import (
+    StubBinaryProject,
+    StubProject,
+    ensure_qapp,
+    make_buffer_for_record,
+    make_fake_cohort_and_buffers,
+    make_ui_bundle,
+)
+
+from jabs.bale.models import BoutRecord
+from jabs.bale.relabel_guard import CVGroupImpact
+from jabs.bale.tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
+from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.project import Project
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+    from PySide6.QtCore import Qt
+    from ui_continuum_fixtures import StubCentralWidget
+
+    from jabs.ui.colors import NOT_BEHAVIOR_COLOR, make_behavior_color_map
+    from jabs.ui.continuum.dialog import BoutContinuumDialog
+    from jabs.ui.continuum.relabel_controller import RelabelController
+    from jabs.ui.continuum.theme import build_behavior_colors, quiet_class_color
+    from jabs.ui.continuum.tile_widget import BoutTileWidget, compute_zoom_source_rect
+    from jabs.ui.continuum.view_state import (
+        compute_next_selection,
+        format_selected_info,
+        resolve_animal_id,
+    )
+    from jabs.ui.main_window.central_widget import CentralWidget
+    from jabs.ui.main_window.main_window import MainWindow
+    from jabs.ui.main_window.menu_builder import MenuBuilder
+    from jabs.ui.main_window.menu_handlers import MenuHandlers
+
+    QT_AVAILABLE = True
+except ImportError:
+    QT_AVAILABLE = False
+
+pytestmark = pytest.mark.skipif(not QT_AVAILABLE, reason="PySide6 not available")
+
+
+def _patch_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    cohort_or_bundle: object,
+    buffers: list,
+) -> None:
+    """Stub synchronous BV background loaders so offscreen dialog tests run deterministically."""
+    monkeypatch.setattr(
+        "jabs.ui.continuum.workers.load_cohort_bundle",
+        lambda *_args, **_kwargs: cohort_or_bundle,
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.workers.extract_tile_buffers",
+        lambda *_args, **_kwargs: buffers,
+    )
+
+
+def _key_press(widget: QtWidgets.QWidget, key: Qt.Key) -> None:
+    """Send a synthetic non-autorepeat KeyPress event to ``widget``."""
+    widget.keyPressEvent(
+        QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier)
+    )
+
+
+def test_zoom_source_rect_math() -> None:
+    """Zero-redecode QRectF zoom scales centered crop smoothly inside 3.2x buffer."""
+    r1 = compute_zoom_source_rect(200, 200, 1.0)
+    assert np.isclose(r1.width(), 150.0, atol=1e-6)
+    assert np.isclose(r1.x(), 25.0, atol=1e-6)
+
+    r_out = compute_zoom_source_rect(200, 200, 0.75)
+    assert np.isclose(r_out.width(), 200.0, atol=1e-6)
+
+    r_in = compute_zoom_source_rect(200, 200, 3.0)
+    assert np.isclose(r_in.width(), 50.0, atol=1e-6)
+
+
+def test_dialog_defaults_zoom_xy_spinbox_guard_and_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify defaults, Zoom hotkeys, X/Y resize, spinbox focus guard, and clean close."""
+    ensure_qapp()
+    cohort, buffers = make_fake_cohort_and_buffers()
+    _patch_workers(monkeypatch, cohort, buffers)
+
+    host_window = QtWidgets.QMainWindow()
+    central = StubCentralWidget()
+    host_window.setCentralWidget(central)
+
+    dlg = BoutContinuumDialog(
+        cast(Project, StubProject()),
+        central_widget=cast(CentralWidget, central),
+    )
+    dlg._on_cohort_loaded(cohort)
+    dlg._on_clips_ready(buffers)
+
+    assert not dlg.view_state.blind_mode
+    assert dlg.view_state.scope == "labeled_only"
+    assert dlg.view_state.sync_mode == "onset"
+    assert dlg.view_state.window_cfg.pre_seconds == pytest.approx(0.2, abs=1e-6)
+    assert dlg.view_state.window_cfg.post_seconds == pytest.approx(0.2, abs=1e-6)
+    assert dlg.controls_bar.buffer_seconds() == (
+        pytest.approx(0.2, abs=1e-6),
+        pytest.approx(0.2, abs=1e-6),
+    )
+    assert dlg.view_state.zoom == 1.0
+    assert len(dlg.tiles) == 10
+    assert dlg.tiles[0].buffer is not None
+
+    _key_press(dlg, Qt.Key.Key_T)
+    assert dlg.view_state.sync_mode == "peak_motion"
+    _key_press(dlg, Qt.Key.Key_T)
+    assert dlg.view_state.sync_mode == "onset"
+
+    _key_press(dlg, Qt.Key.Key_Plus)
+    assert dlg.view_state.zoom > 1.0
+    assert dlg.tiles[0].zoom == dlg.view_state.zoom
+    _key_press(dlg, Qt.Key.Key_0)
+    assert dlg.view_state.zoom == 1.0
+
+    dlg.controls_bar.set_grid_shape(3, 3, emit_signal=True)
+    assert dlg.grid_panel.n_rows == 3
+    assert dlg.grid_panel.n_cols == 3
+    assert len(dlg.tiles) == 9
+
+    dlg.controls_bar.set_view_mode("rows", emit_signal=True)
+    assert dlg.view_state.view_mode == "rows"
+
+    spin = dlg.findChildren(QtWidgets.QDoubleSpinBox)[0]
+    spin.setFocus()
+    if dlg.focusWidget() is spin:
+        _key_press(dlg, Qt.Key.Key_B)
+        assert not dlg.view_state.blind_mode
+
+    spin.clearFocus()
+    dlg.setFocus()
+    _key_press(dlg, Qt.Key.Key_A)
+    assert dlg.view_state.arena_peek is True
+    dlg.focusOutEvent(QtGui.QFocusEvent(QtCore.QEvent.Type.FocusOut))
+    assert dlg.view_state.arena_peek is False
+
+    dlg.close()
+    assert dlg.is_closing is True
+    assert dlg.tiles[0].buffer is None
+    host_window.close()
+
+
+def test_review_mode_density_fixed_size_pager_and_neighbors_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Review Mode density presets, Fixed Size scroll, paging hotkeys, and Neighbors Back."""
+    ensure_qapp()
+    bundle = make_ui_bundle(
+        scope="labeled_only", n_per_class=26, classes=("BodyTwitch", "Startle")
+    )
+    _, buffers = make_fake_cohort_and_buffers(n_rows=4, n_cols=5)
+    _patch_workers(monkeypatch, bundle, buffers)
+
+    host_window = QtWidgets.QMainWindow()
+    central = StubCentralWidget()
+    host_window.setCentralWidget(central)
+    dlg = BoutContinuumDialog(
+        cast(Project, StubProject()),
+        central_widget=cast(CentralWidget, central),
+    )
+    dlg._on_cohort_loaded(bundle)
+    dlg._on_clips_ready(buffers)
+
+    # Switch to Review Behavior mode (default Standard 20/pg -> 2 pages for 26 bouts)
+    dlg.controls_bar.set_view_mode("review", emit_signal=True)
+    dlg._on_clips_ready(buffers)
+    assert dlg.view_state.view_mode == "review"
+    assert dlg.playback_bar.is_pager_visible is True
+    assert dlg.playback_bar.page_text == "Page 1/2 (1-20 of 26)"
+    assert all(not tile.show_class_badge for tile in dlg.tiles)
+
+    # Next page hotkey steps to Page 2/2, Prev steps back to Page 1/2
+    _key_press(dlg, Qt.Key.Key_PageDown)
+    dlg._on_clips_ready(buffers[:6])
+    assert dlg.view_state.review_page == 1
+    assert dlg.playback_bar.page_text == "Page 2/2 (21-26 of 26)"
+    _key_press(dlg, Qt.Key.Key_BracketLeft)
+    assert dlg.view_state.review_page == 0
+
+    # Compact 30/pg fits all 26 bouts on 1 page and hides pager automatically
+    dlg.controls_bar.set_review_density("compact", emit_signal=True)
+    assert dlg.grid_panel.n_rows == 5
+    assert dlg.grid_panel.n_cols == 6
+    assert dlg.playback_bar.is_pager_visible is False
+
+    # Fixed Size lock enforces 220x246 scrollable tiles
+    dlg.controls_bar.set_fixed_tile_size(True, emit_signal=True)
+    assert dlg.grid_panel.is_fixed_tile_size is True
+    assert dlg.tiles[0].minimumWidth() == 220
+
+    # Neighbors mode reveals Back button and returns to Review cleanly
+    dlg._on_clips_ready(buffers)
+    dlg._on_tile_neighbors_requested(0)
+    assert dlg.view_state.view_mode == "neighbors"
+    assert dlg.playback_bar.is_neighbors_back_visible is True
+    dlg._exit_neighbors_mode()
+    assert dlg.view_state.view_mode == "review"
+    assert dlg.playback_bar.is_neighbors_back_visible is False
+
+    dlg.close()
+    host_window.close()
+
+
+def test_bale_lens_order_sync_and_preds_only_honest_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Predictions-only disables supervised RF spaces and restores prior lens on Labels return."""
+    ensure_qapp()
+    lab_bundle = make_ui_bundle(scope="labeled_only", n_per_class=14)
+    pred_bundle = make_ui_bundle(scope="preds_only", n_per_class=14)
+    _, buffers = make_fake_cohort_and_buffers()
+    _patch_workers(monkeypatch, lab_bundle, buffers)
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    dlg._on_cohort_loaded(lab_bundle)
+    dlg._on_clips_ready(buffers)
+
+    # Choose supervised RF Proximity lens in Labels
+    dlg.controls_bar.set_lens("rf_proximity", emit_signal=True)
+    assert dlg.view_state.lens_key == "rf_proximity"
+
+    # Switch Source -> Predictions: supervised options fall back to intrinsic cleanly
+    dlg.controls_bar.set_scope("preds_only", emit_signal=True)
+    dlg._on_cohort_loaded(pred_bundle)
+    assert dlg.view_state.lens_key == "intrinsic"
+    assert dlg.controls_bar.selected_lens == "intrinsic"
+
+    # Switch Source -> Labels (served from bundle cache): prior RF Proximity lens restores!
+    dlg.controls_bar.set_scope("labeled_only", emit_signal=True)
+    assert dlg.view_state.lens_key == "rf_proximity"
+    assert dlg.controls_bar.selected_lens == "rf_proximity"
+
+    # NaN mean_pred_prob must never render 'p=nan'
+    nan_rec = BoutRecord(99, "predicted", "v.mp4", 0, "HTR", "HTR", True, 10, 20, 11, float("nan"))
+    nan_buf = make_buffer_for_record(0, nan_rec)
+    txt = format_selected_info(nan_buf, blind_mode=False, deleted_bouts=frozenset())
+    assert "p=nan" not in txt.lower()
+    assert "HTR [Pred]" in txt
+
+    dlg.close()
+
+
+def test_relabel_controller_multiclass_binary_delete_and_undo_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify action routing (flip/promote/delete), binary Not-beh, and OSError undo stack sync."""
+    ensure_qapp()
+    central = StubCentralWidget()
+    recorded_edits: list[dict[str, object]] = []
+    echoes: list[bool] = []
+
+    class _FakeUndoStack:
+        def __init__(self) -> None:
+            self.undo_items: list[object] = []
+            self.redo_items: list[object] = []
+            self.fail_undo = False
+
+        @property
+        def can_undo(self) -> bool:
+            return bool(self.undo_items)
+
+        @property
+        def can_redo(self) -> bool:
+            return bool(self.redo_items)
+
+        def undo(self, _proj: object, on_video_labels_saved: object = None) -> object:
+            _ = on_video_labels_saved
+            item = self.undo_items.pop()
+            if self.fail_undo:
+                raise OSError("disk full")
+            self.redo_items.append(item)
+            return item
+
+        def redo(self, _proj: object, on_video_labels_saved: object = None) -> object:
+            _ = on_video_labels_saved
+            item = self.redo_items.pop()
+            self.undo_items.append(item)
+            return item
+
+    fake_stack = _FakeUndoStack()
+
+    def _fake_apply(_proj: object, behavior: str, **kwargs: object) -> object:
+        recorded_edits.append({"behavior": behavior, **kwargs})
+        fake_stack.undo_items.append(kwargs["action"])
+        fake_stack.redo_items.clear()
+        cb = kwargs.get("on_video_labels_saved")
+        if callable(cb):
+            cb(kwargs["video"], object())
+        return object()
+
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: fake_stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.apply_bout_edit", _fake_apply)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.MessageDialog.warning", lambda *_a, **_kw: None
+    )
+
+    ctrl = RelabelController(
+        cast(Project, StubProject()),
+        central_widget=cast(CentralWidget, central),
+        suppress_self_signal=lambda flag: echoes.append(flag),
+    )
+    parent = QtWidgets.QWidget()
+
+    rec = BoutRecord(0, "labeled", "v1.mp4", 0, "BodyTwitch", "BodyTwitch", True, 10, 20, 11)
+    assert ctrl.apply_relabel(0, rec, "None", parent) is True
+    assert recorded_edits[-1]["action"] == "flip"
+    assert recorded_edits[-1]["behavior"] == "BodyTwitch"
+    assert recorded_edits[-1]["target_is_positive"] is False
+    assert rec.class_name == "None"
+    assert echoes == [True, False]
+
+    pred_rec = BoutRecord(1, "predicted", "v2.mp4", 0, "Startle", "Startle", True, 30, 40, 11)
+    assert ctrl.apply_relabel(1, pred_rec, "HTR", parent) is True
+    assert recorded_edits[-1]["action"] == "promote_prediction"
+    assert pred_rec.source == "labeled"
+    assert ctrl.apply_delete(1, pred_rec, parent) is True
+    assert pred_rec.source == "predicted"
+    assert pred_rec.class_name == "Startle"
+
+    fake_stack.fail_undo = True
+    assert ctrl.undo(parent) == []
+    assert len(fake_stack.undo_items) == 2
+    assert ctrl.can_undo is True
+    fake_stack.fail_undo = False
+    assert bool(ctrl.undo(parent))
+    assert bool(ctrl.undo(parent))
+    assert not ctrl.can_undo
+
+    bin_ctrl = RelabelController(cast(Project, StubBinaryProject()))
+    bin_rec = BoutRecord(2, "labeled", "v3.mp4", 0, "HTR", "HTR", True, 5, 12, 8)
+    assert bin_ctrl.apply_relabel(2, bin_rec, "Not-HTR", parent) is True
+    assert recorded_edits[-1]["target_behavior"] == "HTR"
+    assert recorded_edits[-1]["target_is_positive"] is False
+    assert bin_rec.class_name == "Not-HTR"
+    parent.close()
+
+
+def test_menu_builder_wires_bout_continuum_action() -> None:
+    """MenuBuilder registers Tools -> Bout-Visualizer (BV) with Ctrl+Shift+K shortcut."""
+    ensure_qapp()
+
+    class _HostWindow(QtWidgets.QMainWindow):
+        def __init__(self) -> None:
+            super().__init__()
+            self.continuum_dialog = None
+            self._central_widget = StubCentralWidget()
+            self._settings = QtCore.QSettings()
+            self.menu_handlers = MenuHandlers(cast(MainWindow, self))
+
+    win = _HostWindow()
+    builder = MenuBuilder(cast(MainWindow, win), "JABS", "JABS")
+    tool_menu = QtWidgets.QMenu("Tools", win)
+    actions = builder._build_tool_menu(tool_menu)
+    bout_action = actions["bout_continuum"]
+
+    assert bout_action.isEnabled() is False
+    assert bout_action.shortcut().toString() == "Ctrl+Shift+K"
+    assert "Bout-Visualizer (BV)" in bout_action.text().replace("&", "")
+    win.close()
+
+
+def test_dark_theme_vertical_rails_wider_x_and_shared_timeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify dark dropdowns, vertical 28 px row tabs, X up to 16, and shared t=0 alignment."""
+    ensure_qapp()
+    cohort, buffers = make_fake_cohort_and_buffers()
+    _patch_workers(monkeypatch, cohort, buffers)
+
+    host_window = QtWidgets.QMainWindow()
+    central = StubCentralWidget()
+    host_window.setCentralWidget(central)
+    dlg = BoutContinuumDialog(
+        cast(Project, StubProject()),
+        central_widget=cast(CentralWidget, central),
+    )
+
+    combos = dlg.findChildren(QtWidgets.QComboBox)
+    assert combos
+    assert all(isinstance(cb.view(), QtWidgets.QListView) for cb in combos)
+
+    assert dlg.windowTitle() == "JABS - Bout-Visualizer (BV)"
+    bv_colors = build_behavior_colors(cast(Project, StubProject()))
+    main_colors = make_behavior_color_map(["BodyTwitch", "Startle", "HTR"])
+    for beh_name, expected_qcolor in main_colors.items():
+        assert bv_colors[beh_name].getRgb() == expected_qcolor.getRgb()
+    assert bv_colors[MULTICLASS_NONE_BEHAVIOR].getRgb() == NOT_BEHAVIOR_COLOR.getRgb()
+
+    dlg._on_cohort_loaded(cohort)
+    dlg._on_clips_ready(buffers)
+
+    dlg.controls_bar.set_view_mode("rows", emit_signal=True)
+    dlg.controls_bar.set_grid_shape(3, 16, emit_signal=True)
+    assert dlg.grid_panel.n_cols == 16
+    assert len(dlg.grid_panel.row_tabs) == 3
+    assert all(tab.width() <= 36 for tab in dlg.grid_panel.row_tabs)
+    for row_idx in range(3):
+        dlg.grid_panel.select_row_behavior(row_idx, "BodyTwitch")
+    assert [tab.slice_suffix for tab in dlg.grid_panel.row_tabs] == ["1-5", "0", "0"]
+
+    t0, t1 = dlg.tiles[0], dlg.tiles[1]
+    t0.set_time_bounds(-0.8, 0.8)
+    t1.set_time_bounds(-0.8, 0.8)
+    assert dlg.controls_bar.status_text
+
+    dlg.controls_bar.set_buffer_seconds(0.2, 1.4, emit_signal=True)
+    assert dlg.view_state.window_cfg.pre_seconds == pytest.approx(0.2, abs=1e-6)
+    assert dlg.view_state.window_cfg.post_seconds == pytest.approx(1.4, abs=1e-6)
+
+    assert dlg.controls_bar.is_busy is True
+    assert dlg.tiles[-1].is_loading is True
+    dlg._on_clips_progress(2, len(buffers), buffers[:2])
+    assert dlg.tiles[0].buffer is not None
+    assert dlg.tiles[0].is_loading is False
+
+    dlg._on_clips_ready(buffers)
+    assert dlg.controls_bar.is_busy is False
+    assert "Span " in dlg.controls_bar.status_text
+
+    dlg.close()
+    host_window.close()
+
+
+def test_source_scope_three_way_bout_counts_and_empty_predictions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Labels/Predictions/Both Source selector, bout counts on rails/combos, and empty preds."""
+    ensure_qapp()
+    cohort_lab, buffers_lab = make_fake_cohort_and_buffers()
+    pred_records = [
+        BoutRecord(
+            bout_id=100 + idx,
+            source="predicted",
+            video=f"study_393.cage_{4000 + idx}.mp4",
+            identity=0,
+            behavior="HTR",
+            class_name="HTR",
+            is_positive=True,
+            start_frame=20 + idx,
+            end_frame=30 + idx,
+            duration_frames=11,
+            mean_pred_prob=0.82,
+        )
+        for idx in range(19)
+    ] + [
+        BoutRecord(
+            bout_id=200 + idx,
+            source="predicted",
+            video=f"study_393.cage_{4100 + idx}.mp4",
+            identity=0,
+            behavior="Startle",
+            class_name="Startle",
+            is_positive=True,
+            start_frame=40 + idx,
+            end_frame=50 + idx,
+            duration_frames=11,
+            mean_pred_prob=0.76,
+        )
+        for idx in range(7)
+    ]
+    X_p = np.linspace(-1.5, 1.5, len(pred_records) * 4, dtype=np.float64).reshape(-1, 4)
+    cohort_preds = ContinuumCohort(
+        records=pred_records,
+        X_std=X_p,
+        feature_names=["f0", "f1", "f2", "f3"],
+        available_classes=["HTR", "Startle"],
+        is_multiclass=True,
+        skipped_stale_cache_count=0,
+    )
+    cohort_both = ContinuumCohort(
+        records=list(cohort_lab.records) + pred_records,
+        X_std=np.vstack([cohort_lab.X_std, X_p]),
+        feature_names=["f0", "f1", "f2", "f3"],
+        available_classes=["HTR", "Startle", "BodyTwitch"],
+        is_multiclass=True,
+        skipped_stale_cache_count=0,
+    )
+    cohort_empty = ContinuumCohort(
+        records=[],
+        X_std=np.zeros((0, 0), dtype=np.float64),
+        feature_names=[],
+        available_classes=[],
+        is_multiclass=True,
+        skipped_stale_cache_count=0,
+    )
+    _patch_workers(monkeypatch, cohort_lab, buffers_lab)
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    dlg._on_cohort_loaded(cohort_lab)
+    dlg._on_clips_ready(buffers_lab)
+    assert dlg.controls_bar.selected_classes()[0] == "BodyTwitch"
+    assert "Labels (10 bouts)" in dlg.controls_bar.status_text
+
+    dlg.controls_bar.set_scope("preds_only", emit_signal=True)
+    dlg._on_cohort_loaded(cohort_preds)
+    dlg._on_clips_ready(buffers_lab)
+    assert "Predictions (26 bouts)" in dlg.controls_bar.status_text
+
+    dlg.controls_bar.set_view_mode("rows", emit_signal=True)
+    dlg.controls_bar.set_grid_shape(5, 5, emit_signal=True)
+    for row_idx in range(4):
+        dlg.grid_panel.select_row_behavior(row_idx, "HTR")
+    dlg.grid_panel.select_row_behavior(4, "Startle")
+    assert [tab.display_label() for tab in dlg.grid_panel.row_tabs] == [
+        "HTR  1-5/19",
+        "HTR  6-10/19",
+        "HTR  11-15/19",
+        "HTR  16-19/19",
+        "Startle (7)",
+    ]
+
+    dlg.controls_bar.set_scope("labeled_and_preds", emit_signal=True)
+    dlg._on_cohort_loaded(cohort_both)
+    dlg._on_clips_ready(buffers_lab)
+    assert "Both (10 labels + 26 preds)" in dlg.controls_bar.status_text
+
+    dlg.controls_bar.set_scope("preds_only", emit_signal=True)
+    dlg._on_cohort_loaded(cohort_empty)
+    assert "No predicted bouts found" in dlg.controls_bar.status_text
+    dlg.close()
+
+
+def test_dark_room_color_attenuation_row_badge_suppression_and_narrow_paint() -> None:
+    """Verify quiet_class_color, row-context badge suppression, and collision-free tile painting."""
+    ensure_qapp()
+    surface = QtGui.QColor("#2B2B2B")
+    assert quiet_class_color(QtGui.QColor("#FFFFFF"), surface=surface).red() < 160
+    cyan = quiet_class_color(QtGui.QColor("#00FFFF"), surface=surface)
+    assert cyan.green() < 160 and cyan.blue() < 160
+    assert quiet_class_color(QtGui.QColor("#0056E5"), surface=surface).blue() >= 150
+
+    _, buffers = make_fake_cohort_and_buffers(n_rows=1, n_cols=2)
+    tile = BoutTileWidget(0)
+    tile.set_buffer(buffers[0], QtGui.QColor("#00FF00"))
+    tile.set_row_context(show_class_badge=False, row_behavior="BodyTwitch")
+    assert tile.show_class_badge is False
+    assert tile.row_behavior == "BodyTwitch"
+
+    for width, height in ((124, 150), (260, 240)):
+        tile.resize(width, height)
+        tile.repaint()
+
+    buffers[0].sample.record.class_name = "Startle"
+    tile.update_class_visual(QtGui.QColor("#00FFFF"), deleted=False)
+    tile.repaint()
+    tile.close()
+
+
+def test_context_menu_copy_bout_info_and_video_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Right-click Copy Bout Info and Copy Video Name match BALE TSV clipboard output."""
+    ensure_qapp()
+    cohort, buffers = make_fake_cohort_and_buffers()
+    _patch_workers(monkeypatch, cohort, buffers)
+
+    class _FakePoseDisplay:
+        def identity_index_to_display(self, idx: int) -> str:
+            return f"Animal M{10 + idx}"
+
+    host_window = QtWidgets.QMainWindow()
+    central = StubCentralWidget()
+    host_window.setCentralWidget(central)
+    dlg = BoutContinuumDialog(
+        cast(Project, StubProject()),
+        central_widget=cast(CentralWidget, central),
+    )
+    dlg._on_cohort_loaded(cohort)
+    dlg._on_clips_ready(buffers)
+
+    rec = buffers[0].sample.record
+    ext_cache: dict[str, list[str] | None] = {}
+    assert resolve_animal_id(cast(Project, StubProject()), rec.video, 0, ext_cache) == "0"
+
+    central.loaded_video = Path(rec.video)
+    central.pose_est = _FakePoseDisplay()
+    expected_tsv = format_bout_tsv_row(rec.video, "M10", rec.start_frame, rec.end_frame)
+
+    menu, dispatch = dlg.tiles[0]._build_context_menu()
+    try:
+        actions_by_text = {act.text(): act for act in menu.actions() if act.text()}
+        assert "Copy Bout Info" in actions_by_text
+        assert "Copy Video Name" in actions_by_text
+
+        dispatch(actions_by_text["Copy Bout Info"])
+        clipboard = QtWidgets.QApplication.clipboard()
+        assert clipboard is not None
+        assert clipboard.text() == expected_tsv
+        assert "Animal M10" in dlg.controls_bar.status_text
+
+        dispatch(actions_by_text["Copy Video Name"])
+        assert clipboard.text() == rec.video
+        assert dlg.controls_bar.status_text == f"Copied video name: {rec.video}"
+    finally:
+        menu.deleteLater()
+
+    dlg.close()
+    host_window.close()
+
+
+def test_multiselect_batch_actions_and_filter_all_behaviors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Cmd/Shift/Cmd+A/Esc selection, batch relabel/copy/undo, and BALE Filter dropdown."""
+    ensure_qapp()
+    # 1. Pure selection helper covers Click, Cmd+Click toggle, Shift+Click range
+    sel, anc = compute_next_selection({0}, 0, 3, [0, 1, 2, 3, 4], shift=True)
+    assert sel == {0, 1, 2, 3} and anc == 0
+    sel2, _ = compute_next_selection(sel, anc, 1, [0, 1, 2, 3, 4], ctrl_or_cmd=True)
+    assert sel2 == {0, 2, 3}
+
+    # 2. Bundle with a high-confusion Startle bout and a clean BodyTwitch bout
+    bundle = make_ui_bundle(scope="labeled_only", n_per_class=8, classes=("BodyTwitch", "Startle"))
+    bundle.diagnostics.confusion_scores[:] = 0.1
+    bundle.diagnostics.confusion_scores[10] = 0.88
+    bundle.diagnostics.oof_top_class[10] = "BodyTwitch"
+    _, buffers = make_fake_cohort_and_buffers(n_rows=2, n_cols=5)
+    _patch_workers(monkeypatch, bundle, buffers)
+
+    batch_calls: list[dict[str, object]] = []
+
+    class _BatchStack:
+        def __init__(self) -> None:
+            self.n = 0
+
+        @property
+        def can_undo(self) -> bool:
+            return self.n > 0
+
+        @property
+        def can_redo(self) -> bool:
+            return False
+
+        def undo(self, _p: object, on_video_labels_saved: object = None) -> object:
+            _ = on_video_labels_saved
+            self.n -= 1
+            return object()
+
+        def redo(self, _p: object, on_video_labels_saved: object = None) -> object:
+            _ = on_video_labels_saved
+            self.n += 1
+            return object()
+
+    stack = _BatchStack()
+
+    def _fake_batch_apply(_proj: object, _beh: str, items: list, **kwargs: object) -> object:
+        batch_calls.append({"action": kwargs["batch_action"], "n": len(items)})
+        stack.n += 1
+        return object()
+
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_batch_bout_edits", _fake_batch_apply
+    )
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    dlg._on_cohort_loaded(bundle)
+    dlg._on_clips_ready(buffers)
+
+    # Cmd+A selects all 10 tiles, batch copy exports BALE TSV header + 10 rows
+    dlg.keyPressEvent(
+        QtGui.QKeyEvent(
+            QtCore.QEvent.Type.KeyPress,
+            Qt.Key.Key_A,
+            Qt.KeyboardModifier.ControlModifier,
+        )
+    )
+    assert len(dlg.view_state.selected_slots) == 10
+    assert dlg.tiles[0].buffer is not None
+    menu, dispatch = dlg.tiles[0]._build_context_menu()
+    try:
+        actions = {a.text(): a for a in menu.actions() if a.text()}
+        assert "Copy Info for 10 Selected Bouts" in actions
+        dispatch(actions["Copy Info for 10 Selected Bouts"])
+    finally:
+        menu.deleteLater()
+
+    clipboard = QtWidgets.QApplication.clipboard()
+    assert clipboard is not None
+    lines = clipboard.text().splitlines()
+    assert lines[0] == DEFAULT_BOUTS_TSV_HEADER
+    assert len(lines) == 11
+    assert format_bouts_tsv([], header=DEFAULT_BOUTS_TSV_HEADER) == DEFAULT_BOUTS_TSV_HEADER
+
+    # Batch Flag (F) marks all 10 selected bouts, then Batch Relabel + single Undo
+    _key_press(dlg, Qt.Key.Key_F)
+    assert len(dlg.view_state.flagged_bouts) == 10
+    dlg.grid_panel.batch_relabel_requested.emit("HTR")
+    assert batch_calls[-1] == {"action": "set_behavior", "n": 10}
+    assert all(buffers[s].sample.record.class_name == "HTR" for s in range(10))
+    dlg._on_history_step(redo=False)
+    assert buffers[0].sample.record.class_name == "BodyTwitch"
+    assert buffers[5].sample.record.class_name == "Startle"
+
+    # Esc collapses multi-selection back to 1
+    _key_press(dlg, Qt.Key.Key_Escape)
+    assert len(dlg.view_state.selected_slots) == 1
+
+    # Filter counts stay scoped to chosen behavior without silent switching away
+    dlg.controls_bar.set_view_mode("review", emit_signal=True)
+    dlg.controls_bar.set_review_behavior("Startle", emit_signal=True)
+    assert "Likely Mislabels (1)" in dlg.controls_bar._filter_combo.itemText(
+        dlg.controls_bar._filter_combo.findData("likely_mislabel")
+    )
+    dlg.controls_bar.set_filter("likely_mislabel", emit_signal=True)
+    assert dlg.view_state.filter_key == "likely_mislabel"
+    assert dlg.controls_bar.review_behavior == "Startle"
+    assert dlg.tiles[0].show_class_badge is False
+    dlg.controls_bar.set_review_behavior(ALL_BEHAVIORS_KEY, emit_signal=True)
+    assert dlg.tiles[0].show_class_badge is True
+
+    dlg.controls_bar.set_review_behavior("BodyTwitch", emit_signal=True)
+    assert dlg.controls_bar.review_behavior == "BodyTwitch"
+    assert "Likely Mislabels (0)" in dlg.controls_bar._filter_combo.itemText(
+        dlg.controls_bar._filter_combo.findData("likely_mislabel")
+    )
+    assert dlg.view_state.filter_key == "likely_mislabel"
+    assert len(dlg.view_state.selected_slots) == 0
+    assert "No BodyTwitch bouts match filter 'Likely Mislabels (0)'." in (
+        dlg.playback_bar.selected_text
+    )
+    assert len(dlg.controls_bar.view_footnote) > 0
+    dlg.close()
+
+
+def test_partial_batch_write_failure_syncs_undo_and_tile_menu_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Partial OSError across multi-video batch syncs written videos, and deleted/pred menus uncheck."""
+    ensure_qapp()
+    rec_v1 = BoutRecord(
+        bout_id=0,
+        source="labeled",
+        video="v1.mp4",
+        identity=0,
+        behavior="BodyTwitch",
+        class_name="BodyTwitch",
+        is_positive=True,
+        start_frame=10,
+        end_frame=20,
+        duration_frames=11,
+        mean_pred_prob=1.0,
+    )
+    rec_v2 = BoutRecord(
+        bout_id=1,
+        source="labeled",
+        video="v2.mp4",
+        identity=0,
+        behavior="BodyTwitch",
+        class_name="BodyTwitch",
+        is_positive=True,
+        start_frame=30,
+        end_frame=40,
+        duration_frames=11,
+        mean_pred_prob=1.0,
+    )
+    rec_pred = BoutRecord(
+        bout_id=2,
+        source="predicted",
+        video="v1.mp4",
+        identity=0,
+        behavior="Startle",
+        class_name="Startle",
+        is_positive=True,
+        start_frame=60,
+        end_frame=70,
+        duration_frames=11,
+        mean_pred_prob=0.82,
+    )
+
+    class _SyncStack:
+        def __init__(self) -> None:
+            self.items: list[list[str]] = []
+            self.redos: list[list[str]] = []
+
+        @property
+        def can_undo(self) -> bool:
+            return bool(self.items)
+
+        @property
+        def can_redo(self) -> bool:
+            return bool(self.redos)
+
+        def undo(self, _proj: object, on_video_labels_saved: object = None) -> None:
+            vids = self.items.pop()
+            if callable(on_video_labels_saved):
+                for vid in vids:
+                    on_video_labels_saved(vid, object())
+            self.redos.append(vids)
+
+    stack = _SyncStack()
+
+    def _partial_fail_batch(
+        _proj: object,
+        _beh: str,
+        _items: list,
+        *,
+        undo_stack: object = None,
+        on_video_labels_saved: object = None,
+        **_kw: object,
+    ) -> None:
+        if callable(on_video_labels_saved):
+            on_video_labels_saved("v1.mp4", object())
+        if undo_stack is not None:
+            stack.items.append(["v1.mp4"])
+        raise OSError("disk full on v2.mp4")
+
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_batch_bout_edits", _partial_fail_batch
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.MessageDialog.warning",
+        lambda *_a, **kw: warnings.append(str(kw.get("message", ""))),
+    )
+
+    ctrl = RelabelController(cast(Project, StubProject()))
+    parent = QtWidgets.QWidget()
+    edited = ctrl.apply_batch_relabel([(0, rec_v1), (1, rec_v2)], "HTR", parent)
+    assert len(edited) == 1
+    assert rec_v1.class_name == "HTR"
+    assert rec_v2.class_name == "BodyTwitch"
+    assert ctrl.can_undo is True
+    assert warnings and "1 video(s)" in warnings[0]
+
+    undone = ctrl.undo(parent)
+    assert len(undone) == 1
+    assert rec_v1.class_name == "BodyTwitch"
+
+    # Context menu checkmarks must clear for predicted or cleared tiles
+    buf_pred = make_buffer_for_record(2, rec_pred, score=0.5)
+    tile = BoutTileWidget(0)
+    tile.set_relabel_options(["BodyTwitch", "Startle", "HTR"], can_undo=True, can_redo=False)
+    tile.set_buffer(buf_pred, QtGui.QColor("#38BDF8"))
+    menu_pred, _ = tile._build_context_menu()
+    try:
+        rel_sub = next(a.menu() for a in menu_pred.actions() if a.menu() is not None)
+        assert not any(act.isChecked() for act in rel_sub.actions())
+        clr_act = next(a for a in menu_pred.actions() if a.text() == "Clear Manual Label")
+        assert clr_act.isEnabled() is False
+    finally:
+        menu_pred.deleteLater()
+
+    buf_lab = make_buffer_for_record(0, rec_v1, score=0.5)
+    tile.set_buffer(buf_lab, QtGui.QColor("#38BDF8"))
+    tile.update_class_visual(QtGui.QColor("#38BDF8"), deleted=True)
+    menu_del, _ = tile._build_context_menu()
+    try:
+        rel_sub2 = next(a.menu() for a in menu_del.actions() if a.menu() is not None)
+        assert not any(act.isChecked() for act in rel_sub2.actions())
+        clr_act2 = next(a for a in menu_del.actions() if a.text() == "Clear Manual Label")
+        assert clr_act2.isEnabled() is False
+    finally:
+        menu_del.deleteLater()
+    parent.close()
+
+
+def test_bale_bv_bidirectional_linking_focus_signals_and_show_in_bale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BV emits focus/show-in-BALE signals and jumps to bouts requested from BALE."""
+    ensure_qapp()
+    bundle = make_ui_bundle(scope="labeled_only", n_per_class=6, classes=("BodyTwitch", "Startle"))
+    _, buffers = make_fake_cohort_and_buffers(n_rows=2, n_cols=5)
+    _patch_workers(monkeypatch, bundle, buffers)
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    dlg._on_cohort_loaded(bundle)
+    dlg._on_clips_ready(buffers)
+
+    focused: list[tuple[str, int, int, int]] = []
+    shown_in_bale: list[tuple[str, int, int, int]] = []
+    dlg.bout_focus_changed.connect(lambda v, i, s, e: focused.append((v, i, s, e)))
+    dlg.show_in_bale_requested.connect(lambda v, i, s, e: shown_in_bale.append((v, i, s, e)))
+
+    # Clicking tile emits bout_focus_changed
+    dlg._on_tile_clicked(2, 0)
+    r2 = buffers[2].sample.record
+    assert focused == [(r2.video, int(r2.identity), int(r2.start_frame), int(r2.end_frame))]
+
+    # Context menu "Show in BALE" emits show_in_bale_requested
+    menu, dispatch = dlg.tiles[2]._build_context_menu()
+    try:
+        bale_act = next(a for a in menu.actions() if a.text() == "Show in BALE")
+        dispatch(bale_act)
+    finally:
+        menu.deleteLater()
+    assert shown_in_bale == [(r2.video, int(r2.identity), int(r2.start_frame), int(r2.end_frame))]
+
+    # Incoming BALE selection selects visible tile without echoing bout_focus_changed
+    r5 = buffers[5].sample.record
+    before_len = len(focused)
+    assert dlg.focus_bout_by_location(r5.video, r5.identity, r5.start_frame, r5.end_frame) is True
+    assert dlg.view_state.selected_slot == 5
+    assert len(focused) == before_len
+
+    # Incoming BALE selection in Review mode pages to the bout across classes without echo
+    dlg.controls_bar.set_view_mode("review", emit_signal=True)
+    dlg.controls_bar.set_review_behavior("BodyTwitch", emit_signal=True)
+    offscreen_startle = bundle.feature_matrix.records[9]
+    assert (
+        dlg.focus_bout_by_location(
+            offscreen_startle.video,
+            offscreen_startle.identity,
+            offscreen_startle.start_frame,
+            offscreen_startle.end_frame,
+        )
+        is True
+    )
+    assert dlg.controls_bar.review_behavior == "Startle"
+    dlg.close()
+
+
+def test_bookmarks_scope_and_open_bookmarks_view(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bookmarks / #Tags scope opens in Review mode and applies pending #tag filters."""
+    ensure_qapp()
+    base_bundle = make_ui_bundle(
+        scope="bookmarks", n_per_class=4, classes=("BodyTwitch", "Startle")
+    )
+    recs = [
+        replace(r, source="predicted" if i >= 4 else "labeled")
+        for i, r in enumerate(base_bundle.feature_matrix.records)
+    ]
+    fm = replace(base_bundle.feature_matrix, records=recs)
+    tags = tuple(
+        ("r2_rare_mining", "r2_startle") if i >= 4 else ("check",) for i in range(len(recs))
+    )
+    bm_bundle = replace(base_bundle, feature_matrix=fm, comment_tags_by_bout=tags)
+    _, buffers = make_fake_cohort_and_buffers(n_rows=2, n_cols=5)
+    _patch_workers(monkeypatch, bm_bundle, buffers)
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    assert dlg.controls_bar._scope_combo.findData("bookmarks") >= 0
+
+    dlg.open_bookmarks_view("tag:r2_rare_mining")
+    assert dlg.view_state.scope == "bookmarks"
+    assert dlg.view_state.view_mode == "review"
+
+    dlg._on_cohort_loaded(bm_bundle)
+    dlg._on_clips_ready(buffers[:4])
+
+    assert dlg.controls_bar.review_behavior == ALL_BEHAVIORS_KEY
+    assert dlg.view_state.filter_key == "tag:r2_rare_mining"
+    assert str(dlg.controls_bar._filter_combo.currentData()) == "tag:r2_rare_mining"
+    assert dlg.controls_bar._filter_combo.findData("unlabeled") >= 0
+
+    # Switching behavior where active #tag has 0 bouts shows 0 clips and preserves #tag (0)
+    dlg.controls_bar.set_review_behavior("BodyTwitch", emit_signal=True)
+    assert dlg.view_state.filter_key == "tag:r2_rare_mining"
+    assert str(dlg.controls_bar._filter_combo.currentData()) == "tag:r2_rare_mining"
+    assert "#r2_rare_mining (0)" in dlg.controls_bar._filter_combo.currentText()
+    assert len(dlg.view_state.selected_slots) == 0
+    dlg.controls_bar.set_review_behavior(ALL_BEHAVIORS_KEY, emit_signal=True)
+    assert dlg.view_state.filter_key == "tag:r2_rare_mining"
+
+    # Switching back and re-selecting Bookmarks via combo switches to Review mode
+    dlg._on_scope_changed("labeled_only")
+    assert dlg.view_state.scope == "labeled_only"
+    dlg._on_scope_changed("bookmarks")
+    assert dlg.view_state.scope == "bookmarks"
+    assert dlg.view_state.view_mode == "review"
+    dlg.close()
+
+
+def test_bottom_bar_relabel_dropdown_single_batch_blind_and_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify bottom-bar Relabel dropdown mirrors context relabeling and guards Blind mode."""
+    ensure_qapp()
+    bundle = make_ui_bundle(scope="labeled_only", n_per_class=8, classes=("BodyTwitch", "Startle"))
+    _, buffers = make_fake_cohort_and_buffers(n_rows=2, n_cols=5)
+    _patch_workers(monkeypatch, bundle, buffers)
+
+    class _FakeStack:
+        def __init__(self) -> None:
+            self.n = 0
+
+        @property
+        def can_undo(self) -> bool:
+            return self.n > 0
+
+        @property
+        def can_redo(self) -> bool:
+            return False
+
+        def undo(self, _p: object, on_video_labels_saved: object = None) -> object:
+            _ = on_video_labels_saved
+            self.n -= 1
+            return object()
+
+        def redo(self, _p: object, on_video_labels_saved: object = None) -> object:
+            _ = on_video_labels_saved
+            self.n += 1
+            return object()
+
+    stack = _FakeStack()
+    single_actions: list[str] = []
+    batch_actions: list[tuple[str, int]] = []
+
+    def _fake_apply_single(*_a: object, **kwargs: object) -> object:
+        single_actions.append(str(kwargs.get("action", "")))
+        stack.n += 1
+        return object()
+
+    def _fake_apply_batch(_p: object, _beh: str, items: list, **kwargs: object) -> object:
+        batch_actions.append((str(kwargs.get("batch_action", "")), len(items)))
+        stack.n += 1
+        return object()
+
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda: stack)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.apply_bout_edit", _fake_apply_single)
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_batch_bout_edits", _fake_apply_batch
+    )
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    pbar = dlg.playback_bar
+    assert pbar.relabel_text == "Relabel"
+    assert pbar.is_relabel_enabled is False
+
+    dlg._on_cohort_loaded(bundle)
+    dlg._on_clips_ready(buffers)
+
+    # 1. Single bout selected -> active class checked, Clear enabled, dispatching relabels + Undo
+    assert pbar.relabel_text == "Relabel"
+    assert pbar.is_relabel_enabled is True
+    assert buffers[0].sample.record.class_name == "BodyTwitch"
+    menu, dispatch = pbar.build_relabel_menu()
+    try:
+        by_text = {a.text(): a for a in menu.actions() if a.text()}
+        assert by_text["BodyTwitch"].isChecked() is True
+        assert by_text["Startle"].isChecked() is False
+        assert by_text["Clear Manual Label"].isEnabled() is True
+        assert not by_text["BodyTwitch"].icon().isNull()
+        dispatch(by_text["Startle"])
+    finally:
+        menu.deleteLater()
+    assert buffers[0].sample.record.class_name == "Startle"
+    assert len(single_actions) == 1
+    assert pbar._undo_btn.isEnabled() is True
+
+    # 2. Blind Mode -> button stays "Relabel" with zero checked class items
+    dlg._set_blind_mode(True)
+    assert pbar.relabel_text == "Relabel"
+    menu_b, _ = pbar.build_relabel_menu()
+    try:
+        assert not any(a.isChecked() for a in menu_b.actions() if a.text())
+    finally:
+        menu_b.deleteLater()
+    dlg._set_blind_mode(False)
+
+    # 3. Multi-selection -> button shows "Relabel (10)", batch clear shows "(10 of 10)"
+    dlg._select_all_visible()
+    assert pbar.relabel_text == "Relabel (10)"
+    menu_m, dispatch_m = pbar.build_relabel_menu()
+    try:
+        by_text_m = {a.text(): a for a in menu_m.actions() if a.text()}
+        assert "Clear Manual Labels (10 of 10)" in by_text_m
+        assert not any(a.isCheckable() and a.isChecked() for a in menu_m.actions())
+        dispatch_m(by_text_m["Clear Manual Labels (10 of 10)"])
+    finally:
+        menu_m.deleteLater()
+    assert batch_actions[-1] == ("clear_label", 10)
+    assert pbar.is_relabel_enabled is True
+
+    # 4. Empty selection disables the button
+    dlg._apply_empty_selection("No matching bouts")
+    assert pbar.relabel_text == "Relabel"
+    assert pbar.is_relabel_enabled is False
+    dlg.close()

@@ -9,6 +9,7 @@ import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import shiboken6
 from PySide6 import QtCore, QtWidgets
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
@@ -93,6 +94,7 @@ class MenuHandlers:
         self._export_thread: ExportTrainingDataThread | None = None
         self._video_export_thread: VideoExportThread | None = None
         self._export_progress_dialog: QProgressDialog | None = None
+        self._bale_bv_linked_pair: tuple[object, object] | None = None
 
     # ========== File Menu Handlers ==========
 
@@ -734,9 +736,105 @@ class MenuHandlers:
 
         dialog.destroyed.connect(_clear_bale_dialog_ref)
         self.window._bale_dialog = dialog
+        self._wire_bale_continuum_link()
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
+
+    def open_bout_continuum_dialog(self) -> None:
+        """Open Bout Continuum in a non-modal companion window."""
+        if self.window._project is None:
+            return
+        from ..continuum.dialog import BoutContinuumDialog
+
+        existing = self.window.continuum_dialog
+        if existing is not None and shiboken6.isValid(existing):
+            if existing.project is self.window._project and not existing.is_closing:
+                existing.show()
+                if existing.isMinimized():
+                    existing.showNormal()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            if not existing.is_closing:
+                existing.close()
+                existing.deleteLater()
+            self.window.continuum_dialog = None
+
+        dialog = BoutContinuumDialog(
+            self.window._project,
+            central_widget=self.window._central_widget,
+            parent=None,
+        )
+
+        def _clear_continuum_ref(_obj: object = None, dlg: object = dialog) -> None:
+            if self.window.continuum_dialog is dlg:
+                self.window.continuum_dialog = None
+
+        dialog.destroyed.connect(_clear_continuum_ref)
+        self.window.continuum_dialog = dialog
+        self._wire_bale_continuum_link()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _wire_bale_continuum_link(self) -> None:
+        """Connect open BALE and Bout-Visualizer windows for bidirectional bout selection."""
+        bale = getattr(self.window, "_bale_dialog", None)
+        bv = getattr(self.window, "continuum_dialog", None)
+        if bale is None or bv is None:
+            return
+        if not (shiboken6.isValid(bale) and shiboken6.isValid(bv)):
+            return
+        if getattr(bale, "_is_closing", False) or bv.is_closing:
+            return
+        if getattr(bale, "_project", None) is not bv.project:
+            return
+        if self._bale_bv_linked_pair == (bale, bv):
+            return
+        bv.bout_focus_changed.connect(self._on_bv_bout_focus_changed)
+        bv.show_in_bale_requested.connect(self._on_bv_show_in_bale_requested)
+        bale.bout_focus_changed.connect(self._on_bale_bout_focus_changed)
+        self._bale_bv_linked_pair = (bale, bv)
+
+    def _on_bv_bout_focus_changed(
+        self, video: str, identity: int, start_frame: int, end_frame: int
+    ) -> None:
+        """Highlight the corresponding row in open BALE without stealing focus."""
+        bale = getattr(self.window, "_bale_dialog", None)
+        if (
+            bale is not None
+            and shiboken6.isValid(bale)
+            and not getattr(bale, "_is_closing", False)
+        ):
+            bale.select_bout_by_location(
+                video, identity, start_frame, end_frame, bring_to_front=False
+            )
+
+    def _on_bv_show_in_bale_requested(
+        self, video: str, identity: int, start_frame: int, end_frame: int
+    ) -> None:
+        """Open or raise BALE and jump directly to the requested bout."""
+        self.open_bale_dialog()
+        bale = getattr(self.window, "_bale_dialog", None)
+        bv = getattr(self.window, "continuum_dialog", None)
+        if bale is None or not shiboken6.isValid(bale) or getattr(bale, "_is_closing", False):
+            return
+        found = bale.select_bout_by_location(
+            video, identity, start_frame, end_frame, bring_to_front=True
+        )
+        if not found and bv is not None and shiboken6.isValid(bv) and not bv.is_closing:
+            bv.controls_bar.set_status_text(
+                "Bout not in BALE's active view (switch BALE to All Classes or clear BALE filters)"
+            )
+
+    def _on_bale_bout_focus_changed(
+        self, video: str, identity: int, start_frame: int, end_frame: int
+    ) -> None:
+        """Highlight or jump to a BALE-selected bout inside open Bout-Visualizer."""
+        bv = getattr(self.window, "continuum_dialog", None)
+        if bv is not None and shiboken6.isValid(bv) and not bv.is_closing:
+            bv.focus_bout_by_location(video, identity, start_frame, end_frame)
 
     def on_timeline_view_mode_changed(self) -> None:
         """Handle timeline view mode change (Labels, Predictions, or Both)."""
@@ -953,6 +1051,21 @@ class MenuHandlers:
                 bale_action.setChecked(bale_win.isActiveWindow())
                 bale_action.triggered.connect(lambda checked, w=bale_win: self.activate_window(w))
                 self.window._menu_refs.window_menu.addAction(bale_action)
+
+        continuum_win = self.window.continuum_dialog
+        if (
+            continuum_win is not None
+            and shiboken6.isValid(continuum_win)
+            and not continuum_win.is_closing
+            and continuum_win.isVisible()
+        ):
+            continuum_action = QAction(continuum_win.windowTitle(), self.window)
+            continuum_action.setCheckable(True)
+            continuum_action.setChecked(continuum_win.isActiveWindow())
+            continuum_action.triggered.connect(
+                lambda checked, w=continuum_win: self.activate_window(w)
+            )
+            self.window._menu_refs.window_menu.addAction(continuum_action)
 
         # Add any open dialogs from the central widget
         for title, dialog in self.window._central_widget.get_open_dialogs():
