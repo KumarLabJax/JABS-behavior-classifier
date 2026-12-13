@@ -7630,9 +7630,11 @@ def test_bale_batch_labeling_safeguards_all_entrypoints_and_single_undo(
             dlg, "_bring_main_window_to_front", lambda: bring_calls.append("raised")
         )
         sel_model.clearSelection()
+        cw.seek_to_bout.reset_mock()
         dlg._table_mouse_press_btn = Qt.MouseButton.LeftButton
         sel_model.select(dlg.table.model().index(0, 0), row_flags)
-        assert dlg._pending_bring_main_window_to_front is True
+        assert dlg._pending_bring_main_window_to_front is False
+        assert cw.seek_to_bout.call_count == 0
         sel_model.select(dlg.table.model().index(1, 0), row_flags)
         sel_model.select(dlg.table.model().index(2, 0), row_flags)
         assert dlg._pending_bring_main_window_to_front is False
