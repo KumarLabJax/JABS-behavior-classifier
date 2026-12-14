@@ -17,6 +17,8 @@ RepresentationSpace = Literal["classifier", "unsupervised", "rf_proximity"]
 ProjectionMethod = Literal["pca", "tsne", "mds", "spatial"]
 SubtypeScope = Literal["pos_only", "all_labeled"]
 FeatureLens = Literal["all", "intrinsic", "locomotion", "posture", "social", "classifier_weighted"]
+# BALE's workflow tab: Audit Labels, Review Predictions, Sub-Types or Videos.
+ExplorerWorkflowMode = Literal["audit", "predict", "subtypes", "videos"]
 
 
 @dataclass
