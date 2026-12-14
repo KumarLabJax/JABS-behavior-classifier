@@ -9,7 +9,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from shiboken6 import isValid as _shiboken_is_valid
 
-from jabs.ui.dialogs.bale_theme import (
+from jabs.ui.bale.theme import (
     MENU_HELP_BODY_QSS,
     MENU_HELP_POPOVER_QSS,
     MENU_HELP_TITLE_QSS,

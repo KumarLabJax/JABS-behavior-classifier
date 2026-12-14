@@ -108,9 +108,11 @@ from jabs.core.enums import ClassifierMode
 from jabs.project import TrackLabels
 from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_color_map
 
-from .bale_batch_dialog import BatchLabelConfirmDialog
-from .bale_menu_help import MenuHoverHelpController
-from .bale_theme import (
+from ..dialogs.message_dialog import MessageDialog
+from ..dialogs.user_guide_dialog import UserGuideDialog
+from .batch_dialog import BatchLabelConfirmDialog
+from .menu_help import MenuHoverHelpController
+from .theme import (
     AMBER_ACCENT,
     AMBER_TEXT,
     ANY_TAG_BTN_QSS,
@@ -160,7 +162,7 @@ from .bale_theme import (
     make_color_dot_icon,
     make_monochrome_svg_icon,
 )
-from .bale_widgets import (
+from .widgets import (
     ActiveFilterChipsBar,
     BoutInspectorCard,
     ClosestBoutRowDisplay,
@@ -169,8 +171,6 @@ from .bale_widgets import (
     FlowLayout,
     MapOverlayToolbar,
 )
-from .message_dialog import MessageDialog
-from .user_guide_dialog import UserGuideDialog
 
 if TYPE_CHECKING:
     from jabs.project import Project, VideoLabels

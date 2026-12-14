@@ -1084,7 +1084,7 @@ def test_binary_project_dual_class_auto_pairing_e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real Binary project (<15 CV groups): flipping sole Negative triggers Dual-Class CV rule auto-pairing + clean Undo."""
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     proj_dir = tmp_path / "binary_dual_class_project"
     _build_real_disk_project(proj_dir, mode="binary")

@@ -1,4 +1,4 @@
-"""Focused headless UI tests for `jabs.ui.dialogs.bale_menu_help`."""
+"""Focused headless UI tests for `jabs.ui.bale.menu_help`."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import pytest
 try:
     from PySide6 import QtCore, QtWidgets
 
-    from jabs.ui.dialogs.bale_menu_help import MenuHoverHelpController
+    from jabs.ui.bale.menu_help import MenuHoverHelpController
 
     SKIP_UI_TESTS = False
     SKIP_REASON = ""
