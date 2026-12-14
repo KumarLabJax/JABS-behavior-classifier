@@ -50,6 +50,9 @@ SLATE_STEEL_ACCENT = "#4D6B88"
 SLATE_BG = "#EEF3F7"
 PLUM_TAG_TEXT = "#6B4E71"
 PLUM_TAG_BG = "#EFEBF1"
+PLUM_TAG_BORDER = "#DFD6E3"
+PLUM_HOVER_BG = "#E4DDE8"
+OUTLINE_DARK_CHARCOAL = "#2C2A26"
 POPOVER_BORDER = "#C8C6BE"
 TABLE_ROW_BORDER = "#E6E6E0"
 TABLE_HDR_BORDER = "#DCDCD6"
@@ -245,10 +248,41 @@ SETTINGS_BTN_QSS = (
     "QToolButton::menu-indicator { image: none; }"
 )
 
+OVERLAY_CARD_QSS = (
+    "QFrame { background-color: rgba(255, 255, 255, 232); "
+    f"border: 1px solid {BORDER_HAIRLINE}; border-radius: 6px; }}"
+)
+
+OVERLAY_SEG_QSS = (
+    "QPushButton { padding: 3px 9px; border: none; border-radius: 4px; "
+    f"background: transparent; color: {INK_SECONDARY}; font-weight: 500; font-size: 11.5px; }}"
+    f"QPushButton:checked {{ background-color: {OUTLINE_DARK_CHARCOAL}; color: {PAPER_BG}; "
+    "font-weight: 600; }"
+    f"QPushButton:hover:!checked {{ background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; }}"
+    f"QPushButton:disabled {{ color: {BORDER_CONTROL}; }}"
+)
+
+OVERLAY_ICON_QSS = (
+    "QPushButton { padding: 3px 5px; border: none; border-radius: 4px; "
+    f"background: transparent; color: {INK_SECONDARY}; font-weight: 500; font-size: 11px; "
+    "min-width: 22px; min-height: 20px; }"
+    f"QPushButton:checked {{ background-color: {OUTLINE_DARK_CHARCOAL}; color: {PAPER_BG}; }}"
+    f"QPushButton:hover:!checked {{ background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; }}"
+    f"QPushButton:disabled {{ color: {BORDER_CONTROL}; }}"
+)
+
 PLAY_CLIP_QUIET_CSS = (
     f"QPushButton {{ background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; font-weight: 500; "
     f"padding: 5px 11px; border-radius: 5px; border: 1px solid {BORDER_CONTROL}; font-size: 12px; }}"
     f"QPushButton:hover {{ background-color: {BORDER_INNER}; border-color: {INK_MUTED}; }}"
+    f"QPushButton:disabled {{ background-color: {CARD_TINT_BG}; color: {INK_SUBTLE}; "
+    f"border-color: {BORDER_INNER}; }}"
+)
+
+UNBIASED_ACTION_BTN_QSS = (
+    f"QPushButton {{ background-color: {PAPER_BG}; color: {INK_PRIMARY}; font-weight: 500; "
+    f"padding: 5px 6px; border-radius: 5px; border: 1px solid {BORDER_CONTROL}; font-size: 11.5px; }}"
+    f"QPushButton:hover {{ background-color: {HOVER_STONE_BG}; border-color: {INK_MUTED}; }}"
     f"QPushButton:disabled {{ background-color: {CARD_TINT_BG}; color: {INK_SUBTLE}; "
     f"border-color: {BORDER_INNER}; }}"
 )
@@ -267,6 +301,16 @@ SEEN_ACTIVE_BTN_QSS = (
     f"QPushButton:hover {{ background-color: {SAGE_HOVER_BG}; }}"
 )
 
+TODO_TOGGLE_BTN_QSS = (
+    f"QPushButton {{ background-color: {PAPER_BG}; color: {INK_SECONDARY}; font-weight: 500; "
+    f"padding: 4px 10px; border-radius: 5px; border: 1px solid {BORDER_CONTROL}; font-size: 11.5px; }}"
+    f"QPushButton:hover {{ background-color: {HOVER_STONE_BG}; color: {INK_PRIMARY}; "
+    f"border-color: {INK_MUTED}; }}"
+    f"QPushButton:checked {{ background-color: {SELECTED_SAGE_BG}; color: {SAGE_DARK}; "
+    f"font-weight: 600; border: 1px solid {SAGE_BORDER}; }}"
+    f"QPushButton:checked:hover {{ background-color: {SAGE_HOVER_BG}; }}"
+)
+
 RECALC_DIRTY_BTN_QSS = (
     f"QPushButton {{ background-color: {SELECTED_SAGE_BG}; color: {SAGE_DARK}; font-weight: 700; "
     f"padding: 4px 10px; border-radius: 5px; border: 1px solid {SAGE_BORDER}; }}"
@@ -277,6 +321,14 @@ RECALC_BUSY_BTN_QSS = (
     f"QPushButton, QPushButton:disabled {{ background-color: {QUIET_PILL_BG}; "
     f"color: {INK_MUTED}; font-weight: 500; padding: 4px 10px; border-radius: 5px; "
     f"border: 1px solid {BORDER_HAIRLINE}; }}"
+)
+
+ANY_TAG_BTN_QSS = (
+    f"QPushButton {{ padding: 1px 6px; border: 1px solid {BORDER_CONTROL}; border-radius: 3px; "
+    f"background: {CARD_TINT_BG}; color: {INK_PRIMARY}; font-size: 10.5px; font-weight: 600; }}"
+    f"QPushButton:hover {{ background: {HOVER_STONE_BG}; border-color: {INK_MUTED}; }}"
+    f"QPushButton:disabled {{ color: {INK_SUBTLE}; background: {STONE_BG}; "
+    f"border-color: {BORDER_HAIRLINE}; }}"
 )
 
 FILTER_POPUP_QSS = (
@@ -328,6 +380,82 @@ CLEAR_SEL_PILL_BTN_QSS = (
     f"border: 1px solid {SAGE_BORDER}; border-radius: 4px; padding: 2px 8px; "
     "font-weight: 600; font-size: 11px; }"
     f"QPushButton:hover {{ background-color: {SAGE_HOVER_BG}; }}"
+)
+
+CHIP_BTN_QSS = (
+    f"QPushButton {{ padding: 2px 9px; border: 1px solid {BORDER_CONTROL}; "
+    f"border-radius: 4px; background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; "
+    "font-weight: 600; font-size: 11.2px; }"
+    f"QPushButton:hover {{ background-color: {BORDER_INNER}; border-color: {INK_MUTED}; }}"
+)
+
+RESET_CHIP_BTN_QSS = (
+    f"QPushButton {{ padding: 2px 9px; border: 1px solid {BORDER_HAIRLINE}; "
+    f"border-radius: 4px; background-color: {PAPER_BG}; color: {INK_SECONDARY}; "
+    "font-weight: 600; font-size: 11.2px; }"
+    f"QPushButton:hover {{ background-color: {QUIET_PILL_BG}; color: {INK_PRIMARY}; }}"
+)
+
+CLEAR_TAGS_PILL_BTN_QSS = (
+    f"QPushButton {{ background-color: {PLUM_TAG_BG}; color: {PLUM_TAG_TEXT}; "
+    f"border: 1px solid {PLUM_TAG_BORDER}; border-radius: 4px; padding: 2px 8px; "
+    "font-weight: 600; font-size: 11px; }"
+    f"QPushButton:hover {{ background-color: {PLUM_HOVER_BG}; }}"
+)
+
+SPINNER_TRACK_COLOR = TABLE_HDR_BORDER
+SPINNER_ARC_COLOR = SAGE_ACCENT
+
+SPINNER_OVERLAY_QSS = (
+    f"QFrame#baleSpinnerCard {{ background-color: {CARD_TINT_BG}; "
+    f"border: 1px solid {BORDER_CONTROL}; border-radius: 8px; }}"
+)
+
+MENU_HELP_POPOVER_QSS = (
+    f"QFrame#baleMenuHelpPopover {{ background-color: {PAPER_BG}; "
+    f"border: 1px solid {POPOVER_BORDER}; border-radius: 6px; }}"
+)
+MENU_HELP_TITLE_QSS = (
+    f"font-size: 12px; font-weight: 600; color: {INK_PRIMARY}; "
+    "background: transparent; border: none;"
+)
+MENU_HELP_BODY_QSS = (
+    f"font-size: 12px; font-weight: 400; color: {INK_SECONDARY}; "
+    "background: transparent; border: none;"
+)
+
+BATCH_CONFIRM_DIALOG_QSS = (
+    f"QDialog#baleBatchConfirmDialog {{ background-color: {PAPER_BG}; color: {INK_PRIMARY}; }}"
+    f"QDialog#baleBatchConfirmDialog QLabel {{ color: {INK_PRIMARY}; }}"
+    f"QDialog#baleBatchConfirmDialog QCheckBox {{ color: {INK_PRIMARY}; font-weight: 600; }}"
+)
+BATCH_SUMMARY_CARD_QSS = (
+    f"padding: 9px 11px; border-radius: 6px; border: 1px solid {BORDER_HAIRLINE}; "
+    f"background-color: {CARD_TINT_BG}; font-size: 12px; color: {INK_PRIMARY};"
+)
+BATCH_TIP_CARD_QSS = (
+    f"padding: 8px 10px; border-radius: 6px; border: 1px solid {BORDER_CONTROL}; "
+    f"background-color: {STONE_BG}; font-size: 11.5px; color: {INK_SECONDARY};"
+)
+BATCH_CV_WARN_QSS = (
+    f"padding: 8px 10px; border-radius: 6px; border: 1px solid {AMBER_ACCENT}; "
+    f"background-color: {AMBER_BG}; font-size: 11.5px; font-weight: 600; color: {AMBER_TEXT};"
+)
+
+DETAILS_BTN_QSS = (
+    f"QPushButton {{ padding: 2px 7px; border: 1px solid {BORDER_CONTROL}; border-radius: 4px; "
+    f"background-color: {PAPER_BG}; color: {INK_SECONDARY}; font-weight: 600; font-size: 11px; }}"
+    f"QPushButton:hover {{ background-color: {STONE_BG}; color: {INK_PRIMARY}; }}"
+)
+
+CLOSEST_BOUTS_PANEL_QSS = (
+    f"QFrame#closestBoutsPanel {{ background-color: {PAPER_BG}; "
+    f"border: 1px solid {BORDER_HAIRLINE}; border-radius: 7px; }}"
+)
+
+FOOTER_BAR_QSS = (
+    f"QFrame {{ background-color: {STONE_BG}; border: none; "
+    f"border-top: 1px solid {BORDER_HAIRLINE}; }}"
 )
 
 TRIAGE_CARD_PANEL_QSS = (
@@ -391,10 +519,46 @@ QHeaderView::section:hover {{
 }}
 """
 
+CLOSEST_BOUTS_TABLE_QSS = f"""
+QTableWidget {{
+    background-color: {PAPER_BG};
+    color: {INK_PRIMARY};
+    border: none;
+    border-top: 1px solid {BORDER_INNER};
+    gridline-color: transparent;
+    font-size: 11px;
+    selection-background-color: {HOVER_STONE_BG};
+    selection-color: {INK_PRIMARY};
+}}
+QTableWidget::item {{
+    padding: 2px 3px;
+    border-bottom: 1px solid {BORDER_INNER};
+}}
+QTableWidget::item:hover {{
+    background-color: {HOVER_STONE_BG};
+}}
+"""
+
 # ---------------------------------------------------------------------------
 # Monochrome SVG Tool Icons
 # ---------------------------------------------------------------------------
 _SVG_PATHS: dict[str, str] = {
+    "box": (
+        '<rect x="2.5" y="2.5" width="11" height="11" rx="1.2" '
+        'stroke="{color}" stroke-width="1.4" stroke-dasharray="2.5 2"/>'
+    ),
+    "lasso": (
+        '<path d="M8.5 2.5C5 2.5 2.5 4.8 2.5 7.5c0 2.5 2.2 4 5.2 4 3.4 0 5.8-1.6 '
+        '5.8-4.3 0-2.7-2.2-4.7-5-4.7Z" stroke="{color}" stroke-width="1.4"/>'
+        '<path d="M6.8 11.4c-.2 1.2.4 2.1 1.4 2.3" stroke="{color}" '
+        'stroke-width="1.4" stroke-linecap="round"/>'
+        '<circle cx="6.7" cy="11.4" r="1.1" fill="{color}" stroke="none"/>'
+    ),
+    "zoom": (
+        '<circle cx="7" cy="7" r="4.3" stroke="{color}" stroke-width="1.4"/>'
+        '<path d="M10.3 10.3l3.2 3.2" stroke="{color}" stroke-width="1.4" '
+        'stroke-linecap="round"/>'
+    ),
     "zoom_out": (
         '<path d="M3.5 8h9" stroke="{color}" stroke-width="1.5" stroke-linecap="round"/>'
     ),
@@ -407,10 +571,21 @@ _SVG_PATHS: dict[str, str] = {
         '<path d="M3 4.5v3.4h3.4" stroke="{color}" stroke-width="1.4" '
         'stroke-linecap="round" stroke-linejoin="round"/>'
     ),
+    "expand": (
+        '<path d="M9.8 2.8h3.4v3.4M6.2 13.2H2.8V9.8M13.2 2.8L9.3 6.7M2.8 13.2l3.9-3.9" '
+        'stroke="{color}" stroke-width="1.4" stroke-linecap="round" '
+        'stroke-linejoin="round"/>'
+    ),
+    "collapse": (
+        '<path d="M13.2 6.2H9.8V2.8M2.8 9.8h3.4v3.4M9.8 6.2l3.4-3.4M6.2 9.8l-3.4 3.4" '
+        'stroke="{color}" stroke-width="1.4" stroke-linecap="round" '
+        'stroke-linejoin="round"/>'
+    ),
 }
 
 _MAX_ICON_CACHE = 128
 _SVG_ICON_CACHE: dict[tuple[str, str, str | None, int], QtGui.QIcon] = {}
+_DOT_ICON_CACHE: dict[tuple[str, int], QtGui.QIcon] = {}
 
 
 def _render_svg_pixmap(svg_markup: str, size: int, dpr: float = 2.0) -> QtGui.QPixmap:
@@ -512,6 +687,106 @@ def make_sub_pill(
     return btn
 
 
+def make_color_dot_icon(color_hex: str, size: int = 8) -> QtGui.QIcon:
+    """Return a cached anti-aliased 2x HiDPI circular color-dot QIcon.
+
+    Args:
+        color_hex: Fill hex color string for the circular indicator dot.
+        size: Logical icon box diameter in device-independent pixels.
+
+    Returns:
+        Cached anti-aliased ``QIcon`` containing the filled circular dot.
+    """
+    norm_hex = str(color_hex or INK_MUTED).strip()
+    key = (norm_hex, int(size))
+    cached = _DOT_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    dpr = 2.0
+    box = max(6, int(size))
+    px = round(box * dpr)
+    pixmap = QtGui.QPixmap(px, px)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(pixmap)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    qcol = QtGui.QColor(norm_hex)
+    if not qcol.isValid():
+        qcol = QtGui.QColor(INK_MUTED)
+    painter.setBrush(QtGui.QBrush(qcol))
+    painter.setPen(Qt.PenStyle.NoPen)
+    pad = max(1.0, px * 0.14)
+    painter.drawEllipse(QtCore.QRectF(pad, pad, px - 2.0 * pad, px - 2.0 * pad))
+    painter.end()
+    pixmap.setDevicePixelRatio(dpr)
+
+    icon = QtGui.QIcon(pixmap)
+    if len(_DOT_ICON_CACHE) >= _MAX_ICON_CACHE:
+        _DOT_ICON_CACHE.clear()
+    _DOT_ICON_CACHE[key] = icon
+    return icon
+
+
+def make_overlay_icon_button(
+    icon_name: str,
+    *,
+    tooltip: str = "",
+    checkable: bool = False,
+    checked: bool = False,
+    qss: str = OVERLAY_ICON_QSS,
+    size: int = 14,
+) -> QtWidgets.QPushButton:
+    """Create a monochrome icon button for map overlay toolbars.
+
+    Args:
+        icon_name: Key identifying an icon in ``_SVG_PATHS``.
+        tooltip: Optional hover tooltip text.
+        checkable: Whether the button behaves as a toggle control.
+        checked: Initial checked state when ``checkable`` is ``True``.
+        qss: Qt stylesheet applied to the button.
+        size: Logical icon size in device-independent pixels.
+
+    Returns:
+        Configured ``QPushButton`` with vector icon and focus policy set.
+    """
+    btn = QtWidgets.QPushButton()
+    btn.setIcon(make_monochrome_svg_icon(icon_name, size=size))
+    btn.setIconSize(QtCore.QSize(size, size))
+    btn.setCheckable(checkable)
+    if checkable:
+        btn.setChecked(checked)
+    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn.setStyleSheet(qss)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    return btn
+
+
+def make_chip_button(
+    text: str,
+    *,
+    tooltip: str = "",
+    qss: str = CHIP_BTN_QSS,
+) -> QtWidgets.QPushButton:
+    """Create a compact dismissible chip or reset button.
+
+    Args:
+        text: Button caption displayed inside the chip.
+        tooltip: Optional hover tooltip text.
+        qss: Qt stylesheet applied to the chip button.
+
+    Returns:
+        Configured ``QPushButton`` with ``NoFocus`` policy.
+    """
+    btn = QtWidgets.QPushButton(text)
+    btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+    btn.setStyleSheet(qss)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    return btn
+
+
 def clear_icon_cache() -> None:
-    """Release cached vector icons on dialog teardown."""
+    """Release cached vector and color-dot icons on dialog teardown."""
     _SVG_ICON_CACHE.clear()
+    _DOT_ICON_CACHE.clear()

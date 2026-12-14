@@ -85,8 +85,12 @@ class TestInterpolationFilter:
         # Should remain unchanged
         np.testing.assert_array_equal(result, classes)
 
-    def test_apply_interpolates_at_boundary(self):
-        """Test interpolation when gap equals max_interpolation_gap."""
+    def test_apply_interpolates_gap_equal_to_max(self):
+        """Test interpolation when the gap length equals max_interpolation_gap.
+
+        This is about the length threshold, not about a gap at the start or end
+        of the vector - that is ``test_apply_none_at_boundaries``.
+        """
         classes = np.array(
             [
                 ClassLabels.BEHAVIOR,

@@ -65,8 +65,16 @@ class BehaviorEvents:
             indices_to_remove: event indices to delete
 
         Notes:
-            Interpolation on an odd number of frames will result with the "next" state getting 1
-            more frame compared to the "previous" state.
+            A bout with a neighbor on each side is split between them, so each neighbor
+            extends into half of the deleted frames. Interpolation on an odd number of
+            frames will result with the "next" state getting 1 more frame compared to the
+            "previous" state.
+
+            The first and last bouts have a neighbor on one side only, so that single
+            neighbor absorbs *all* of the deleted frames rather than half of them: deleting
+            the first bout extends the second one back to frame 0, and deleting the last
+            bout extends the second-to-last one to the end. The frames therefore take the
+            neighbor's state outright, with no split to balance it against.
 
             A bout with no neighbor to absorb its frames (i.e. the only remaining bout) is left
             in place, since removing it would shorten the encoded vector.

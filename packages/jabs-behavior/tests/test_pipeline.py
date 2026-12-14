@@ -2,8 +2,52 @@ import numpy as np
 import pytest
 
 from jabs.behavior.events import ClassLabels
-from jabs.behavior.postprocessing import PostprocessingPipeline
+from jabs.behavior.postprocessing import (
+    PostprocessingPipeline,
+    enabled_stage_configs,
+    stage_enabled,
+)
 from jabs.behavior.postprocessing.stages import BoutDurationFilterStage, BoutStitchingStage
+
+
+@pytest.mark.parametrize(
+    ("stage", "expected"),
+    [
+        ({"stage_name": "A", "parameters": {}}, True),
+        ({"stage_name": "A", "enabled": True, "parameters": {}}, True),
+        ({"stage_name": "A", "enabled": False, "parameters": {}}, False),
+    ],
+    ids=["enabled_by_default", "enabled", "disabled"],
+)
+def test_stage_enabled(stage: dict, expected: bool) -> None:
+    """A missing "enabled" key means the stage runs."""
+    assert stage_enabled(stage) is expected
+
+
+@pytest.mark.parametrize(
+    ("config", "expected_count"),
+    [
+        ([], 0),
+        ([{"stage_name": "A", "enabled": False, "parameters": {}}], 0),
+        ([{"stage_name": "A", "enabled": True, "parameters": {}}], 1),
+        ([{"stage_name": "A", "parameters": {}}], 1),
+    ],
+    ids=["empty", "disabled", "enabled", "enabled_by_default"],
+)
+def test_enabled_stage_configs(config: list[dict], expected_count: int) -> None:
+    """Only enabled stages count; a missing "enabled" key defaults to enabled."""
+    assert len(enabled_stage_configs(config)) == expected_count
+
+
+def test_enabled_stage_configs_preserves_order_and_identity() -> None:
+    """The filtered stages are the caller's own dicts, in configuration order."""
+    first = {"stage_name": "A", "parameters": {}}
+    skipped = {"stage_name": "B", "enabled": False, "parameters": {}}
+    last = {"stage_name": "C", "enabled": True, "parameters": {}}
+
+    result = enabled_stage_configs([first, skipped, last])
+
+    assert [id(stage) for stage in result] == [id(first), id(last)]
 
 
 class TestPostprocessingPipeline:
@@ -278,6 +322,25 @@ class TestPostprocessingPipeline:
             + [ClassLabels.NOT_BEHAVIOR] * 2
         )
         np.testing.assert_array_equal(result, expected)
+
+    def test_constructor_skips_disabled_stages(self):
+        """A disabled stage is left out, and the pipeline reports only what it built."""
+        config = [
+            {
+                "stage_name": "BoutDurationFilterStage",
+                "enabled": False,
+                "parameters": {"min_duration": 5},
+            },
+            {
+                "stage_name": "BoutStitchingStage",
+                "parameters": {"max_stitch_gap": 3},
+            },
+        ]
+        pipeline = PostprocessingPipeline(config)
+
+        assert len(pipeline.stages) == 1
+        assert isinstance(pipeline.stages[0], BoutStitchingStage)
+        assert enabled_stage_configs(config) == [config[1]]
 
     def test_constructor_preserves_stage_config(self):
         """Test that stage configurations are properly passed to stage."""

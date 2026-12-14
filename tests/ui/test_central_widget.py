@@ -1279,3 +1279,15 @@ def test_pixmap_click_outside_the_pose_frames_selects_nobody(frame_index: int) -
     CentralWidget._on_pixmap_clicked(stub, {"x": 5, "y": 5})
 
     stub._controls.set_identity_index.assert_not_called()
+
+
+def test_record_last_edit_stores_behavior_and_increments_seq() -> None:
+    """Manual edit recorder captures `(identity, behavior, start, end)` and advances `last_edit_seq`."""
+    stub = SimpleNamespace(_last_edited_range=None, _last_edit_seq=0)
+    CentralWidget._record_last_edit(stub, 1, "Grooming", 10, 25)
+    assert stub._last_edited_range == (1, "Grooming", 10, 25)
+    assert stub._last_edit_seq == 1
+
+    CentralWidget._record_last_edit(stub, 0, "Rearing", 30, 40)
+    assert stub._last_edited_range == (0, "Rearing", 30, 40)
+    assert stub._last_edit_seq == 2

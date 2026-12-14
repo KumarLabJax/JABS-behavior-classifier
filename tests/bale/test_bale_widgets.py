@@ -1,0 +1,136 @@
+"""Focused headless UI tests for `jabs.ui.dialogs.bale_widgets`."""
+
+from __future__ import annotations
+
+import pytest
+
+try:
+    from PySide6 import QtCore, QtWidgets
+
+    from jabs.ui.dialogs.bale_theme import (
+        make_chip_button,
+        make_color_dot_icon,
+        make_overlay_icon_button,
+    )
+    from jabs.ui.dialogs.bale_widgets import (
+        ActiveFilterChipsBar,
+        BoutInspectorCard,
+        ClosestBoutRowDisplay,
+        ClosestBoutsPanel,
+        MapOverlayToolbar,
+    )
+
+    SKIP_UI_TESTS = False
+    SKIP_REASON = ""
+except ImportError as e:
+    SKIP_UI_TESTS = True
+    SKIP_REASON = f"Qt/UI dependencies not available: {e}"
+
+pytestmark = pytest.mark.skipif(SKIP_UI_TESTS, reason=SKIP_REASON)
+
+
+def _ensure_qapp() -> QtWidgets.QApplication:
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([])
+    return app
+
+
+def test_bale_theme_icon_and_chip_factories() -> None:
+    """Verify monochrome icon, chip button, and color dot helper factories."""
+    _ensure_qapp()
+    overlay_btn = make_overlay_icon_button("zoom_in", tooltip="Zoom in", checkable=True)
+    assert overlay_btn.isCheckable() is True
+    assert not overlay_btn.icon().isNull()
+
+    chip_btn = make_chip_button("✕ Tag", tooltip="Clear tag")
+    assert chip_btn.text() == "✕ Tag"
+    assert not make_color_dot_icon("#2E6B4E", size=7).isNull()
+
+
+def test_closest_bouts_panel_populates_emits_and_clears() -> None:
+    """Verify neighbor population, click emission, and empty-state reset."""
+    _ensure_qapp()
+    host = QtWidgets.QWidget()
+    try:
+        panel = ClosestBoutsPanel(host)
+        clicked_ids: list[int] = []
+        panel.bout_clicked.connect(clicked_ids.append)
+        panel.set_neighbors(
+            [
+                ClosestBoutRowDisplay(
+                    bout_idx=7,
+                    class_name="Grooming",
+                    class_hex="#2E6B4E",
+                    class_tooltip="Bout #7",
+                    clip_text="cage_1 • Animal 0",
+                    clip_tooltip="v1.mp4",
+                    duration_text="1.5 s",
+                    similarity_text="91%",
+                )
+            ],
+            eyebrow="CLOSEST BOUTS",
+            summary="1 of 1 match Grooming",
+            filter_text="Filter (1)",
+            filter_tooltip="Filter to nearest",
+            filter_enabled=True,
+        )
+        assert panel.table.rowCount() == 1
+        assert panel.bout_idx_at_row(0) == 7
+        panel._on_cell_clicked(0, 0)
+        assert clicked_ids == [7]
+        panel.set_empty(summary="Cleared", filter_enabled=False)
+        assert panel.table.rowCount() == 0
+    finally:
+        host.close()
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_map_overlay_toolbar_and_active_filter_chips_bar() -> None:
+    """Verify overlay toolbar placement and active filter chip bar state."""
+    _ensure_qapp()
+    host = QtWidgets.QWidget()
+    host.resize(520, 420)
+    host.show()
+    try:
+        overlays = MapOverlayToolbar(host, show_legend=False, parent=host)
+        overlays.reposition(show_view_toggle=True)
+        assert overlays.view_overlay.isVisible() is True
+        assert overlays.tools_overlay.geometry().left() >= 8
+
+        chips_bar = ActiveFilterChipsBar(host)
+        events_log: list[str] = []
+        chips_bar.set_chips(
+            [
+                ("✕ Tag", "Clear tag", lambda: events_log.append("tag")),
+                ("✕ State", "Clear state", lambda: events_log.append("state")),
+            ],
+            reset_callback=lambda: events_log.append("reset"),
+        )
+        assert chips_bar.isVisible() is True
+        assert chips_bar.flow_layout.count() == 3
+        chips_bar.set_chips([])
+        assert chips_bar.isVisible() is False
+    finally:
+        host.close()
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()
+
+
+def test_bout_inspector_card_severity_and_slots() -> None:
+    """Verify diagnosis severity updates and canvas/bottom widget insertion."""
+    _ensure_qapp()
+    host = QtWidgets.QWidget()
+    try:
+        card = BoutInspectorCard(host)
+        card.set_diagnosis_severity("warn")
+        assert card.play_clip_btn.objectName() == ""
+        plot_slot = QtWidgets.QLabel("Plot", host)
+        bottom_slot = QtWidgets.QLabel("Bottom", host)
+        card.set_plot_canvas(plot_slot)
+        card.add_bottom_widget(bottom_slot)
+        assert card.card_vbox.indexOf(plot_slot) >= 0
+        assert card.card_vbox.indexOf(bottom_slot) >= 0
+    finally:
+        host.close()
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)

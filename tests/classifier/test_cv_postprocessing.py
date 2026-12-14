@@ -9,10 +9,7 @@ import pytest
 from jabs.behavior.postprocessing import PostprocessingPipeline
 from jabs.behavior.postprocessing.stages import BoutStitchingStage
 from jabs.classifier import cv_postprocessing
-from jabs.classifier.cv_postprocessing import (
-    enabled_stage_configs,
-    evaluate_group_with_postprocessing,
-)
+from jabs.classifier.cv_postprocessing import evaluate_group_with_postprocessing
 from jabs.classifier.inference import IdentityPrediction
 from jabs.project.track_labels import TrackLabels
 
@@ -137,21 +134,6 @@ def _patch_prediction(monkeypatch, predictions_by_identity: dict[int, np.ndarray
         )
 
     monkeypatch.setattr(cv_postprocessing, "predict_identity", _fake_predict)
-
-
-@pytest.mark.parametrize(
-    ("config", "expected_count"),
-    [
-        ([], 0),
-        ([{"stage_name": "A", "enabled": False, "parameters": {}}], 0),
-        ([{"stage_name": "A", "enabled": True, "parameters": {}}], 1),
-        ([{"stage_name": "A", "parameters": {}}], 1),
-    ],
-    ids=["empty", "disabled", "enabled", "enabled_by_default"],
-)
-def test_enabled_stage_configs(config: list[dict], expected_count: int) -> None:
-    """Only enabled stages count; a missing "enabled" key defaults to enabled."""
-    assert len(enabled_stage_configs(config)) == expected_count
 
 
 def test_postprocessing_uses_full_track_not_just_labeled_frames(monkeypatch) -> None:
