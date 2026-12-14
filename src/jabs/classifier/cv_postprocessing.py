@@ -43,22 +43,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def enabled_stage_configs(config: list[dict]) -> list[dict]:
-    """Return the stage configurations that are enabled.
-
-    Mirrors the filter :class:`~jabs.behavior.postprocessing.PostprocessingPipeline`
-    applies when it builds its stages, so callers can tell whether a pipeline
-    would do anything at all before paying for a full-sequence evaluation.
-
-    Args:
-        config: Ordered list of stage configuration dicts.
-
-    Returns:
-        The subset of ``config`` whose stages are enabled, in order.
-    """
-    return [stage for stage in config if stage.get("enabled", True)]
-
-
 @dataclass(frozen=True)
 class FoldPostprocessingEvaluation:
     """Ground truth and predictions for one fold, restricted to labeled frames.

@@ -5,6 +5,8 @@ It includes the `Classifier` and `MultiClassClassifier` classes, which support m
 HistGradientBoosting, XGBoost, CatBoost, and LightGBM), utilities for feature management, data splitting, model evaluation, and serialization.
 """
 
+from jabs.behavior.postprocessing import enabled_stage_configs
+
 from .base import ClassifierFeatureVersionError, UnsupportedClassifierError
 from .classifier import Classifier
 from .cross_validation import (
@@ -14,7 +16,6 @@ from .cross_validation import (
 )
 from .cv_postprocessing import (
     FoldPostprocessingEvaluation,
-    enabled_stage_configs,
     evaluate_group_with_postprocessing,
 )
 from .inference import IdentityPrediction, predict_identity
