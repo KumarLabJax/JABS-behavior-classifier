@@ -25,12 +25,12 @@ try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import Qt
 
-    from jabs.ui.dialogs.bale_batch_dialog import BatchLabelConfirmDialog
-    from jabs.ui.dialogs.bale_dialog import BaleDialog, _short_video_name
-    from jabs.ui.dialogs.bale_theme import (
+    from jabs.ui.bale.batch_dialog import BatchLabelConfirmDialog
+    from jabs.ui.bale.dialog import BaleDialog, _short_video_name
+    from jabs.ui.bale.theme import (
         BALE_MPL_RC as THEME_MPL_RC,
     )
-    from jabs.ui.dialogs.bale_theme import (
+    from jabs.ui.bale.theme import (
         ISSUE_SEVERITY_STYLES,
         cv_badge_qss,
         diagnosis_banner_qss,
@@ -70,7 +70,7 @@ def _perf_budget_scale() -> float:
 
 def test_macos_pyside6_safety_no_qtagg_or_setcursor_in_paintevent() -> None:
     """Enforce that `bale_dialog.py` never imports `FigureCanvasQTAgg` or calls `setCursor`."""
-    import jabs.ui.dialogs.bale_dialog as mod
+    import jabs.ui.bale.dialog as mod
 
     src = Path(mod.__file__).read_text()
     tree = ast.parse(src)
@@ -336,8 +336,8 @@ def test_multiclass_auto_syncs_target_class_and_worker_queues_refresh(tmp_path: 
     QtWidgets.QApplication.processEvents()
     assert not dlg.target_pos_combo.isHidden()
     cmap = dlg._behavior_color_hex_map()
+    from jabs.ui.bale.dialog import _qcolor_to_hex
     from jabs.ui.colors import NOT_BEHAVIOR_COLOR, make_behavior_color_map
-    from jabs.ui.dialogs.bale_dialog import _qcolor_to_hex
 
     expected_qmap = make_behavior_color_map(["G.1_Paw_Lick", "G.2_Unilateral_Face"])
     assert cmap["G.1_Paw_Lick"] == _qcolor_to_hex(expected_qmap["G.1_Paw_Lick"])
@@ -722,7 +722,7 @@ def test_audit_fixes_cohort_advance_expanded_shortcuts_and_canvas_deadzone(
     # Delete while auto_advance is off updates clear_box_btn count (3 -> 2), clears selection without jumping, and Undo restores (2 -> 3)
     dlg._selected_bout_idx = 5
     dlg._update_inspector_card()
-    with patch("jabs.ui.dialogs.bale_dialog.MessageDialog.confirm", return_value=True):
+    with patch("jabs.ui.bale.dialog.MessageDialog.confirm", return_value=True):
         ev_del = QtGui.QKeyEvent(
             QtCore.QEvent.Type.KeyPress, Qt.Key.Key_Backspace, Qt.KeyboardModifier.NoModifier, ""
         )
@@ -1123,7 +1123,7 @@ def test_mc_prediction_separation_auto_select_assign_and_no_human_leakage(
     tmp_path: Path,
 ) -> None:
     """Multi-Class opens on `Turn_Left`, uses `Assign:`, isolates predictions, names chirality."""
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     proj, report, cw = _build_mc_ui_test_harness(tmp_path)
@@ -1171,7 +1171,7 @@ def test_predict_reviewed_rendering_search_bar_all_classes_and_scatter_backdrop(
     tmp_path: Path,
 ) -> None:
     """Confirm/Reject formatting, Search Bar exclusion/All Classes, non-pickable backdrop."""
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     proj, report, cw = _build_mc_ui_test_harness(tmp_path)
@@ -1432,7 +1432,7 @@ def test_inspector_traj_to_prob_resets_aspect_without_matplotlib_warning(
 
         with (
             patch(
-                "jabs.ui.dialogs.bale_dialog.load_bout_pose_trajectory",
+                "jabs.ui.bale.dialog.load_bout_pose_trajectory",
                 return_value=fake_traj,
             ),
             caplog.at_level(logging.WARNING, logger="matplotlib.axes._base"),
@@ -1621,7 +1621,7 @@ def test_z_x_c_shortcuts_no_label_and_fast_inplace_triage(tmp_path: Path) -> Non
         dlg.keyPressEvent(ev_c)
         assert recs[none_idx].class_name == "None"
         assert "Saved" in dlg.table.item(row_none, 0).text()
-        with patch("jabs.ui.dialogs.bale_dialog.MessageDialog.confirm", return_value=True):
+        with patch("jabs.ui.bale.dialog.MessageDialog.confirm", return_value=True):
             dlg.keyPressEvent(ev_z)
         assert recs[none_idx].class_name == "Turn_Left"
         assert recs[none_idx].is_positive
@@ -2298,7 +2298,7 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         run_bale,
         summarize_project_videos,
     )
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     project, proj_dir = _build_synthetic_explorer_project(tmp_path / "mode4_hardening")
@@ -2462,7 +2462,7 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
             lambda *a, **kw: (str(csv_out), "CSV Files (*.csv)"),
         )
         monkeypatch.setattr(
-            "jabs.ui.dialogs.bale_dialog.MessageDialog.information",
+            "jabs.ui.bale.dialog.MessageDialog.information",
             lambda *a, **kw: None,
         )
         dlg._on_export_videos_csv_clicked()
@@ -2918,7 +2918,7 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
 
     # #8: Zero QMessageBox calls in bale_dialog.py
     bale_dialog_src = (
-        Path(__file__).resolve().parents[2] / "src" / "jabs" / "ui" / "dialogs" / "bale_dialog.py"
+        Path(__file__).resolve().parents[2] / "src" / "jabs" / "ui" / "bale" / "dialog.py"
     ).read_text(encoding="utf-8")
     assert "QMessageBox" not in bale_dialog_src
 
@@ -4654,7 +4654,7 @@ def test_bale_review_filter_state_backdrop_and_context_menu(
         ),
     )
 
-    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+    import jabs.ui.bale.dialog as _bale_dialog_mod
 
     captured_menus: list[list[tuple[str, bool]]] = []
     _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
@@ -5658,8 +5658,8 @@ def test_look2_layout_svg_icons_unbiased_buttons_and_closest_bouts(tmp_path: Pat
     from dataclasses import replace as dc_replace
 
     from jabs.bale import summarize_project_videos
-    from jabs.ui.dialogs import bale_theme
-    from jabs.ui.dialogs.bale_dialog import MAX_CLOSEST_BOUTS
+    from jabs.ui.bale import theme as bale_theme
+    from jabs.ui.bale.dialog import MAX_CLOSEST_BOUTS
 
     _ensure_qapp()
     proj, proj_dir = _build_synthetic_explorer_project(tmp_path)
@@ -5869,7 +5869,7 @@ def test_bale_context_menu_copy_bout_and_video_info(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify Copy Bout Info (table, scatter, Closest Bouts, lasso) and Copy Video Name."""
-    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+    import jabs.ui.bale.dialog as _bale_dialog_mod
     from jabs.bale import summarize_project_videos
 
     _ensure_qapp()
@@ -6120,7 +6120,7 @@ def test_bale_video_ethogram_width_stable_across_redraws_and_narrow_panel(tmp_pa
     """Verify Videos-mode ethogram keeps wide horizontal aspect across narrow panels and redraws."""
     from jabs.bale import VideoCommentAnnotation, VideoSummaryRecord, run_bale
     from jabs.bale.video_screener import VideoFocalEvent
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     project, _proj_dir = _build_synthetic_explorer_project(tmp_path / "ethogram_aspect")
@@ -6234,7 +6234,7 @@ def test_bale_inspector_panels_and_buttons_no_clipping_on_narrow_window(tmp_path
         summarize_project_videos,
     )
     from jabs.bale.video_screener import VideoFocalEvent
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     project, proj_dir = _build_synthetic_explorer_project(tmp_path / "narrow_clip_audit")
@@ -6380,7 +6380,7 @@ def test_bale_mpl_font_stack_cross_platform_and_zero_glyph_warnings() -> None:
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
 
-    from jabs.ui.dialogs.bale_theme import BALE_MPL_RC
+    from jabs.ui.bale.theme import BALE_MPL_RC
 
     stack = list(BALE_MPL_RC["font.sans-serif"])  # type: ignore[arg-type]
     assert "Helvetica Neue" in stack
@@ -6648,7 +6648,7 @@ def test_bale_v3_videos_todo_queue_auto_seen_on_click_label_and_leave_queue(
 def test_bale_scatter_trackpad_pinch_zoom_in_and_out(tmp_path: Path) -> None:
     """Verify trackpad pinch-to-zoom works on BALE 2D maps and ignores invalid or inspector events."""
     from jabs.bale import run_bale
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     def _pinch_event(
         pos: QtCore.QPoint,
@@ -6744,7 +6744,7 @@ def test_bale_auto_advance_on_external_jabs_edit_and_settings_hover_tooltips(
     import time
 
     from jabs.project import VideoLabels
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     proj, report, cw = _build_mc_ui_test_harness(tmp_path / "ext_auto_adv", all_multiclass=False)
@@ -6938,7 +6938,7 @@ def test_bale_auto_advance_clear_x_same_label_revisit_and_annotation_guard(
     import time
 
     from jabs.project import TimelineAnnotations, VideoLabels
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     proj, report, cw = _build_mc_ui_test_harness(
@@ -7106,7 +7106,7 @@ def test_bale_audit_parity_height_clamp_shortcuts_and_sync_fixes(
 ) -> None:
     """Verify height-clamp reset, restricted map box/lasso, Enter/Esc, legend sync, and rescan state."""
     from jabs.bale import summarize_project_videos
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
+    from jabs.ui.bale.dialog import BaleDialog
 
     _ensure_qapp()
     proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "bale_audit_fixes")
@@ -7203,7 +7203,7 @@ def test_bale_audit_parity_height_clamp_shortcuts_and_sync_fixes(
         assert dlg.insp_canvas.maximumHeight() >= 100_000
 
         # 8. Dialog QSS scopes controls under #baleRoot so styles never leak into child dialogs
-        from jabs.ui.dialogs.bale_theme import DIALOG_QSS, DIALOG_WINDOW_QSS
+        from jabs.ui.bale.theme import DIALOG_QSS, DIALOG_WINDOW_QSS
 
         assert dlg.objectName() == "baleDialog"
         assert dlg._bale_root.objectName() == "baleRoot"
@@ -7244,9 +7244,9 @@ def test_bale_batch_labeling_safeguards_all_entrypoints_and_single_undo(
     """Verify safeguarded batch labeling across map, table, and More menu with 1-step Undo."""
     from types import SimpleNamespace
 
-    import jabs.ui.dialogs.bale_dialog as _bale_dialog_mod
+    import jabs.ui.bale.dialog as _bale_dialog_mod
     from jabs.project import VideoLabels
-    from jabs.ui.dialogs.bale_dialog import BaleDialog, _BatchLabelConfirmDialog
+    from jabs.ui.bale.dialog import BaleDialog, _BatchLabelConfirmDialog
 
     captured_menus: list[list[str]] = []
     _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
@@ -7788,8 +7788,8 @@ def test_bale_batch_partial_save_failure_syncs_undo_and_shows_dialog(tmp_path: P
         # 2. Failure on FIRST video -> error dialog shown, undo history & records unchanged
         fail_on = {recs[b_v1].video}
         with (
-            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.error") as mock_err,
-            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.warning") as mock_warn,
+            patch("jabs.ui.bale.dialog.MessageDialog.error") as mock_err,
+            patch("jabs.ui.bale.dialog.MessageDialog.warning") as mock_warn,
         ):
             dlg._execute_batch_label_action(
                 [b_v1, b_v2], target_v1_action, target_behavior="Grooming"
@@ -7803,8 +7803,8 @@ def test_bale_batch_partial_save_failure_syncs_undo_and_shows_dialog(tmp_path: P
         fail_on = {recs[b_v2].video}
         saved_vids.clear()
         with (
-            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.error") as mock_err2,
-            patch("jabs.ui.dialogs.bale_dialog.MessageDialog.warning") as mock_warn2,
+            patch("jabs.ui.bale.dialog.MessageDialog.error") as mock_err2,
+            patch("jabs.ui.bale.dialog.MessageDialog.warning") as mock_warn2,
         ):
             dlg._execute_batch_label_action(
                 [b_v1, b_v2], target_v1_action, target_behavior="Grooming"

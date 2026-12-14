@@ -16,7 +16,7 @@ from jabs.bale.bout_ops import (
 )
 from jabs.bale.models import BoutRecord
 from jabs.bale.relabel_guard import BatchEditAction, CVGroupImpact
-from jabs.ui.dialogs.bale_theme import (
+from jabs.ui.bale.theme import (
     BATCH_CONFIRM_DIALOG_QSS,
     BATCH_CV_WARN_QSS,
     BATCH_SUMMARY_CARD_QSS,
