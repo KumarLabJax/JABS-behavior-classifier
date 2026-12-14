@@ -4133,6 +4133,9 @@ def test_pr608_round4_mc_single_video_edit_undo_stale_notice_and_queued_video_sc
         assert len(stale_rep.feature_matrix.records) == 0
 
         dlg2._on_analysis_finished(stale_rep, included_preds=False)
+        # Let the Cage Map worker started by the analysis finish before its result is
+        # delivered, so its "no bouts mapped" fallback always runs before the checks below.
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
         QtWidgets.QApplication.processEvents()
         # Must remain in Audit mode (not silently bounce to Predict) and display stale-cache guidance
         assert dlg2._mode == "audit"
@@ -8035,3 +8038,53 @@ def test_bale_durations_use_actual_video_fps(
             confirm_60.close()
     finally:
         dlg.close()
+
+
+@pytest.mark.parametrize(
+    ("with_bouts", "message_shown"),
+    [(True, True), (False, False)],
+    ids=["bouts-but-none-mapped", "no-bouts"],
+)
+def test_cage_map_fallback_message_needs_bouts(
+    tmp_path: Path, with_bouts: bool, message_shown: bool
+) -> None:
+    """An empty Cage Map falls back to Similarity; only with bouts does it replace the status."""
+    from dataclasses import replace
+
+    from jabs.bale.models import BoutSpatialResult
+
+    _ensure_qapp()
+    project, _ = _build_synthetic_explorer_project(tmp_path)
+    rep = run_bale(project, "Grooming", include_predictions=False, compute_mds=False)
+    dlg = BaleDialog(project, central_widget=MagicMock())
+    try:
+        dlg._init_refresh_timer.stop()
+        dlg._on_analysis_finished(rep, included_preds=False)
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._report is not None
+        if not with_bouts:
+            dlg._report.feature_matrix = replace(dlg._report.feature_matrix, records=[])
+        n = len(dlg._report.feature_matrix.records)
+        dlg._report.spatial = None
+        dlg._proj_method = "spatial"
+        dlg.status_summary_label.setText("previous status")
+        unmapped = BoutSpatialResult(
+            coords_xy=np.full((n, 2), np.nan, dtype=np.float32),
+            nose_xy=np.full((n, 2), np.nan, dtype=np.float32),
+            valid_mask=np.zeros(n, dtype=bool),
+        )
+
+        dlg._on_spatial_finished(dlg._spatial_request_id, unmapped)
+
+        assert dlg._proj_method != "spatial"
+        status = dlg.status_summary_label.text()
+        if message_shown:
+            assert status == "Arena coordinates unavailable - showing Similarity map"
+        else:
+            assert status == "previous status"
+    finally:
+        dlg.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+        QtWidgets.QApplication.processEvents()

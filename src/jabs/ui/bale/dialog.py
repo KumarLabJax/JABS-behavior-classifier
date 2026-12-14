@@ -4315,9 +4315,12 @@ class BaleDialog(QtWidgets.QDialog):
             n_mapped = int(np.sum(spatial_res.valid_mask))
             if n_mapped == 0:
                 self._set_projection_method(self._last_feature_proj)
-                self.status_summary_label.setText(
-                    "Arena coordinates unavailable - showing Similarity map"
-                )
+                # With no bouts there is nothing to map, so keep the current status,
+                # e.g. the notice that every track's features are out of date.
+                if len(spatial_res.coords_xy) > 0:
+                    self.status_summary_label.setText(
+                        "Arena coordinates unavailable - showing Similarity map"
+                    )
                 return
             self._scatter_view_limits = None
             self._scatter_default_limits = None
