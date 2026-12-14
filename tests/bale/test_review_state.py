@@ -10,7 +10,11 @@ from jabs.bale.models import BoutRecord
 from jabs.bale.review_state import (
     UNDO_HISTORY_DEPTH,
     ReviewState,
+    apply_edit_to_review,
     ensure_origin_snapshot,
+    mark_bout_kept,
+    mark_bout_unlabeled,
+    mark_paired_predictions,
     push_undo_entry,
     rebuild_review_state,
     restore_bout_review,
@@ -18,19 +22,27 @@ from jabs.bale.review_state import (
 )
 
 
-def _bout(bout_id: int = 0, source: str = "labeled", class_name: str = "Grooming") -> BoutRecord:
+def _bout(
+    bout_id: int = 0,
+    source: str = "labeled",
+    class_name: str = "Grooming",
+    *,
+    identity: int = 0,
+    start_frame: int = 0,
+    end_frame: int = 9,
+) -> BoutRecord:
     """Build one bout."""
     return BoutRecord(
         bout_id=bout_id,
         source=source,
         video="v.mp4",
-        identity=0,
+        identity=identity,
         behavior="Grooming",
         class_name=class_name,
         is_positive=True,
-        start_frame=0,
-        end_frame=9,
-        duration_frames=10,
+        start_frame=start_frame,
+        end_frame=end_frame,
+        duration_frames=end_frame - start_frame + 1,
     )
 
 
@@ -244,3 +256,128 @@ def test_push_undo_entry(start_len: int, expected_len: int) -> None:
     assert history[-1] == {"n": "new"}
     if start_len == UNDO_HISTORY_DEPTH:
         assert history[0] == {"n": 1}
+
+
+def test_mark_bout_kept() -> None:
+    """Keeping a label reviews and pins the bout and clears unlabeled and examined only."""
+    state = _state(unlabeled_ids={3}, examined_only_ids={3})
+    note = mark_bout_kept(_bout(3, class_name="Not-Grooming"), state)
+    assert note == "✓ Kept Not-Grooming"
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, notes={3: note})
+
+
+def test_mark_bout_unlabeled() -> None:
+    """Leaving a bout unlabeled reviews, pins and marks it unlabeled."""
+    state = _state(examined_only_ids={3})
+    note = mark_bout_unlabeled(_bout(3, source="predicted"), state)
+    assert note == "○ No label (left unlabeled)"
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, unlabeled_ids={3}, notes={3: note})
+
+
+def test_mark_paired_predictions() -> None:
+    """Unreviewed predictions on the paired label's track that overlap it are marked reviewed."""
+    paired = _bout(99, class_name="Not-Grooming", start_frame=10, end_frame=20)
+    records = [
+        _bout(0, source="predicted", start_frame=0, end_frame=10),  # touches the start
+        _bout(1, source="predicted", start_frame=20, end_frame=30),  # touches the end
+        _bout(2, source="predicted", start_frame=21, end_frame=30),  # after
+        _bout(3, source="labeled", start_frame=12, end_frame=15),  # a label
+        _bout(4, source="predicted", start_frame=12, end_frame=15, identity=1),  # other animal
+        _bout(5, source="predicted", start_frame=12, end_frame=15),  # already reviewed
+        _bout(6, source="predicted", start_frame=12, end_frame=15),  # already pinned
+    ]
+    state = _state(reviewed_ids={5}, pinned_ids={6})
+    overlap, newly_pinned, indices = mark_paired_predictions(records, paired, state)
+    assert (overlap, newly_pinned, indices) == ([0, 1, 6], [0, 1], [0, 1, 6])
+    assert state.reviewed_ids == {0, 1, 5, 6}
+    assert state.pinned_ids == {0, 1, 6}
+    assert state.notes == dict.fromkeys((0, 1, 6), "✓ Auto-paired as Not-Grooming (Dual-Class CV)")
+
+
+def _apply(rec: BoutRecord, state: ReviewState, **kw: Any) -> str:
+    """Call ``apply_edit_to_review`` for a binary "Grooming" edit of frames 10-30."""
+    args: dict[str, Any] = {
+        "action": "flip",
+        "keep_row_on_delete": False,
+        "old_start": 10,
+        "old_end": 30,
+        "trim_bounds": None,
+        "split_frame": None,
+        "target_is_positive": None,
+        "target_behavior": "Grooming",
+        "source_is_predicted": False,
+        "is_multiclass": False,
+        "default_behavior": "Grooming",
+        "paired_bout": None,
+    }
+    args.update(kw)
+    return apply_edit_to_review(rec, state, **args)
+
+
+def test_apply_edit_delete_removes_the_label() -> None:
+    """Deleting a label marks the bout deleted; it is not pinned."""
+    state = _state(unlabeled_ids={3}, examined_only_ids={3})
+    note = _apply(_bout(3, start_frame=10, end_frame=30), state, action="delete")
+    assert note == "Removed label (10\u201330)"
+    assert state == _state(deleted_ids={3}, notes={3: note})
+
+
+def test_apply_edit_delete_keeps_a_relabeled_prediction() -> None:
+    """Deleting the label of a former prediction restores it, cleared to No Label."""
+    rec = _bout(3, start_frame=10, end_frame=30)
+    rec.origin_behavior = "Rearing"
+    rec.origin_class_name = "Rearing"
+    rec.origin_is_positive = False
+    state = _state()
+    note = _apply(rec, state, action="delete", keep_row_on_delete=True)
+    assert note == "○ Cleared to No Label (10\u201330)"
+    assert (rec.source, rec.behavior, rec.class_name, rec.is_positive) == (
+        "predicted",
+        "Rearing",
+        "Rearing",
+        False,
+    )
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, unlabeled_ids={3}, notes={3: note})
+
+
+def test_apply_edit_trim() -> None:
+    """Trimming sets the bout's new frames."""
+    rec = _bout(3, start_frame=10, end_frame=30)
+    state = _state(unlabeled_ids={3})
+    note = _apply(rec, state, action="trim", trim_bounds=(12, 25))
+    assert note == "✓ Trimmed to 12\u201325"
+    assert (rec.start_frame, rec.end_frame, rec.duration_frames) == (12, 25, 14)
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, notes={3: note})
+
+
+@pytest.mark.parametrize("from_prediction", [False, True], ids=["label", "prediction"])
+def test_apply_edit_split(from_prediction: bool) -> None:
+    """Splitting keeps the first part; a split prediction also becomes a positive label."""
+    rec = _bout(
+        3, source="predicted" if from_prediction else "labeled", start_frame=10, end_frame=30
+    )
+    rec.is_positive = False
+    state = _state()
+    note = _apply(rec, state, action="split", split_frame=20, source_is_predicted=from_prediction)
+    assert note == "✓ Split into 10\u201318 & 22\u201330"
+    assert (rec.end_frame, rec.duration_frames) == (18, 9)
+    assert (rec.source, rec.is_positive) == ("labeled", from_prediction)
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, notes={3: note})
+
+
+def test_apply_edit_relabel() -> None:
+    """Any other edit relabels the bout and names the paired label in the note."""
+    rec = _bout(3, start_frame=10, end_frame=30)
+    paired = _bout(99, class_name="Not-Grooming", start_frame=40, end_frame=50)
+    state = _state(unlabeled_ids={3}, examined_only_ids={3})
+    note = _apply(rec, state, target_is_positive=False, paired_bout=paired)
+    assert note == "✓ Saved as Not-Grooming (+ paired Not-Grooming 40\u201350)"
+    assert (rec.class_name, rec.is_positive) == ("Not-Grooming", False)
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, notes={3: note})
+
+
+def test_apply_edit_relabel_keeps_polarity_without_a_target() -> None:
+    """With no target polarity, a relabel keeps the bout's polarity."""
+    rec = _bout(3)
+    assert _apply(rec, _state(), action="promote_prediction") == "✓ Saved as Grooming"
+    assert rec.is_positive is True

@@ -1,4 +1,4 @@
-"""BALE's per-session review state for bouts, and the in-memory undo snapshots of it.
+"""BALE's per-session review state for bouts: its updates, and the in-memory undo snapshots of it.
 
 The review state is five sets of bout ids (reviewed, examined only, pinned to the Needs
 Review queue, deleted and unlabeled) plus a note per bout. Reviewed bouts are also
@@ -12,9 +12,12 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from .bout_ops import relabel_record
+
 if TYPE_CHECKING:
     from .examined_store import ExaminedBoutStore
     from .models import BoutRecord, ConfusionAndOutlierResult
+    from .relabel_guard import EditAction
 
 logger = logging.getLogger(__name__)
 
@@ -204,3 +207,180 @@ def push_undo_entry(history: list[dict[str, Any]], entry: dict[str, Any]) -> Non
     history.append(entry)
     if len(history) > UNDO_HISTORY_DEPTH:
         del history[:-UNDO_HISTORY_DEPTH]
+
+
+def mark_bout_kept(rec: BoutRecord, state: ReviewState) -> str:
+    """Record that a bout's label was kept as it is.
+
+    Args:
+        rec: The bout.
+        state: The review state, changed in place.
+
+    Returns:
+        The note saved for the bout.
+    """
+    state.unlabeled_ids.discard(rec.bout_id)
+    state.examined_only_ids.discard(rec.bout_id)
+    state.reviewed_ids.add(rec.bout_id)
+    state.pinned_ids.add(rec.bout_id)
+    note = f"✓ Kept {rec.class_name}"
+    state.notes[rec.bout_id] = note
+    return note
+
+
+def mark_bout_unlabeled(rec: BoutRecord, state: ReviewState) -> str:
+    """Record that a bout was deliberately left with no label.
+
+    Args:
+        rec: The bout.
+        state: The review state, changed in place.
+
+    Returns:
+        The note saved for the bout.
+    """
+    state.unlabeled_ids.add(rec.bout_id)
+    state.examined_only_ids.discard(rec.bout_id)
+    state.reviewed_ids.add(rec.bout_id)
+    state.pinned_ids.add(rec.bout_id)
+    note = "○ No label (left unlabeled)"
+    state.notes[rec.bout_id] = note
+    return note
+
+
+def mark_paired_predictions(
+    records: list[BoutRecord],
+    paired_bout: BoutRecord,
+    state: ReviewState,
+) -> tuple[list[int], list[int], list[int]]:
+    """Mark the unreviewed predictions overlapping an auto-paired label as reviewed.
+
+    Args:
+        records: The report's bouts.
+        paired_bout: The opposite-class label written to keep dual-class CV valid.
+        state: The review state, changed in place.
+
+    Returns:
+        The bout ids marked reviewed, the subset of them that were newly pinned,
+        and their indices into ``records``.
+    """
+    paired_overlap_ids: list[int] = []
+    paired_pinned_ids: list[int] = []
+    changed_b_indices: list[int] = []
+    pb = paired_bout
+    for cand_idx, cand in enumerate(records):
+        if (
+            cand.source == "predicted"
+            and cand.bout_id not in state.reviewed_ids
+            and cand.video == pb.video
+            and cand.identity == pb.identity
+            and cand.start_frame <= pb.end_frame
+            and cand.end_frame >= pb.start_frame
+        ):
+            paired_overlap_ids.append(cand.bout_id)
+            changed_b_indices.append(cand_idx)
+            if cand.bout_id not in state.pinned_ids:
+                state.pinned_ids.add(cand.bout_id)
+                paired_pinned_ids.append(cand.bout_id)
+            state.reviewed_ids.add(cand.bout_id)
+            state.notes[cand.bout_id] = f"✓ Auto-paired as {pb.class_name} (Dual-Class CV)"
+    return paired_overlap_ids, paired_pinned_ids, changed_b_indices
+
+
+def apply_edit_to_review(
+    rec: BoutRecord,
+    state: ReviewState,
+    *,
+    action: EditAction,
+    keep_row_on_delete: bool,
+    old_start: int,
+    old_end: int,
+    trim_bounds: tuple[int, int] | None,
+    split_frame: int | None,
+    target_is_positive: bool | None,
+    target_behavior: str,
+    source_is_predicted: bool,
+    is_multiclass: bool,
+    default_behavior: str,
+    paired_bout: BoutRecord | None,
+) -> str:
+    """Update a bout and its review state in memory after a guarded edit was saved.
+
+    Args:
+        rec: The edited bout, changed in place.
+        state: The review state, changed in place.
+        action: The saved edit.
+        keep_row_on_delete: For ``delete``, whether the bout came from a prediction
+            and stays listed, cleared to No Label, rather than being removed.
+        old_start: The bout's first frame before the edit.
+        old_end: The bout's last frame before the edit.
+        trim_bounds: The new frames, for ``trim``.
+        split_frame: The frame the bout was split at, for ``split``.
+        target_is_positive: The edit's target polarity, or None to keep the bout's.
+        target_behavior: The behavior written.
+        source_is_predicted: Whether the bout was a prediction before the edit.
+        is_multiclass: Whether the project is multi-class.
+        default_behavior: The behavior to fall back on when relabeling.
+        paired_bout: The opposite-class label written alongside, or None.
+
+    Returns:
+        The note saved for the bout.
+    """
+    if action == "delete":
+        if keep_row_on_delete:
+            rec.source = "predicted"
+            rec.behavior = str(getattr(rec, "origin_behavior", rec.behavior))
+            rec.class_name = str(getattr(rec, "origin_class_name", rec.class_name))
+            rec.is_positive = bool(getattr(rec, "origin_is_positive", True))
+            state.unlabeled_ids.add(rec.bout_id)
+            state.reviewed_ids.add(rec.bout_id)
+            state.pinned_ids.add(rec.bout_id)
+            note = f"○ Cleared to No Label ({old_start}\u2013{old_end})"
+        else:
+            state.deleted_ids.add(rec.bout_id)
+            state.unlabeled_ids.discard(rec.bout_id)
+            note = f"Removed label ({old_start}\u2013{old_end})"
+    elif action == "trim" and trim_bounds is not None:
+        rec.start_frame, rec.end_frame = int(trim_bounds[0]), int(trim_bounds[1])
+        rec.duration_frames = rec.end_frame - rec.start_frame + 1
+        state.unlabeled_ids.discard(rec.bout_id)
+        state.reviewed_ids.add(rec.bout_id)
+        note = f"✓ Trimmed to {rec.start_frame}\u2013{rec.end_frame}"
+    elif action == "split" and split_frame is not None:
+        gap_s = max(old_start + 1, min(int(split_frame) - 1, old_end - 1))
+        gap_e = min(old_end - 1, gap_s + 2)
+        if source_is_predicted:
+            new_pos = True if target_is_positive is None else bool(target_is_positive)
+            relabel_record(
+                rec,
+                target_behavior=target_behavior,
+                is_positive=new_pos,
+                is_multiclass=is_multiclass,
+                default_behavior=default_behavior,
+            )
+        rec.end_frame = max(old_start, gap_s - 1)
+        rec.duration_frames = rec.end_frame - rec.start_frame + 1
+        state.unlabeled_ids.discard(rec.bout_id)
+        state.reviewed_ids.add(rec.bout_id)
+        note = f"✓ Split into {old_start}\u2013{rec.end_frame} & {gap_e + 1}\u2013{old_end}"
+    else:
+        new_pos = bool(target_is_positive) if target_is_positive is not None else rec.is_positive
+        new_cls = relabel_record(
+            rec,
+            target_behavior=target_behavior,
+            is_positive=new_pos,
+            is_multiclass=is_multiclass,
+            default_behavior=default_behavior,
+        )
+        state.unlabeled_ids.discard(rec.bout_id)
+        state.reviewed_ids.add(rec.bout_id)
+        note = f"✓ Saved as {new_cls}"
+        if paired_bout is not None:
+            pb = paired_bout
+            note += f" (+ paired {pb.class_name} {pb.start_frame}\u2013{pb.end_frame})"
+
+    state.examined_only_ids.discard(rec.bout_id)
+    if action != "delete" or keep_row_on_delete:
+        state.pinned_ids.add(rec.bout_id)
+
+    state.notes[rec.bout_id] = note
+    return note

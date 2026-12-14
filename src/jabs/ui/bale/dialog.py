@@ -102,7 +102,11 @@ from jabs.bale.relabel_guard import (
 from jabs.bale.review_state import (
     UNDO_HISTORY_DEPTH,
     ReviewState,
+    apply_edit_to_review,
     ensure_origin_snapshot,
+    mark_bout_kept,
+    mark_bout_unlabeled,
+    mark_paired_predictions,
     push_undo_entry,
     rebuild_review_state,
     restore_bout_review,
@@ -118,6 +122,7 @@ from jabs.bale.triage import (
     bout_priority_score,
     bout_state_key,
 )
+from jabs.bale.triage_keys import TriageKey, triage_key_edit
 from jabs.behavior_search import SearchHit
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
@@ -9715,12 +9720,7 @@ class BaleDialog(QtWidgets.QDialog):
         push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
 
-        self._unlabeled_bout_ids.discard(rec.bout_id)
-        self._examined_only_bout_ids.discard(rec.bout_id)
-        self._reviewed_bout_ids.add(rec.bout_id)
-        self._pinned_needs_review_bout_ids.add(rec.bout_id)
-        note = f"✓ Kept {rec.class_name}"
-        self._saved_notes_by_bout[rec.bout_id] = note
+        note = mark_bout_kept(rec, self._review_state())
         self._examined_store.mark(rec, action="confirmed", note=note)
 
         self._finish_fast_inplace_triage_ui(
@@ -9760,12 +9760,7 @@ class BaleDialog(QtWidgets.QDialog):
         push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
 
-        self._unlabeled_bout_ids.add(rec.bout_id)
-        self._examined_only_bout_ids.discard(rec.bout_id)
-        self._reviewed_bout_ids.add(rec.bout_id)
-        self._pinned_needs_review_bout_ids.add(rec.bout_id)
-        note = "○ No label (left unlabeled)"
-        self._saved_notes_by_bout[rec.bout_id] = note
+        note = mark_bout_unlabeled(rec, self._review_state())
         self._examined_store.mark(rec, action="no_label", note=note)
 
         self._finish_fast_inplace_triage_ui(
@@ -10035,25 +10030,10 @@ class BaleDialog(QtWidgets.QDialog):
         paired_pinned_ids: list[int] = []
         changed_b_indices: list[int] = [b_idx]
         if edit_snap.paired_bout is not None:
-            pb = edit_snap.paired_bout
-            for cand_idx, cand in enumerate(self._report.feature_matrix.records):
-                if (
-                    cand.source == "predicted"
-                    and cand.bout_id not in self._reviewed_bout_ids
-                    and cand.video == pb.video
-                    and cand.identity == pb.identity
-                    and cand.start_frame <= pb.end_frame
-                    and cand.end_frame >= pb.start_frame
-                ):
-                    paired_overlap_ids.append(cand.bout_id)
-                    changed_b_indices.append(cand_idx)
-                    if cand.bout_id not in self._pinned_needs_review_bout_ids:
-                        self._pinned_needs_review_bout_ids.add(cand.bout_id)
-                        paired_pinned_ids.append(cand.bout_id)
-                    self._reviewed_bout_ids.add(cand.bout_id)
-                    self._saved_notes_by_bout[cand.bout_id] = (
-                        f"✓ Auto-paired as {pb.class_name} (Dual-Class CV)"
-                    )
+            paired_overlap_ids, paired_pinned_ids, paired_indices = mark_paired_predictions(
+                self._report.feature_matrix.records, edit_snap.paired_bout, self._review_state()
+            )
+            changed_b_indices.extend(paired_indices)
 
         prev_examined_entry = self._examined_store.find_match(rec)
         ui_snap: dict[str, Any] = {
@@ -10074,66 +10054,22 @@ class BaleDialog(QtWidgets.QDialog):
         diag.suggested_split_frame[b_idx] = None
 
         # Mutate in-memory BoutRecord immediately (< 1 ms) so we never block on 5-fold CV!
-        if action == "delete":
-            if keep_row_on_delete:
-                rec.source = "predicted"
-                rec.behavior = str(getattr(rec, "origin_behavior", rec.behavior))
-                rec.class_name = str(getattr(rec, "origin_class_name", rec.class_name))
-                rec.is_positive = bool(getattr(rec, "origin_is_positive", True))
-                self._unlabeled_bout_ids.add(rec.bout_id)
-                self._reviewed_bout_ids.add(rec.bout_id)
-                self._pinned_needs_review_bout_ids.add(rec.bout_id)
-                note = f"○ Cleared to No Label ({old_start}\u2013{old_end})"
-            else:
-                self._deleted_bout_ids.add(rec.bout_id)
-                self._unlabeled_bout_ids.discard(rec.bout_id)
-                note = f"Removed label ({old_start}\u2013{old_end})"
-        elif action == "trim" and trim_bounds is not None:
-            rec.start_frame, rec.end_frame = int(trim_bounds[0]), int(trim_bounds[1])
-            rec.duration_frames = rec.end_frame - rec.start_frame + 1
-            self._unlabeled_bout_ids.discard(rec.bout_id)
-            self._reviewed_bout_ids.add(rec.bout_id)
-            note = f"✓ Trimmed to {rec.start_frame}\u2013{rec.end_frame}"
-        elif action == "split" and split_frame is not None:
-            gap_s = max(old_start + 1, min(int(split_frame) - 1, old_end - 1))
-            gap_e = min(old_end - 1, gap_s + 2)
-            if src_is_pred:
-                new_pos = True if target_is_positive is None else bool(target_is_positive)
-                relabel_record(
-                    rec,
-                    target_behavior=eff_target_beh,
-                    is_positive=new_pos,
-                    is_multiclass=self._report.is_multiclass,
-                    default_behavior=behavior,
-                )
-            rec.end_frame = max(old_start, gap_s - 1)
-            rec.duration_frames = rec.end_frame - rec.start_frame + 1
-            self._unlabeled_bout_ids.discard(rec.bout_id)
-            self._reviewed_bout_ids.add(rec.bout_id)
-            note = f"✓ Split into {old_start}\u2013{rec.end_frame} & {gap_e + 1}\u2013{old_end}"
-        else:
-            new_pos = (
-                bool(target_is_positive) if target_is_positive is not None else rec.is_positive
-            )
-            new_cls = relabel_record(
-                rec,
-                target_behavior=eff_target_beh,
-                is_positive=new_pos,
-                is_multiclass=self._report.is_multiclass,
-                default_behavior=behavior,
-            )
-            self._unlabeled_bout_ids.discard(rec.bout_id)
-            self._reviewed_bout_ids.add(rec.bout_id)
-            note = f"✓ Saved as {new_cls}"
-            if edit_snap.paired_bout is not None:
-                pb = edit_snap.paired_bout
-                note += f" (+ paired {pb.class_name} {pb.start_frame}\u2013{pb.end_frame})"
-
-        self._examined_only_bout_ids.discard(rec.bout_id)
-        if action != "delete" or keep_row_on_delete:
-            self._pinned_needs_review_bout_ids.add(rec.bout_id)
-
-        self._saved_notes_by_bout[rec.bout_id] = note
+        note = apply_edit_to_review(
+            rec,
+            self._review_state(),
+            action=action,
+            keep_row_on_delete=keep_row_on_delete,
+            old_start=old_start,
+            old_end=old_end,
+            trim_bounds=trim_bounds,
+            split_frame=split_frame,
+            target_is_positive=target_is_positive,
+            target_behavior=eff_target_beh,
+            source_is_predicted=src_is_pred,
+            is_multiclass=self._report.is_multiclass,
+            default_behavior=behavior,
+            paired_bout=edit_snap.paired_bout,
+        )
         if action == "delete" and not keep_row_on_delete:
             self._examined_store.unmark(rec)
         else:
@@ -10236,8 +10172,8 @@ class BaleDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------
     # Button & Keyboard Action Handlers
     # ------------------------------------------------------------------
-    def _on_label_behavior_z_clicked(self) -> None:
-        """Key `[Z]`: Always assign Behavior / active target positive class (matches main JABS GUI)."""
+    def _apply_triage_key(self, key: TriageKey) -> None:
+        """Apply what triage key `key` does to the selected bout: keep, leave unlabeled, or edit."""
         if (
             self._report is None
             or self._selected_bout_idx is None
@@ -10245,156 +10181,46 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        target_cls = str(self.target_pos_combo.currentData() or self._report.behavior)
-        if not is_manual_label(rec, self._unlabeled_bout_ids):
-            self._execute_guarded_edit(
-                "promote_prediction",
-                target_is_positive=True,
-                target_behavior=target_cls
-                if self._report.is_multiclass
-                else self._report.behavior,
-            )
-            return
-        if self._report.is_multiclass:
-            if rec.class_name == target_cls:
-                self._mark_current_bout_kept()
-            else:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=True,
-                    target_behavior=target_cls,
-                )
+        edit = triage_key_edit(
+            key,
+            rec,
+            is_manual=is_manual_label(rec, self._unlabeled_bout_ids),
+            is_multiclass=self._report.is_multiclass,
+            report_behavior=self._report.behavior,
+            target_class=str(self.target_pos_combo.currentData() or self._report.behavior),
+            display_behavior=self._bout_display_behavior(rec),
+        )
+        if edit.kind == "keep":
+            self._mark_current_bout_kept()
+        elif edit.kind == "no_label":
+            self._mark_current_bout_unlabeled()
         else:
-            if rec.is_positive:
-                self._mark_current_bout_kept()
-            else:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=True,
-                    target_behavior=self._report.behavior,
-                )
+            assert edit.action is not None
+            self._execute_guarded_edit(
+                edit.action,
+                target_is_positive=edit.target_is_positive,
+                target_behavior=edit.target_behavior,
+            )
+
+    def _on_label_behavior_z_clicked(self) -> None:
+        """Key `[Z]`: Always assign Behavior / active target positive class (matches main JABS GUI)."""
+        self._apply_triage_key("z")
 
     def _on_label_not_behavior_c_clicked(self) -> None:
         """Key `[C]`: Always assign Not-Behavior / None (matches main JABS GUI)."""
-        if (
-            self._report is None
-            or self._selected_bout_idx is None
-            or self._mode in ("subtypes", "videos")
-        ):
-            return
-        rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        if not is_manual_label(rec, self._unlabeled_bout_ids):
-            pred_beh = self._bout_display_behavior(rec)
-            self._execute_guarded_edit(
-                "promote_prediction",
-                target_is_positive=False,
-                target_behavior=pred_beh if self._report.is_multiclass else self._report.behavior,
-            )
-            return
-        if self._report.is_multiclass:
-            if rec.class_name == MULTICLASS_NONE_BEHAVIOR:
-                self._mark_current_bout_kept()
-            else:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=False,
-                    target_behavior=rec.class_name,
-                )
-        else:
-            if not rec.is_positive:
-                self._mark_current_bout_kept()
-            else:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=False,
-                    target_behavior=self._report.behavior,
-                )
+        self._apply_triage_key("c")
 
     def _on_no_label_x_clicked(self) -> None:
         """Key `[X]`: Clear human label back to unlabeled, or leave predicted bout unlabeled."""
-        if (
-            self._report is None
-            or self._selected_bout_idx is None
-            or self._mode in ("subtypes", "videos")
-        ):
-            return
-        rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        if not is_manual_label(rec, self._unlabeled_bout_ids):
-            self._mark_current_bout_unlabeled()
-            return
-        self._execute_guarded_edit("delete")
+        self._apply_triage_key("x")
 
     def _on_primary_action_1_clicked(self) -> None:
         """Key `[1]`: Keep verified label in Audit mode (or apply chosen MC class); Confirm Positive in Predict mode."""
-        if (
-            self._report is None
-            or self._selected_bout_idx is None
-            or self._mode in ("subtypes", "videos")
-        ):
-            return
-        rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        target_cls = str(self.target_pos_combo.currentData() or self._report.behavior)
-        if not is_manual_label(rec, self._unlabeled_bout_ids):
-            self._execute_guarded_edit(
-                "promote_prediction",
-                target_is_positive=True,
-                target_behavior=target_cls
-                if self._report.is_multiclass
-                else self._report.behavior,
-            )
-            return
-
-        # Labeled bout in Audit mode
-        if self._report.is_multiclass:
-            if rec.class_name != MULTICLASS_NONE_BEHAVIOR and target_cls != rec.class_name:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=True,
-                    target_behavior=target_cls,
-                )
-            else:
-                self._mark_current_bout_kept()
-        else:
-            self._mark_current_bout_kept()
+        self._apply_triage_key("1")
 
     def _on_secondary_action_2_clicked(self) -> None:
         """Key `[2]`: Switch to Opposite / None in Audit mode; Mark Not-Behavior in Predict mode."""
-        if (
-            self._report is None
-            or self._selected_bout_idx is None
-            or self._mode in ("subtypes", "videos")
-        ):
-            return
-        rec = self._report.feature_matrix.records[self._selected_bout_idx]
-        target_cls = str(self.target_pos_combo.currentData() or self._report.behavior)
-        if not is_manual_label(rec, self._unlabeled_bout_ids):
-            pred_beh = self._bout_display_behavior(rec)
-            self._execute_guarded_edit(
-                "promote_prediction",
-                target_is_positive=False,
-                target_behavior=pred_beh if self._report.is_multiclass else self._report.behavior,
-            )
-            return
-
-        if self._report.is_multiclass:
-            if rec.class_name == MULTICLASS_NONE_BEHAVIOR:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=True,
-                    target_behavior=target_cls,
-                )
-            else:
-                self._execute_guarded_edit(
-                    "flip",
-                    target_is_positive=False,
-                    target_behavior=rec.class_name,
-                )
-        else:
-            self._execute_guarded_edit(
-                "flip",
-                target_is_positive=not rec.is_positive,
-                target_behavior=self._report.behavior,
-            )
+        self._apply_triage_key("2")
 
     def _on_trim_clicked(self) -> None:
         if (
