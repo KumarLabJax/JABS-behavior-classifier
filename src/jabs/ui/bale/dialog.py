@@ -18,7 +18,6 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Sequence, Sized
-from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -99,6 +98,15 @@ from jabs.bale.relabel_guard import (
     collect_multiclass_counts_by_behavior,
     refresh_multiclass_video_counts,
     summarize_multiclass_counts_by_behavior,
+)
+from jabs.bale.review_state import (
+    UNDO_HISTORY_DEPTH,
+    ReviewState,
+    ensure_origin_snapshot,
+    push_undo_entry,
+    rebuild_review_state,
+    restore_bout_review,
+    snapshot_bout_review,
 )
 from jabs.bale.spatial_localization import clear_spatial_cache
 from jabs.bale.trajectory_and_export import clear_pose_cache
@@ -1765,7 +1773,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Fast in-place triage state (< 25 ms per edit without cold 5-fold CV reload)
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
-        self._undo_stack = BaleUndoStack(max_depth=200)
+        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH)
         self._ui_undo_history: list[dict[str, Any]] = []
         self._last_table_multi_sel_count: int = 0
         self._last_table_multi_sel_rows: tuple[int, ...] = ()
@@ -3152,17 +3160,19 @@ class BaleDialog(QtWidgets.QDialog):
                 sig.disconnect(slot)
         super().closeEvent(event)
 
-    @staticmethod
-    def _ensure_origin_snapshot(rec: BoutRecord) -> None:
-        """Preserve original pre-edit bout identity fields so clearing restores cleanly."""
-        if rec.origin_source is None:
-            rec.origin_source = rec.source
-        if not rec.origin_class_name:
-            rec.origin_class_name = rec.class_name
-        if not rec.origin_behavior:
-            rec.origin_behavior = rec.behavior
-        if rec.origin_is_positive is None:
-            rec.origin_is_positive = rec.is_positive
+    # Preserve original pre-edit bout identity fields so clearing restores cleanly.
+    _ensure_origin_snapshot = staticmethod(ensure_origin_snapshot)
+
+    def _review_state(self) -> ReviewState:
+        """Return the session's review sets and notes, for the ``jabs.bale.review_state`` helpers."""
+        return ReviewState(
+            reviewed_ids=self._reviewed_bout_ids,
+            examined_only_ids=self._examined_only_bout_ids,
+            pinned_ids=self._pinned_needs_review_bout_ids,
+            deleted_ids=self._deleted_bout_ids,
+            unlabeled_ids=self._unlabeled_bout_ids,
+            notes=self._saved_notes_by_bout,
+        )
 
     def _schedule_scatter_redraw(self) -> None:
         """Coalesce rapid 2D scatter redraws so sequential hotkey edits never stutter."""
@@ -4971,24 +4981,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._sync_subtypes_bar_from_report()
         self._report_includes_predictions = included_preds
         self._examined_store.load()
-        self._reviewed_bout_ids.clear()
-        self._examined_only_bout_ids.clear()
-        self._pinned_needs_review_bout_ids.clear()
-        self._deleted_bout_ids.clear()
-        self._unlabeled_bout_ids.clear()
-        self._saved_notes_by_bout.clear()
-        for r in report.feature_matrix.records:
-            self._ensure_origin_snapshot(r)
-            persisted = self._examined_store.find_match(r)
-            if persisted is not None:
-                self._reviewed_bout_ids.add(r.bout_id)
-                act_kind = str(persisted.get("action") or "examined")
-                note_txt = str(persisted.get("note") or "✓ Examined")
-                self._saved_notes_by_bout[r.bout_id] = note_txt
-                if act_kind == "examined":
-                    self._examined_only_bout_ids.add(r.bout_id)
-                elif act_kind == "no_label" and r.source == "predicted":
-                    self._unlabeled_bout_ids.add(r.bout_id)
+        rebuild_review_state(
+            report.feature_matrix.records, self._examined_store, self._review_state()
+        )
         self._orig_boundary_flags = {
             r.bout_id: (
                 report.diagnostics.suggested_trim_bounds[i] is not None,
@@ -5011,7 +5006,7 @@ class BaleDialog(QtWidgets.QDialog):
                     break
             self._selected_bout_idx = matched_idx
         self._ui_undo_history.clear()
-        self._undo_stack = BaleUndoStack(max_depth=200)
+        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH)
         self._update_undo_button()
         self._pending_recalc_count = 0
         self._external_labels_dirty = False
@@ -9440,9 +9435,7 @@ class BaleDialog(QtWidgets.QDialog):
             "items": applied_snaps,
             "touched_videos": sorted(touched_videos),
         }
-        self._ui_undo_history.append(ui_entry)
-        if len(self._ui_undo_history) > 200:
-            del self._ui_undo_history[:-200]
+        push_undo_entry(self._ui_undo_history, ui_entry)
         self._update_undo_button()
 
         self._last_table_multi_sel_count = 0
@@ -9531,19 +9524,13 @@ class BaleDialog(QtWidgets.QDialog):
                 if lp is not None:
                     live_poses_by_video[rec.video] = lp
             item_snaps.append(
-                {
-                    "b_idx": b_idx,
-                    "rec_before": replace(rec),
-                    "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
-                    "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
-                    "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
-                    "was_deleted": rec.bout_id in self._deleted_bout_ids,
-                    "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
-                    "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
-                    "prev_examined_entry": self._examined_store.find_match(rec),
-                    "prev_trim": diag.suggested_trim_bounds[b_idx],
-                    "prev_split": diag.suggested_split_frame[b_idx],
-                }
+                snapshot_bout_review(
+                    rec,
+                    b_idx,
+                    diag,
+                    self._review_state(),
+                    examined_entry=self._examined_store.find_match(rec),
+                )
             )
 
         items = self._build_batch_edit_items(unique_indices, target_behavior=eff_target_beh)
@@ -9717,25 +9704,15 @@ class BaleDialog(QtWidgets.QDialog):
 
         ui_snap: dict[str, Any] = {
             "disk_mutated": False,
-            "b_idx": b_idx,
-            "rec_before": replace(rec),
-            "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
-            "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
-            "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
-            "was_deleted": rec.bout_id in self._deleted_bout_ids,
-            "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
-            "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
-            "prev_examined_entry": prev_examined_entry,
-            "prev_trim": diag.suggested_trim_bounds[b_idx],
-            "prev_split": diag.suggested_split_frame[b_idx],
+            **snapshot_bout_review(
+                rec, b_idx, diag, self._review_state(), examined_entry=prev_examined_entry
+            ),
             "track_key": None,
             "prev_track_count": None,
             "paired_overlap_ids": [],
             "paired_pinned_ids": [],
         }
-        self._ui_undo_history.append(ui_snap)
-        if len(self._ui_undo_history) > 200:
-            del self._ui_undo_history[:-200]
+        push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
 
         self._unlabeled_bout_ids.discard(rec.bout_id)
@@ -9772,25 +9749,15 @@ class BaleDialog(QtWidgets.QDialog):
 
         ui_snap: dict[str, Any] = {
             "disk_mutated": False,
-            "b_idx": b_idx,
-            "rec_before": replace(rec),
-            "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
-            "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
-            "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
-            "was_deleted": rec.bout_id in self._deleted_bout_ids,
-            "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
-            "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
-            "prev_examined_entry": prev_examined_entry,
-            "prev_trim": diag.suggested_trim_bounds[b_idx],
-            "prev_split": diag.suggested_split_frame[b_idx],
+            **snapshot_bout_review(
+                rec, b_idx, diag, self._review_state(), examined_entry=prev_examined_entry
+            ),
             "track_key": None,
             "prev_track_count": None,
             "paired_overlap_ids": [],
             "paired_pinned_ids": [],
         }
-        self._ui_undo_history.append(ui_snap)
-        if len(self._ui_undo_history) > 200:
-            del self._ui_undo_history[:-200]
+        push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
 
         self._unlabeled_bout_ids.add(rec.bout_id)
@@ -9835,25 +9802,15 @@ class BaleDialog(QtWidgets.QDialog):
 
         ui_snap: dict[str, Any] = {
             "disk_mutated": False,
-            "b_idx": b_idx,
-            "rec_before": replace(rec),
-            "was_reviewed": was_rev,
-            "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
-            "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
-            "was_deleted": rec.bout_id in self._deleted_bout_ids,
-            "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
-            "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
-            "prev_examined_entry": prev_examined_entry,
-            "prev_trim": diag.suggested_trim_bounds[b_idx],
-            "prev_split": diag.suggested_split_frame[b_idx],
+            **snapshot_bout_review(
+                rec, b_idx, diag, self._review_state(), examined_entry=prev_examined_entry
+            ),
             "track_key": None,
             "prev_track_count": None,
             "paired_overlap_ids": [],
             "paired_pinned_ids": [],
         }
-        self._ui_undo_history.append(ui_snap)
-        if len(self._ui_undo_history) > 200:
-            del self._ui_undo_history[:-200]
+        push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
 
         if was_rev:
@@ -10101,25 +10058,15 @@ class BaleDialog(QtWidgets.QDialog):
         prev_examined_entry = self._examined_store.find_match(rec)
         ui_snap: dict[str, Any] = {
             "disk_mutated": True,
-            "b_idx": b_idx,
-            "rec_before": replace(rec),
-            "was_reviewed": rec.bout_id in self._reviewed_bout_ids,
-            "was_examined_only": rec.bout_id in self._examined_only_bout_ids,
-            "was_pinned": rec.bout_id in self._pinned_needs_review_bout_ids,
-            "was_deleted": rec.bout_id in self._deleted_bout_ids,
-            "was_unlabeled": rec.bout_id in self._unlabeled_bout_ids,
-            "prev_note": self._saved_notes_by_bout.get(rec.bout_id),
-            "prev_examined_entry": prev_examined_entry,
-            "prev_trim": diag.suggested_trim_bounds[b_idx],
-            "prev_split": diag.suggested_split_frame[b_idx],
+            **snapshot_bout_review(
+                rec, b_idx, diag, self._review_state(), examined_entry=prev_examined_entry
+            ),
             "track_key": track_key,
             "prev_track_count": prev_track_count,
             "paired_overlap_ids": paired_overlap_ids,
             "paired_pinned_ids": paired_pinned_ids,
         }
-        self._ui_undo_history.append(ui_snap)
-        if len(self._ui_undo_history) > 200:
-            del self._ui_undo_history[:-200]
+        push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
 
         # Clear stale trim/split diagnostic lines on the edited bout (restored on Undo)
@@ -10517,41 +10464,13 @@ class BaleDialog(QtWidgets.QDialog):
         if self._report is not None and ui_snap.get("is_batch"):
             item_snaps: list[dict[str, Any]] = list(ui_snap.get("items", []))
             for item_snap in reversed(item_snaps):
-                b_idx = int(item_snap["b_idx"])
-                rec_before: BoutRecord = item_snap["rec_before"]
-                self._report.feature_matrix.records[b_idx] = rec_before
-                self._report.diagnostics.suggested_trim_bounds[b_idx] = item_snap.get("prev_trim")
-                self._report.diagnostics.suggested_split_frame[b_idx] = item_snap.get("prev_split")
-
-                if item_snap["was_reviewed"]:
-                    self._reviewed_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._reviewed_bout_ids.discard(rec_before.bout_id)
-                if item_snap.get("was_examined_only", False):
-                    self._examined_only_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._examined_only_bout_ids.discard(rec_before.bout_id)
-                if item_snap.get("was_pinned", False):
-                    self._pinned_needs_review_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._pinned_needs_review_bout_ids.discard(rec_before.bout_id)
-                if item_snap["was_deleted"]:
-                    self._deleted_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._deleted_bout_ids.discard(rec_before.bout_id)
-                if item_snap.get("was_unlabeled", False):
-                    self._unlabeled_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._unlabeled_bout_ids.discard(rec_before.bout_id)
-                if item_snap["prev_note"] is not None:
-                    self._saved_notes_by_bout[rec_before.bout_id] = item_snap["prev_note"]
-                else:
-                    self._saved_notes_by_bout.pop(rec_before.bout_id, None)
-
-                self._examined_store.unmark(rec_before, persist=False)
-                prev_ex_ent = item_snap.get("prev_examined_entry")
-                if isinstance(prev_ex_ent, dict):
-                    self._examined_store.restore_entry(prev_ex_ent, persist=False)
+                restore_bout_review(
+                    item_snap,
+                    self._report.feature_matrix.records,
+                    self._report.diagnostics,
+                    self._review_state(),
+                    self._examined_store,
+                )
             self._examined_store.save()
 
             if disk_mutated:
@@ -10580,41 +10499,13 @@ class BaleDialog(QtWidgets.QDialog):
 
         if self._report is not None:
             b_idx = int(ui_snap["b_idx"])
-            rec_before: BoutRecord = ui_snap["rec_before"]
-            self._report.feature_matrix.records[b_idx] = rec_before
-            self._report.diagnostics.suggested_trim_bounds[b_idx] = ui_snap.get("prev_trim")
-            self._report.diagnostics.suggested_split_frame[b_idx] = ui_snap.get("prev_split")
-
-            if ui_snap["was_reviewed"]:
-                self._reviewed_bout_ids.add(rec_before.bout_id)
-            else:
-                self._reviewed_bout_ids.discard(rec_before.bout_id)
-            if ui_snap.get("was_examined_only", False):
-                self._examined_only_bout_ids.add(rec_before.bout_id)
-            else:
-                self._examined_only_bout_ids.discard(rec_before.bout_id)
-            if ui_snap.get("was_pinned", False):
-                self._pinned_needs_review_bout_ids.add(rec_before.bout_id)
-            else:
-                self._pinned_needs_review_bout_ids.discard(rec_before.bout_id)
-            if ui_snap["was_deleted"]:
-                self._deleted_bout_ids.add(rec_before.bout_id)
-            else:
-                self._deleted_bout_ids.discard(rec_before.bout_id)
-            if ui_snap.get("was_unlabeled", False):
-                self._unlabeled_bout_ids.add(rec_before.bout_id)
-            else:
-                self._unlabeled_bout_ids.discard(rec_before.bout_id)
-            if ui_snap["prev_note"] is not None:
-                self._saved_notes_by_bout[rec_before.bout_id] = ui_snap["prev_note"]
-            else:
-                self._saved_notes_by_bout.pop(rec_before.bout_id, None)
-
-            # Restore persisted Examined ledger state cleanly on Undo
-            self._examined_store.unmark(rec_before, persist=False)
-            prev_ex_ent = ui_snap.get("prev_examined_entry")
-            if isinstance(prev_ex_ent, dict):
-                self._examined_store.restore_entry(prev_ex_ent, persist=False)
+            rec_before = restore_bout_review(
+                ui_snap,
+                self._report.feature_matrix.records,
+                self._report.diagnostics,
+                self._review_state(),
+                self._examined_store,
+            )
             self._examined_store.save()
 
             for p_bid in ui_snap.get("paired_overlap_ids", []):
