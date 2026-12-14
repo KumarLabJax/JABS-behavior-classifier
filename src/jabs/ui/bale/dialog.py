@@ -91,6 +91,7 @@ from jabs.bale.comment_tags import (
     build_comment_search_text,
     format_comment_summary,
 )
+from jabs.bale.models import ExplorerWorkflowMode
 from jabs.bale.relabel_guard import (
     MIN_DUAL_CLASS_CV_TRACKS,
     MIN_DUAL_CLASS_FRAMES_PER_TRACK,
@@ -101,6 +102,14 @@ from jabs.bale.relabel_guard import (
 )
 from jabs.bale.spatial_localization import clear_spatial_cache
 from jabs.bale.trajectory_and_export import clear_pose_cache
+from jabs.bale.triage import (
+    bout_class_key,
+    bout_is_flagged,
+    bout_is_label_halo,
+    bout_needs_review,
+    bout_priority_score,
+    bout_state_key,
+)
 from jabs.behavior_search import SearchHit
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
@@ -205,7 +214,6 @@ class _SortableTableItem(QtWidgets.QTableWidgetItem):
         return self.text().lower() < other.text().lower()
 
 
-ExplorerWorkflowMode = Literal["audit", "predict", "subtypes", "videos"]
 QueueFilterMode = Literal["needs_review", "label_edges", "all", "reviewed"]
 VideoQuickPillMode = Literal["all", "high_frames", "high_bouts", "zero_all", "any_outlier"]
 ScatterDragMode = Literal["box", "lasso", "zoom"]
@@ -4448,34 +4456,23 @@ class BaleDialog(QtWidgets.QDialog):
         """Return canonical class-filter key for bout `b_idx` (`pos`, `neg`, `unlabeled`, or `class:<Name>`)."""
         assert self._report is not None
         rec = self._report.feature_matrix.records[b_idx]
-        if self._is_bout_unlabeled(rec, self._unlabeled_bout_ids):
-            return "unlabeled"
-        if (
-            self._is_all_multiclass_view()
-            and rec.is_positive
-            and rec.class_name != MULTICLASS_NONE_BEHAVIOR
-        ):
-            return f"class:{rec.class_name}"
-        return "pos" if rec.is_positive else "neg"
+        return bout_class_key(
+            rec,
+            is_unlabeled=self._is_bout_unlabeled(rec, self._unlabeled_bout_ids),
+            all_multiclass_view=self._is_all_multiclass_view(),
+        )
 
     def _bout_state_key(self, b_idx: int) -> str:
         """Return disjoint status-filter key (`predicted`, `label_edge`, `flagged`, `reviewed`, `unreviewed`)."""
         assert self._report is not None
-        rec = self._report.feature_matrix.records[b_idx]
-        is_rev = rec.bout_id in self._reviewed_bout_ids or (
-            self._mode == "predict" and rec.source == "labeled"
+        return bout_state_key(
+            self._report.feature_matrix.records[b_idx],
+            b_idx,
+            self._report.diagnostics,
+            mode=self._mode,
+            reviewed_ids=self._reviewed_bout_ids,
+            deleted_ids=self._deleted_bout_ids,
         )
-        if is_rev:
-            return "reviewed"
-        if self._mode == "predict":
-            if self._bout_is_label_halo(b_idx):
-                return "label_edge"
-            if self._bout_is_flagged(b_idx):
-                return "flagged"
-            return "predicted"
-        if self._bout_is_flagged(b_idx):
-            return "flagged"
-        return "unreviewed"
 
     def _available_class_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
         """Build ordered Behavior Class rows with live counts for `eligible` bouts."""
@@ -5667,81 +5664,44 @@ class BaleDialog(QtWidgets.QDialog):
         """Return whether bout `b_idx` is a predicted fragment overlapping an existing human label."""
         if self._report is None:
             return False
-        rec = self._report.feature_matrix.records[b_idx]
-        return bool(
-            getattr(rec, "origin_source", rec.source) == "predicted"
-            and getattr(rec, "is_label_halo", False)
-        )
+        return bout_is_label_halo(self._report.feature_matrix.records[b_idx])
 
     def _bout_is_flagged(self, b_idx: int) -> bool:
         """Return whether bout `b_idx` wears the high-priority crimson Flagged ring."""
-        if self._report is None or self._mode == "subtypes":
+        if self._report is None:
             return False
-        return bool(
-            self._bout_needs_review(b_idx)
-            and float(self._report.diagnostics.confusion_scores[b_idx]) >= 0.65
+        return bout_is_flagged(
+            self._report.feature_matrix.records[b_idx],
+            b_idx,
+            self._report.diagnostics,
+            mode=self._mode,
+            reviewed_ids=self._reviewed_bout_ids,
+            deleted_ids=self._deleted_bout_ids,
         )
 
     def _bout_needs_review(self, b_idx: int) -> bool:
+        """Return whether bout `b_idx` belongs in the Needs Review queue for the current mode."""
         if self._report is None:
             return False
-        rec = self._report.feature_matrix.records[b_idx]
-        if rec.bout_id in self._deleted_bout_ids or rec.bout_id in self._reviewed_bout_ids:
-            return False
-        diag = self._report.diagnostics
-        if self._mode == "predict":
-            # Standalone predicted bouts stay cleanly separated from Label Edge (Halo) fragments
-            return rec.source == "predicted" and not bool(getattr(rec, "is_label_halo", False))
-        if self._mode == "subtypes":
-            return rec.source == "labeled" and (
-                int(diag.outlier_votes[b_idx]) >= 3 or float(diag.outlier_scores[b_idx]) >= 0.78
-            )
-        # Audit Labels mode
-        if rec.source != "labeled":
-            return False
-        return (
-            float(diag.confusion_scores[b_idx]) >= 0.55
-            or (
-                diag.suggested_trim_bounds[b_idx] is not None
-                and float(diag.transition_scores[b_idx]) >= 0.50
-            )
-            or (
-                diag.suggested_split_frame[b_idx] is not None
-                and float(diag.transition_scores[b_idx]) >= 0.50
-            )
-            or int(diag.outlier_votes[b_idx]) >= 4
+        return bout_needs_review(
+            self._report.feature_matrix.records[b_idx],
+            b_idx,
+            self._report.diagnostics,
+            mode=self._mode,
+            reviewed_ids=self._reviewed_bout_ids,
+            deleted_ids=self._deleted_bout_ids,
         )
 
     def _bout_priority_score(self, b_idx: int) -> float:
+        """Return bout `b_idx`'s queue priority for the current mode; higher sorts first."""
         if self._report is None:
             return 0.0
-        rec = self._report.feature_matrix.records[b_idx]
-        diag = self._report.diagnostics
-        if self._mode == "predict":
-            # Highest doubt / disagreement standalone predictions first; Label Edge halos rank cleanly below
-            base_score = float(
-                0.70 * diag.confusion_scores[b_idx]
-                + 0.20 * diag.knn_disagreement[b_idx]
-                + 0.10 * rec.postproc_fragility
-            )
-            if bool(getattr(rec, "is_label_halo", False)):
-                return -0.50 + 0.40 * base_score
-            return base_score
-        if self._mode == "subtypes":
-            return float(diag.outlier_scores[b_idx])
-        has_trim, has_split = self._orig_boundary_flags.get(
-            rec.bout_id,
-            (
-                diag.suggested_trim_bounds[b_idx] is not None,
-                diag.suggested_split_frame[b_idx] is not None,
-            ),
-        )
-        return float(
-            max(
-                diag.confusion_scores[b_idx],
-                0.88 * diag.transition_scores[b_idx] if (has_trim or has_split) else 0.0,
-                0.75 * diag.outlier_scores[b_idx] if int(diag.outlier_votes[b_idx]) >= 4 else 0.0,
-            )
+        return bout_priority_score(
+            self._report.feature_matrix.records[b_idx],
+            b_idx,
+            self._report.diagnostics,
+            mode=self._mode,
+            orig_boundary_flags=self._orig_boundary_flags,
         )
 
     def _describe_bout_issue(self, b_idx: int) -> tuple[str, str, str, IssueSeverity]:
