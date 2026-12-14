@@ -13,7 +13,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
-import re
 import textwrap
 import threading
 import time
@@ -111,6 +110,15 @@ from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_col
 from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.user_guide_dialog import UserGuideDialog
 from .batch_dialog import BatchLabelConfirmDialog
+from .display_labels import CAGE_DATE_RE as _CAGE_DATE_RE
+from .display_labels import CLUSTER_PALETTE as _CLUSTER_PALETTE
+from .display_labels import VIDEO_BUCKET_SEVERITY as _VIDEO_BUCKET_SEVERITY
+from .display_labels import display_video_bucket as _display_video_bucket
+from .display_labels import format_elapsed_duration as _format_elapsed_duration
+from .display_labels import plain_feature_label as _plain_feature_label
+from .display_labels import plural as _plural
+from .display_labels import short_feature_label as _short_feature_label
+from .display_labels import short_video_name as _short_video_name
 from .menu_help import MenuHoverHelpController
 from .theme import (
     AMBER_ACCENT,
@@ -202,183 +210,6 @@ QueueFilterMode = Literal["needs_review", "label_edges", "all", "reviewed"]
 VideoQuickPillMode = Literal["all", "high_frames", "high_bouts", "zero_all", "any_outlier"]
 ScatterDragMode = Literal["box", "lasso", "zoom"]
 InspectorViewMode = Literal["prob", "feat", "pose", "clusters"]
-
-_VIDEO_BUCKET_SEVERITY: dict[str, IssueSeverity] = {
-    "E1 High Frames & Bouts": "info",
-    "E1 High Frames": "info",
-    "E1 High Bouts": "info",
-    "E1 Chiral Asymmetry": "tag",
-    "E2 Long Bout": "info",
-    "E3a+E3b Uncertain": "error",
-    "E3a Low-Conf Beh": "error",
-    "E3b Near-Miss None": "warn",
-    "E4 Fragile / Disagree": "error",
-    "E5 Zero (+ Near-Miss)": "warn",
-    "E5 Zero (High-Conf)": "ok",
-    "E5 Zero Behavior": "neutral",
-    "Normal": "neutral",
-}
-
-_VIDEO_BUCKET_DISPLAY: dict[str, str] = {
-    "E1 High Frames & Bouts": "High Time & Bouts",
-    "E1 High Frames": "High Behavior Time",
-    "E1 High Bouts": "High Bout Count",
-    "E1 Chiral Asymmetry": "Left/Right Imbalance",
-    "E2 Long Bout": "Long Bout",
-    "E3a+E3b Uncertain": "Uncertain & Near-Miss",
-    "E3a Low-Conf Beh": "Uncertain Bouts",
-    "E3b Near-Miss None": "Possible Missed Bouts",
-    "E4 Fragile / Disagree": "Borderline Filter Shift",
-    "E5 Zero (+ Near-Miss)": "Zero (Possible Miss)",
-    "E5 Zero (High-Conf)": "Zero (High Conf)",
-    "E5 Zero Behavior": "Zero Behavior",
-    "Normal": "Normal",
-}
-
-
-def _display_video_bucket(bucket: str) -> str:
-    """Return a plain behavioral label for an internal video screening bucket."""
-    return _VIDEO_BUCKET_DISPLAY.get(str(bucket), str(bucket))
-
-
-def _format_elapsed_duration(ms: float) -> str:
-    """Format elapsed milliseconds cleanly as `12.3 s` when >= 1 second or `840 ms`."""
-    val = max(0.0, float(ms))
-    if val >= 1000.0:
-        return f"{val / 1000.0:.1f} s"
-    return f"{val:.0f} ms"
-
-
-_FEATURE_LABEL_REPLACEMENTS = (
-    ("centroid_velocity_mag", "centroid speed"),
-    ("angular_velocity", "ang vel"),
-    ("huddle_features", "huddle"),
-    ("pairwise_distances", "dist"),
-    ("shape_descriptor", "shape"),
-    ("point_speeds", "speed"),
-    ("hu_moments", "hu"),
-    ("connected group size", "grp sz"),
-    ("angles", "angle"),
-)
-
-
-def _short_feature_label(name: str, max_len: int = 20) -> str:
-    """Shorten verbose JABS per-frame feature statistic names for compact plots."""
-    txt = str(name)
-    for stat_suf, short_suf in (
-        ("_mean", " mean"),
-        ("_q10", " p10"),
-        ("_q25", " p25"),
-        ("_q50", " p50"),
-        ("_q75", " p75"),
-        ("_q90", " p90"),
-        ("_mad", " mad"),
-        ("_iqr", " iqr"),
-    ):
-        if txt.endswith(stat_suf):
-            txt = txt[: -len(stat_suf)] + short_suf
-            break
-    for src, dst in _FEATURE_LABEL_REPLACEMENTS:
-        txt = txt.replace(src, dst)
-    txt = " ".join(txt.split())
-    if len(txt) <= max_len:
-        return txt
-    return f"{txt[: max(4, max_len - 1)].rstrip()}…"
-
-
-_PLAIN_BODY_PARTS: tuple[tuple[str, str], ...] = (
-    ("RIGHT_REAR_PAW", "R Rear"),
-    ("LEFT_REAR_PAW", "L Rear"),
-    ("RIGHT_FRONT_PAW", "R Front"),
-    ("LEFT_FRONT_PAW", "L Front"),
-    ("CENTER_SPINE", "Spine"),
-    ("BASE_NECK", "Neck"),
-    ("BASE_TAIL", "Tail Base"),
-    ("MID_TAIL", "Mid Tail"),
-    ("TIP_TAIL", "Tail Tip"),
-    ("LEFT_EAR", "L Ear"),
-    ("RIGHT_EAR", "R Ear"),
-    ("NOSE", "Nose"),
-)
-
-
-def _plain_feature_label(name: str, max_len: int = 16) -> str:
-    """Convert raw pose/kinematic feature names into short plain-English labels."""
-    txt = str(name)
-    for stat_suf in (
-        "_median",
-        "_mean",
-        "_mad",
-        "_iqr",
-        "_std",
-        "_q10",
-        "_q25",
-        "_q50",
-        "_q75",
-        "_q90",
-    ):
-        if txt.endswith(stat_suf):
-            txt = txt[: -len(stat_suf)]
-            break
-    for stat_word in (" median", " mean", " mad", " iqr"):
-        if txt.endswith(stat_word):
-            txt = txt[: -len(stat_word)]
-            break
-    if "ellipse_major_length" in txt:
-        return "Body Length"
-    if "ellipse_minor_length" in txt:
-        return "Body Width"
-    if "ellipse_ratio" in txt:
-        return "Body Aspect"
-    if "hole_area_ratio" in txt:
-        return "Contour Gaps"
-    for raw_part, plain_part in _PLAIN_BODY_PARTS:
-        txt = txt.replace(raw_part, plain_part)
-    txt = txt.replace("pairwise_distances", "Dist").replace("shape_descriptor", "Shape")
-    txt = txt.replace("centroid_velocity_mag", "Speed").replace("angular_velocity", "Turn Rate")
-    txt = txt.replace("point_speeds", "Speed").replace("huddle_features", "Huddle")
-    txt = txt.replace("hu_moments", "Shape Hu").replace("moments hu", "Shape Hu")
-    if txt.startswith("Dist ") and "-" in txt:
-        txt = f"{txt.removeprefix('Dist ').strip()} Dist"
-    elif txt.startswith("dist ") and "-" in txt:
-        txt = f"{txt.removeprefix('dist ').strip()} Dist"
-    txt = " ".join(txt.replace("_", " ").split())
-    if len(txt) <= max_len:
-        return txt
-    return f"{txt[: max(4, max_len - 1)].rstrip()}…"
-
-
-# High-contrast, colorblind-aware cluster palette (restrained journal tones)
-_CLUSTER_PALETTE: tuple[str, ...] = (
-    "#1E40AF",
-    "#0F766E",
-    "#B91C1C",
-    "#7C3AED",
-    "#C2410C",
-    "#0369A1",
-    "#4D7C0F",
-    "#BE185D",
-)
-
-_CAGE_DATE_RE = re.compile(r"(cage_\d+).*?(\d{4}-(\d{2}-\d{2}))[._](\d{2})[._](\d{2})")
-
-
-def _short_video_name(video: str) -> str:
-    """Format long JABS filenames into scannable `cage • MM-DD HH:MM` labels."""
-    m = _CAGE_DATE_RE.search(video)
-    if m:
-        return f"{m.group(1)} • {m.group(3)} {m.group(4)}:{m.group(5)}"
-    stem = Path(video).stem
-    if stem.endswith(".top"):
-        stem = stem[:-4]
-    return stem if len(stem) <= 28 else f"{stem[:14]}…{stem[-11:]}"
-
-
-def _plural(count: int, singular: str, plural: str | None = None) -> str:
-    """Return natural singular/plural text (e.g. `1 bout` vs. `4 bouts`)."""
-    form = singular if int(count) == 1 else (plural or f"{singular}s")
-    return f"{int(count)} {form}"
-
 
 MAX_CLOSEST_BOUTS = 10
 
@@ -12392,22 +12223,6 @@ class BaleDialog(QtWidgets.QDialog):
     def _on_video_todo_toggled(self, checked: bool) -> None:
         """Toggle the Videos-tab ``To Do`` (unseen-only) filter pill."""
         self._set_video_unseen_only(bool(checked), redraw=True)
-
-    def _video_matches_todo_filter(
-        self,
-        video_name: str,
-        *,
-        unseen_only: bool | None = None,
-        include_pinned: bool = True,
-    ) -> bool:
-        """Return True if ``video_name`` passes the active ``To Do`` (unseen) filter."""
-        use_unseen = self._video_unseen_only if unseen_only is None else bool(unseen_only)
-        if not use_unseen:
-            return True
-        if not self._is_video_seen(video_name):
-            return True
-        base = Path(str(video_name)).name
-        return include_pinned and base in self._pinned_todo_video_names
 
     def _filter_video_records_with_seen(
         self,
