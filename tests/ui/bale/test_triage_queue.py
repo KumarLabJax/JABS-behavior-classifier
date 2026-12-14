@@ -8,8 +8,10 @@ import pytest
 from jabs.bale.models import BoutRecord
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.ui.bale.triage_queue import (
+    backdrop_enabled,
     bout_in_queue_tab,
     bout_matches_search_query,
+    is_backdrop_bout,
     matches_selection_filter,
     mode_eligible_indices,
     queue_indices,
@@ -355,3 +357,82 @@ def test_queue_tab_counts() -> None:
     )
 
     assert counts == (1, 2, 3)
+
+
+@pytest.mark.parametrize(
+    ("kw", "expected"),
+    [
+        ({}, True),
+        ({"mode": "audit"}, False),
+        ({"show_backdrop": False}, False),
+        ({"has_cohort": True}, False),
+        ({"state_filters": set()}, False),
+        ({"class_filters": {"unlabeled"}}, False),
+        ({"class_filters": {"unlabeled", "pos"}}, True),
+    ],
+    ids=["on", "other-mode", "option-off", "cohort", "status-filter", "no-label-only", "mixed"],
+)
+def test_backdrop_enabled(kw: dict, expected: bool) -> None:
+    """The labeled backdrop shows in Review Predictions unless the view is narrowed."""
+    args: dict = {
+        "mode": "predict",
+        "show_backdrop": True,
+        "has_cohort": False,
+        "state_filters": None,
+        "class_filters": None,
+    }
+    args.update(kw)
+    assert backdrop_enabled(**args) is expected
+
+
+@pytest.mark.parametrize(
+    ("source", "origin", "behavior", "deleted", "single", "is_mc", "expected"),
+    [
+        ("labeled", None, "Grooming", False, None, False, True),
+        ("labeled", None, "Grooming", True, None, False, False),
+        ("predicted", None, "Grooming", False, None, False, False),
+        ("predicted", "labeled", "Grooming", False, None, False, True),
+        ("labeled", None, "Rearing", False, "Grooming", True, False),
+        ("labeled", None, MULTICLASS_NONE_BEHAVIOR, False, "Grooming", True, True),
+        ("labeled", None, "Rearing", False, "Grooming", False, True),
+    ],
+    ids=[
+        "label",
+        "deleted",
+        "prediction",
+        "cleared-label",
+        "other-behavior",
+        "none-label",
+        "binary-ignores-behavior",
+    ],
+)
+def test_is_backdrop_bout(
+    source: str,
+    origin: str | None,
+    behavior: str,
+    deleted: bool,
+    single: str | None,
+    is_mc: bool,
+    expected: bool,
+) -> None:
+    """Backdrop bouts are undeleted labels, of the shown behavior or None."""
+    rec = BoutRecord(
+        bout_id=1,
+        source=source,
+        video="v.mp4",
+        identity=0,
+        behavior=behavior,
+        class_name=behavior,
+        is_positive=True,
+        start_frame=0,
+        end_frame=9,
+        duration_frames=10,
+    )
+    if origin is not None:
+        rec.origin_source = origin
+    assert (
+        is_backdrop_bout(
+            rec, deleted_ids={1} if deleted else set(), single_behavior=single, is_multiclass=is_mc
+        )
+        is expected
+    )

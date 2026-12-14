@@ -272,3 +272,63 @@ def queue_tab_counts(
     n_needs = sum(1 for i in eligible if needs_review(i))
     n_done = sum(1 for i in eligible if records[i].bout_id in reviewed_ids)
     return n_needs, n_done, len(eligible)
+
+
+def backdrop_enabled(
+    *,
+    mode: ExplorerWorkflowMode,
+    show_backdrop: bool,
+    has_cohort: bool,
+    state_filters: Collection[str] | None,
+    class_filters: Collection[str] | None,
+) -> bool:
+    """Return whether the Review Predictions map draws labeled bouts behind the predictions.
+
+    Args:
+        mode: The workflow mode.
+        show_backdrop: Whether the labeled backdrop option is on.
+        has_cohort: Whether a Box, Lasso or Quick-Select cohort is active.
+        state_filters: The Status / Category selection, or None.
+        class_filters: The Behavior Class selection, or None.
+
+    Returns:
+        True in Review Predictions mode with the option on, unless a cohort or a
+        status filter is active, or the class filter shows only No Label bouts.
+    """
+    return not (
+        mode != "predict"
+        or not show_backdrop
+        or has_cohort
+        or state_filters is not None
+        or (class_filters is not None and class_filters == {"unlabeled"})
+    )
+
+
+def is_backdrop_bout(
+    rec: BoutRecord,
+    *,
+    deleted_ids: Collection[int],
+    single_behavior: str | None,
+    is_multiclass: bool,
+) -> bool:
+    """Return whether a bout can be drawn in the labeled backdrop.
+
+    Args:
+        rec: The bout.
+        deleted_ids: Bout ids whose labels were removed.
+        single_behavior: The behavior shown, or None for all behaviors.
+        is_multiclass: Whether the project is multi-class.
+
+    Returns:
+        True for a bout that started as a label and is not deleted; with one
+        multi-class behavior shown, only labels of that behavior or None.
+    """
+    if rec.bout_id in deleted_ids:
+        return False
+    if getattr(rec, "origin_source", rec.source) != "labeled":
+        return False
+    return not (
+        single_behavior is not None
+        and is_multiclass
+        and rec.behavior not in (single_behavior, MULTICLASS_NONE_BEHAVIOR)
+    )

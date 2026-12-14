@@ -26,7 +26,6 @@ import numpy as np
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
-from matplotlib.path import Path as MplPath
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from shiboken6 import isValid as _shiboken_is_valid
@@ -161,6 +160,18 @@ from .display_labels import plain_feature_label as _plain_feature_label
 from .display_labels import plural as _plural
 from .display_labels import short_feature_label as _short_feature_label
 from .display_labels import short_video_name as _short_video_name
+from .map_view import (
+    clamp_zoom_limits,
+    finite_point_indices,
+    indices_in_box,
+    indices_in_polygon,
+    lasso_polygon,
+    names_in_box,
+    names_in_polygon,
+    video_selection_note,
+    zoom_about,
+    zoom_step_anchor,
+)
 from .menu_help import MenuHoverHelpController
 from .theme import (
     AMBER_ACCENT,
@@ -214,8 +225,10 @@ from .theme import (
 )
 from .triage_queue import (
     QueueFilterMode,
+    backdrop_enabled,
     bout_in_queue_tab,
     bout_matches_search_query,
+    is_backdrop_bout,
     matches_selection_filter,
     mode_eligible_indices,
     queue_indices,
@@ -5540,16 +5553,12 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _scatter_backdrop_indices(self) -> list[int]:
         """Non-interactive human-labeled context dots plotted behind predictions in Predict mode."""
-        if (
-            self._report is None
-            or self._mode != "predict"
-            or not self.show_pred_backdrop_action.isChecked()
-            or self._lasso_selected_indices
-            or self._selected_state_filters is not None
-            or (
-                self._selected_class_filters is not None
-                and self._selected_class_filters == {"unlabeled"}
-            )
+        if self._report is None or not backdrop_enabled(
+            mode=self._mode,
+            show_backdrop=self.show_pred_backdrop_action.isChecked(),
+            has_cohort=bool(self._lasso_selected_indices),
+            state_filters=self._selected_state_filters,
+            class_filters=self._selected_class_filters,
         ):
             return []
         records = self._report.feature_matrix.records
@@ -5557,14 +5566,11 @@ class BaleDialog(QtWidgets.QDialog):
         q = self.search_input.text().strip().lower()
         out: list[int] = []
         for i, r in enumerate(records):
-            if r.bout_id in self._deleted_bout_ids:
-                continue
-            if getattr(r, "origin_source", r.source) != "labeled":
-                continue
-            if (
-                single_beh is not None
-                and self._report.is_multiclass
-                and r.behavior not in (single_beh, MULTICLASS_NONE_BEHAVIOR)
+            if not is_backdrop_bout(
+                r,
+                deleted_ids=self._deleted_bout_ids,
+                single_behavior=single_beh,
+                is_multiclass=self._report.is_multiclass,
             ):
                 continue
             if not self._bout_matches_class_filter(i):
@@ -7935,23 +7941,7 @@ class BaleDialog(QtWidgets.QDialog):
             dy0, dy1 = (float(v) for v in self.scatter_ax.get_ylim())
             self._scatter_default_limits = ((dx0, dx1), (dy0, dy1))
 
-        (def_x0, def_x1), (def_y0, def_y1) = self._scatter_default_limits
-        def_w = max(1e-3, abs(def_x1 - def_x0))
-        def_h = max(1e-3, abs(def_y1 - def_y0))
-        is_inverted_y = def_y0 > def_y1
-
-        x0, x1 = sorted((float(xlim[0]), float(xlim[1])))
-        y0, y1 = sorted((float(ylim[0]), float(ylim[1])))
-        w = min(max(x1 - x0, 1e-3 * def_w), 5.0 * def_w)
-        h = min(max(y1 - y0, 1e-3 * def_h), 5.0 * def_h)
-        cx = 0.5 * (x0 + x1)
-        cy = 0.5 * (y0 + y1)
-        # Keep center within a generous margin around full data bounds so user never gets lost
-        cx = min(max(cx, min(def_x0, def_x1) - def_w), max(def_x0, def_x1) + def_w)
-        cy = min(max(cy, min(def_y0, def_y1) - def_h), max(def_y0, def_y1) + def_h)
-
-        new_xlim = (cx - 0.5 * w, cx + 0.5 * w)
-        new_ylim = (cy + 0.5 * h, cy - 0.5 * h) if is_inverted_y else (cy - 0.5 * h, cy + 0.5 * h)
+        new_xlim, new_ylim = clamp_zoom_limits(xlim, ylim, *self._scatter_default_limits)
         self._scatter_view_limits = (new_xlim, new_ylim)
         self.scatter_ax.set_xlim(new_xlim)
         self.scatter_ax.set_ylim(new_ylim)
@@ -7966,19 +7956,15 @@ class BaleDialog(QtWidgets.QDialog):
             return
         x0, x1 = (float(v) for v in self.scatter_ax.get_xlim())
         y0, y1 = (float(v) for v in self.scatter_ax.get_ylim())
-        nx0 = x_anchor - (x_anchor - x0) * scale
-        nx1 = x_anchor + (x1 - x_anchor) * scale
-        ny0 = y_anchor - (y_anchor - y0) * scale
-        ny1 = y_anchor + (y1 - y_anchor) * scale
-        self._apply_scatter_zoom_limits((nx0, nx1), (ny0, ny1), fast_preview=True)
+        new_xlim, new_ylim = zoom_about((x0, x1), (y0, y1), x_anchor, y_anchor, scale)
+        self._apply_scatter_zoom_limits(new_xlim, new_ylim, fast_preview=True)
 
     def _zoom_scatter_by_step(self, scale: float) -> None:
         if self._report is None and self._video_report is None:
             return
         x0, x1 = (float(v) for v in self.scatter_ax.get_xlim())
         y0, y1 = (float(v) for v in self.scatter_ax.get_ylim())
-        xa = 0.5 * (x0 + x1)
-        ya = 0.5 * (y0 + y1)
+        selected: tuple[float, float] | None = None
         if self._mode == "videos":
             if (
                 self._selected_video_name is not None
@@ -7986,21 +7972,18 @@ class BaleDialog(QtWidgets.QDialog):
                 and self._selected_video_name in self._video_scatter_names
             ):
                 v_i = self._video_scatter_names.index(self._selected_video_name)
-                sx, sy = (
+                selected = (
                     float(self._video_scatter_coords[v_i, 0]),
                     float(self._video_scatter_coords[v_i, 1]),
                 )
-                if min(x0, x1) <= sx <= max(x0, x1) and min(y0, y1) <= sy <= max(y0, y1):
-                    xa, ya = sx, sy
         elif self._report is not None and self._selected_bout_idx is not None:
             coords, _, _ = self._current_2d_coords()
             if 0 <= self._selected_bout_idx < len(coords):
-                sx, sy = (
+                selected = (
                     float(coords[self._selected_bout_idx, 0]),
                     float(coords[self._selected_bout_idx, 1]),
                 )
-                if min(x0, x1) <= sx <= max(x0, x1) and min(y0, y1) <= sy <= max(y0, y1):
-                    xa, ya = sx, sy
+        xa, ya = zoom_step_anchor((x0, x1), (y0, y1), selected)
         self._on_scatter_wheel_zoom(xa, ya, scale)
 
     def _on_scatter_zoom_box(self, x0: float, x1: float, y0: float, y1: float) -> None:
@@ -8211,38 +8194,24 @@ class BaleDialog(QtWidgets.QDialog):
         if self._report is None or ((x1 - x0) < 1e-4 and (y1 - y0) < 1e-4):
             return
         coords, _, _ = self._current_2d_coords()
-        eligible = [
-            gi
-            for gi in self._scatter_selection_candidate_indices()
-            if np.isfinite(coords[gi]).all()
-        ]
-        selected = [
-            gi
-            for gi in eligible
-            if x0 <= float(coords[gi, 0]) <= x1 and y0 <= float(coords[gi, 1]) <= y1
-        ]
+        eligible = finite_point_indices(coords, self._scatter_selection_candidate_indices())
+        selected = indices_in_box(coords, eligible, x0, x1, y0, y1)
         self._apply_custom_selection(selected, "Map Box", additive=additive)
 
     def _on_scatter_lasso_selected(self, poly_xy: Any, additive: bool = False) -> None:
         if self._mode == "videos":
             self._on_video_scatter_lasso_selected(poly_xy, additive=additive)
             return
-        if self._report is None or poly_xy is None:
+        if self._report is None:
             return
-        poly_arr = np.asarray(poly_xy, dtype=np.float64)
-        if poly_arr.ndim != 2 or len(poly_arr) < 3:
+        poly_arr = lasso_polygon(poly_xy)
+        if poly_arr is None:
             return
         coords, _, _ = self._current_2d_coords()
-        eligible = [
-            gi
-            for gi in self._scatter_selection_candidate_indices()
-            if np.isfinite(coords[gi]).all()
-        ]
+        eligible = finite_point_indices(coords, self._scatter_selection_candidate_indices())
         if not eligible:
             return
-        el_arr = np.asarray(eligible, dtype=np.int32)
-        inside = MplPath(poly_arr).contains_points(coords[el_arr])
-        selected = [int(el_arr[k]) for k in np.flatnonzero(inside)]
+        selected = indices_in_polygon(coords, eligible, poly_arr)
         self._apply_custom_selection(selected, "Lasso", additive=additive)
 
     def _on_clear_box_filter(self) -> None:
@@ -12034,12 +12003,9 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         if self._video_scatter_coords is None or not self._video_scatter_names:
             return
-        coords = self._video_scatter_coords
-        picked = {
-            self._video_scatter_names[i]
-            for i in range(len(self._video_scatter_names))
-            if x0 <= float(coords[i, 0]) <= x1 and y0 <= float(coords[i, 1]) <= y1
-        }
+        picked = names_in_box(
+            self._video_scatter_coords, self._video_scatter_names, x0, x1, y0, y1
+        )
         if additive:
             picked |= self._video_lasso_selected
         if not picked:
@@ -12051,23 +12017,18 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_clear_sel_btn.setVisible(True)
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
-        note = {
-            "preset": " (switched filter to All Videos)",
-            "todo": " (included Seen videos)",
-            "both": " (switched to All Videos & included Seen)",
-        }.get(relaxed, "")
+        note = video_selection_note(relaxed)
         self.status_summary_label.setText(
             f"Selected {_plural(len(picked), 'video')} from 2D map{note} — press Esc to clear"
         )
 
     def _on_video_scatter_lasso_selected(self, poly_xy: Any, *, additive: bool = False) -> None:
-        if self._video_scatter_coords is None or not self._video_scatter_names or poly_xy is None:
+        if self._video_scatter_coords is None or not self._video_scatter_names:
             return
-        poly_arr = np.asarray(poly_xy, dtype=np.float64)
-        if poly_arr.ndim != 2 or len(poly_arr) < 3:
+        poly_arr = lasso_polygon(poly_xy)
+        if poly_arr is None:
             return
-        inside = MplPath(poly_arr).contains_points(self._video_scatter_coords)
-        picked = {self._video_scatter_names[i] for i in np.flatnonzero(inside)}
+        picked = names_in_polygon(self._video_scatter_coords, self._video_scatter_names, poly_arr)
         if additive:
             picked |= self._video_lasso_selected
         if not picked:
@@ -12079,11 +12040,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_clear_sel_btn.setVisible(True)
         self._populate_video_table(redraw_scatter_on_change=False)
         self._draw_video_scatter()
-        note = {
-            "preset": " (switched filter to All Videos)",
-            "todo": " (included Seen videos)",
-            "both": " (switched to All Videos & included Seen)",
-        }.get(relaxed, "")
+        note = video_selection_note(relaxed)
         self.status_summary_label.setText(
             f"Selected {_plural(len(picked), 'video')} via lasso{note} — press Esc to clear"
         )
