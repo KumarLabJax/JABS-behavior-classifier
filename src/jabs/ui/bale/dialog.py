@@ -119,6 +119,7 @@ from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_col
 from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.user_guide_dialog import UserGuideDialog
 from .batch_dialog import BatchLabelConfirmDialog
+from .bout_diagnosis import BoutIssue, describe_bout_issue
 from .display_labels import CAGE_DATE_RE as _CAGE_DATE_RE
 from .display_labels import CLUSTER_PALETTE as _CLUSTER_PALETTE
 from .display_labels import VIDEO_BUCKET_SEVERITY as _VIDEO_BUCKET_SEVERITY
@@ -5712,224 +5713,25 @@ class BaleDialog(QtWidgets.QDialog):
             orig_boundary_flags=self._orig_boundary_flags,
         )
 
-    def _describe_bout_issue(self, b_idx: int) -> tuple[str, str, str, IssueSeverity]:
+    def _describe_bout_issue(self, b_idx: int) -> BoutIssue:
         """Return ``(issue_badge, suggested_fix, plain_diagnosis, severity)`` for ``b_idx``."""
         assert self._report is not None
         rec = self._report.feature_matrix.records[b_idx]
-        diag = self._report.diagnostics
-        emb = self._report.embedding
-        beh = rec.behavior if (rec.behavior and rec.behavior != "None") else self._report.behavior
-        opp_name = "None" if self._report.is_multiclass else f"Not-{beh}"
-
-        if (
+        has_saved_note = (
             rec.bout_id in self._saved_notes_by_bout
             and rec.bout_id not in self._examined_only_bout_ids
-        ):
-            saved_txt = self._saved_notes_by_bout[rec.bout_id]
-            if rec.bout_id in self._unlabeled_bout_ids:
-                return (
-                    "○ No Label",
-                    saved_txt,
-                    f"{saved_txt}. Saved as examined for this project — press [V] to unmark or [Z]/[C] to label.",
-                    "neutral",
-                )
-            return (
-                "✓ Saved",
-                saved_txt,
-                f"{saved_txt}. Annotation saved to disk and synced with the JABS timeline.",
-                "ok",
-            )
-
-        conf = float(diag.confusion_scores[b_idx])
-        knn_dis = float(diag.knn_disagreement[b_idx])
-        trans = float(diag.transition_scores[b_idx])
-        trim = diag.suggested_trim_bounds[b_idx]
-        split_f = diag.suggested_split_frame[b_idx]
-        votes = int(diag.outlier_votes[b_idx])
-        cid = int(emb.cluster_labels[b_idx])
-        top_feats = (
-            emb.top_z_diffs_per_bout[b_idx] if b_idx < len(emb.top_z_diffs_per_bout) else []
         )
-        feat_snippet = (
-            ", ".join(f"{n} ({z:+.1f} SD)" for n, z in top_feats[:2])
-            if top_feats
-            else "core features"
-        )
-        knn_classes = getattr(diag, "knn_majority_class", None) or []
-        oof_classes = getattr(diag, "oof_top_class", None) or []
-        knn_cls = knn_classes[b_idx] if b_idx < len(knn_classes) else ""
-        oof_cls = oof_classes[b_idx] if b_idx < len(oof_classes) else ""
-        knn_alt = (
-            knn_cls
-            if (self._report.is_multiclass and knn_cls and knn_cls != rec.class_name)
-            else ""
-        )
-        oof_alt = (
-            oof_cls
-            if (self._report.is_multiclass and oof_cls and oof_cls != rec.class_name)
-            else ""
-        )
-
-        if rec.source == "predicted":
-            mean_p = float(diag.oof_mean_probs[b_idx])
-            if bool(getattr(rec, "is_label_halo", False)):
-                side = str(getattr(rec, "halo_side", "") or "")
-                side_tag = (
-                    "Onset"
-                    if side == "before"
-                    else (
-                        "Offset"
-                        if side == "after"
-                        else ("Bridge" if side == "between" else "Halo")
-                    )
-                )
-                h_dist = getattr(rec, "halo_distance_frames", None)
-                dist_txt = (
-                    "touching an existing label"
-                    if h_dist == 0
-                    else (
-                        f"{int(h_dist)}f from an existing label"
-                        if h_dist is not None
-                        else "adjacent to an existing label"
-                    )
-                )
-                return (
-                    f"Label Edge ({side_tag})",
-                    "Extend [Z], Skip [X], or Seen [V]",
-                    f"Predicted boundary/halo fragment ({rec.duration_frames}f / "
-                    f"{frames_to_seconds(rec.duration_frames, self._video_fps(rec.video)):.2f}s, "
-                    f"{dist_txt}, mean P={mean_p:.2f}). Useful for refining bout beginnings & ends — "
-                    f"press [Z] to extend {rec.class_name}, [X] for No Label, [C] for {opp_name}, or [V] to mark Seen.",
-                    "tag",
-                )
-            if conf >= 0.65 and knn_dis >= 0.50:
-                alt_knn = knn_alt or opp_name
-                fix_txt = (
-                    f"Mark {opp_name} [C]"
-                    if alt_knn == opp_name
-                    else f"Assign {alt_knn} [Z] or {opp_name} [C]"
-                )
-                return (
-                    f"False Pos? ({round(conf * 100)}%)",
-                    fix_txt,
-                    f"Suspect prediction \u2014 predicted {rec.class_name} (mean P={mean_p:.2f}), "
-                    f"but {round(knn_dis * 7)}/7 nearest human-labeled bouts are {alt_knn}.",
-                    "error",
-                )
-            if rec.postproc_fragility >= 0.35:
-                return (
-                    "Stitched Gap",
-                    "Play Clip & Confirm [Z] or Split",
-                    f"Post-processing stitched across raw frame dropouts ({int(rec.postproc_fragility * 100)}% gap frames). "
-                    "Play clip [Space] to verify whether this is one continuous bout.",
-                    "warn",
-                )
-            if float(diag.ood_scores[b_idx]) >= 0.85:
-                return (
-                    "Novel / Unseen",
-                    "Confirm [Z], No Label [X], or Reject [C]",
-                    f"Unusual kinematics outside current training coverage ({feat_snippet}). "
-                    "Labeling this bout will expand classifier generalization.",
-                    "warn",
-                )
-            alt_pred = oof_alt or knn_alt
-            uncertain_diag = (
-                f"Predicted {rec.class_name} (mean P={mean_p:.2f}; nearest class: {alt_pred}). "
-                f"Watch clip [Space] and press [Z] to confirm/assign, [X] for no label, or [C] to mark as {opp_name}."
-                if (alt_pred and alt_pred != opp_name)
-                else f"Predicted {rec.class_name} (mean P={mean_p:.2f}). "
-                "Watch clip [Space] and press [Z] to confirm, [X] for no label, or [C] to mark as hard negative."
-            )
-            return (
-                f"Uncertain ({round(conf * 100)}%)",
-                f"Confirm {rec.class_name} [Z], Skip [X], or Not [C]",
-                uncertain_diag,
-                "info",
-            )
-
-        # Labeled bout in Groups mode
-        if self._mode == "subtypes":
-            c_feats = emb.cluster_top_features.get(cid, [])
-            c_desc = (
-                ", ".join(f"{_plain_feature_label(n, 20)} ({z:+.1f} SD)" for n, z in c_feats[:2])
-                if c_feats
-                else feat_snippet
-            )
-            if votes >= 3 or float(diag.outlier_scores[b_idx]) >= 0.78:
-                return (
-                    f"Outlier ({votes}/5) • G{cid}",
-                    "Play Clip to Inspect",
-                    f"Kinematic outlier ({votes}/5 metrics) in Group {cid}. "
-                    f"Deviates most on {feat_snippet}.",
-                    "warn",
-                )
-            return (
-                f"Group {cid}",
-                f"Group profile: {c_desc[:42]}",
-                f"Assigned to behavioral Group {cid} (of {emb.optimal_k}). "
-                f"Defining kinematics: {c_desc}.",
-                "ok",
-            )
-
-        # Labeled bout in Audit mode
-        mc_alt = oof_alt or knn_alt
-        if conf >= 0.65:
-            target_lbl = mc_alt if mc_alt else (opp_name if rec.is_positive else beh)
-            target_key = "C" if target_lbl == opp_name else "Z"
-            fix_hint = (
-                f"Assign {target_lbl} [Z] or {opp_name} [C]"
-                if (self._report.is_multiclass and rec.is_positive and target_lbl != opp_name)
-                else f"Switch to {target_lbl} [{target_key}]"
-            )
-            return (
-                f"Likely Mislabel ({round(conf * 100)}%)",
-                fix_hint,
-                f"Likely mislabeled ({round(conf * 100)}% disagreement) \u2014 out-of-fold classifier "
-                f"and {round(knn_dis * 7)}/7 similar bouts indicate {target_lbl}. "
-                f"{fix_hint}, clear [X], or keep {rec.class_name}.",
-                "error",
-            )
-        if trim is not None and trans >= 0.50:
-            keep_key = "Z" if rec.is_positive else "C"
-            return (
-                "Trim Boundary",
-                f"Trim to {trim[0]}\u2013{trim[1]} [T]",
-                f"Sloppy start/end boundary \u2014 frames outside {trim[0]}\u2013{trim[1]} match the opposite state. "
-                f"Press [T] to trim cleanly to {trim[0]}\u2013{trim[1]}, or [{keep_key}] to keep as-is.",
-                "warn",
-            )
-        if split_f is not None and trans >= 0.50:
-            keep_key = "Z" if rec.is_positive else "C"
-            return (
-                "Chimeric Bout",
-                f"Split @ frame {split_f}",
-                f"Merged two-state bout \u2014 behavior shifts sharply near frame {split_f}. "
-                f"Click Split to separate at frame {split_f}, or [{keep_key}] to keep as-is.",
-                "warn",
-            )
-        if conf >= 0.55:
-            target_lbl = mc_alt if mc_alt else (opp_name if rec.is_positive else beh)
-            return (
-                f"Borderline ({round(conf * 100)}%)",
-                f"Keep {rec.class_name} or Switch ({target_lbl})",
-                f"Borderline grey-zone bout ({round(conf * 100)}% classifier doubt; nearest class: {target_lbl}). "
-                f"Play clip [Space] to keep {rec.class_name} or switch to {target_lbl}.",
-                "warn",
-            )
-        if votes >= 4:
-            keep_key = "Z" if rec.is_positive else "C"
-            return (
-                f"Outlier ({votes}/5)",
-                f"Keep [{keep_key}] after verifying clip",
-                f"Unusual posture/kinematics ({votes}/5 outlier votes: {feat_snippet}), "
-                f"though classifier agrees with the label. Play clip [Space] and press [{keep_key}] to keep.",
-                "warn",
-            )
-        return (
-            "Clean",
-            "No change needed",
-            f"Consistent {rec.class_name} bout ({round((1.0 - conf) * 100)}% out-of-fold agreement, Group {cid}).",
-            "ok",
+        return describe_bout_issue(
+            rec,
+            b_idx,
+            self._report.diagnostics,
+            self._report.embedding,
+            mode=self._mode,
+            is_multiclass=self._report.is_multiclass,
+            report_behavior=self._report.behavior,
+            saved_note=self._saved_notes_by_bout[rec.bout_id] if has_saved_note else None,
+            is_unlabeled=rec.bout_id in self._unlabeled_bout_ids,
+            fps_for_video=self._video_fps,
         )
 
     # ------------------------------------------------------------------
