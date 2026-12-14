@@ -179,6 +179,15 @@ from .theme import (
     make_color_dot_icon,
     make_monochrome_svg_icon,
 )
+from .triage_queue import (
+    QueueFilterMode,
+    bout_in_queue_tab,
+    bout_matches_search_query,
+    matches_selection_filter,
+    mode_eligible_indices,
+    queue_indices,
+    queue_tab_counts,
+)
 from .widgets import (
     ActiveFilterChipsBar,
     BoutInspectorCard,
@@ -214,7 +223,6 @@ class _SortableTableItem(QtWidgets.QTableWidgetItem):
         return self.text().lower() < other.text().lower()
 
 
-QueueFilterMode = Literal["needs_review", "label_edges", "all", "reviewed"]
 VideoQuickPillMode = Literal["all", "high_frames", "high_bouts", "zero_all", "any_outlier"]
 ScatterDragMode = Literal["box", "lasso", "zoom"]
 InspectorViewMode = Literal["prob", "feat", "pose", "clusters"]
@@ -5931,36 +5939,14 @@ class BaleDialog(QtWidgets.QDialog):
         """Indices eligible for the active workflow's triage queue."""
         if self._report is None:
             return []
-        records = self._report.feature_matrix.records
-        single_beh = self._selected_single_behavior()
-        out: list[int] = []
-        for i, r in enumerate(records):
-            if r.bout_id in self._deleted_bout_ids:
-                continue
-            if self._mode == "predict":
-                # Only predicted bouts (including predictions promoted in-session) belong here
-                if getattr(r, "origin_source", r.source) != "predicted":
-                    continue
-                if single_beh is not None:
-                    orig_beh = getattr(r, "origin_behavior", "") or r.behavior
-                    if orig_beh != single_beh:
-                        continue
-                out.append(i)
-            else:
-                if r.source != "labeled":
-                    continue
-                if (
-                    single_beh is not None
-                    and self._report.is_multiclass
-                    and r.behavior not in (single_beh, MULTICLASS_NONE_BEHAVIOR)
-                ):
-                    continue
-                out.append(i)
-        if self._mode == "subtypes" and self._effective_subtype_scope() == "pos_only" and out:
-            pos_out = [i for i in out if records[i].is_positive]
-            if pos_out:
-                return pos_out
-        return out
+        return mode_eligible_indices(
+            self._report.feature_matrix.records,
+            mode=self._mode,
+            deleted_ids=self._deleted_bout_ids,
+            single_behavior=self._selected_single_behavior(),
+            is_multiclass=self._report.is_multiclass,
+            subtype_scope=self._effective_subtype_scope(),
+        )
 
     def _bout_matches_class_filter(self, b_idx: int) -> bool:
         """Return whether bout index `b_idx` satisfies `self._selected_class_filters`."""
@@ -5997,16 +5983,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _bout_matches_selection_filter(self, b_idx: int, cohort_set: set[int]) -> bool:
         """Return whether bout `b_idx` satisfies Selected vs Unselected cohort visibility."""
-        if not cohort_set:
-            return True
-        active = (
-            self._selected_cohort_filters
-            if self._selected_cohort_filters is not None
-            else {"selected"}
-        )
-        if not active:
-            return False
-        return ("selected" in active) if (b_idx in cohort_set) else ("unselected" in active)
+        return matches_selection_filter(b_idx, cohort_set, self._selected_cohort_filters)
 
     def _class_filtered_indices(self) -> list[int]:
         """Return mode-eligible bout indices restricted by active Class, Status, and Hashtag filters."""
@@ -6024,35 +6001,18 @@ class BaleDialog(QtWidgets.QDialog):
         if not q or self._report is None:
             return True
         r = self._report.feature_matrix.records[b_idx]
-        emb = self._report.embedding
         anim_txt = self._animal_display_text(r.video, r.identity).lower()
-        anim_num = anim_txt.removeprefix("animal ").strip()
         anns = self._bout_matching_comment_annotations(r)
         comment_txt = build_comment_search_text(anns) if anns else ""
-        if (
-            q in r.video.lower()
-            or q in _short_video_name(r.video).lower()
-            or q in anim_txt
-            or q == anim_num
-            or q == str(r.identity)
-            or q in f"c{int(emb.cluster_labels[b_idx])}"
-            or (comment_txt and q in comment_txt)
-        ):
-            return True
-
-        is_unlbl = self._is_bout_unlabeled(r, self._unlabeled_bout_ids)
-        if is_unlbl:
-            return q in ("no label", "unlabeled")
-        cls_l = r.class_name.lower()
-        if cls_l.startswith("not-"):
-            return (
-                (q.startswith("not") and q in cls_l)
-                or "not-" in q
-                or q in ("neg", "negative", "-")
-            )
-        if r.class_name == MULTICLASS_NONE_BEHAVIOR:
-            return q in "none" or q in ("neg", "negative", "-")
-        return q in cls_l or q in ("pos", "positive", "+")
+        return bout_matches_search_query(
+            r,
+            q,
+            short_name=_short_video_name(r.video),
+            animal_text=anim_txt,
+            cluster_label=int(self._report.embedding.cluster_labels[b_idx]),
+            comment_text=comment_txt,
+            is_unlabeled=self._is_bout_unlabeled(r, self._unlabeled_bout_ids),
+        )
 
     def _scatter_backdrop_indices(self) -> list[int]:
         """Non-interactive human-labeled context dots plotted behind predictions in Predict mode."""
@@ -6120,47 +6080,35 @@ class BaleDialog(QtWidgets.QDialog):
         """Return whether bout index `b_idx` belongs to the active queue tab (`To Do` / `Done` / `All`)."""
         if self._report is None:
             return False
-        rec = self._report.feature_matrix.records[b_idx]
-        if self._queue_filter == "needs_review":
-            return self._bout_needs_review(b_idx) or (
-                rec.bout_id in self._pinned_needs_review_bout_ids
-                and rec.bout_id not in self._deleted_bout_ids
-            )
-        if self._queue_filter == "reviewed":
-            return rec.bout_id in self._reviewed_bout_ids
-        return True
+        return bout_in_queue_tab(
+            self._report.feature_matrix.records[b_idx],
+            b_idx,
+            self._report.diagnostics,
+            queue_filter=self._queue_filter,
+            mode=self._mode,
+            reviewed_ids=self._reviewed_bout_ids,
+            deleted_ids=self._deleted_bout_ids,
+            pinned_ids=self._pinned_needs_review_bout_ids,
+        )
 
     def _filtered_bout_indices(self) -> list[int]:
+        """Return the bouts the triage queue shows, in display order."""
         eligible = self._class_filtered_indices()
         if not eligible or self._report is None:
             return []
-
-        if self._lasso_selected_indices:
-            active_sel = (
-                self._selected_cohort_filters
-                if self._selected_cohort_filters is not None
-                else {"selected"}
-            )
-            if active_sel == {"selected"}:
-                eligible_set = set(eligible)
-                pool = [i for i in self._lasso_selected_indices if i in eligible_set]
-            else:
-                cohort_set = set(self._lasso_selected_indices)
-                pool = [i for i in eligible if self._bout_matches_selection_filter(i, cohort_set)]
-        elif self._queue_filter in ("needs_review", "reviewed"):
-            pool = [i for i in eligible if self._bout_matches_active_queue_tab(i)]
-        else:
-            pool = list(eligible)
-
-        q = self.search_input.text().strip().lower()
-        if q:
-            pool = [i for i in pool if self._bout_matches_search_query(i, q)]
-
-        if not self._lasso_selected_indices:
-            pool.sort(key=self._bout_priority_score, reverse=True)
-        return pool
+        return queue_indices(
+            eligible,
+            lasso_indices=self._lasso_selected_indices,
+            cohort_filters=self._selected_cohort_filters,
+            queue_filter=self._queue_filter,
+            query=self.search_input.text().strip().lower(),
+            in_queue_tab=self._bout_matches_active_queue_tab,
+            matches_query=self._bout_matches_search_query,
+            priority=self._bout_priority_score,
+        )
 
     def _update_queue_filter_counts(self) -> None:
+        """Refresh the filter buttons and the To Do / Done / All tab counts."""
         self._refresh_category_filter_buttons()
         eligible = self._class_filtered_indices()
         if self._report is None:
@@ -6168,12 +6116,15 @@ class BaleDialog(QtWidgets.QDialog):
             self.qf_done_btn.setText("Done (0)")
             self.qf_all_btn.setText("All (0)")
             return
-        records = self._report.feature_matrix.records
-        n_needs = sum(1 for i in eligible if self._bout_needs_review(i))
-        n_done = sum(1 for i in eligible if records[i].bout_id in self._reviewed_bout_ids)
+        n_needs, n_done, n_all = queue_tab_counts(
+            eligible,
+            self._report.feature_matrix.records,
+            needs_review=self._bout_needs_review,
+            reviewed_ids=self._reviewed_bout_ids,
+        )
         self.qf_needs_btn.setText(f"To Do ({n_needs})")
         self.qf_done_btn.setText(f"Done ({n_done})")
-        self.qf_all_btn.setText(f"All ({len(eligible)})")
+        self.qf_all_btn.setText(f"All ({n_all})")
 
     def _populate_table_row(
         self,
