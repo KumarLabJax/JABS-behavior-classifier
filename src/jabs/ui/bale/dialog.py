@@ -120,6 +120,24 @@ from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.user_guide_dialog import UserGuideDialog
 from .batch_dialog import BatchLabelConfirmDialog
 from .bout_diagnosis import BoutIssue, describe_bout_issue
+from .category_filters import (
+    category_filter_spec,
+    class_chip_summary,
+    class_filter_rows,
+    cohort_chip_summary,
+    has_active_category_filter,
+    normalize_class_selection,
+    normalize_cohort_selection,
+    normalize_state_selection,
+    selection_filter_rows,
+    state_chip_summary,
+    state_filter_rows,
+    tag_chip_summary,
+    tag_filter_rows,
+    toggled_selection,
+    video_tag_chip_text,
+    video_tag_filter_spec,
+)
 from .display_labels import CAGE_DATE_RE as _CAGE_DATE_RE
 from .display_labels import CLUSTER_PALETTE as _CLUSTER_PALETTE
 from .display_labels import VIDEO_BUCKET_SEVERITY as _VIDEO_BUCKET_SEVERITY
@@ -4145,17 +4163,7 @@ class BaleDialog(QtWidgets.QDialog):
         if self._report is not None:
             eligible = self._mode_eligible_indices()
             if self._selected_class_filters is not None:
-                class_rows = self._available_class_rows(eligible)
-                sel_names = [str(r["short"]) for r in class_rows if r["checked"]]
-                cls_summary = (
-                    "None"
-                    if not sel_names
-                    else (
-                        " + ".join(sel_names)
-                        if len(sel_names) <= 2
-                        else f"{len(sel_names)} classes"
-                    )
-                )
+                cls_summary = class_chip_summary(self._available_class_rows(eligible))
                 chips.append(
                     (
                         f"✕ Class: {cls_summary}",
@@ -4164,17 +4172,7 @@ class BaleDialog(QtWidgets.QDialog):
                     )
                 )
             if self._selected_state_filters is not None:
-                state_rows = self._available_state_rows(eligible)
-                sel_states = [str(r["short"]) for r in state_rows if r["checked"]]
-                st_summary = (
-                    "None"
-                    if not sel_states
-                    else (
-                        " + ".join(sel_states)
-                        if len(sel_states) <= 2
-                        else f"{len(sel_states)} states"
-                    )
-                )
+                st_summary = state_chip_summary(self._available_state_rows(eligible))
                 chips.append(
                     (
                         f"✕ Status: {st_summary}",
@@ -4185,18 +4183,7 @@ class BaleDialog(QtWidgets.QDialog):
             if self._selected_tag_filters is not None:
                 tag_rows = self._available_tag_rows(eligible)
                 if tag_rows:
-                    sel_tags = [str(r["short"]) for r in tag_rows if r["checked"]]
-                    real_keys = {
-                        str(r["key"]) for r in tag_rows if str(r["key"]) != UNTAGGED_FILTER_KEY
-                    }
-                    if not sel_tags:
-                        tag_summary = "None"
-                    elif real_keys and self._selected_tag_filters == real_keys:
-                        tag_summary = "Any Tag"
-                    elif len(sel_tags) <= 2:
-                        tag_summary = " + ".join(sel_tags)
-                    else:
-                        tag_summary = f"{len(sel_tags)} tags"
+                    tag_summary = tag_chip_summary(tag_rows, self._selected_tag_filters)
                     chips.append(
                         (
                             f"✕ Tags: {tag_summary}",
@@ -4209,9 +4196,7 @@ class BaleDialog(QtWidgets.QDialog):
                 and self._selected_cohort_filters is not None
                 and self._selected_cohort_filters != {"selected"}
             ):
-                coh_rows = self._available_selection_rows(eligible)
-                sel_coh = [str(r["short"]) for r in coh_rows if r["checked"]]
-                coh_summary = " + ".join(sel_coh) if sel_coh else "None"
+                coh_summary = cohort_chip_summary(self._available_selection_rows(eligible))
                 chips.append(
                     (
                         f"✕ Cohort: {coh_summary}",
@@ -4487,87 +4472,16 @@ class BaleDialog(QtWidgets.QDialog):
         """Build ordered Behavior Class rows with live counts for `eligible` bouts."""
         if self._report is None:
             return []
-        beh_cmap = self._behavior_color_hex_map()
-        counts: dict[str, int] = {}
-        for gi in eligible:
-            ck = self._bout_class_key(gi)
-            counts[ck] = counts.get(ck, 0) + 1
-
-        include_all_mc = self._is_all_multiclass_view()
-        selected_classes = self._selected_class_filters
-        hide_neg_row = (
-            self._mode == "subtypes"
-            and self._effective_subtype_scope() == "pos_only"
-            and counts.get("neg", 0) == 0
+        return class_filter_rows(
+            (self._bout_class_key(gi) for gi in eligible),
+            mode=self._mode,
+            subtype_scope=self._effective_subtype_scope(),
+            all_multiclass_view=self._is_all_multiclass_view(),
+            behavior=self._selected_single_behavior() or self._report.behavior,
+            is_multiclass=self._report.is_multiclass,
+            behavior_colors=self._behavior_color_hex_map(),
+            selected=self._selected_class_filters,
         )
-        rows: list[dict[str, Any]] = []
-        if include_all_mc:
-            cls_keys = sorted(k for k in counts if k.startswith("class:"))
-            for k in cls_keys:
-                cname = k.split(":", 1)[1]
-                n = counts.get(k, 0)
-                rows.append(
-                    {
-                        "key": k,
-                        "label": f"● {cname} ({n})",
-                        "short": cname,
-                        "count": n,
-                        "color": beh_cmap.get(cname, "#1E40AF"),
-                        "checked": selected_classes is None or k in selected_classes,
-                    }
-                )
-            if not hide_neg_row:
-                n_neg = counts.get("neg", 0)
-                rows.append(
-                    {
-                        "key": "neg",
-                        "label": f"- None ({n_neg})",
-                        "short": "None",
-                        "count": n_neg,
-                        "color": "#377EB8",
-                        "checked": selected_classes is None or "neg" in selected_classes,
-                    }
-                )
-        else:
-            beh = self._selected_single_behavior() or self._report.behavior
-            neg_lbl = "None" if self._report.is_multiclass else f"Not-{beh}"
-            n_pos = counts.get("pos", 0)
-            n_neg = counts.get("neg", 0)
-            rows.append(
-                {
-                    "key": "pos",
-                    "label": f"+ {beh} ({n_pos})",
-                    "short": f"+ {beh}",
-                    "count": n_pos,
-                    "color": beh_cmap.get(beh, "#1E40AF"),
-                    "checked": selected_classes is None or "pos" in selected_classes,
-                }
-            )
-            if not hide_neg_row:
-                rows.append(
-                    {
-                        "key": "neg",
-                        "label": f"- {neg_lbl} ({n_neg})",
-                        "short": f"- {neg_lbl}",
-                        "count": n_neg,
-                        "color": "#475569",
-                        "checked": selected_classes is None or "neg" in selected_classes,
-                    }
-                )
-
-        n_unlbl = counts.get("unlabeled", 0)
-        if n_unlbl > 0:
-            rows.append(
-                {
-                    "key": "unlabeled",
-                    "label": f"○ No Label ({n_unlbl})",
-                    "short": "No Label",
-                    "count": n_unlbl,
-                    "color": "#64748B",
-                    "checked": selected_classes is None or "unlabeled" in selected_classes,
-                }
-            )
-        return rows
 
     def _sanitize_class_filters(self, eligible: list[int]) -> None:
         """Drop stale or invalid keys from `_selected_class_filters`, resetting to `all` if none stay valid."""
@@ -4578,85 +4492,25 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         valid_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
-        kept = self._selected_class_filters & valid_keys
-        if not kept or (valid_keys and kept >= valid_keys):
-            self._selected_class_filters = None
-        else:
-            self._selected_class_filters = kept
+        self._selected_class_filters = normalize_class_selection(
+            self._selected_class_filters, valid_keys
+        )
 
     def _available_state_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
         """Build disjoint Status/Category rows matching legend categories with live counts."""
         if self._report is None:
             return []
-        counts: dict[str, int] = {}
-        for gi in eligible:
-            sk = self._bout_state_key(gi)
-            counts[sk] = counts.get(sk, 0) + 1
-
-        selected_states = self._selected_state_filters
-        if self._mode == "predict":
-            defs = [
-                ("predicted", "◆ Predicted", "Predicted", "#D97706"),
-                ("label_edge", "▲ Label Edge", "Label Edge", "#6D28D9"),
-                ("flagged", "◉ Flagged (Priority)", "Flagged", "#B91C1C"),
-                ("reviewed", "✓ Reviewed", "Reviewed", "#15803D"),
-            ]
-        elif self._mode == "audit":
-            defs = [
-                ("unreviewed", "○ Unreviewed", "Unreviewed", "#334155"),
-                ("flagged", "◉ Flagged (Priority)", "Flagged", "#B91C1C"),
-                ("reviewed", "✓ Reviewed", "Reviewed", "#15803D"),
-            ]
-        else:
-            defs = [
-                ("unreviewed", "○ Unreviewed", "Unreviewed", "#334155"),
-                ("reviewed", "✓ Reviewed", "Reviewed", "#15803D"),
-            ]
-        rows: list[dict[str, Any]] = []
-        for key, lbl, short, col in defs:
-            n = counts.get(key, 0)
-            rows.append(
-                {
-                    "key": key,
-                    "label": f"{lbl} ({n})",
-                    "short": short,
-                    "count": n,
-                    "color": col,
-                    "checked": selected_states is None or key in selected_states,
-                }
-            )
-        return rows
+        return state_filter_rows(
+            (self._bout_state_key(gi) for gi in eligible),
+            mode=self._mode,
+            selected=self._selected_state_filters,
+        )
 
     def _available_selection_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
         """Build Selected vs Unselected rows when a Box/Lasso/Quick-Select cohort is active."""
-        if not self._lasso_selected_indices:
-            return []
-        cohort_set = set(self._lasso_selected_indices)
-        n_sel = sum(1 for gi in eligible if gi in cohort_set)
-        n_unsel = len(eligible) - n_sel
-        active = (
-            self._selected_cohort_filters
-            if self._selected_cohort_filters is not None
-            else {"selected"}
+        return selection_filter_rows(
+            eligible, self._lasso_selected_indices, self._selected_cohort_filters
         )
-        return [
-            {
-                "key": "selected",
-                "label": f"◎ Selected ({n_sel})",
-                "short": "Selected",
-                "count": n_sel,
-                "color": "#1D4ED8",
-                "checked": "selected" in active,
-            },
-            {
-                "key": "unselected",
-                "label": f"○ Unselected ({n_unsel})",
-                "short": "Unselected",
-                "count": n_unsel,
-                "color": "#475569",
-                "checked": "unselected" in active,
-            },
-        ]
 
     def _video_comment_annotations_for(
         self, video_name: str | None
@@ -4695,30 +4549,9 @@ class BaleDialog(QtWidgets.QDialog):
         selected_tags: set[str] | None,
     ) -> list[dict[str, Any]]:
         """Format counted comment tags and untagged count into filter-menu row dicts."""
-        if not counts:
-            return []
-        rows: list[dict[str, Any]] = [
-            {
-                "key": tag,
-                "label": f"#{tag} ({cnt})",
-                "short": f"#{tag}",
-                "count": cnt,
-                "color": colors.get(tag, DEFAULT_TAG_COLOR),
-                "checked": selected_tags is None or tag in selected_tags,
-            }
-            for tag, cnt in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        ]
-        rows.append(
-            {
-                "key": UNTAGGED_FILTER_KEY,
-                "label": f"(No Tag / Comment) ({untagged_cnt})",
-                "short": "Untagged",
-                "count": untagged_cnt,
-                "color": INK_SECONDARY,
-                "checked": selected_tags is None or UNTAGGED_FILTER_KEY in selected_tags,
-            }
+        return tag_filter_rows(
+            counts, colors, untagged_cnt, selected_tags, untagged_color=INK_SECONDARY
         )
-        return rows
 
     def _available_tag_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
         """Build Hashtags & Comments rows across ``eligible`` bouts; empty if none exist."""
@@ -4752,16 +4585,12 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _has_active_category_filter(self) -> bool:
         """Return whether any Class, Status, Hashtag, or Cohort Selection override filter is active."""
-        has_cohort_override = bool(
-            self._lasso_selected_indices
-            and self._selected_cohort_filters is not None
-            and self._selected_cohort_filters != {"selected"}
-        )
-        return bool(
-            self._selected_class_filters is not None
-            or self._selected_state_filters is not None
-            or self._selected_tag_filters is not None
-            or has_cohort_override
+        return has_active_category_filter(
+            has_cohort=bool(self._lasso_selected_indices),
+            class_filters=self._selected_class_filters,
+            state_filters=self._selected_state_filters,
+            tag_filters=self._selected_tag_filters,
+            cohort_filters=self._selected_cohort_filters,
         )
 
     def _build_category_filter_spec(self) -> dict[str, Any]:
@@ -4781,118 +4610,19 @@ class BaleDialog(QtWidgets.QDialog):
         state_rows = self._available_state_rows(eligible)
         tag_rows = self._sanitize_tag_filters(eligible)
         sel_rows = self._available_selection_rows(eligible)
-
-        sections: list[dict[str, Any]] = [
-            {
-                "group": "class",
-                "title": "BEHAVIOR CLASS",
-                "all_label": "All",
-                "is_default": self._selected_class_filters is None,
-                "rows": class_rows,
-            },
-            {
-                "group": "state",
-                "title": "STATUS / CATEGORY",
-                "all_label": "All",
-                "is_default": self._selected_state_filters is None,
-                "rows": state_rows,
-            },
-        ]
-        if tag_rows:
-            real_tag_keys = {
-                str(r["key"]) for r in tag_rows if str(r["key"]) != UNTAGGED_FILTER_KEY
-            }
-            has_untagged = any(
-                str(r["key"]) == UNTAGGED_FILTER_KEY and int(r["count"]) > 0 for r in tag_rows
-            )
-            sections.append(
-                {
-                    "group": "tag",
-                    "title": "HASHTAGS & COMMENTS",
-                    "all_label": "All",
-                    "extra_label": "Any Tag",
-                    "extra_enabled": bool(real_tag_keys)
-                    and has_untagged
-                    and (self._selected_tag_filters != real_tag_keys),
-                    "is_default": self._selected_tag_filters is None,
-                    "rows": tag_rows,
-                }
-            )
-        if sel_rows:
-            is_sel_both = self._selected_cohort_filters == {"selected", "unselected"}
-            sections.append(
-                {
-                    "group": "selection",
-                    "title": "SELECTION COHORT",
-                    "all_label": "Both",
-                    "is_default": is_sel_both,
-                    "rows": sel_rows,
-                }
-            )
-
-        n_shown = len(self._filtered_bout_indices())
-        is_filtered = self._has_active_category_filter()
-
-        parts: list[str] = []
-        tip_lines: list[str] = []
-        if self._selected_class_filters is not None:
-            sel_names = [str(r["short"]) for r in class_rows if r["checked"]]
-            if not sel_names:
-                parts.append("No Class")
-                tip_lines.append("Classes: None checked")
-            else:
-                parts.append(
-                    " + ".join(sel_names) if len(sel_names) <= 2 else f"{len(sel_names)} Classes"
-                )
-                tip_lines.append("Classes: " + ", ".join(sel_names))
-        if self._selected_state_filters is not None:
-            sel_states = [str(r["short"]) for r in state_rows if r["checked"]]
-            if not sel_states:
-                parts.append("No Status")
-                tip_lines.append("Status: None checked")
-            else:
-                parts.append(
-                    " + ".join(sel_states) if len(sel_states) <= 2 else f"{len(sel_states)} States"
-                )
-                tip_lines.append("Status: " + ", ".join(sel_states))
-        if self._selected_tag_filters is not None and tag_rows:
-            sel_tags = [str(r["short"]) for r in tag_rows if r["checked"]]
-            if not sel_tags:
-                parts.append("No Tags")
-                tip_lines.append("Tags: None checked")
-            else:
-                parts.append(
-                    " + ".join(sel_tags) if len(sel_tags) <= 2 else f"{len(sel_tags)} Tags"
-                )
-                tip_lines.append("Tags: " + ", ".join(sel_tags))
-        if (
-            sel_rows
-            and self._selected_cohort_filters is not None
-            and self._selected_cohort_filters != {"selected"}
-        ):
-            sel_coh = [str(r["short"]) for r in sel_rows if r["checked"]]
-            if not sel_coh:
-                parts.append("No Cohort")
-                tip_lines.append("Cohort: None checked")
-            else:
-                parts.append(" + ".join(sel_coh))
-                tip_lines.append("Cohort: " + ", ".join(sel_coh))
-
-        if parts:
-            btn_text = f"Filter ({len(parts)}) ▾"
-            tip = "\n".join(tip_lines) + f"\nShowing {n_shown} / {len(eligible)} bouts"
-        else:
-            btn_text = "Filter ▾"
-            tip = f"Filter by behavior class or flag\nShowing {n_shown} / {len(eligible)} bouts"
-
-        return {
-            "sections": sections,
-            "n_shown": n_shown,
-            "n_eligible": len(eligible),
-            "is_filtered": is_filtered,
-            "button_text": btn_text,
-            "tooltip": tip,
-        }
+        return category_filter_spec(
+            class_rows,
+            state_rows,
+            tag_rows,
+            sel_rows,
+            class_filters=self._selected_class_filters,
+            state_filters=self._selected_state_filters,
+            tag_filters=self._selected_tag_filters,
+            cohort_filters=self._selected_cohort_filters,
+            n_shown=len(self._filtered_bout_indices()),
+            n_eligible=len(eligible),
+            is_filtered=self._has_active_category_filter(),
+        )
 
     def _refresh_category_filter_buttons(self) -> None:
         """Synchronize the Table Filter button label, open menu state, and active filter chips."""
@@ -4961,14 +4691,9 @@ class BaleDialog(QtWidgets.QDialog):
                         eligible = self._mode_eligible_indices()
                 if self._report is not None:
                     all_cls_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
-                    if not norm_cls:
-                        self._selected_class_filters = set()
-                    else:
-                        kept_cls = norm_cls & all_cls_keys
-                        if not kept_cls or (all_cls_keys and kept_cls >= all_cls_keys):
-                            self._selected_class_filters = None
-                        else:
-                            self._selected_class_filters = kept_cls
+                    self._selected_class_filters = normalize_class_selection(
+                        norm_cls, all_cls_keys
+                    )
                 else:
                     self._selected_class_filters = norm_cls
 
@@ -4979,10 +4704,7 @@ class BaleDialog(QtWidgets.QDialog):
                 norm_st = set(states)
                 if self._report is not None:
                     all_st_keys = {str(r["key"]) for r in self._available_state_rows(eligible)}
-                    if all_st_keys and norm_st >= all_st_keys:
-                        self._selected_state_filters = None
-                    else:
-                        self._selected_state_filters = norm_st
+                    self._selected_state_filters = normalize_state_selection(norm_st, all_st_keys)
                 else:
                     self._selected_state_filters = norm_st
 
@@ -4990,8 +4712,7 @@ class BaleDialog(QtWidgets.QDialog):
             if selection is None:
                 self._selected_cohort_filters = None
             else:
-                norm_sel = set(selection)
-                self._selected_cohort_filters = None if norm_sel == {"selected"} else norm_sel
+                self._selected_cohort_filters = normalize_cohort_selection(set(selection))
 
         if tags is not _FILTER_UNSET:
             if tags is None:
@@ -5038,15 +4759,7 @@ class BaleDialog(QtWidgets.QDialog):
         eligible = self._mode_eligible_indices() if self._report is not None else []
         if group == "class":
             all_keys = {str(r["key"]) for r in self._available_class_rows(eligible)}
-            cur = (
-                set(all_keys)
-                if self._selected_class_filters is None
-                else set(self._selected_class_filters)
-            )
-            if checked:
-                cur.add(key)
-            else:
-                cur.discard(key)
+            cur = toggled_selection(self._selected_class_filters, all_keys, key, checked)
             self._set_category_filters(
                 classes=cur,
                 redraw=True,
@@ -5054,38 +4767,14 @@ class BaleDialog(QtWidgets.QDialog):
             )
         elif group == "state":
             all_keys = {str(r["key"]) for r in self._available_state_rows(eligible)}
-            cur = (
-                set(all_keys)
-                if self._selected_state_filters is None
-                else set(self._selected_state_filters)
-            )
-            if checked:
-                cur.add(key)
-            else:
-                cur.discard(key)
+            cur = toggled_selection(self._selected_state_filters, all_keys, key, checked)
             self._set_category_filters(states=cur, redraw=True)
         elif group == "tag":
             all_keys = {str(r["key"]) for r in self._available_tag_rows(eligible)}
-            cur = (
-                set(all_keys)
-                if self._selected_tag_filters is None
-                else set(self._selected_tag_filters)
-            )
-            if checked:
-                cur.add(key)
-            else:
-                cur.discard(key)
+            cur = toggled_selection(self._selected_tag_filters, all_keys, key, checked)
             self._set_category_filters(tags=cur, redraw=True)
         elif group == "selection":
-            cur = (
-                {"selected"}
-                if self._selected_cohort_filters is None
-                else set(self._selected_cohort_filters)
-            )
-            if checked:
-                cur.add(key)
-            else:
-                cur.discard(key)
+            cur = toggled_selection(self._selected_cohort_filters, {"selected"}, key, checked)
             self._set_category_filters(selection=cur, redraw=True)
 
     def _on_filter_item_soloed(self, group: str, key: str) -> None:
@@ -11770,23 +11459,6 @@ class BaleDialog(QtWidgets.QDialog):
         )
         tag_rows = self._available_video_tag_rows(effective_tags)
 
-        real_tag_keys = {str(r["key"]) for r in tag_rows if str(r["key"]) != UNTAGGED_FILTER_KEY}
-        has_untagged = any(
-            str(r["key"]) == UNTAGGED_FILTER_KEY and int(r["count"]) > 0 for r in tag_rows
-        )
-        sections = [
-            {
-                "group": "vtag",
-                "title": "HASHTAGS & COMMENTS",
-                "all_label": "All",
-                "extra_label": "Any Tag",
-                "extra_enabled": bool(real_tag_keys)
-                and has_untagged
-                and (effective_tags != real_tag_keys),
-                "is_default": effective_tags is None,
-                "rows": tag_rows,
-            }
-        ]
         n_eligible = len(
             self._filter_video_records_with_seen(
                 self._video_report.records,
@@ -11798,42 +11470,9 @@ class BaleDialog(QtWidgets.QDialog):
             )
         )
         n_shown = len(self._filtered_video_records())
-        is_filtered = effective_tags is not None
-
-        if not is_filtered:
-            btn_text = "Tags ▾"
-            tip = (
-                f"Filter videos by JABS timeline #hashtags and comments\n"
-                f"Showing {n_shown} / {n_eligible} videos"
-            )
-        else:
-            sel_rows = [r for r in tag_rows if r["checked"]]
-            if not sel_rows:
-                btn_text = "Tags: None ▾"
-                tip = "No tags selected\nShowing 0 videos"
-            elif real_tag_keys and effective_tags == real_tag_keys:
-                btn_text = "Tags: Any Tag ▾"
-                tip = f"Tagged videos only\nShowing {n_shown} / {n_eligible} videos"
-            elif len(sel_rows) == 1:
-                btn_text = f"Tags: {sel_rows[0]['short']} ▾"
-                tip = f"Tag: {sel_rows[0]['short']}\nShowing {n_shown} / {n_eligible} videos"
-            else:
-                btn_text = f"Tags ({len(sel_rows)}) ▾"
-                tip = (
-                    "Tags: "
-                    + ", ".join(str(r["short"]) for r in sel_rows)
-                    + f"\nShowing {n_shown} / {n_eligible} videos"
-                )
-
-        return {
-            "sections": sections,
-            "n_shown": n_shown,
-            "n_eligible": n_eligible,
-            "unit_label": "videos",
-            "is_filtered": is_filtered,
-            "button_text": btn_text,
-            "tooltip": tip,
-        }
+        return video_tag_filter_spec(
+            tag_rows, effective_tags, n_shown=n_shown, n_eligible=n_eligible
+        )
 
     def _refresh_video_tag_filter_button(self) -> None:
         """Show/hide ``Tags ▾``, sync active chip button, and refresh open tag popup."""
@@ -11858,17 +11497,9 @@ class BaleDialog(QtWidgets.QDialog):
         if not is_filtered or self._selected_video_tag_filters is None:
             clr_btn.setVisible(False)
         else:
-            rows = spec["sections"][0]["rows"]
-            real_keys = {str(r["key"]) for r in rows if str(r["key"]) != UNTAGGED_FILTER_KEY}
-            sel_rows = [r for r in rows if r["checked"]]
-            if not sel_rows:
-                chip_txt = "✕ Tags: None"
-            elif real_keys and self._selected_video_tag_filters == real_keys:
-                chip_txt = "✕ Any Tag"
-            elif len(sel_rows) == 1:
-                chip_txt = f"✕ {sel_rows[0]['short']}"
-            else:
-                chip_txt = f"✕ Tags ({len(sel_rows)})"
+            chip_txt = video_tag_chip_text(
+                spec["sections"][0]["rows"], self._selected_video_tag_filters
+            )
             clr_btn.setText(chip_txt)
             clr_btn.setVisible(True)
 
@@ -11887,15 +11518,7 @@ class BaleDialog(QtWidgets.QDialog):
     def _on_video_tag_item_toggled(self, _group: str, key: str, checked: bool) -> None:
         """Toggle a `#tag` or untagged entry in the Videos `#Tags` filter."""
         all_keys = {str(r["key"]) for r in self._available_video_tag_rows()}
-        cur = (
-            set(all_keys)
-            if self._selected_video_tag_filters is None
-            else set(self._selected_video_tag_filters)
-        )
-        if checked:
-            cur.add(key)
-        else:
-            cur.discard(key)
+        cur = toggled_selection(self._selected_video_tag_filters, all_keys, key, checked)
         self._apply_video_tag_filters(cur)
 
     def _on_video_tag_item_soloed(self, _group: str, key: str) -> None:
