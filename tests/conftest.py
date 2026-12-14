@@ -15,6 +15,11 @@ from jabs.pose_estimation import conversion_cache
 # watch the widgets.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+# Chromium's sandbox can't start in CI (Ubuntu 24.04's AppArmor blocks the user namespaces
+# it needs) or as root in a container, and QWebEngineView then blocks the main thread. The
+# tests only render HTML they generate, so the sandbox protects nothing here.
+os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
+
 _SAMPLE_POSE_V4 = Path(__file__).parent / "data" / "sample_pose_est_v4.h5"
 
 
