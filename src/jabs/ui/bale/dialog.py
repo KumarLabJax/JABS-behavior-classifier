@@ -220,6 +220,13 @@ from .triage_queue import (
     queue_indices,
     queue_tab_counts,
 )
+from .video_filters import (
+    matches_video_search,
+    video_filter_counts,
+    video_filter_relaxation,
+    video_filter_summary,
+)
+from .video_table import video_row_cells
 from .widgets import (
     ActiveFilterChipsBar,
     BoutInspectorCard,
@@ -1712,6 +1719,18 @@ def _get_busy_spinner_icons() -> list[QtGui.QIcon]:
 
     _BUSY_SPINNER_CACHE = (app_id, icons)
     return icons
+
+
+# Text alignment of the Videos table's numeric and flag columns, by column index.
+_VIDEO_COLUMN_ALIGNMENT: dict[int, Qt.AlignmentFlag] = {
+    2: Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+    3: Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+    4: Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+    5: Qt.AlignmentFlag.AlignCenter,
+    6: Qt.AlignmentFlag.AlignCenter,
+    7: Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+    8: Qt.AlignmentFlag.AlignCenter,
+}
 
 
 class BaleDialog(QtWidgets.QDialog):
@@ -11318,104 +11337,21 @@ class BaleDialog(QtWidgets.QDialog):
             self.videos_summary_lbl.setText("")
             return
 
-        recs = self._video_report.records
-        unlbl = self._video_unlabeled_only
-        src = self._video_source
-        vtags = self._selected_video_tag_filters
-        n_todo = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="all",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                unseen_only=True,
-                include_pinned=False,
-            )
+        counts = video_filter_counts(
+            self._video_report.records,
+            source=self._video_source,
+            unlabeled_only=self._video_unlabeled_only,
+            tags=self._selected_video_tag_filters,
+            unseen_only=self._video_unseen_only,
+            seen_videos=self._seen_videos_set(),
         )
-        self.video_todo_btn.setText(f"To Do ({n_todo})")
-
-        n_all = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="all",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-        n_hf = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="high_frames",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-        n_hb = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="high_bouts",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-        n_zero = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="zero_all",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-        n_out = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="any_outlier",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-        n_e3a = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="low_conf_pos",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-        n_e3b = len(
-            self._filter_video_records_with_seen(
-                recs,
-                preset="low_conf_none",
-                source=src,
-                unlabeled_only=unlbl,
-                tags=vtags,
-                include_pinned=False,
-            )
-        )
-
-        self.vf_all_btn.setText(f"All Videos ({n_all})")
-        self.vf_high_frames_btn.setText(f"Most Frames ({n_hf})")
-        self.vf_high_bouts_btn.setText(f"Most Bouts ({n_hb})")
-        self.vf_zero_btn.setText(f"Zero Beh ({n_zero})")
-        self.vf_outliers_btn.setText(f"Unusual Videos ({n_out})")
-
-        self.videos_summary_lbl.setText(
-            f"{_plural(n_all, 'video')} • {n_out} unusual • "
-            f"{n_e3a} uncertain • {n_e3b} possible misses • {n_zero} zero"
-        )
+        self.video_todo_btn.setText(f"To Do ({counts.todo})")
+        self.vf_all_btn.setText(f"All Videos ({counts.all})")
+        self.vf_high_frames_btn.setText(f"Most Frames ({counts.high_frames})")
+        self.vf_high_bouts_btn.setText(f"Most Bouts ({counts.high_bouts})")
+        self.vf_zero_btn.setText(f"Zero Beh ({counts.zero})")
+        self.vf_outliers_btn.setText(f"Unusual Videos ({counts.unusual})")
+        self.videos_summary_lbl.setText(video_filter_summary(counts))
 
     def _on_video_search_text_changed(self, text: str = "") -> None:
         if not text.strip() or not self.video_search_input.hasFocus():
@@ -11455,17 +11391,7 @@ class BaleDialog(QtWidgets.QDialog):
             include_pinned=True,
         )
         if q:
-            pool = [
-                r
-                for r in pool
-                if q
-                in (
-                    f"{r.video} {r.cage} {r.primary_bucket} "
-                    f"{_display_video_bucket(r.primary_bucket)} "
-                    + " ".join(r.outlier_tags)
-                    + (f" {r.comment_search_text}" if r.comment_search_text else "")
-                ).lower()
-            ]
+            pool = [r for r in pool if matches_video_search(r, q)]
         if self._video_lasso_selected:
             pool = [r for r in pool if r.video in self._video_lasso_selected]
         return pool
@@ -11789,203 +11715,33 @@ class BaleDialog(QtWidgets.QDialog):
             self.video_table.setRowCount(len(recs))
 
             for row_idx, rec in enumerate(recs):
-                short_vid = _short_video_name(rec.video)
-                # Col 0: Video (+ concise primary #hashtag badge when annotated)
-                vid_cell_txt = (
-                    f"{short_vid}  #{rec.comment_tags[0]}"
-                    + (f" +{len(rec.comment_tags) - 1}" if len(rec.comment_tags) > 1 else "")
-                    if rec.comment_tags
-                    else short_vid
-                )
-                it_vid = _SortableTableItem(
-                    vid_cell_txt, sort_key=(short_vid.lower(), rec.video.lower())
-                )
-                it_vid.setData(Qt.ItemDataRole.UserRole, rec.video)
-                vid_tip = f"{rec.video} ({_plural(rec.n_animals, 'animal track')})"
-                if rec.comment_annotations:
-                    _, multi_tags = format_comment_summary(rec.comment_annotations)
-                    if multi_tags:
-                        vid_tip = f"{vid_tip}\n{multi_tags}"
-                it_vid.setToolTip(vid_tip)
-                self.video_table.setItem(row_idx, 0, it_vid)
-
-                # Col 1: Screening Bucket (quiet semantic dot + plain label, zero loud fills)
-                disp_bucket = _display_video_bucket(rec.primary_bucket)
-                bkt_sev = _VIDEO_BUCKET_SEVERITY.get(rec.primary_bucket, "neutral")
-                sev_style = ISSUE_SEVERITY_STYLES[bkt_sev]
-                dot_hex = INK_SUBTLE if bkt_sev == "neutral" else sev_style.accent_hex
-                it_bkt = _SortableTableItem(
-                    disp_bucket,
-                    sort_key=(
-                        float(rec.outlier_score),
-                        rec.active_frames(src),
-                        rec.active_bouts(src),
-                    ),
-                )
-                it_bkt.setIcon(make_color_dot_icon(dot_hex, size=7))
-                it_bkt.setForeground(QtGui.QColor(sev_style.text_hex))
-                bfont = it_bkt.font()
-                bfont.setWeight(
-                    QtGui.QFont.Weight.Medium
-                    if rec.primary_bucket != "Normal"
-                    else QtGui.QFont.Weight.Normal
-                )
-                it_bkt.setFont(bfont)
-                it_bkt.setToolTip(
-                    f"{disp_bucket}"
-                    + (f" ({', '.join(rec.outlier_tags)})" if rec.outlier_tags else "")
-                )
-                self.video_table.setItem(row_idx, 1, it_bkt)
-
-                # Col 2: Frames (%)
-                f_cnt = rec.active_frames(src)
-                pct = rec.active_pct(src)
-                fps = self._video_fps(rec.video)
-                sec_tot = frames_to_seconds(f_cnt, fps)
-                f_txt = f"{f_cnt:,}f ({pct:.1f}%)" if f_cnt > 0 else "0f (0.0%)"
-                it_frm = _SortableTableItem(f_txt, sort_key=(int(f_cnt), float(pct)))
-                it_frm.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                )
-                it_frm.setToolTip(
-                    f"{f_cnt:,} frames ({sec_tot:.1f} s) out of {rec.valid_frames:,} valid frames"
-                )
-                if f_cnt == 0:
-                    it_frm.setForeground(QtGui.QColor("#64748B"))
-                self.video_table.setItem(row_idx, 2, it_frm)
-
-                # Col 3: Bouts
-                b_cnt = rec.active_bouts(src)
-                it_bouts = _SortableTableItem(str(b_cnt), sort_key=(int(b_cnt), int(f_cnt)))
-                it_bouts.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                )
-                it_bouts.setToolTip(
-                    f"{_plural(b_cnt, 'bout')} across {_plural(rec.n_animals, 'animal track')} "
-                    f"({rec.pred_bouts_per_min:.1f} bouts/min)"
-                )
-                if b_cnt == 0:
-                    it_bouts.setForeground(QtGui.QColor("#64748B"))
-                self.video_table.setItem(row_idx, 3, it_bouts)
-
-                # Col 4: Max Bout
-                max_b = rec.active_max_bout(src)
-                mb_txt = f"{max_b}f ({frames_to_seconds(max_b, fps):.1f}s)" if max_b > 0 else "—"
-                it_max = _SortableTableItem(mb_txt, sort_key=int(max_b))
-                it_max.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                )
-                self.video_table.setItem(row_idx, 4, it_max)
-
-                # Col 5: Low-Conf Behavior (E3a) — clean typography, no noisy cell background
-                e3a_b = rec.pred_low_conf_pos_bouts
-                if e3a_b > 0:
-                    min_p_s = (
-                        f" ({rec.pred_min_bout_prob:.2f})"
-                        if math.isfinite(rec.pred_min_bout_prob)
-                        else ""
-                    )
-                    e3a_txt = f"{e3a_b}{min_p_s}"
-                    e3a_sort = (
-                        e3a_b,
-                        rec.pred_low_conf_pos_frames,
-                        -(
-                            rec.pred_min_bout_prob
-                            if math.isfinite(rec.pred_min_bout_prob)
-                            else 1.0
-                        ),
-                    )
-                elif "E3a_low_conf_pos" in rec.outlier_tags and math.isfinite(
-                    rec.pred_min_bout_prob
-                ):
-                    e3a_txt = f"min {rec.pred_min_bout_prob:.2f}"
-                    e3a_sort = (0, 1, -rec.pred_min_bout_prob)
-                else:
-                    e3a_txt = "—"
-                    e3a_sort = (0, 0, -1.0)
-                it_e3a = _SortableTableItem(e3a_txt, sort_key=e3a_sort)
-                it_e3a.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if e3a_b > 0 or "E3a_low_conf_pos" in rec.outlier_tags:
-                    it_e3a.setForeground(QtGui.QColor("#991B1B"))
-                    efont = it_e3a.font()
-                    efont.setWeight(QtGui.QFont.Weight.Medium)
-                    it_e3a.setFont(efont)
-                    it_e3a.setToolTip(
-                        f"{_plural(e3a_b, 'low-confidence behavior bout')} "
-                        f"(min bout confidence {rec.pred_min_bout_prob:.2f})"
-                    )
-                else:
-                    it_e3a.setForeground(QtGui.QColor("#94A3B8"))
-                self.video_table.setItem(row_idx, 5, it_e3a)
-
-                # Col 6: Near-Miss Not-Behavior (E3b) — `count (seconds)` avoids `s` unit collision
-                e3b_s = rec.pred_low_conf_none_spans
-                if e3b_s > 0:
-                    e3b_sec = frames_to_seconds(rec.pred_low_conf_none_frames, fps)
-                    e3b_txt = f"{e3b_s} ({e3b_sec:.1f}s)"
-                    e3b_sort = (e3b_s, rec.pred_low_conf_none_frames)
-                else:
-                    e3b_txt = "—"
-                    e3b_sort = (0, 0)
-                it_e3b = _SortableTableItem(e3b_txt, sort_key=e3b_sort)
-                it_e3b.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if e3b_s > 0:
-                    it_e3b.setForeground(QtGui.QColor("#92400E"))
-                    nfont = it_e3b.font()
-                    nfont.setWeight(QtGui.QFont.Weight.Medium)
-                    it_e3b.setFont(nfont)
-                    it_e3b.setToolTip(
-                        f"{_plural(e3b_s, 'standalone near-miss Not-Behavior span')} "
-                        f"({rec.pred_low_conf_none_frames} frames = "
-                        f"{frames_to_seconds(rec.pred_low_conf_none_frames, fps):.1f} s)"
-                    )
-                else:
-                    it_e3b.setForeground(QtGui.QColor("#94A3B8"))
-                self.video_table.setItem(row_idx, 6, it_e3b)
-
-                # Col 7: Conf (behavior prob if behavior > 0 else Not-Behavior confidence)
-                if rec.has_predictions:
-                    if rec.pred_pos_frames > 0 and math.isfinite(rec.pred_mean_prob):
-                        conf_val = float(rec.pred_mean_prob)
-                        conf_txt = f"{conf_val * 100:.0f}%"
-                    elif math.isfinite(rec.pred_mean_none_prob):
-                        conf_val = float(rec.pred_mean_none_prob)
-                        conf_txt = f"{conf_val * 100:.0f}% None"
-                    else:
-                        conf_val = -1.0
-                        conf_txt = "—"
-                else:
-                    conf_val = -1.0
-                    conf_txt = "No Preds"
-                it_conf = _SortableTableItem(conf_txt, sort_key=conf_val)
-                it_conf.setTextAlignment(
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                )
-                self.video_table.setItem(row_idx, 7, it_conf)
-
-                # Col 8: Human Labels Summary — clean text without ✓ so it never collides with Seen ✓
-                if rec.has_labels:
-                    lbl_tot = rec.label_pos_frames + rec.label_neg_frames
-                    lbl_txt = f"{rec.label_pos_bouts}+ / {rec.label_neg_bouts}\u2212"
-                    if rec.label_dual_class_tracks > 0:
-                        lbl_txt += f" ({rec.label_dual_class_tracks} CV)"
-                    it_lbl = _SortableTableItem(
-                        lbl_txt, sort_key=(2, rec.label_dual_class_tracks, lbl_tot)
-                    )
-                    it_lbl.setForeground(QtGui.QColor("#166534"))
-                    lfont = it_lbl.font()
-                    lfont.setWeight(QtGui.QFont.Weight.Medium)
-                    it_lbl.setFont(lfont)
-                    it_lbl.setToolTip(
-                        f"Human labels: {rec.label_pos_frames}f Pos ({_plural(rec.label_pos_bouts, 'bout')}), "
-                        f"{rec.label_neg_frames}f Neg ({_plural(rec.label_neg_bouts, 'bout')}), "
-                        f"{_plural(rec.label_dual_class_tracks, 'dual-class CV track')}"
-                    )
-                else:
-                    it_lbl = _SortableTableItem("Unlabeled", sort_key=(0, 0, 0))
-                    it_lbl.setForeground(QtGui.QColor("#64748B"))
-                it_lbl.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self.video_table.setItem(row_idx, 8, it_lbl)
+                cells = video_row_cells(rec, source=src, fps=self._video_fps(rec.video))
+                for col, cell in enumerate(cells):
+                    it = _SortableTableItem(cell.text, sort_key=cell.sort_key)
+                    if col == 0:
+                        it.setData(Qt.ItemDataRole.UserRole, rec.video)
+                    if col in _VIDEO_COLUMN_ALIGNMENT:
+                        it.setTextAlignment(_VIDEO_COLUMN_ALIGNMENT[col])
+                    if cell.severity is not None:
+                        sev_style = ISSUE_SEVERITY_STYLES[cell.severity]
+                        dot_hex = (
+                            INK_SUBTLE if cell.severity == "neutral" else sev_style.accent_hex
+                        )
+                        it.setIcon(make_color_dot_icon(dot_hex, size=7))
+                        it.setForeground(QtGui.QColor(sev_style.text_hex))
+                    if cell.color is not None:
+                        it.setForeground(QtGui.QColor(cell.color))
+                    if cell.weight is not None:
+                        cfont = it.font()
+                        cfont.setWeight(
+                            QtGui.QFont.Weight.Medium
+                            if cell.weight == "medium"
+                            else QtGui.QFont.Weight.Normal
+                        )
+                        it.setFont(cfont)
+                    if cell.tooltip is not None:
+                        it.setToolTip(cell.tooltip)
+                    self.video_table.setItem(row_idx, col, it)
 
                 # Col 9: Seen (✓ / —) — clickable directly in the table & sortable
                 self.video_table.setItem(row_idx, 9, self._make_video_seen_item(rec.video))
@@ -12240,77 +11996,34 @@ class BaleDialog(QtWidgets.QDialog):
         if self._video_report is None or not picked:
             return ""
         cur_names = {r.video for r in self._filtered_video_records()}
-        if picked & cur_names:
-            return ""
-        text_q = self.video_search_input.text()
-        if self._video_preset != "all":
-            all_preset_names = {
-                r.video
-                for r in filter_video_records(
-                    self._video_report.records,
-                    preset="all",
-                    source=self._video_source,
-                    unlabeled_only=self._video_unlabeled_only,
-                    text_query=text_q,
-                    tags=self._selected_video_tag_filters,
-                    unseen_only=self._video_unseen_only,
-                    seen_videos=self._seen_videos_set() if self._video_unseen_only else None,
-                    pinned_todo_videos=(
-                        self._pinned_todo_video_names if self._video_unseen_only else None
-                    ),
-                )
-            }
-            if picked & all_preset_names:
-                self._video_preset = "all"
-                idx = self.videos_preset_combo.findData("all")
-                if idx >= 0:
-                    self.videos_preset_combo.blockSignals(True)
-                    self.videos_preset_combo.setCurrentIndex(idx)
-                    self.videos_preset_combo.blockSignals(False)
-                self._sync_video_quick_pills_from_preset()
-                return "preset"
-        if self._video_unseen_only:
-            unfiltered_cur_names = {
-                r.video
-                for r in filter_video_records(
-                    self._video_report.records,
-                    preset=self._video_preset,
-                    source=self._video_source,
-                    unlabeled_only=self._video_unlabeled_only,
-                    text_query=text_q,
-                    tags=self._selected_video_tag_filters,
-                )
-            }
-            if picked & unfiltered_cur_names:
-                self._set_video_unseen_only(False, redraw=False)
-                self._update_video_filter_counts()
-                self._refresh_video_tag_filter_button()
-                return "todo"
-            if self._video_preset != "all":
-                unfiltered_all_names = {
-                    r.video
-                    for r in filter_video_records(
-                        self._video_report.records,
-                        preset="all",
-                        source=self._video_source,
-                        unlabeled_only=self._video_unlabeled_only,
-                        text_query=text_q,
-                        tags=self._selected_video_tag_filters,
-                    )
-                }
-                if picked & unfiltered_all_names:
-                    self._video_preset = "all"
-                    idx = self.videos_preset_combo.findData("all")
-                    if idx >= 0:
-                        self.videos_preset_combo.blockSignals(True)
-                        self.videos_preset_combo.setCurrentIndex(idx)
-                        self.videos_preset_combo.blockSignals(False)
-                    self._sync_video_quick_pills_from_preset()
-                    self._set_video_unseen_only(False, redraw=False)
-                    self._update_video_filter_counts()
-                    self._refresh_video_tag_filter_button()
-                    return "both"
-        return ""
+        relax = video_filter_relaxation(
+            self._video_report.records,
+            picked,
+            cur_names,
+            preset=self._video_preset,
+            source=self._video_source,
+            unlabeled_only=self._video_unlabeled_only,
+            text_query=self.video_search_input.text(),
+            tags=self._selected_video_tag_filters,
+            unseen_only=self._video_unseen_only,
+            seen_videos=self._seen_videos_set() if self._video_unseen_only else None,
+            pinned_todo_videos=(
+                self._pinned_todo_video_names if self._video_unseen_only else None
+            ),
+        )
+        if relax in ("preset", "both"):
+            self._video_preset = "all"
+            idx = self.videos_preset_combo.findData("all")
+            if idx >= 0:
+                self.videos_preset_combo.blockSignals(True)
+                self.videos_preset_combo.setCurrentIndex(idx)
+                self.videos_preset_combo.blockSignals(False)
+            self._sync_video_quick_pills_from_preset()
+        if relax in ("todo", "both"):
+            self._set_video_unseen_only(False, redraw=False)
+            self._update_video_filter_counts()
+            self._refresh_video_tag_filter_button()
+        return relax
 
     def _on_video_scatter_box_selected(
         self,
