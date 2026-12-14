@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import Literal
 
 from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 from PySide6.QtCore import Qt
 
+from jabs.bale.models import IssueSeverity as IssueSeverity
 from jabs.bale.plot_style import BALE_MPL_RC as BALE_MPL_RC
 
 logger = logging.getLogger(__name__)
@@ -59,8 +59,6 @@ TABLE_HDR_BORDER = "#DCDCD6"
 RED_ACCENT = "#B91C1C"
 RED_BORDER = "#FCA5A5"
 RED_HOVER_BG = "#FEF2F2"
-
-IssueSeverity = Literal["error", "warn", "info", "ok", "tag", "neutral"]
 
 
 @dataclass(frozen=True)

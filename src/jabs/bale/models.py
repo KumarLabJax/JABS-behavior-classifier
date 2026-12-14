@@ -17,6 +17,8 @@ RepresentationSpace = Literal["classifier", "unsupervised", "rf_proximity"]
 ProjectionMethod = Literal["pca", "tsne", "mds", "spatial"]
 SubtypeScope = Literal["pos_only", "all_labeled"]
 FeatureLens = Literal["all", "intrinsic", "locomotion", "posture", "social", "classifier_weighted"]
+# How serious a diagnostic is; the GUI maps each level to its colors.
+IssueSeverity = Literal["error", "warn", "info", "ok", "tag", "neutral"]
 
 
 @dataclass
