@@ -4,6 +4,7 @@ import dataclasses
 import json
 import shutil
 from pathlib import Path
+from unittest import mock
 
 import h5py
 import numpy as np
@@ -13,9 +14,15 @@ from jabs.core.enums import PoseCapability
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import ComponentReader
 from jabs.io.internal.pose_file import reader as pose_file_reader
-from jabs.pose_estimation import PoseOpenError, open_pose_file
+from jabs.io.internal.pose_file.convert import LegacyConversionError
+from jabs.pose_estimation import PoseOpenError, metadata, open_pose_file
 from jabs.pose_estimation.conversion_cache import ensure_converted
-from jabs.pose_estimation.metadata import PoseMetadata, scan_model_metadata, scan_pose_metadata
+from jabs.pose_estimation.metadata import (
+    PoseMetadata,
+    read_external_identities,
+    scan_model_metadata,
+    scan_pose_metadata,
+)
 
 from .conftest import build_pose_file
 from .contract import sample_path
@@ -314,3 +321,77 @@ def test_scan_refuses_a_skeleton_pose_refuses(tmp_path: Path) -> None:
         open_pose_file(path)
     with pytest.raises(PoseOpenError, match="12-keypoint mouse skeleton"):
         scan_pose_metadata(path)
+
+
+def test_read_external_identities_from_a_unified_pose_file(tmp_path: Path) -> None:
+    """A unified pose file's names come from its jabs.identity.external_ids component."""
+    path = build_pose_file(tmp_path / "v_pose.h5", external_ids=["EAR-L", "EAR-R"])
+    assert read_external_identities(path) == ["EAR-L", "EAR-R"]
+
+
+def test_read_external_identities_unified_without_names(tmp_path: Path) -> None:
+    """A unified pose file without the component has no names."""
+    assert read_external_identities(build_pose_file(tmp_path / "v_pose.h5")) is None
+
+
+def _named_legacy(tmp_path: Path, names: np.ndarray | None) -> Path:
+    """Copy the five-identity v4 sample, storing ``names`` as its external_identity_mapping."""
+    path = tmp_path / "v_pose_est_v4.h5"
+    shutil.copyfile(sample_path(4), path)
+    if names is not None:
+        with h5py.File(path, "r+") as pose_h5:
+            pose_h5["poseest"].create_dataset("external_identity_mapping", data=names)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (np.array([b"A", b"B", b"C", b"D", b"E"]), ["A", "B", "C", "D", "E"]),
+        (np.array(list("ABCDE"), dtype=h5py.string_dtype()), ["A", "B", "C", "D", "E"]),
+        (np.array([101, 102, 103, 104, 105]), ["101", "102", "103", "104", "105"]),
+    ],
+    ids=["bytes", "strings", "integers"],
+)
+def test_read_external_identities_from_a_legacy_pose_file(
+    tmp_path: Path, data: np.ndarray, expected: list[str]
+) -> None:
+    """A legacy pose file's names come from poseest/external_identity_mapping."""
+    assert read_external_identities(_named_legacy(tmp_path, data)) == expected
+
+
+def test_read_external_identities_legacy_agrees_with_its_conversion(tmp_path: Path) -> None:
+    """A legacy file gives the same names as the unified file it converts to."""
+    legacy = _named_legacy(tmp_path, np.array([b"A", b"B", b"C", b"D", b"E"]))
+    converted = ensure_converted(legacy, hash_file(legacy), tmp_path / "cache")
+    with ComponentReader(converted) as reader:
+        written = [str(name) for name in reader.read("jabs.identity.external_ids").tolist()]
+    assert read_external_identities(legacy) == written
+
+
+def test_read_external_identities_legacy_without_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy pose file without the dataset has no names, and is not inspected for them."""
+    monkeypatch.setattr(
+        metadata,
+        "inspect_legacy",
+        mock.Mock(side_effect=AssertionError("inspected a file without names")),
+    )
+    assert read_external_identities(_named_legacy(tmp_path, None)) is None
+
+
+def test_read_external_identities_legacy_with_the_wrong_number_of_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Names that are not one per identity are dropped, or refused under strict conversion.
+
+    That is what the conversion does with them, so BALE never shows names the
+    converted file (and so the main window) does not have.
+    """
+    path = _named_legacy(tmp_path, np.array([b"A", b"B"]))
+    monkeypatch.delenv("JABS_STRICT_POSE_CONVERSION", raising=False)
+    assert read_external_identities(path) is None
+    monkeypatch.setenv("JABS_STRICT_POSE_CONVERSION", "1")
+    with pytest.raises(LegacyConversionError, match="2 names, but the file has 5 identities"):
+        read_external_identities(path)
