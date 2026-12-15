@@ -13,9 +13,9 @@ import imageio.v2 as imageio
 import numpy as np
 import numpy.typing as npt
 
-logger = logging.getLogger(__name__)
+from jabs.core.constants import DEFAULT_FPS
 
-_DEFAULT_FPS = 30
+logger = logging.getLogger(__name__)
 
 
 def read_frames(video: str | Path) -> Iterator[npt.NDArray[np.uint8]]:
@@ -50,6 +50,6 @@ def video_fps(video: str | Path) -> int:
     finally:
         reader.close()
     if fps is None:
-        logger.warning("no fps in %s metadata; defaulting to %d", video, _DEFAULT_FPS)
-        return _DEFAULT_FPS
+        logger.warning("no fps in %s metadata; defaulting to %d", video, DEFAULT_FPS)
+        return DEFAULT_FPS
     return round(fps)
