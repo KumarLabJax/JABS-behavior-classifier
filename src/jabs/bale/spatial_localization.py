@@ -30,6 +30,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 
+from jabs.core.pose_skeleton import KeypointIndex
 from jabs.pose_estimation import find_pose_file
 
 from .models import BoutRecord, BoutSpatialResult
@@ -40,7 +41,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_MINIMUM_CONFIDENCE = 0.3
+# The body keypoints, nose through the base of the tail, come before the tail keypoints.
+_BODY_KEYPOINT_COUNT = int(KeypointIndex.MID_TAIL)
 _MIN_VALID_KEYPOINTS = 3
 _MAX_SPATIAL_VIDEO_CACHE = 256
 _MAX_SPATIAL_CACHE_BYTES = 128 * 1024 * 1024  # 128 MB hard budget
@@ -224,7 +226,7 @@ def _compute_body_and_nose_from_identity_arrays(
     finite_xy = np.isfinite(pts_xy[:, :, :, 0]) & np.isfinite(pts_xy[:, :, :, 1])
     mask = mask & finite_xy
 
-    k_body = min(10, n_kpts)
+    k_body = min(_BODY_KEYPOINT_COUNT, n_kpts)
     body_mask = mask[:, :, :k_body]
     counts = body_mask.sum(axis=2)  # (N_id, T)
     safe_pts = np.where(body_mask[:, :, :, None], pts_xy[:, :, :k_body, :], 0.0)

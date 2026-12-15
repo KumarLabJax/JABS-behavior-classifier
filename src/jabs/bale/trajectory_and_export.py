@@ -15,6 +15,7 @@ import numpy.typing as npt
 
 from jabs.bale.models import BaleReport
 from jabs.bale.plot_style import BALE_MPL_RC
+from jabs.core.pose_skeleton import KeypointIndex
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -141,10 +142,8 @@ def load_annotation_pose_proxy(project: Project, video: str) -> Any:
     return proxy
 
 
-KEYPOINT_NOSE = 0
-KEYPOINT_BASE_NECK = 3
-KEYPOINT_CENTER_SPINE = 6
-KEYPOINT_BASE_TAIL = 9
+# The body keypoints, nose through the base of the tail, come before the tail keypoints.
+_BODY_KEYPOINT_COUNT = int(KeypointIndex.MID_TAIL)
 
 
 @dataclass
@@ -185,12 +184,12 @@ def load_bout_pose_trajectory(
     pts[~mask] = np.nan
 
     frames = np.arange(s, e + 1, dtype=np.int32)
-    nose_xy = pts[:, KEYPOINT_NOSE, :]
-    neck_xy = pts[:, KEYPOINT_BASE_NECK, :]
-    spine_xy = pts[:, KEYPOINT_CENTER_SPINE, :]
-    tail_xy = pts[:, KEYPOINT_BASE_TAIL, :]
+    nose_xy = pts[:, KeypointIndex.NOSE, :]
+    neck_xy = pts[:, KeypointIndex.BASE_NECK, :]
+    spine_xy = pts[:, KeypointIndex.CENTER_SPINE, :]
+    tail_xy = pts[:, KeypointIndex.BASE_TAIL, :]
 
-    body_pts = pts[:, :10, :]
+    body_pts = pts[:, :_BODY_KEYPOINT_COUNT, :]
     with warnings.catch_warnings(), np.errstate(invalid="ignore"):
         warnings.simplefilter("ignore", RuntimeWarning)
         centroid_xy = np.nanmean(body_pts, axis=1)
@@ -201,8 +200,10 @@ def load_bout_pose_trajectory(
             continue
         try:
             o_pts_all, o_mask_all = pose.get_identity_poses(int(other_id))
-            o_pts = np.asarray(o_pts_all[s : e + 1, :10, :], dtype=np.float64).copy()
-            o_mask = np.asarray(o_mask_all[s : e + 1, :10], dtype=bool)
+            o_pts = np.asarray(
+                o_pts_all[s : e + 1, :_BODY_KEYPOINT_COUNT, :], dtype=np.float64
+            ).copy()
+            o_mask = np.asarray(o_mask_all[s : e + 1, :_BODY_KEYPOINT_COUNT], dtype=bool)
             o_pts[~o_mask] = np.nan
             with warnings.catch_warnings(), np.errstate(invalid="ignore"):
                 warnings.simplefilter("ignore", RuntimeWarning)
