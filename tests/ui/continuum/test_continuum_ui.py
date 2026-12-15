@@ -36,6 +36,7 @@ try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import Qt
 
+    from jabs.ui.bale.dialog import BaleDialog
     from jabs.ui.colors import NOT_BEHAVIOR_COLOR, make_behavior_color_map
     from jabs.ui.continuum.dialog import BoutContinuumDialog
     from jabs.ui.continuum.relabel_controller import ContinuumUndoEntry, RelabelController
@@ -48,7 +49,6 @@ try:
         format_selected_info,
         resolve_animal_id,
     )
-    from jabs.ui.dialogs.bale_dialog import BaleDialog
     from jabs.ui.main_window.central_widget import CentralWidget
     from jabs.ui.main_window.main_window import MainWindow
     from jabs.ui.main_window.menu_builder import MenuBuilder
@@ -1278,7 +1278,7 @@ def test_cold_launch_show_in_bale_preserves_and_selects_target_bout(
     )
 
     monkeypatch.setattr(
-        "jabs.ui.dialogs.bale_dialog._ExplorerComputeTask",
+        "jabs.ui.bale.dialog._ExplorerComputeTask",
         lambda *_a, **_kw: SimpleNamespace(
             signals=SimpleNamespace(
                 finished=SimpleNamespace(connect=lambda _cb: None),

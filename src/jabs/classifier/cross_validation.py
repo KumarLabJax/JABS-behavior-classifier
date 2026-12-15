@@ -10,14 +10,13 @@ import pandas as pd
 from sklearn.metrics import confusion_matrix as sk_confusion_matrix
 from sklearn.metrics import precision_recall_fscore_support
 
-from jabs.behavior.postprocessing import PostprocessingPipeline
+from jabs.behavior.postprocessing import PostprocessingPipeline, enabled_stage_configs
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.project.track_labels import TrackLabels
 
 from . import classifier_utils
 from .cv_postprocessing import (
     FoldPostprocessingEvaluation,
-    enabled_stage_configs,
     evaluate_group_with_postprocessing,
 )
 from .training_report import (

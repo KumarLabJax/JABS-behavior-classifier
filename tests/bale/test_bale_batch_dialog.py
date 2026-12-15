@@ -1,4 +1,4 @@
-"""Focused headless UI tests for `jabs.ui.dialogs.bale_batch_dialog`."""
+"""Focused headless UI tests for `jabs.ui.bale.batch_dialog`."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from jabs.bale.models import BoutRecord, CVGroupImpact
 try:
     from PySide6 import QtCore, QtWidgets
 
-    from jabs.ui.dialogs.bale_batch_dialog import BatchLabelConfirmDialog
+    from jabs.ui.bale.batch_dialog import BatchLabelConfirmDialog
 
     SKIP_UI_TESTS = False
     SKIP_REASON = ""

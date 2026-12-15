@@ -1,4 +1,7 @@
+"""Assembly and execution of a configured postprocessing stage pipeline."""
+
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 import jsonschema
@@ -18,6 +21,40 @@ CONFIG_SCHEMA = {
     "required": ["stage_name", "parameters"],
     "additionalProperties": False,
 }
+
+
+def stage_enabled(stage: dict[str, Any]) -> bool:
+    """Return whether a stage configuration asks for the stage to run.
+
+    A configuration may list stages the user has turned off, and the ``"enabled"``
+    key is optional: a stage that does not carry one is enabled. This is the one
+    definition of that rule - :class:`PostprocessingPipeline` applies it when it
+    builds its stages, and callers that need to know what a pipeline *would* do
+    apply the same function rather than re-deriving the default.
+
+    Args:
+        stage: A single stage configuration dict.
+
+    Returns:
+        ``True`` when the stage should run, ``False`` when it is disabled.
+    """
+    return stage.get("enabled", True)
+
+
+def enabled_stage_configs(config: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the stage configurations that are enabled.
+
+    Lets a caller tell whether a pipeline would do anything at all, or report the
+    stages it ran, without instantiating one.
+
+    Args:
+        config: Ordered list of stage configuration dicts.
+
+    Returns:
+        The subset of ``config`` whose stages are enabled, in order. The dicts are
+        the caller's own, not copies.
+    """
+    return [stage for stage in config if stage_enabled(stage)]
 
 
 class PostprocessingPipeline:
@@ -41,12 +78,11 @@ class PostprocessingPipeline:
         registry = stage_registry()
         for stage in config:
             # config can include disabled stages, so check if stage is enabled before
-            # adding to pipeline. If "enabled" key is missing, default to True (i.e. stage is enabled).
-            if not stage.get("enabled", True):
+            # adding it to the pipeline
+            if not stage_enabled(stage):
                 logger.debug("Skipping stage %s", stage["stage_name"])
                 continue
-            else:
-                logger.debug("Adding stage %s", stage["stage_name"])
+            logger.debug("Adding stage %s", stage["stage_name"])
 
             stage_name = stage["stage_name"]
             if stage_name not in registry:

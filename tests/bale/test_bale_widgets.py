@@ -1,4 +1,4 @@
-"""Focused headless UI tests for `jabs.ui.dialogs.bale_widgets`."""
+"""Focused headless UI tests for `jabs.ui.bale.widgets`."""
 
 from __future__ import annotations
 
@@ -7,12 +7,12 @@ import pytest
 try:
     from PySide6 import QtCore, QtWidgets
 
-    from jabs.ui.dialogs.bale_theme import (
+    from jabs.ui.bale.theme import (
         make_chip_button,
         make_color_dot_icon,
         make_overlay_icon_button,
     )
-    from jabs.ui.dialogs.bale_widgets import (
+    from jabs.ui.bale.widgets import (
         ActiveFilterChipsBar,
         BoutInspectorCard,
         ClosestBoutRowDisplay,

@@ -30,9 +30,25 @@ jobs:
           version: "latest"
           enable-cache: true
 
+      # PySide6 needs system libraries the runner image lacks (libEGL first; the rest are for
+      # QtWebEngine). Without them every UI test module's import guard skips its tests.
+      - name: Install Qt system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libglib2.0-0t64 libxkbcommon0 libfontconfig1 libdbus-1-3 \
+            libnss3 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 \
+            libasound2t64 libgbm1 libdrm2 libx11-xcb1 libxext6 libxfixes3 \
+            libsnappy1v5 liblcms2-2 libminizip1t64 libopus0 libwebpdemux2 libwebpmux3
+
       # This syncs the entire workspace (all packages)
       - name: Install dependencies with uv
         run: uv sync --all-packages --all-extras --all-groups
+
+      # Fail here, with the import error, instead of letting the UI tests skip silently.
+      - name: Check that the Qt UI imports
+        run: uv run python -c "import jabs.ui"
 
       # Run tests - discovers all test directories automatically
       - name: Test with pytest

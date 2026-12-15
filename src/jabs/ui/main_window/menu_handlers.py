@@ -699,7 +699,7 @@ class MenuHandlers:
         """Open BALE (Bout & Label Explorer) in a non-modal companion window."""
         if self.window._project is None:
             return
-        from ..dialogs.bale_dialog import BaleDialog
+        from ..bale.dialog import BaleDialog
 
         existing = getattr(self.window, "_bale_dialog", None)
         if existing is not None:
