@@ -43,6 +43,22 @@ MIN_DUAL_CLASS_FRAMES_PER_TRACK = Classifier.LABEL_THRESHOLD
 MIN_DUAL_CLASS_CV_TRACKS = 15
 
 
+class UndoConflictError(RuntimeError):
+    """Raised when on-disk labels on a snapshot's touched spans changed externally."""
+
+
+@dataclass(frozen=True)
+class _DeferredSessionDiff:
+    """Deferred session-tracker diff computed before saving a batch undo/redo video."""
+
+    video: str
+    identity: int
+    tracked_behaviors: list[str]
+    touched_spans: list[tuple[int, int]]
+    slices_before: dict[str, list[np.ndarray]]
+    slices_after: dict[str, list[np.ndarray]]
+
+
 @dataclass(frozen=True)
 class BatchBoutEditItem:
     """Single bout target passed into `apply_batch_bout_edits` or impact evaluation."""
@@ -149,10 +165,11 @@ class _BinaryBaseline:
 class BaleUndoStack:
     """In-memory undo/redo stack for single and batch label mutations performed inside BALE."""
 
-    def __init__(self, max_depth: int = 100) -> None:
+    def __init__(self, max_depth: int = 100, *, verify_expected_spans: bool = False) -> None:
         self._undo_stack: list[BoutEditSnapshot | BatchEditSnapshot] = []
         self._redo_stack: list[BoutEditSnapshot | BatchEditSnapshot] = []
         self._max_depth = int(max_depth)
+        self._verify_expected_spans = bool(verify_expected_spans)
 
     def push(self, snapshot: BoutEditSnapshot | BatchEditSnapshot) -> None:
         """Record a completed edit and clear the redo stack."""
@@ -193,13 +210,26 @@ class BaleUndoStack:
 
         try:
             if isinstance(snap, BatchEditSnapshot):
+                batch_kw: dict[str, Any] = (
+                    {"verify_expected": True} if self._verify_expected_spans else {}
+                )
                 _restore_batch_snapshot_state(
                     project,
                     snap.snapshots,
                     use_before=use_before,
                     on_video_labels_saved=_track_saved,
+                    **batch_kw,
                 )
             else:
+                snap_kw: dict[str, Any] = (
+                    {
+                        "expected_span_slices": (
+                            snap.span_slices_after if use_before else snap.span_slices_before
+                        )
+                    }
+                    if self._verify_expected_spans
+                    else {}
+                )
                 _restore_snapshot_state(
                     project,
                     snap.video,
@@ -212,6 +242,7 @@ class BaleUndoStack:
                         else snap.blocks_by_behavior_after
                     ),
                     on_video_labels_saved=_track_saved,
+                    **snap_kw,
                 )
         except Exception:
             if isinstance(snap, BatchEditSnapshot) and saved_videos:
@@ -349,6 +380,29 @@ def _record_session_label_diff(
                 i = j + 1
 
 
+def _verify_expected_span_slices(
+    video: str,
+    identity: int,
+    touched_spans: list[tuple[int, int]],
+    current_slices: dict[str, list[np.ndarray]],
+    expected_slices: dict[str, list[np.ndarray]] | None,
+) -> None:
+    """Ensure current on-disk label slices still match ``expected_slices`` before undo/redo."""
+    if not touched_spans or not expected_slices:
+        return
+    for beh_name, exp_list in expected_slices.items():
+        cur_list = current_slices.get(beh_name, [])
+        if len(cur_list) != len(exp_list):
+            raise UndoConflictError(
+                f"Labels for {video} identity {identity} ({beh_name}) changed in another window."
+            )
+        for cur_arr, exp_arr in zip(cur_list, exp_list, strict=True):
+            if not np.array_equal(cur_arr, exp_arr):
+                raise UndoConflictError(
+                    f"Labels for {video} identity {identity} ({beh_name}) changed in another window."
+                )
+
+
 def _apply_snapshot_on_video_labels(
     project: Project,
     video_labels: VideoLabels,
@@ -358,7 +412,9 @@ def _apply_snapshot_on_video_labels(
     touched_spans: list[tuple[int, int]],
     span_slices: dict[str, list[np.ndarray]],
     fallback_blocks: dict[str, list[dict[str, Any]]],
-) -> None:
+    expected_span_slices: dict[str, list[np.ndarray]] | None = None,
+    record_diff: bool = True,
+) -> _DeferredSessionDiff:
     """Restore one `(video, identity)` snapshot in memory onto an already-loaded `VideoLabels`."""
     ident_str = str(identity)
     eff_beh_names = (
@@ -380,6 +436,13 @@ def _apply_snapshot_on_video_labels(
         ]
         for beh_name in eff_beh_names
     }
+    _verify_expected_span_slices(
+        video,
+        identity,
+        touched_spans,
+        current_slices_before,
+        expected_span_slices,
+    )
 
     if touched_spans and span_slices:
         for beh_name, slices in span_slices.items():
@@ -407,15 +470,25 @@ def _apply_snapshot_on_video_labels(
         ]
         for beh_name in eff_beh_names
     }
-    _record_session_label_diff(
-        project,
-        video,
-        identity,
-        eff_beh_names,
-        eff_spans,
-        current_slices_before,
-        restored_slices_after,
+    deferred = _DeferredSessionDiff(
+        video=video,
+        identity=identity,
+        tracked_behaviors=eff_beh_names,
+        touched_spans=eff_spans,
+        slices_before=current_slices_before,
+        slices_after=restored_slices_after,
     )
+    if record_diff:
+        _record_session_label_diff(
+            project,
+            deferred.video,
+            deferred.identity,
+            deferred.tracked_behaviors,
+            deferred.touched_spans,
+            deferred.slices_before,
+            deferred.slices_after,
+        )
+    return deferred
 
 
 def _restore_snapshot_state(
@@ -426,6 +499,7 @@ def _restore_snapshot_state(
     touched_spans: list[tuple[int, int]],
     span_slices: dict[str, list[np.ndarray]],
     fallback_blocks: dict[str, list[dict[str, Any]]],
+    expected_span_slices: dict[str, list[np.ndarray]] | None = None,
     on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
 ) -> None:
     """Restore scoped `[span_s, span_e]` slices (or full blocks fallback) for `(video, identity)`."""
@@ -442,6 +516,7 @@ def _restore_snapshot_state(
         touched_spans=touched_spans,
         span_slices=span_slices,
         fallback_blocks=fallback_blocks,
+        expected_span_slices=expected_span_slices,
     )
     project.save_annotations(video_labels, pose)
     if on_video_labels_saved is not None:
@@ -453,6 +528,7 @@ def _restore_batch_snapshot_state(
     snapshots: Sequence[BoutEditSnapshot],
     *,
     use_before: bool,
+    verify_expected: bool = False,
     on_video_labels_saved: Callable[[str, VideoLabels], None] | None = None,
 ) -> None:
     """Restore a multi-bout batch snapshot writing each touched video annotation file once."""
@@ -463,25 +539,49 @@ def _restore_batch_snapshot_state(
     for snap in snapshots:
         by_video.setdefault(snap.video, []).append(snap)
 
+    staged: list[tuple[str, VideoLabels, PoseLike, list[_DeferredSessionDiff]]] = []
     for video, vid_snaps in by_video.items():
         pose = load_annotation_pose_proxy(project, video)
         video_labels = vm.load_video_labels(video, pose)
         if video_labels is None:
             video_labels = VideoLabels(video, pose.num_frames)
         ordered_snaps = reversed(vid_snaps) if use_before else vid_snaps
+        vid_diffs: list[_DeferredSessionDiff] = []
         for snap in ordered_snaps:
-            _apply_snapshot_on_video_labels(
-                project,
-                video_labels,
-                snap.video,
-                snap.identity,
-                touched_spans=snap.touched_spans,
-                span_slices=snap.span_slices_before if use_before else snap.span_slices_after,
-                fallback_blocks=(
-                    snap.blocks_by_behavior_before if use_before else snap.blocks_by_behavior_after
-                ),
+            expected_slices: dict[str, list[np.ndarray]] | None = None
+            if verify_expected:
+                expected_slices = snap.span_slices_after if use_before else snap.span_slices_before
+            vid_diffs.append(
+                _apply_snapshot_on_video_labels(
+                    project,
+                    video_labels,
+                    snap.video,
+                    snap.identity,
+                    touched_spans=snap.touched_spans,
+                    span_slices=snap.span_slices_before if use_before else snap.span_slices_after,
+                    fallback_blocks=(
+                        snap.blocks_by_behavior_before
+                        if use_before
+                        else snap.blocks_by_behavior_after
+                    ),
+                    expected_span_slices=expected_slices,
+                    record_diff=False,
+                )
             )
+        staged.append((video, video_labels, pose, vid_diffs))
+
+    for video, video_labels, pose, vid_diffs in staged:
         project.save_annotations(video_labels, pose)
+        for diff in vid_diffs:
+            _record_session_label_diff(
+                project,
+                diff.video,
+                diff.identity,
+                diff.tracked_behaviors,
+                diff.touched_spans,
+                diff.slices_before,
+                diff.slices_after,
+            )
         if on_video_labels_saved is not None:
             on_video_labels_saved(video, video_labels)
 

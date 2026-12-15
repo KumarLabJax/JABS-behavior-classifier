@@ -179,3 +179,47 @@ def test_bale_scaled_matrix_fits_only_labeled_bouts_when_predictions_included() 
     )
     assert np.allclose(X_bv, bale_scaled.X_repr, atol=1e-6)
     assert abs(float(np.median(X_bv[:12]))) < 1.0
+
+
+def test_multiclass_preds_only_ignores_selected_behavior_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In multi-class projects, BV loads predictions across ALL classes even if behavior is set."""
+    captured_calls: list[dict[str, object]] = []
+    recs = [
+        make_bout_record(0, "Grooming", source="predicted"),
+        make_bout_record(1, "Rearing", source="predicted"),
+    ]
+
+    def _fake_predicted(
+        _proj: object, *, behavior: str | None = None, **_kw: object
+    ) -> tuple[list[BoutRecord], dict, dict]:
+        captured_calls.append({"behavior": behavior})
+        return recs, {}, {}
+
+    def _fake_extract(_proj: object, rs: list[BoutRecord], **_kw: object) -> BoutFeatureMatrix:
+        return BoutFeatureMatrix(
+            records=list(rs),
+            X_bout=np.ones((len(rs), 3), dtype=np.float32),
+            stat_names=["s0_m", "s1_m", "s2_m"],
+            base_feature_names=["s0", "s1", "s2"],
+            stat_to_base_idx=np.array([0, 1, 2], dtype=np.int32),
+        )
+
+    class _SettingsStub:
+        classifier_mode = ClassifierMode.MULTICLASS
+        behavior_names: ClassVar[list[str]] = ["Grooming", "Rearing"]
+
+    class _MulticlassProjectStub:
+        settings_manager = _SettingsStub()
+
+    monkeypatch.setattr("jabs.continuum.cohort.collect_predicted_bout_records", _fake_predicted)
+    monkeypatch.setattr("jabs.continuum.cohort.extract_bout_feature_matrix", _fake_extract)
+
+    bundle = load_cohort_bundle(
+        cast(Project, _MulticlassProjectStub()),
+        scope="preds_only",
+        behavior="Rearing",
+    )
+    assert captured_calls == [{"behavior": None}]
+    assert {r.class_name for r in bundle.feature_matrix.records} == {"Grooming", "Rearing"}

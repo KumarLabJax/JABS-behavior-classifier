@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
+from jabs.bale.bout_ops import probe_video_fps
 from jabs.pose_estimation.errors import PoseOpenError
+from jabs.pose_estimation.pose import Pose
 from jabs.video_reader.video_reader import VideoReader
 
 from .clip_cache import ClipBufferCache
@@ -42,6 +44,7 @@ from .models import (
 )
 
 if TYPE_CHECKING:
+    from jabs.core.pose_protocol import PoseLike
     from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -59,6 +62,7 @@ class _SampleWindowPlan:
     sample_pos: int
     sample: ContinuumSample
     cache_key: ClipCacheKey
+    vid_path: Path
     fps_from_pose: float | None
     actual_fps: float
     anchor_frame: int
@@ -290,6 +294,26 @@ def _buffer_from_decoded(
     )
 
 
+def _probe_clip_fps(
+    project: Project,
+    video_name: str,
+    *,
+    pose: PoseLike | None = None,
+    fps_cache: dict[str, float | None] | None = None,
+) -> float | None:
+    """Resolve true FPS from manifest/video headers, ignoring real ``Pose`` 30-fps defaults."""
+    if fps_cache is not None and video_name in fps_cache:
+        return fps_cache[video_name]
+
+    probed = probe_video_fps(project, video_name)
+    if probed is None and pose is not None and not isinstance(pose, Pose):
+        # Test stubs supply synthetic fps on pose objects without backing manifests/videos.
+        probed = positive_finite(getattr(pose, "fps", None))
+    if fps_cache is not None:
+        fps_cache[video_name] = probed
+    return probed
+
+
 def _plan_uncached_windows(
     project: Project,
     uncached_items: Sequence[tuple[int, ContinuumSample, ClipCacheKey]],
@@ -299,6 +323,7 @@ def _plan_uncached_windows(
     cfg: BufferWindowConfig,
     equalize_window: bool,
     cancel_check: Callable[[], bool] | None,
+    fps_cache: dict[str, float | None] | None = None,
 ) -> list[_SampleWindowPlan]:
     """Stage 1: Sequentially read HDF5 pose files (no concurrent h5py, no VideoReader open)."""
     by_video: dict[str, list[tuple[int, ContinuumSample, ClipCacheKey]]] = defaultdict(list)
@@ -309,68 +334,85 @@ def _plan_uncached_windows(
     for video_name, items in by_video.items():
         if cancel_check is not None and cancel_check():
             return []
-        vid_path: Path = project.video_manager.video_path(video_name)
-        with project.load_pose_est(vid_path) as pose:
-            pose_fps = positive_finite(getattr(pose, "fps", None))
-            eff_fps = pose_fps if pose_fps is not None else DEFAULT_FPS
-            total_frames = max(0, int(getattr(pose, "num_frames", 0)))
-            if total_frames == 0:
-                pts_0, _ = pose.get_identity_poses(items[0][1].record.identity)
-                total_frames = len(pts_0)
-
-            for pos, sample, cache_key in items:
-                rec = sample.record
-                anchor_f = compute_peak_motion_frame(
-                    pose,
-                    rec.identity,
-                    rec.start_frame,
-                    rec.end_frame,
-                    sync_mode=sync_mode,
-                    fps=eff_fps,
+        try:
+            vid_path: Path = project.video_manager.video_path(video_name)
+            vid_plans: list[_SampleWindowPlan] = []
+            with project.load_pose_est(vid_path) as pose:
+                pose_fps = _probe_clip_fps(
+                    project,
+                    video_name,
+                    pose=pose,
+                    fps_cache=fps_cache,
                 )
-                if equalize_window:
-                    frame_indices = _build_uniform_anchor_indices(
-                        anchor_f,
-                        fps=eff_fps,
-                        total_frames=total_frames,
-                        cfg=cfg,
-                    )
-                else:
-                    frame_indices = _build_pre_post_indices(
+                eff_fps = pose_fps if pose_fps is not None else DEFAULT_FPS
+                total_frames = max(0, int(getattr(pose, "num_frames", 0)))
+                if total_frames == 0:
+                    pts_0, _ = pose.get_identity_poses(items[0][1].record.identity)
+                    total_frames = len(pts_0)
+
+                for pos, sample, cache_key in items:
+                    rec = sample.record
+                    anchor_f = compute_peak_motion_frame(
+                        pose,
+                        rec.identity,
                         rec.start_frame,
                         rec.end_frame,
-                        anchor_f,
-                        fps=eff_fps,
-                        total_frames=total_frames,
-                        cfg=cfg,
                         sync_mode=sync_mode,
+                        fps=eff_fps,
                     )
-                body_len_px = resolve_body_length_px(pose, rec.identity, frame_indices)
-                crop_px = max(_MIN_CROP_SIZE_PX, CROP_BODY_LENGTH_MULT * body_len_px)
-                transforms = compute_egocentric_transforms(
-                    pose,
-                    rec.identity,
-                    frame_indices,
-                    bout_start_frame=rec.start_frame,
-                    bout_end_frame=rec.end_frame,
-                    alignment_mode=alignment_mode,
-                    crop_size_px=crop_px,
-                    anchor_frame=anchor_f,
-                )
-                plans.append(
-                    _SampleWindowPlan(
-                        sample_pos=pos,
-                        sample=sample,
-                        cache_key=cache_key,
-                        fps_from_pose=pose_fps,
-                        actual_fps=eff_fps,
-                        anchor_frame=anchor_f,
+                    if equalize_window:
+                        frame_indices = _build_uniform_anchor_indices(
+                            anchor_f,
+                            fps=eff_fps,
+                            total_frames=total_frames,
+                            cfg=cfg,
+                        )
+                    else:
+                        frame_indices = _build_pre_post_indices(
+                            rec.start_frame,
+                            rec.end_frame,
+                            anchor_f,
+                            fps=eff_fps,
+                            total_frames=total_frames,
+                            cfg=cfg,
+                            sync_mode=sync_mode,
+                        )
+                    body_len_px = resolve_body_length_px(pose, rec.identity, frame_indices)
+                    crop_px = max(_MIN_CROP_SIZE_PX, CROP_BODY_LENGTH_MULT * body_len_px)
+                    transforms = compute_egocentric_transforms(
+                        pose,
+                        rec.identity,
+                        frame_indices,
                         bout_start_frame=rec.start_frame,
                         bout_end_frame=rec.end_frame,
-                        frame_indices=frame_indices,
-                        transforms=transforms,
+                        alignment_mode=alignment_mode,
+                        crop_size_px=crop_px,
+                        anchor_frame=anchor_f,
                     )
-                )
+                    vid_plans.append(
+                        _SampleWindowPlan(
+                            sample_pos=pos,
+                            sample=sample,
+                            cache_key=cache_key,
+                            vid_path=vid_path,
+                            fps_from_pose=pose_fps,
+                            actual_fps=eff_fps,
+                            anchor_frame=anchor_f,
+                            bout_start_frame=rec.start_frame,
+                            bout_end_frame=rec.end_frame,
+                            frame_indices=frame_indices,
+                            transforms=transforms,
+                        )
+                    )
+        except (PoseOpenError, OSError, ValueError, RuntimeError, KeyError):
+            logger.warning(
+                "Skipping %d BV clip(s) for %s: failed to open or read pose data",
+                len(items),
+                video_name,
+                exc_info=True,
+            )
+            continue
+        plans.extend(vid_plans)
     return plans
 
 
@@ -390,56 +432,69 @@ def _decode_video_clips(
     arena_arrays: dict[int, npt.NDArray[np.uint8]] = {}
     needed_frames: dict[int, list[tuple[int, int, EgocentricTransform]]] = defaultdict(list)
 
-    with VideoReader(vid_path) as reader:
-        reader_fps = resolve_pose_and_video_fps(None, reader)
-        reader_nframes = max(0, int(reader.num_frames))
+    try:
+        with VideoReader(vid_path) as reader:
+            reader_fps = resolve_pose_and_video_fps(None, reader)
+            reader_nframes = max(0, int(reader.num_frames))
 
-        valid_plans: list[tuple[_SampleWindowPlan, float, npt.NDArray[np.int32]]] = []
-        for plan in vid_plans:
-            actual_fps = plan.fps_from_pose if plan.fps_from_pose is not None else reader_fps
-            if reader_nframes > 0:
-                keep_mask = plan.frame_indices < reader_nframes
-                f_idx = plan.frame_indices[keep_mask]
-                tx_list = [tx for tx, keep in zip(plan.transforms, keep_mask, strict=True) if keep]
-            else:
-                f_idx = plan.frame_indices
-                tx_list = plan.transforms
+            valid_plans: list[tuple[_SampleWindowPlan, float, npt.NDArray[np.int32]]] = []
+            for plan in vid_plans:
+                actual_fps = plan.fps_from_pose if plan.fps_from_pose is not None else reader_fps
+                if reader_nframes > 0:
+                    keep_mask = plan.frame_indices < reader_nframes
+                    f_idx = plan.frame_indices[keep_mask]
+                    tx_list = [
+                        tx for tx, keep in zip(plan.transforms, keep_mask, strict=True) if keep
+                    ]
+                else:
+                    f_idx = plan.frame_indices
+                    tx_list = plan.transforms
 
-            n_t = len(f_idx)
-            ego_arrays[plan.sample_pos] = np.full(
-                (n_t, tile_size_px, tile_size_px, 3), np.uint8(43), dtype=np.uint8
-            )
-            arena_arrays[plan.sample_pos] = np.full(
-                (n_t, arena_size_px, arena_size_px), np.uint8(43), dtype=np.uint8
-            )
-            for t_idx, frame_num in enumerate(f_idx):
-                needed_frames[int(frame_num)].append((plan.sample_pos, t_idx, tx_list[t_idx]))
-            valid_plans.append((plan, actual_fps, f_idx))
-
-        cur_frame = -1
-        for target_f in sorted(needed_frames):
-            if cancel_check is not None and cancel_check():
-                return []
-            if cur_frame < 0 or target_f > cur_frame + 16 or target_f < cur_frame:
-                if not reader.seek(target_f):
-                    continue
-                cur_frame = target_f
-            while cur_frame < target_f:
-                skip = reader.load_next_frame()
-                if skip["data"] is None:
-                    cur_frame = reader.num_frames
-                    break
-                cur_frame = int(skip["index"]) + 1
-            frame_dict = reader.load_next_frame()
-            if frame_dict["data"] is None:
-                continue
-            cur_frame = int(frame_dict["index"]) + 1
-            frame_bgr = np.asarray(frame_dict["data"], dtype=np.uint8)
-            for sample_pos, t_idx, tx in needed_frames[target_f]:
-                ego_arrays[sample_pos][t_idx] = warp_frame_egocentric(frame_bgr, tx, tile_size_px)
-                arena_arrays[sample_pos][t_idx] = warp_frame_arena_gray(
-                    frame_bgr, tx, arena_size_px
+                n_t = len(f_idx)
+                ego_arrays[plan.sample_pos] = np.full(
+                    (n_t, tile_size_px, tile_size_px, 3), np.uint8(43), dtype=np.uint8
                 )
+                arena_arrays[plan.sample_pos] = np.full(
+                    (n_t, arena_size_px, arena_size_px), np.uint8(43), dtype=np.uint8
+                )
+                for t_idx, frame_num in enumerate(f_idx):
+                    needed_frames[int(frame_num)].append((plan.sample_pos, t_idx, tx_list[t_idx]))
+                valid_plans.append((plan, actual_fps, f_idx))
+
+            cur_frame = -1
+            for target_f in sorted(needed_frames):
+                if cancel_check is not None and cancel_check():
+                    return []
+                if cur_frame < 0 or target_f > cur_frame + 16 or target_f < cur_frame:
+                    if not reader.seek(target_f):
+                        continue
+                    cur_frame = target_f
+                while cur_frame < target_f:
+                    skip = reader.load_next_frame()
+                    if skip["data"] is None:
+                        cur_frame = reader.num_frames
+                        break
+                    cur_frame = int(skip["index"]) + 1
+                frame_dict = reader.load_next_frame()
+                if frame_dict["data"] is None:
+                    continue
+                cur_frame = int(frame_dict["index"]) + 1
+                frame_bgr = np.asarray(frame_dict["data"], dtype=np.uint8)
+                for sample_pos, t_idx, tx in needed_frames[target_f]:
+                    ego_arrays[sample_pos][t_idx] = warp_frame_egocentric(
+                        frame_bgr, tx, tile_size_px
+                    )
+                    arena_arrays[sample_pos][t_idx] = warp_frame_arena_gray(
+                        frame_bgr, tx, arena_size_px
+                    )
+    except (OSError, ValueError, RuntimeError):
+        logger.warning(
+            "Skipping %d BV clip(s) for %s: failed to decode video",
+            len(vid_plans),
+            vid_path.name,
+            exc_info=True,
+        )
+        return []
 
     results: list[tuple[_SampleWindowPlan, DecodedClipFrames]] = []
     for plan, actual_fps, f_idx in valid_plans:
@@ -523,8 +578,10 @@ def _resolve_samples_with_true_fps(
     samples: Sequence[ContinuumSample],
     clip_cache: ClipBufferCache | None,
     cancel_check: Callable[[], bool] | None,
+    *,
+    fps_cache: dict[str, float | None] | None = None,
 ) -> list[ContinuumSample]:
-    """Read actual per-video FPS from cache or pose files before computing equalized spans."""
+    """Read actual per-video FPS from cache, pose manifest, or video header before equalizing."""
     fps_by_video: dict[str, float] = {}
     for sample in samples:
         vid = sample.record.video
@@ -537,12 +594,20 @@ def _resolve_samples_with_true_fps(
                 continue
         if cancel_check is not None and cancel_check():
             return list(samples)
-        try:
-            vid_path = project.video_manager.video_path(vid)
-            with project.load_pose_est(vid_path) as pose:
-                pose_fps = positive_finite(getattr(pose, "fps", None))
-                fps_by_video[vid] = pose_fps if pose_fps is not None else DEFAULT_FPS
-        except (PoseOpenError, OSError, ValueError, RuntimeError, KeyError):
+        probed = _probe_clip_fps(project, vid, fps_cache=fps_cache)
+        if probed is None:
+            try:
+                vid_path = project.video_manager.video_path(vid)
+                with project.load_pose_est(vid_path) as pose:
+                    if not isinstance(pose, Pose):
+                        probed = positive_finite(getattr(pose, "fps", None))
+            except (PoseOpenError, OSError, ValueError, RuntimeError, KeyError):
+                logger.debug("Could not read fallback pose fps for %s", vid, exc_info=True)
+        if probed is not None:
+            if fps_cache is not None:
+                fps_cache[vid] = probed
+            fps_by_video[vid] = probed
+        else:
             fps_by_video[vid] = positive_finite(sample.fps) or DEFAULT_FPS
     return [replace(s, fps=fps_by_video.get(s.record.video, s.fps)) for s in samples]
 
@@ -628,9 +693,12 @@ def extract_tile_buffers(
         return []
 
     cfg = _effective_window_config(window_config, context_seconds)
+    fps_cache: dict[str, float | None] = {}
     eff_samples: Sequence[ContinuumSample] = samples
     if equalize_window:
-        eff_samples = _resolve_samples_with_true_fps(project, samples, clip_cache, cancel_check)
+        eff_samples = _resolve_samples_with_true_fps(
+            project, samples, clip_cache, cancel_check, fps_cache=fps_cache
+        )
         eff_cfg = _resolve_equalized_window(eff_samples, cfg, sync_mode)
     else:
         eff_cfg = cfg
@@ -663,9 +731,12 @@ def extract_tile_buffers(
         cfg=eff_cfg,
         equalize_window=equalize_window,
         cancel_check=cancel_check,
+        fps_cache=fps_cache,
     )
-    if not plans:
+    if cancel_check is not None and cancel_check():
         return []
+    if not plans:
+        return [buffers_by_pos[pos] for pos in range(len(eff_samples)) if pos in buffers_by_pos]
 
     remaining_budget = max(
         len(plans) * (eff_tile * eff_tile * 3 + eff_arena * eff_arena),
@@ -678,10 +749,7 @@ def extract_tile_buffers(
         plans_by_video[plan.sample.record.video].append(plan)
 
     n_workers = min(_MAX_DECODE_WORKERS, len(plans_by_video), max(1, (os.cpu_count() or 4) // 2))
-    vid_tasks = [
-        (project.video_manager.video_path(vname), vid_plans)
-        for vname, vid_plans in plans_by_video.items()
-    ]
+    vid_tasks = [(vid_plans[0].vid_path, vid_plans) for vid_plans in plans_by_video.values()]
     ok = _run_decode_batches(
         vid_tasks,
         n_workers=n_workers,

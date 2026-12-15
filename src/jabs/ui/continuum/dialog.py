@@ -370,12 +370,10 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         else:
             return
 
-        self._relabel_ctrl.reset_for_reloaded_cohort()
         self._state.flagged_bouts.clear()
         self._state.selected_slots.clear()
         self._state.neighbor_anchor_idx = None
         self._state.review_page = 0
-        self._sync_undo_redo_ui()
         self._controls_bar.set_scope(self._state.scope)
         self._controls_bar.set_supervised_available(has_supervised)
         self._state.lens_key = self._controls_bar.selected_lens
@@ -384,6 +382,8 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             self._rebuild_active_representation()
         if self._cohort is None:
             return
+        self._relabel_ctrl.rebind_for_cohort(self._cohort.records)
+        self._sync_undo_redo_ui()
 
         self._grid_panel.set_available_classes(self._cohort.available_classes)
         self._refresh_class_counts()
@@ -1164,6 +1164,8 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         self._controls_bar.set_refresh_visible(True)
         pairs: list[tuple[int, BoutRecord]] = []
         for entry in entries:
+            if entry.bout_index < 0:
+                continue
             slot = self._grid_panel.find_slot_for_bout_id(entry.record.bout_id)
             if slot is not None:
                 pairs.append((slot, entry.record))
@@ -1173,11 +1175,18 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             self._refresh_class_counts()
             self._refresh_filter_options()
             self._update_selected_and_status()
+            if any(entry.bout_index < 0 for entry in entries):
+                verb = "Redid" if redo else "Undid"
+                self._controls_bar.set_status_text(
+                    f"{verb} edit (not in current view) — click Refresh to reload"
+                )
 
     def _on_external_labels_modified(self) -> None:
-        """Show refresh notice when annotations change externally in JABS/BALE."""
+        """Invalidate cache and clear stale undo history when labels change externally."""
         if not self._is_closing and not self._state.ignoring_self_label_signal:
             self._coordinator.invalidate_cohort_cache()
+            self._relabel_ctrl.clear_history()
+            self._sync_undo_redo_ui()
             self._controls_bar.set_refresh_visible(True)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:

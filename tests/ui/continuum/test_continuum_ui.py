@@ -25,7 +25,7 @@ from ui_continuum_fixtures import (
 
 from jabs.bale.clustering_and_embedding import compute_clustering_and_embedding
 from jabs.bale.models import BaleReport, BoutRecord
-from jabs.bale.relabel_guard import CVGroupImpact
+from jabs.bale.relabel_guard import BatchEditSnapshot, CVGroupImpact, UndoConflictError
 from jabs.bale.tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
 from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort, ContinuumSelectionResult
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
@@ -1636,5 +1636,222 @@ def test_relabel_controller_catches_pose_open_error_and_dialog_shows_refresh(
         monkeypatch.setattr(dlg._relabel_ctrl, "apply_relabel", lambda *_a, **_kw: True)
         dlg._on_tile_edit([0], "HTR")
         assert not dlg._controls_bar._refresh_banner_btn.isHidden()
+    finally:
+        dlg.close()
+
+
+def test_batch_sync_failure_preserves_undo_stack_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If sync_external_video_labels raises before push, no phantom undo step is recorded."""
+    ensure_qapp()
+    rec_v0 = BoutRecord(0, "labeled", "v0.mp4", 0, "BodyTwitch", "BodyTwitch", True, 10, 15, 6)
+    rec_v1 = BoutRecord(1, "labeled", "v1.mp4", 0, "BodyTwitch", "BodyTwitch", True, 20, 25, 6)
+
+    class _SyncStack:
+        def __init__(self) -> None:
+            self.undo_calls = 0
+
+        @property
+        def can_undo(self) -> bool:
+            return self.undo_calls > 0
+
+        @property
+        def can_redo(self) -> bool:
+            return False
+
+    fake_stack = _SyncStack()
+
+    class _FailingCentral:
+        loaded_video = None
+        pose_est = None
+        labels_modified = SimpleNamespace(emit=lambda: None)
+
+        def sync_external_video_labels(self, video_name: str, _labels: object) -> None:
+            raise RuntimeError(f"sync failed for {video_name}")
+
+    def _apply_batch(
+        _proj: object,
+        _beh: str,
+        _items: list,
+        *,
+        on_video_labels_saved: object = None,
+        **_kw: object,
+    ) -> BatchEditSnapshot:
+        if callable(on_video_labels_saved):
+            on_video_labels_saved("v0.mp4", object())
+        return BatchEditSnapshot(description="unreachable", snapshots=[], videos_written=[])
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: fake_stack
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_batch_bout_edits", _apply_batch
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.MessageDialog.warning",
+        lambda *_a, **kw: warnings.append(str(kw.get("message", ""))),
+    )
+
+    ctrl = RelabelController(
+        cast(Project, StubProject()),
+        central_widget=cast("CentralWidget", _FailingCentral()),
+    )
+    parent = QtWidgets.QWidget()
+    try:
+        edited = ctrl.apply_batch_relabel([(0, rec_v0), (1, rec_v1)], "HTR", parent)
+        assert edited == []
+        assert len(ctrl._undo_entries) == 0
+        assert ctrl.can_undo is False
+        assert rec_v0.class_name == "BodyTwitch"
+        assert warnings and "sync failed for v0.mp4" in warnings[0]
+    finally:
+        parent.deleteLater()
+
+
+def test_bv_undo_preserved_across_scope_reload_and_external_edit_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Undo persists across cohort reloads, clears on external JABS edit, and blocks conflicts."""
+    ensure_qapp()
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.MessageDialog.warning",
+        lambda *_a, **kw: warnings.append(str(kw.get("title", ""))),
+    )
+
+    class _MemUndoStack:
+        def __init__(self, **_kw: object) -> None:
+            self.undo_items: list[str] = []
+            self.redo_items: list[str] = []
+            self.raise_conflict = False
+
+        @property
+        def can_undo(self) -> bool:
+            return bool(self.undo_items)
+
+        @property
+        def can_redo(self) -> bool:
+            return bool(self.redo_items)
+
+        def undo(self, _proj: object, on_video_labels_saved: object = None) -> str:
+            if self.raise_conflict:
+                raise UndoConflictError("external edit detected")
+            vid = self.undo_items.pop()
+            if callable(on_video_labels_saved):
+                on_video_labels_saved(vid, object())
+            self.redo_items.append(vid)
+            return vid
+
+        def redo(self, _proj: object, on_video_labels_saved: object = None) -> str:
+            vid = self.redo_items.pop()
+            if callable(on_video_labels_saved):
+                on_video_labels_saved(vid, object())
+            self.undo_items.append(vid)
+            return vid
+
+    stack = _MemUndoStack()
+
+    def _ok_edit(
+        _proj: object,
+        _beh: str,
+        *,
+        video: str,
+        on_video_labels_saved: object = None,
+        **_kw: object,
+    ) -> object:
+        stack.undo_items.append(video)
+        if callable(on_video_labels_saved):
+            on_video_labels_saved(video, object())
+        return object()
+
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: stack
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr("jabs.ui.continuum.relabel_controller.apply_bout_edit", _ok_edit)
+
+    cw = StubCentralWidget()
+    dlg = BoutContinuumDialog(
+        cast(Project, StubProject()), central_widget=cast("CentralWidget", cw)
+    )
+    try:
+        lab_bundle = make_ui_bundle(scope="labeled_only")
+        dlg._on_cohort_loaded(lab_bundle)
+        target = dlg._cohort.records[0]
+        orig_cls = target.class_name
+        new_cls = "Startle" if orig_cls != "Startle" else "HTR"
+        assert dlg._relabel_ctrl.apply_relabel(0, target, new_cls, dlg) is True
+        dlg._sync_undo_redo_ui()
+        assert dlg._relabel_ctrl.can_undo is True
+        assert dlg._playback_bar._undo_btn.isEnabled() is True
+
+        # Reload with fresh records / shifted bout_id while preserving Undo
+        assert dlg._cohort is not None
+        base_cohort = dlg._cohort
+        other = BoutRecord(0, "predicted", "other.mp4", 0, "HTR", "HTR", True, 5, 10, 6)
+        reloaded_target = replace(target, bout_id=42, class_name=new_cls, behavior=new_cls)
+        mixed_records = [other, reloaded_target, *base_cohort.records[1:]]
+        for i, rec in enumerate(mixed_records):
+            mixed_records[i] = replace(rec, bout_id=i)
+        mixed_cohort = ContinuumCohort(
+            records=mixed_records,
+            X_std=np.vstack([base_cohort.X_std[:1], base_cohort.X_std]),
+            feature_names=list(base_cohort.feature_names),
+            available_classes=list(base_cohort.available_classes),
+            is_multiclass=base_cohort.is_multiclass,
+            skipped_stale_cache_count=0,
+        )
+        dlg._on_cohort_loaded(mixed_cohort)
+        assert dlg._relabel_ctrl.can_undo is True
+        assert dlg._playback_bar._undo_btn.isEnabled() is True
+
+        # Live undo & redo mutate the remapped reloaded record in mixed_cohort
+        dlg._on_history_step(redo=False)
+        assert mixed_records[1].class_name == orig_cls
+        assert dlg._relabel_ctrl.can_redo is True
+        dlg._on_history_step(redo=True)
+        assert mixed_records[1].class_name == new_cls
+
+        # Reload into a scope lacking the edited bout: undo detaches cleanly without bout_id clash
+        pred_rec = replace(other, bout_id=0)
+        pred_cohort = ContinuumCohort(
+            records=[pred_rec],
+            X_std=base_cohort.X_std[:1],
+            feature_names=list(base_cohort.feature_names),
+            available_classes=list(base_cohort.available_classes),
+            is_multiclass=base_cohort.is_multiclass,
+            skipped_stale_cache_count=0,
+        )
+        dlg._on_cohort_loaded(pred_cohort)
+        assert dlg._relabel_ctrl.can_undo is True
+        dlg._on_history_step(redo=False)
+        assert pred_rec.class_name == "HTR"
+        assert "not in current view" in dlg._controls_bar._status_label.text()
+
+        # Re-apply onto mixed_cohort, then verify external signal clears Undo cleanly
+        dlg._on_cohort_loaded(mixed_cohort)
+        dlg._on_history_step(redo=True)
+        assert dlg._relabel_ctrl.can_undo is True
+        dlg._on_external_labels_modified()
+        assert dlg._relabel_ctrl.can_undo is False
+        assert dlg._playback_bar._undo_btn.isEnabled() is False
+
+        # Verify UndoConflictError from BaleUndoStack clears stale history and notifies user
+        dlg._on_cohort_loaded(lab_bundle)
+        rec_b = dlg._cohort.records[1]
+        assert dlg._relabel_ctrl.apply_relabel(1, rec_b, "HTR", dlg) is True
+        stack.raise_conflict = True
+        assert dlg._relabel_ctrl.undo(dlg) == []
+        assert dlg._relabel_ctrl.can_undo is False
+        assert "Undo Blocked" in warnings
     finally:
         dlg.close()

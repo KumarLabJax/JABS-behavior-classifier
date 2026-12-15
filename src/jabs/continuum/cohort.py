@@ -343,7 +343,6 @@ def _collect_scope_records(
     project: Project,
     *,
     scope: CohortScope,
-    behavior: str | None,
     eff_behavior: str | None,
     is_multiclass: bool,
     max_predicted_bouts: int,
@@ -367,7 +366,7 @@ def _collect_scope_records(
         records.extend(labeled_records)
     if scope in ("preds_only", "labeled_and_preds"):
         next_id = max((rec.bout_id for rec in records), default=-1) + 1
-        pred_behavior = behavior if is_multiclass else eff_behavior
+        pred_behavior = None if is_multiclass else eff_behavior
         pred_records, _, _ = collect_predicted_bout_records(
             project,
             behavior=pred_behavior,
@@ -405,7 +404,6 @@ def load_cohort_bundle(
     records = _collect_scope_records(
         project,
         scope=scope,
-        behavior=behavior,
         eff_behavior=eff_behavior,
         is_multiclass=is_multiclass,
         max_predicted_bouts=max_predicted_bouts,

@@ -223,6 +223,68 @@ def _positive_finite_fps(raw_fps: object) -> float | None:
     return None
 
 
+def _probe_video_stream_fps(vm: object, v_name: str) -> float | None:
+    """Read video header frame rate via ``vm.video_path(v_name)`` without decoding."""
+    video_path_fn = getattr(vm, "video_path", None)
+    if not callable(video_path_fn):
+        return None
+    try:
+        raw_vid = video_path_fn(v_name)
+        if raw_vid is not None:
+            vid_path = Path(str(raw_vid))
+            if vid_path.is_file():
+                raw_fps, _ = get_fps_and_nframes(str(vid_path))
+                return _positive_finite_fps(raw_fps)
+    except (OSError, KeyError, ValueError, RuntimeError, AttributeError):
+        logger.debug("Could not read video stream fps for %s", v_name, exc_info=True)
+    return None
+
+
+def probe_video_fps(project: Project, video: str) -> float | None:
+    """Probe actual recording frame rate from unified pose manifest or video header.
+
+    Unlike :func:`resolve_video_fps`, returns ``None`` instead of ``DEFAULT_VIDEO_FPS``
+    when neither the pose manifest nor the video stream header provides a valid FPS.
+
+    Args:
+        project: Active JABS ``Project`` owning the recording.
+        video: Video filename or path string.
+
+    Returns:
+        Positive finite frame rate in frames per second, or ``None`` if unavailable.
+    """
+    v_name = Path(str(video)).name if str(video) else str(video)
+    vm = getattr(project, "video_manager", None) if project is not None else None
+    if vm is None:
+        return None
+
+    fps: float | None = None
+    get_pose_path = getattr(vm, "get_cached_pose_path", None)
+    if callable(get_pose_path):
+        try:
+            raw_pose = get_pose_path(v_name)
+            if raw_pose is not None:
+                pose_path = Path(str(raw_pose))
+                if pose_path.is_file() and is_unified_pose_file(pose_path):
+                    with ComponentReader(pose_path) as reader:
+                        video_meta = reader.manifest.get("video") or {}
+                        fps = _positive_finite_fps(video_meta.get("fps"))
+        except (
+            PoseOpenError,
+            PoseFileError,
+            OSError,
+            KeyError,
+            ValueError,
+            RuntimeError,
+            AttributeError,
+        ):
+            logger.debug("Could not read pose manifest fps for %s", v_name, exc_info=True)
+
+    if fps is None:
+        fps = _probe_video_stream_fps(vm, v_name)
+    return fps
+
+
 def resolve_video_fps(
     project: Project,
     video: str,
@@ -253,41 +315,12 @@ def resolve_video_fps(
             return cached
 
     fps = _positive_finite_fps(getattr(live_pose, "fps", None))
-    vm = getattr(project, "video_manager", None) if project is not None else None
-    if fps is None and live_pose is None and vm is not None:
-        get_pose_path = getattr(vm, "get_cached_pose_path", None)
-        if callable(get_pose_path):
-            try:
-                raw_pose = get_pose_path(v_name)
-                if raw_pose is not None:
-                    pose_path = Path(str(raw_pose))
-                    if pose_path.is_file() and is_unified_pose_file(pose_path):
-                        with ComponentReader(pose_path) as reader:
-                            video_meta = reader.manifest.get("video") or {}
-                            fps = _positive_finite_fps(video_meta.get("fps"))
-            except (
-                PoseOpenError,
-                PoseFileError,
-                OSError,
-                KeyError,
-                ValueError,
-                RuntimeError,
-                AttributeError,
-            ):
-                logger.debug("Could not read pose manifest fps for %s", v_name, exc_info=True)
-
-    if fps is None and vm is not None:
-        video_path_fn = getattr(vm, "video_path", None)
-        if callable(video_path_fn):
-            try:
-                raw_vid = video_path_fn(v_name)
-                if raw_vid is not None:
-                    vid_path = Path(str(raw_vid))
-                    if vid_path.is_file():
-                        raw_fps, _ = get_fps_and_nframes(str(vid_path))
-                        fps = _positive_finite_fps(raw_fps)
-            except (OSError, KeyError, ValueError, RuntimeError, AttributeError):
-                logger.debug("Could not read video stream fps for %s", v_name, exc_info=True)
+    if fps is None and live_pose is None:
+        fps = probe_video_fps(project, v_name)
+    elif fps is None:
+        vm = getattr(project, "video_manager", None) if project is not None else None
+        if vm is not None:
+            fps = _probe_video_stream_fps(vm, v_name)
 
     resolved = fps if fps is not None else DEFAULT_VIDEO_FPS
     if cache is not None and v_name:

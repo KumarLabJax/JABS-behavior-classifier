@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,7 +16,9 @@ from jabs.bale.relabel_guard import (
     BaleUndoStack,
     BatchBoutEditItem,
     BatchEditAction,
+    BatchEditSnapshot,
     EditAction,
+    UndoConflictError,
     apply_batch_bout_edits,
     apply_bout_edit,
     evaluate_batch_cv_group_impact,
@@ -81,7 +83,7 @@ class RelabelController:
             else None
         )
         self._suppress_self_signal = suppress_self_signal
-        self._undo_stack = BaleUndoStack(max_depth=200)
+        self._undo_stack = BaleUndoStack(max_depth=200, verify_expected_spans=True)
         self._undo_entries: list[list[ContinuumUndoEntry]] = []
         self._redo_entries: list[list[ContinuumUndoEntry]] = []
         self._deleted_bout_ids: set[int] = set()
@@ -101,12 +103,49 @@ class RelabelController:
         """Set of manual bout IDs deleted from disk in this session."""
         return frozenset(self._deleted_bout_ids)
 
-    def reset_for_reloaded_cohort(self) -> None:
-        """Clear session-scoped bout ID and undo state when the cohort reloads from disk."""
+    def clear_history(self) -> None:
+        """Clear session-scoped bout ID and undo/redo state cleanly."""
         self._deleted_bout_ids.clear()
         self._undo_entries.clear()
         self._redo_entries.clear()
-        self._undo_stack = BaleUndoStack(max_depth=200)
+        self._undo_stack = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+
+    def reset_for_reloaded_cohort(self) -> None:
+        """Clear session-scoped bout ID and undo state when the cohort is invalidated."""
+        self.clear_history()
+
+    def rebind_for_cohort(self, records: Sequence[BoutRecord]) -> None:
+        """Preserve disk Undo/Redo across cohort reloads and remap in-memory records."""
+        self._deleted_bout_ids.clear()
+        if not self._undo_entries and not self._redo_entries:
+            return
+        by_span: dict[tuple[str, int, int, int], list[tuple[int, BoutRecord]]] = {}
+        for idx, rec in enumerate(records):
+            span_key = (rec.video, int(rec.identity), int(rec.start_frame), int(rec.end_frame))
+            by_span.setdefault(span_key, []).append((idx, rec))
+
+        def _remap_group(group: list[ContinuumUndoEntry]) -> list[ContinuumUndoEntry]:
+            remapped: list[ContinuumUndoEntry] = []
+            for entry in group:
+                span_key = (
+                    entry.record.video,
+                    int(entry.record.identity),
+                    int(entry.record.start_frame),
+                    int(entry.record.end_frame),
+                )
+                candidates = by_span.get(span_key)
+                if not candidates:
+                    remapped.append(replace(entry, bout_index=-1))
+                    continue
+                matched = next(
+                    ((idx, rec) for idx, rec in candidates if rec.source == entry.record.source),
+                    candidates[0],
+                )
+                remapped.append(replace(entry, bout_index=matched[0], record=matched[1]))
+            return remapped
+
+        self._undo_entries = [_remap_group(grp) for grp in self._undo_entries]
+        self._redo_entries = [_remap_group(grp) for grp in self._redo_entries]
 
     def available_relabel_targets(self) -> list[str]:
         """Return ordered class labels available in the right-click Relabel menu.
@@ -563,13 +602,13 @@ class RelabelController:
         written_videos: set[str] = set()
 
         def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
-            """Track saved video and propagate label edits to CentralWidget."""
-            written_videos.add(video_name)
+            """Propagate label edits to CentralWidget before marking video written."""
             if cw is not None:
                 cw.sync_external_video_labels(video_name, updated_labels)
+            written_videos.add(video_name)
 
         try:
-            apply_batch_bout_edits(
+            batch_snap = apply_batch_bout_edits(
                 self._project,
                 default_beh,
                 items,
@@ -602,9 +641,14 @@ class RelabelController:
             return partial_edited
 
         self._broadcast_labels_modified()
+        committed_videos: set[str] | None = None
+        if isinstance(batch_snap, BatchEditSnapshot):
+            if not batch_snap.videos_written:
+                return []
+            committed_videos = set(batch_snap.videos_written)
         return self._commit_in_memory_batch(
             actionable,
-            written_videos=None,
+            written_videos=committed_videos,
             batch_action=batch_action,
             target_behavior=target_behavior,
             is_positive=is_positive,
@@ -702,6 +746,9 @@ class RelabelController:
         for entry in entries:
             if video_filter is not None and entry.record.video not in video_filter:
                 continue
+            if entry.bout_index < 0:
+                applied.append(entry)
+                continue
             if forward:
                 entry.record.source = entry.new_source
                 entry.record.behavior = entry.new_behavior
@@ -745,6 +792,19 @@ class RelabelController:
                 self._undo_stack.redo(self._project, on_video_labels_saved=_on_saved)
             else:
                 self._undo_stack.undo(self._project, on_video_labels_saved=_on_saved)
+        except UndoConflictError as exc:
+            action = "redo" if forward else "undo"
+            logger.warning("Bout Continuum %s blocked by external label edit: %s", action, exc)
+            self.clear_history()
+            MessageDialog.warning(
+                parent,
+                title=f"{action.title()} Blocked",
+                message=(
+                    f"{exc} BV's undo/redo history was cleared so newer edits are not "
+                    "overwritten. Click Refresh to reload labels."
+                ),
+            )
+            return []
         except Exception as exc:
             first_vid = entries[0].record.video if entries else ""
             action = "redo" if forward else "undo"

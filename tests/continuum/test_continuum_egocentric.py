@@ -765,3 +765,163 @@ def test_resolve_fps_handles_pose_open_error_gracefully(tmp_path: Path) -> None:
     resolved = _resolve_samples_with_true_fps(cast(Project, _BadProj()), [sample], None, None)
     assert len(resolved) == 1
     assert resolved[0].fps == 42.0
+
+
+def test_extract_tile_buffers_skips_bad_video_and_returns_good_tiles(tmp_path: Path) -> None:
+    """One corrupt/missing pose file on a page never fails the remaining valid videos."""
+    vid_ok = tmp_path / "good.mp4"
+    _write_test_mp4(vid_ok, 60, 30.0)
+    pts, mask = _make_pose_frames(60, [0.0] * 60, [(120.0, 120.0)] * 60)
+    pose_ok = _StubPose(pts, mask, fps=30.0)
+
+    class _PartialBadProj(_StubProject):
+        def load_pose_est(self, video_path: Path) -> _StubPose:
+            name = Path(video_path).name
+            if name == "corrupt.mp4":
+                raise PoseOpenError(video_path, "corrupt pose file")
+            return super().load_pose_est(video_path)
+
+    proj = _PartialBadProj(tmp_path, {"good.mp4": pose_ok})
+    s_good = ContinuumSample(
+        bout_index=0,
+        record=BoutRecord(0, "labeled", "good.mp4", 0, "HTR", "HTR", True, 20, 26, 7),
+        continuum_score=0.0,
+        rank=1,
+        role_tag="core",
+        anchor_frame=22,
+        fps=30.0,
+        context_start_frame=0,
+        context_end_frame=59,
+    )
+    s_bad = ContinuumSample(
+        bout_index=1,
+        record=BoutRecord(1, "labeled", "corrupt.mp4", 0, "HTR", "HTR", True, 10, 16, 7),
+        continuum_score=0.1,
+        rank=2,
+        role_tag="core",
+        anchor_frame=12,
+        fps=30.0,
+        context_start_frame=0,
+        context_end_frame=59,
+    )
+    cache = ClipBufferCache()
+    bufs = extract_tile_buffers(
+        cast(Project, proj),
+        [s_good, s_bad],
+        tile_size_px=96,
+        arena_size_px=80,
+        clip_cache=cache,
+    )
+    assert [b.sample.record.video for b in bufs] == ["good.mp4"]
+
+    # When valid tile is cached and uncached tile fails pose open, cached tile still returns
+    bufs_cached = extract_tile_buffers(
+        cast(Project, proj),
+        [s_good, s_bad],
+        tile_size_px=96,
+        arena_size_px=80,
+        clip_cache=cache,
+    )
+    assert [b.sample.record.video for b in bufs_cached] == ["good.mp4"]
+
+
+def test_real_pose_without_manifest_fps_falls_back_to_video_header_60fps(tmp_path: Path) -> None:
+    """Unified/legacy Pose whose manifest omits fps must use true 60 fps video rate, not 30 fps."""
+    from jabs.io.internal.pose_file import (
+        Component,
+        HistoryEntry,
+        PoseFile,
+        Provenance,
+        VideoInfo,
+        write_pose_file,
+    )
+    from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
+    from jabs.pose_estimation import open_pose_file
+
+    vid60 = tmp_path / "legacy_no_fps.mp4"
+    _write_test_mp4(vid60, 120, 60.0)
+    pose_h5 = tmp_path / "legacy_no_fps_pose.h5"
+    pts_kps, valid_kps = _make_pose_frames(120, [0.0] * 120, [(120.0, 120.0)] * 120)
+    pf = PoseFile(
+        dimensions={"frame": 120, "slot": 1, "identity": 1},
+        video=VideoInfo(frame_count=120, fps=None, cm_per_pixel=0.1),
+        skeletons={JABS_MOUSE12: jabs_mouse12()},
+        components=(
+            Component(
+                id="jabs.pose.points",
+                axes=("frame", "slot", "keypoint", "coord"),
+                data=pts_kps[:, None, :, :],
+                missing={"policy": "nan"},
+                units="pixel",
+                coord_order="xy",
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.point_valid",
+                axes=("frame", "slot", "keypoint"),
+                data=valid_kps[:, None, :],
+                missing={"policy": "none"},
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.slot_occupied",
+                axes=("frame", "slot"),
+                data=np.ones((120, 1), dtype=bool),
+                missing={"policy": "none"},
+            ),
+        ),
+        provenance=Provenance(
+            history=(
+                HistoryEntry(
+                    operation="convert",
+                    tool="test",
+                    version="1",
+                    time="2026-12-15T00:00:00Z",
+                    source={"format": "v6", "content_hash": "blake2b:00", "filename": "v.h5"},
+                    synthesized=(),
+                ),
+            )
+        ),
+    )
+    write_pose_file(pf, pose_h5, created="2026-12-15T00:00:00Z")
+
+    class _VmWithPose:
+        def video_path(self, vid: str) -> Path:
+            return tmp_path / vid
+
+        def get_cached_pose_path(self, vid: str) -> Path:
+            _ = vid
+            return pose_h5
+
+    class _RealPoseProj:
+        video_manager = _VmWithPose()
+
+        def load_pose_est(self, _vp: Path) -> object:
+            return open_pose_file(pose_h5, cache_dir=tmp_path)
+
+    sample = ContinuumSample(
+        bout_index=0,
+        record=BoutRecord(0, "labeled", "legacy_no_fps.mp4", 0, "HTR", "HTR", True, 50, 50, 1),
+        continuum_score=0.0,
+        rank=1,
+        role_tag="core",
+        anchor_frame=50,
+        fps=30.0,
+        context_start_frame=0,
+        context_end_frame=119,
+    )
+    bufs = extract_tile_buffers(
+        cast(Project, _RealPoseProj()),
+        [sample],
+        sync_mode="onset",
+        window_config=BufferWindowConfig(pre_seconds=0.2, post_seconds=0.2),
+        tile_size_px=96,
+        arena_size_px=80,
+        equalize_window=False,
+    )
+    assert len(bufs) == 1
+    assert math.isclose(bufs[0].actual_fps, 60.0, rel_tol=1e-3)
+    # 0.2 s @ 60 fps = 12 frames before and 12 frames after frame 50 -> 25 frames total
+    assert len(bufs[0].egocentric_rgb) == 25
+    assert bufs[0].sample.context_start_frame == 38
+    assert bufs[0].sample.context_end_frame == 62

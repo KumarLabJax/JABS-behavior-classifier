@@ -27,6 +27,7 @@ from jabs.bale import (
     BoutFeatureMatrix,
     BoutRecord,
     ExaminedBoutStore,
+    UndoConflictError,
     VideoCommentAnnotation,
     VideoSummaryRecord,
     apply_batch_bout_edits,
@@ -4557,3 +4558,79 @@ def test_scale_bale_feature_matrix_and_resolve_video_animal_id_unified_legacy(
     vm_err.get_cached_pose_path.side_effect = ValueError("No pose file")
     proj_err = SimpleNamespace(video_manager=vm_err)
     assert resolve_video_animal_id(proj_err, "missing.mp4", 2, ext_id_cache={}) == "2"
+
+
+def test_bale_undo_stack_verify_expected_spans_blocks_external_overwrites(tmp_path: Path) -> None:
+    """UndoConflictError blocks single and multi-video batch undo when external labels changed."""
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "conflict_guard_proj")
+    v1, v2 = proj.video_manager.videos[0], proj.video_manager.videos[1]
+    undo_stack = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+
+    # 1. Single-bout edit [320..360] Grooming -> Not-Grooming, then overwrite externally
+    apply_bout_edit(
+        proj,
+        "Grooming",
+        video=v1,
+        identity=0,
+        action="flip",
+        start_frame=320,
+        end_frame=360,
+        current_is_positive=True,
+        target_is_positive=False,
+        undo_stack=undo_stack,
+    )
+    pose_v1 = proj.load_pose_est(proj.video_manager.video_path(v1))
+    vl_v1 = proj.video_manager.load_video_labels(v1, pose_v1)
+    assert vl_v1 is not None
+    vl_v1.get_track_labels("0", "Grooming").label_behavior(320, 360)
+    proj.save_annotations(vl_v1, pose_v1)
+
+    with pytest.raises(UndoConflictError, match="changed in another window"):
+        undo_stack.undo(proj)
+    v1_stem = Path(v1).stem
+    doc_v1 = json.loads((proj_dir / "jabs" / "annotations" / f"{v1_stem}.json").read_text())
+    restored = next(b for b in doc_v1["unfragmented_labels"]["0"]["Grooming"] if b["start"] == 320)
+    assert restored["present"] is True
+
+    # 2. Multi-video batch edit: overwrite v2 externally; v1 must NOT be reverted either
+    stack2 = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+    batch_items = [
+        BatchBoutEditItem(
+            video=v1,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+        BatchBoutEditItem(
+            video=v2,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+    ]
+    apply_batch_bout_edits(
+        proj,
+        "Grooming",
+        batch_items,
+        batch_action="set_not_behavior",
+        undo_stack=stack2,
+    )
+    pose_v2 = proj.load_pose_est(proj.video_manager.video_path(v2))
+    vl_v2 = proj.video_manager.load_video_labels(v2, pose_v2)
+    assert vl_v2 is not None
+    vl_v2.get_track_labels("0", "Grooming").label_behavior(320, 360)
+    proj.save_annotations(vl_v2, pose_v2)
+
+    with pytest.raises(UndoConflictError, match="changed in another window"):
+        stack2.undo(proj)
+    doc_v1_after = json.loads((proj_dir / "jabs" / "annotations" / f"{v1_stem}.json").read_text())
+    still_neg = next(
+        b for b in doc_v1_after["unfragmented_labels"]["0"]["Grooming"] if b["start"] == 320
+    )
+    assert still_neg["present"] is False
