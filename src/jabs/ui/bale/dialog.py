@@ -17,7 +17,7 @@ import textwrap
 import threading
 import time
 import warnings
-from collections.abc import Callable, Sequence, Sized
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -97,6 +97,13 @@ from jabs.bale.embedding_params import (
     embedding_needs_recompute,
     recompute_embedding,
 )
+from jabs.bale.live_label_sync import (
+    annotation_signature,
+    apply_external_edit_to_selected,
+    apply_live_label,
+    external_edit_matches_bout,
+    infer_live_label,
+)
 from jabs.bale.models import ExplorerWorkflowMode
 from jabs.bale.relabel_guard import (
     _project_cv_grouping,
@@ -132,7 +139,6 @@ from jabs.bale.video_seen import pinned_videos_to_drop, update_videos_seen
 from jabs.behavior_search import SearchHit
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.project import TrackLabels
 from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_color_map
 
 from ..dialogs.message_dialog import MessageDialog
@@ -3228,27 +3234,8 @@ class BaleDialog(QtWidgets.QDialog):
             return None
         return Path(loaded).name or None
 
-    @staticmethod
-    def _live_annotation_signature(live_labels: Any) -> tuple[Any, ...] | None:
-        """Build a comparable snapshot of `VideoLabels.timeline_annotations`."""
-        t_anns = getattr(live_labels, "timeline_annotations", None)
-        serialize_fn = getattr(t_anns, "serialize", None) if t_anns is not None else None
-        if callable(serialize_fn):
-            items = [
-                (
-                    d.get("start"),
-                    d.get("end"),
-                    d.get("tag"),
-                    d.get("description"),
-                    d.get("identity"),
-                    d.get("color"),
-                )
-                for d in serialize_fn()
-            ]
-            return tuple(sorted(items, key=str))
-        if isinstance(t_anns, Sized):
-            return (len(t_anns),)
-        return None
+    # Build a comparable snapshot of `VideoLabels.timeline_annotations`.
+    _live_annotation_signature = staticmethod(annotation_signature)
 
     def _cw_controls(self) -> Any | None:
         """Return public ``CentralWidget.controls`` when attached, or ``None``."""
@@ -3311,39 +3298,21 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _is_external_edit_on_selected_bout(self, rec: BoutRecord, loaded_name: str) -> bool:
         """Return True only when an unconsumed main-window edit matches bout identity, behavior, and frames."""
-        if self._report is None or Path(rec.video).name != loaded_name:
+        if self._report is None:
             return False
-        edited = self._cw_last_edited_range()
-        if edited is None:
-            return False
-        edit_seq = self._cw_last_edit_seq()
-        if edit_seq is not None:
-            if edit_seq <= self._consumed_central_edit_seq:
-                return False
-        elif edited == self._consumed_central_edit_range:
-            return False
-        ed_ident, ed_behavior, ed_start, ed_end = edited
-        if int(ed_ident) != int(rec.identity):
-            return False
-        if self._report.is_multiclass:
-            valid_behaviors = {
-                MULTICLASS_NONE_BEHAVIOR,
-                *list(self._project.settings_manager.behavior_names),
-            }
-            expected_beh = (
-                rec.behavior or getattr(rec, "origin_behavior", "") or self._report.behavior
-            )
-            if (
-                not ed_behavior
-                or ed_behavior not in valid_behaviors
-                or (expected_beh and ed_behavior != expected_beh)
-            ):
-                return False
-        else:
-            expected_beh = self._report.behavior or rec.behavior
-            if not ed_behavior or ed_behavior != expected_beh:
-                return False
-        return int(ed_start) <= int(rec.end_frame) and int(ed_end) >= int(rec.start_frame)
+        return external_edit_matches_bout(
+            rec,
+            self._cw_last_edited_range(),
+            loaded_name=loaded_name,
+            edit_seq=self._cw_last_edit_seq(),
+            consumed_seq=self._consumed_central_edit_seq,
+            consumed_range=self._consumed_central_edit_range,
+            is_multiclass=self._report.is_multiclass,
+            behavior_names=(
+                self._project.settings_manager.behavior_names if self._report.is_multiclass else ()
+            ),
+            report_behavior=self._report.behavior,
+        )
 
     def _sync_bouts_from_central_labels(self) -> int:
         """Reconcile in-memory bouts & table rows with edits made in the main JABS GUI (`< 1 ms`)."""
@@ -3365,9 +3334,8 @@ class BaleDialog(QtWidgets.QDialog):
         records = self._report.feature_matrix.records
         sm = self._project.settings_manager
         is_mc = self._report.is_multiclass
-        pos_val = int(TrackLabels.Label.BEHAVIOR.value)
-        neg_val = int(TrackLabels.Label.NOT_BEHAVIOR.value)
         mc_behaviors = [MULTICLASS_NONE_BEHAVIOR, *list(sm.behavior_names)] if is_mc else []
+        review = self._review_state()
 
         changed_indices: list[int] = []
         touched_identities: set[int] = set()
@@ -3379,114 +3347,23 @@ class BaleDialog(QtWidgets.QDialog):
             if Path(rec.video).name != loaded_name:
                 continue
             self._ensure_origin_snapshot(rec)
-            origin_src = str(getattr(rec, "origin_source", rec.source))
-            ident_str = str(rec.identity)
-            s = max(0, int(rec.start_frame))
-            e = int(rec.end_frame)
-            if n_frames_live > 0:
-                e = min(n_frames_live - 1, e)
-            if s > e:
+            live = infer_live_label(
+                rec,
+                live_labels,
+                is_multiclass=is_mc,
+                mc_behaviors=mc_behaviors,
+                report_behavior=self._report.behavior,
+                n_frames_live=n_frames_live,
+            )
+            if live is None:
                 continue
 
-            new_labeled = False
-            new_is_pos = False
-            new_beh = rec.behavior
-            new_cls = rec.class_name
-
-            if is_mc:
-                best_cnt = 0
-                best_name = ""
-                for b_name in mc_behaviors:
-                    try:
-                        arr = live_labels.get_track_labels(ident_str, b_name).get_labels()
-                    except Exception:
-                        continue
-                    if len(arr) <= s:
-                        continue
-                    cnt = int(np.count_nonzero(np.asarray(arr[s : e + 1]) == pos_val))
-                    if cnt > best_cnt:
-                        best_cnt = cnt
-                        best_name = b_name
-                if best_cnt > 0:
-                    new_labeled = True
-                    new_beh = best_name
-                    new_cls = best_name
-                    new_is_pos = best_name != MULTICLASS_NONE_BEHAVIOR
-            else:
-                beh_key = (
-                    rec.behavior
-                    if (rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR)
-                    else self._report.behavior
-                )
-                try:
-                    arr = live_labels.get_track_labels(ident_str, beh_key).get_labels()
-                except Exception:
-                    arr = None
-                if arr is not None and len(arr) > s:
-                    sl = np.asarray(arr[s : e + 1])
-                    n_pos = int(np.count_nonzero(sl == pos_val))
-                    n_neg = int(np.count_nonzero(sl == neg_val))
-                    if n_pos > 0 or n_neg > 0:
-                        new_labeled = True
-                        new_beh = beh_key
-                        new_is_pos = n_pos >= n_neg
-                        new_cls = beh_key if new_is_pos else f"Not-{beh_key}"
-
             if b_idx == cur_idx:
-                cur_new_labeled = new_labeled
+                cur_new_labeled = live.labeled
 
-            if new_labeled:
-                was_same = (
-                    rec.source == "labeled"
-                    and rec.class_name == new_cls
-                    and rec.is_positive == new_is_pos
-                    and rec.bout_id not in self._unlabeled_bout_ids
-                    and rec.bout_id not in self._deleted_bout_ids
-                )
-                if not was_same:
-                    rec.source = "labeled"
-                    rec.behavior = new_beh
-                    rec.class_name = new_cls
-                    rec.is_positive = new_is_pos
-                    self._deleted_bout_ids.discard(rec.bout_id)
-                    self._unlabeled_bout_ids.discard(rec.bout_id)
-                    self._examined_only_bout_ids.discard(rec.bout_id)
-                    self._reviewed_bout_ids.add(rec.bout_id)
-                    self._pinned_needs_review_bout_ids.add(rec.bout_id)
-                    gui_note = f"✓ Labeled {new_cls} in JABS"
-                    self._saved_notes_by_bout[rec.bout_id] = gui_note
-                    self._examined_store.mark(rec, action="gui_edit", note=gui_note, persist=False)
-                    changed_indices.append(b_idx)
-                    touched_identities.add(int(rec.identity))
-            else:
-                if origin_src == "predicted" and rec.source == "labeled":
-                    rec.source = "predicted"
-                    rec.behavior = str(getattr(rec, "origin_behavior", rec.behavior))
-                    rec.class_name = str(getattr(rec, "origin_class_name", rec.class_name))
-                    rec.is_positive = bool(getattr(rec, "origin_is_positive", True))
-                    self._reviewed_bout_ids.discard(rec.bout_id)
-                    self._examined_only_bout_ids.discard(rec.bout_id)
-                    self._unlabeled_bout_ids.discard(rec.bout_id)
-                    self._saved_notes_by_bout.pop(rec.bout_id, None)
-                    self._examined_store.unmark(rec, persist=False)
-                    changed_indices.append(b_idx)
-                    touched_identities.add(int(rec.identity))
-                elif (
-                    origin_src == "labeled"
-                    and rec.source == "labeled"
-                    and rec.bout_id not in self._unlabeled_bout_ids
-                ):
-                    rec.class_name = "No Label"
-                    rec.is_positive = False
-                    self._unlabeled_bout_ids.add(rec.bout_id)
-                    self._examined_only_bout_ids.discard(rec.bout_id)
-                    self._reviewed_bout_ids.add(rec.bout_id)
-                    self._pinned_needs_review_bout_ids.add(rec.bout_id)
-                    gui_clr = "○ Cleared (No Label) in JABS"
-                    self._saved_notes_by_bout[rec.bout_id] = gui_clr
-                    self._examined_store.mark(rec, action="no_label", note=gui_clr, persist=False)
-                    changed_indices.append(b_idx)
-                    touched_identities.add(int(rec.identity))
+            if apply_live_label(rec, live, review, self._examined_store):
+                changed_indices.append(b_idx)
+                touched_identities.add(int(rec.identity))
 
         if (
             not changed_indices
@@ -3495,35 +3372,15 @@ class BaleDialog(QtWidgets.QDialog):
             and cur_idx is not None
             and 0 <= cur_idx < len(records)
             and self._is_external_edit_on_selected_bout(records[cur_idx], loaded_name)
+            and apply_external_edit_to_selected(
+                records[cur_idx],
+                now_labeled=cur_new_labeled,
+                auto_advance=self.auto_advance_action.isChecked(),
+                state=review,
+                store=self._examined_store,
+            )
         ):
-            cur_rec = records[cur_idx]
-            if cur_new_labeled is True:
-                if cur_rec.bout_id not in self._reviewed_bout_ids:
-                    self._deleted_bout_ids.discard(cur_rec.bout_id)
-                    self._unlabeled_bout_ids.discard(cur_rec.bout_id)
-                    self._examined_only_bout_ids.discard(cur_rec.bout_id)
-                    self._reviewed_bout_ids.add(cur_rec.bout_id)
-                    self._pinned_needs_review_bout_ids.add(cur_rec.bout_id)
-                    gui_note = f"✓ Confirmed {cur_rec.class_name} in JABS"
-                    self._saved_notes_by_bout[cur_rec.bout_id] = gui_note
-                    self._examined_store.mark(
-                        cur_rec, action="confirmed", note=gui_note, persist=False
-                    )
-                    changed_indices.append(cur_idx)
-                elif self.auto_advance_action.isChecked():
-                    changed_indices.append(cur_idx)
-            elif cur_new_labeled is False and self.auto_advance_action.isChecked():
-                if cur_rec.bout_id not in self._reviewed_bout_ids:
-                    self._unlabeled_bout_ids.add(cur_rec.bout_id)
-                    self._examined_only_bout_ids.discard(cur_rec.bout_id)
-                    self._reviewed_bout_ids.add(cur_rec.bout_id)
-                    self._pinned_needs_review_bout_ids.add(cur_rec.bout_id)
-                    gui_clr = "○ Cleared (No Label) in JABS"
-                    self._saved_notes_by_bout[cur_rec.bout_id] = gui_clr
-                    self._examined_store.mark(
-                        cur_rec, action="no_label", note=gui_clr, persist=False
-                    )
-                changed_indices.append(cur_idx)
+            changed_indices.append(cur_idx)
 
         self._consume_central_edit()
         if not changed_indices:
