@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .bout_ops import relabel_record
+from .relabel_guard import split_gap_frames
 
 if TYPE_CHECKING:
     from .examined_store import ExaminedBoutStore
@@ -346,8 +347,8 @@ def apply_edit_to_review(
         state.reviewed_ids.add(rec.bout_id)
         note = f"✓ Trimmed to {rec.start_frame}\u2013{rec.end_frame}"
     elif action == "split" and split_frame is not None:
-        gap_s = max(old_start + 1, min(int(split_frame) - 1, old_end - 1))
-        gap_e = min(old_end - 1, gap_s + 2)
+        # Same gap as the saved labels (apply_bout_edit), so the note shows what was written
+        gap_s, gap_e = split_gap_frames(old_start, old_end, int(split_frame))
         if source_is_predicted:
             new_pos = True if target_is_positive is None else bool(target_is_positive)
             relabel_record(
