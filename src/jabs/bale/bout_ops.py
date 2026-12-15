@@ -1,4 +1,4 @@
-"""Pure Qt-free bout targeting, relabeling, and video frame-rate helpers for BALE."""
+"""Pure Qt-free bout targeting, relabeling, and video metadata helpers for BALE."""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+import h5py
+import numpy as np
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
@@ -27,6 +30,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_VIDEO_FPS: float = 30.0
+
+# Where a pose file keeps each identity's external name (e.g. an RFID or ear tag).
+EXTERNAL_IDS_COMPONENT = "jabs.identity.external_ids"
+_LEGACY_EXTERNAL_IDS_DATASET = "poseest/external_identity_mapping"
 
 
 @dataclass(frozen=True)
@@ -290,6 +297,39 @@ def resolve_video_fps(
     if cache is not None and v_name:
         cache[v_name] = resolved
     return resolved
+
+
+def read_external_identities(pose_path: Path) -> list[str] | None:
+    """Read each identity's external name from a pose file, without loading keypoints.
+
+    A unified ``*_pose.h5`` file keeps them in the ``jabs.identity.external_ids``
+    component; a legacy ``*_pose_est_v<N>.h5`` file in
+    ``poseest/external_identity_mapping``.
+
+    Args:
+        pose_path: The pose file.
+
+    Returns:
+        The names, by identity index, or None when the file has none.
+
+    Raises:
+        OSError: If the file can't be read.
+        PoseFileError: If a unified pose file is malformed.
+    """
+    if is_unified_pose_file(pose_path):
+        with ComponentReader(pose_path) as reader:
+            component_ids = {spec["id"] for spec in reader.manifest["components"]}
+            if EXTERNAL_IDS_COMPONENT not in component_ids:
+                return None
+            names = reader.read(EXTERNAL_IDS_COMPONENT)
+            return [str(name) for name in names.tolist()]
+    with h5py.File(pose_path, "r") as pose_h5:
+        if _LEGACY_EXTERNAL_IDS_DATASET not in pose_h5:
+            return None
+        raw_ids = pose_h5[_LEGACY_EXTERNAL_IDS_DATASET][:]
+        if np.issubdtype(raw_ids.dtype, np.integer):
+            return [str(x) for x in raw_ids.tolist()]
+        return [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in raw_ids.tolist()]
 
 
 def frames_to_seconds(frames: int | float, fps: float) -> float:

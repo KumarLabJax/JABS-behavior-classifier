@@ -81,6 +81,7 @@ from jabs.bale import (
     summarize_project_videos,
     tally_comment_tags,
 )
+from jabs.bale.bout_ops import read_external_identities
 from jabs.bale.comment_tags import (
     UNTAGGED_FILTER_KEY,
     VideoCommentAnnotation,
@@ -3522,7 +3523,7 @@ class BaleDialog(QtWidgets.QDialog):
             self.status_summary_label.setText("Timeline labels updated — click ↻ (R) to rescore.")
 
     def _video_external_identities(self, video: str) -> list[str] | None:
-        """Read `/poseest/external_identity_mapping` header (< 0.05 ms) without loading full keypoints."""
+        """Read ``video``'s external identity names from its pose file, without loading keypoints."""
         if video in self._video_ext_id_cache:
             return self._video_ext_id_cache[video]
         ext_ids: list[str] | None = None
@@ -3535,18 +3536,7 @@ class BaleDialog(QtWidgets.QDialog):
                 elif hasattr(vm, "pose_path"):
                     pose_path = vm.pose_path(video)
             if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
-                import h5py
-
-                with h5py.File(pose_path, "r") as pose_h5:
-                    if "poseest/external_identity_mapping" in pose_h5:
-                        raw_ids = pose_h5["poseest/external_identity_mapping"][:]
-                        if np.issubdtype(raw_ids.dtype, np.integer):
-                            ext_ids = [str(x) for x in raw_ids.tolist()]
-                        else:
-                            ext_ids = [
-                                x.decode("utf-8") if isinstance(x, bytes) else str(x)
-                                for x in raw_ids.tolist()
-                            ]
+                ext_ids = read_external_identities(Path(pose_path))
         except Exception:
             ext_ids = None
         self._video_ext_id_cache[video] = ext_ids
