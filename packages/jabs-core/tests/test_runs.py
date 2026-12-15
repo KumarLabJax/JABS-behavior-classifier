@@ -111,6 +111,24 @@ def test_dilate_mask() -> None:
 
 
 @pytest.mark.parametrize(
+    ("mask", "pad", "expected"),
+    [
+        ([0, 1, 0], 2, [True, True, True]),
+        ([1, 0, 0], 6, [True, True, True]),
+        ([1], 6, [True]),
+        ([0, 0, 0, 0, 1], 2, [False, False, True, True, True]),
+    ],
+    ids=["kernel-longer-than-mask", "run-at-start", "one-frame", "kernel-equals-mask"],
+)
+def test_dilate_mask_keeps_the_length_of_a_short_mask(
+    mask: list[int], pad: int, expected: list[bool]
+) -> None:
+    """A mask shorter than the 2 * pad + 1 kernel keeps its length."""
+    result = dilate_mask(np.array(mask, dtype=bool), pad)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize(
     ("mask", "pad"),
     [
         (np.array([0, 1, 0], dtype=bool), 0),

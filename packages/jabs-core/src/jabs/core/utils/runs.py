@@ -116,4 +116,7 @@ def dilate_mask(mask: npt.NDArray[np.bool_], pad: int) -> npt.NDArray[np.bool_]:
     if pad <= 0 or mask.size == 0 or not np.any(mask):
         return mask
     kernel = np.ones(2 * pad + 1, dtype=np.int32)
-    return np.convolve(mask.astype(np.int32, copy=False), kernel, mode="same") > 0
+    # mode="same" returns the longer input's length, so a mask shorter than the
+    # kernel would grow; the centered slice of the full convolution never does.
+    counts = np.convolve(mask.astype(np.int32, copy=False), kernel, mode="full")
+    return counts[pad : pad + mask.size] > 0
