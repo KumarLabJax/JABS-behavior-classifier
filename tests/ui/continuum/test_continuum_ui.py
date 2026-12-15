@@ -1460,3 +1460,181 @@ def test_relabel_controller_partial_batch_undo_and_redo_split(
         assert rec1.class_name == "BodyTwitch"
     finally:
         parent.deleteLater()
+
+
+def test_bv_workers_handle_pose_open_error_and_skip_unstarted_drain_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PoseOpenError emits worker error cleanly and shutdown does not leak unstarted runnables."""
+    import threading
+
+    from jabs.continuum.clip_cache import ClipBufferCache
+    from jabs.pose_estimation.errors import PoseOpenError
+    from jabs.ui.continuum.worker_coordinator import _DRAINING_WORKERS, ContinuumWorkerCoordinator
+    from jabs.ui.continuum.workers import ContinuumClipWorker, ContinuumCohortWorker
+
+    ensure_qapp()
+    monkeypatch.setattr(
+        "jabs.ui.continuum.workers.load_cohort_bundle",
+        lambda *_args, **_kw: (_ for _ in ()).throw(PoseOpenError(Path("bad.h5"), "bad h5")),
+    )
+    cw_err: list[tuple[int, str]] = []
+    cohort_worker = ContinuumCohortWorker(
+        7, cast(Project, StubProject()), "labeled_only", None, threading.Event()
+    )
+    cohort_worker.signals.error.connect(lambda rid, msg: cw_err.append((rid, msg)))
+    assert not cohort_worker.has_started
+    cohort_worker.run()
+    assert cohort_worker.has_started
+    assert len(cw_err) == 1 and cw_err[0][0] == 7 and "bad h5" in cw_err[0][1]
+
+    monkeypatch.setattr(
+        "jabs.ui.continuum.workers.extract_tile_buffers",
+        lambda *_args, **_kw: (_ for _ in ()).throw(PoseOpenError(Path("clip.h5"), "bad clip h5")),
+    )
+    clip_err: list[tuple[int, str]] = []
+    clip_worker = ContinuumClipWorker(
+        8,
+        cast(Project, StubProject()),
+        [],
+        "onset_12h",
+        "onset",
+        SimpleNamespace(pre_seconds=0.2, post_seconds=0.2),  # type: ignore[arg-type]
+        ClipBufferCache(),
+        threading.Event(),
+    )
+    clip_worker.signals.error.connect(lambda rid, msg: clip_err.append((rid, msg)))
+    clip_worker.run()
+    assert clip_worker.has_started
+    assert len(clip_err) == 1 and clip_err[0][0] == 8 and "bad clip h5" in clip_err[0][1]
+
+    coord = ContinuumWorkerCoordinator(cast(Project, StubProject()), ClipBufferCache())
+    unstarted = ContinuumCohortWorker(
+        9, cast(Project, StubProject()), "labeled_only", None, threading.Event()
+    )
+    coord._active_workers[9] = unstarted
+    monkeypatch.setattr(coord._pool, "waitForDone", lambda _ms: False)
+    _DRAINING_WORKERS.clear()
+    try:
+        assert coord.shutdown() is False
+        assert unstarted not in _DRAINING_WORKERS
+    finally:
+        _DRAINING_WORKERS.clear()
+        coord.deleteLater()
+
+
+def test_wire_bale_continuum_link_deduplicates_across_reopens() -> None:
+    """Reopening BALE or BV disconnects prior signals and avoids duplicate slot invocations."""
+    from jabs.ui.main_window.menu_handlers import MenuHandlers
+
+    ensure_qapp()
+
+    class _SignalHost(QtCore.QObject):
+        bout_focus_changed = QtCore.Signal(str, int, int, int)
+        show_in_bale_requested = QtCore.Signal(str, int, int, int)
+
+        def __init__(self, project: object) -> None:
+            super().__init__()
+            self.project = project
+            self.is_closing = False
+            self.focus_calls: list[tuple[str, int, int, int]] = []
+
+        def select_bout_by_location(
+            self, video: str, ident: int, s: int, e: int, *, bring_to_front: bool = False
+        ) -> bool:
+            self.focus_calls.append((video, ident, s, e))
+            return True
+
+        def focus_bout_by_location(self, video: str, ident: int, s: int, e: int) -> bool:
+            self.focus_calls.append((video, ident, s, e))
+            return True
+
+    proj = object()
+    bv = _SignalHost(proj)
+    bale1 = _SignalHost(proj)
+    bale2 = _SignalHost(proj)
+    win = SimpleNamespace(_bale_dialog=bale1, continuum_dialog=bv)
+    handlers = MenuHandlers.__new__(MenuHandlers)
+    handlers.window = win
+    handlers._bale_bv_linked_pair = None
+
+    handlers._wire_bale_continuum_link()
+    win._bale_dialog = bale2
+    handlers._wire_bale_continuum_link()
+
+    bv.bout_focus_changed.emit("v.mp4", 0, 10, 20)
+    assert len(bale1.focus_calls) == 0
+    assert len(bale2.focus_calls) == 1
+
+    bv2 = _SignalHost(proj)
+    win.continuum_dialog = bv2
+    handlers._wire_bale_continuum_link()
+    bale2.bout_focus_changed.emit("v.mp4", 0, 30, 40)
+    assert len(bv.focus_calls) == 0
+    assert len(bv2.focus_calls) == 1
+
+    bv.deleteLater()
+    bv2.deleteLater()
+    bale1.deleteLater()
+    bale2.deleteLater()
+
+
+def test_relabel_controller_catches_pose_open_error_and_dialog_shows_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RelabelController catches PoseOpenError on undo, and BV shows Refresh after edits."""
+    from jabs.pose_estimation.errors import PoseOpenError
+
+    ensure_qapp()
+    rec = BoutRecord(0, "labeled", "v1.mp4", 0, "HTR", "HTR", True, 10, 18, 9)
+
+    class _ErrStack:
+        can_undo = True
+        can_redo = False
+
+        def undo(self, _proj: object, on_video_labels_saved: object = None) -> None:
+            raise PoseOpenError(Path("v1.h5"), "pose missing during undo")
+
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.BaleUndoStack", lambda *_a, **_kw: _ErrStack()
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.MessageDialog.warning", lambda *_a, **_kw: None
+    )
+    ctrl = RelabelController(cast(Project, StubProject()))
+    ctrl._undo_entries.append(
+        [
+            ContinuumUndoEntry(
+                0,
+                rec,
+                "labeled",
+                "Startle",
+                "Startle",
+                True,
+                False,
+                "labeled",
+                "HTR",
+                "HTR",
+                True,
+                False,
+            )
+        ]
+    )
+    parent = QtWidgets.QWidget()
+    try:
+        assert ctrl.undo(parent) == []
+        assert len(ctrl._undo_entries) == 1
+    finally:
+        parent.deleteLater()
+
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    try:
+        cohort, bufs = make_fake_cohort_and_buffers(n_rows=1, n_cols=2)
+        dlg._cohort = cohort
+        dlg._buffers_by_slot = dict(enumerate(bufs[:2]))
+        assert dlg._controls_bar._refresh_banner_btn.isHidden()
+        monkeypatch.setattr(dlg._relabel_ctrl, "apply_relabel", lambda *_a, **_kw: True)
+        dlg._on_tile_edit([0], "HTR")
+        assert not dlg._controls_bar._refresh_banner_btn.isHidden()
+    finally:
+        dlg.close()

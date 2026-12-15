@@ -3528,7 +3528,15 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
                 "end": 480,
                 "tag": "40",
                 "color": "#475569",
-                "description": "#03 pure numeric tag should drop",
+                "description": "#03 explicit numeric tag stays while prose hash drops",
+                "identity": 0,
+            },
+            {
+                "start": 485,
+                "end": 495,
+                "tag": "2024",
+                "color": "#475569",
+                "description": "",
                 "identity": 0,
             },
             {
@@ -3540,15 +3548,17 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
         ]
     }
     parsed = extract_comment_annotations_from_doc(doc)
-    assert len(parsed) == 4
+    assert len(parsed) == 5
     assert parsed[0].hashtags == ("s1_huddle_sleep_fp",)
     assert parsed[0].identity == 1
     assert parsed[1].tag == "s5_role_ambiguity"
     assert parsed[1].hashtags == ("s5_role_ambiguity",)
     assert parsed[2].tag == "2a_check"
     assert parsed[2].hashtags == ("2a_check",)
-    assert parsed[3].tag == "note"
-    assert parsed[3].hashtags == ("note",)
+    assert parsed[3].tag == "40"
+    assert parsed[3].hashtags == ("40",)
+    assert parsed[4].tag == "2024"
+    assert parsed[4].hashtags == ("2024",)
     assert "huddle pile check" in build_comment_search_text(parsed)
     assert "#s5_role_ambiguity" in build_comment_search_text(parsed)
     compact, multi = format_comment_summary(parsed, bout_identity=0, bout_start=295, bout_end=355)
@@ -4542,3 +4552,8 @@ def test_scale_bale_feature_matrix_and_resolve_video_animal_id_unified_legacy(
     assert resolve_video_animal_id(proj, "legacy.mp4", 1, ext_id_cache=cache) == "CageA_M1"
     assert resolve_video_animal_id(proj, "unified.mp4", 0, ext_id_cache=cache) == "Unified_M0"
     assert resolve_video_animal_id(proj, "unified.mp4", 9, ext_id_cache=cache) == "9"
+
+    vm_err = MagicMock()
+    vm_err.get_cached_pose_path.side_effect = ValueError("No pose file")
+    proj_err = SimpleNamespace(video_manager=vm_err)
+    assert resolve_video_animal_id(proj_err, "missing.mp4", 2, ext_id_cache={}) == "2"

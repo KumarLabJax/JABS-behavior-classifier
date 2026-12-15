@@ -254,7 +254,8 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
             self._active_workers.clear()
         else:
             for worker in self._active_workers.values():
-                _DRAINING_WORKERS.add(worker)
+                if getattr(worker, "has_started", True):
+                    _DRAINING_WORKERS.add(worker)
             self._active_workers.clear()
         self.invalidate_cohort_cache()
         return finished

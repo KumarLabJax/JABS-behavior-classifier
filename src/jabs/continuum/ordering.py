@@ -64,12 +64,13 @@ def _smooth_subset_order(
 ) -> list[int]:
     """Order a small subset (<= 32) smoothly via optimal leaf ordering."""
     n = len(X_sub)
-    if n <= 2 or n > _MAX_OLO_SUBSET or X_sub.shape[1] == 0:
-        return list(np.argsort(raw_scores, kind="mergesort"))
-
-    if preserve_poles and n >= 4:
-        base_order = list(np.argsort(raw_scores, kind="mergesort"))
-        inner = base_order[1:-1]
+    if preserve_poles:
+        if n <= 3:
+            return list(range(n))
+        if n > _MAX_OLO_SUBSET or X_sub.shape[1] == 0:
+            inner = sorted(range(1, n - 1), key=lambda i: float(raw_scores[i]))
+            return [0, *inner, n - 1]
+        inner = sorted(range(1, n - 1), key=lambda i: float(raw_scores[i]))
         if len(inner) >= 3:
             inner_arr = X_sub[inner]
             dists = pdist(inner_arr, metric="euclidean")
@@ -80,8 +81,11 @@ def _smooth_subset_order(
                 inner_ordered = [inner[i] for i in leaves]
                 if raw_scores[inner_ordered[0]] > raw_scores[inner_ordered[-1]]:
                     inner_ordered.reverse()
-                return [base_order[0], *inner_ordered, base_order[-1]]
-        return base_order
+                return [0, *inner_ordered, n - 1]
+        return [0, *inner, n - 1]
+
+    if n <= 2 or n > _MAX_OLO_SUBSET or X_sub.shape[1] == 0:
+        return list(np.argsort(raw_scores, kind="mergesort"))
 
     dists = pdist(X_sub, metric="euclidean")
     if not np.any(dists > 0.0):
@@ -269,7 +273,7 @@ def _select_border_zone(
         return [(idx, "class_a") for idx in chosen]
 
     if len(sorted_a) + len(sorted_b) <= max_tiles:
-        combined = sorted(sorted_a + sorted_b, key=lambda i: float(scores[i]))
+        combined = sorted(dict.fromkeys(sorted_a + sorted_b), key=lambda i: float(scores[i]))
         return [(idx, "continuum") for idx in combined]
 
     pole_a = sorted_a[0]

@@ -5,6 +5,7 @@ This module contains all the callback methods for menu actions, extracted from
 MainWindow to improve code organization and maintainability.
 """
 
+import contextlib
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -791,9 +792,27 @@ class MenuHandlers:
             return
         if self._bale_bv_linked_pair == (bale, bv):
             return
-        bv.bout_focus_changed.connect(self._on_bv_bout_focus_changed)
-        bv.show_in_bale_requested.connect(self._on_bv_show_in_bale_requested)
-        bale.bout_focus_changed.connect(self._on_bale_bout_focus_changed)
+        prev_pair = getattr(self, "_bale_bv_linked_pair", None)
+        if prev_pair is not None:
+            prev_bale, prev_bv = prev_pair
+            if shiboken6.isValid(prev_bv):
+                for sig, slot in (
+                    (prev_bv.bout_focus_changed, self._on_bv_bout_focus_changed),
+                    (prev_bv.show_in_bale_requested, self._on_bv_show_in_bale_requested),
+                ):
+                    with contextlib.suppress(RuntimeError, TypeError):
+                        sig.disconnect(slot)
+            if shiboken6.isValid(prev_bale):
+                with contextlib.suppress(RuntimeError, TypeError):
+                    prev_bale.bout_focus_changed.disconnect(self._on_bale_bout_focus_changed)
+
+        for sig, slot in (
+            (bv.bout_focus_changed, self._on_bv_bout_focus_changed),
+            (bv.show_in_bale_requested, self._on_bv_show_in_bale_requested),
+            (bale.bout_focus_changed, self._on_bale_bout_focus_changed),
+        ):
+            with contextlib.suppress(RuntimeError, TypeError):
+                sig.connect(slot)
         self._bale_bv_linked_pair = (bale, bv)
 
     def _on_bv_bout_focus_changed(

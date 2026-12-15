@@ -493,3 +493,37 @@ def test_continuum_and_grid_support_shared_bale_embeddings() -> None:
         assert res.order_method == method
         scores = [s.continuum_score for s in res.samples]
         assert scores == sorted(scores)
+
+
+def test_border_zone_pins_poles_even_when_outscored_and_deduplicates_identical_classes() -> None:
+    """Border Zone always pins true pole_a/pole_b ends and deduplicates equal class_a==class_b."""
+    from jabs.continuum.grid_ordering import _select_matched_twin_rows
+    from jabs.continuum.ordering import _select_border_zone
+
+    cohort = make_two_class_cohort(n_a=12, n_b=12, with_embeddings=False)
+    idx_a = np.arange(0, 12, dtype=np.intp)
+    idx_b = np.arange(12, 24, dtype=np.intp)
+    scores = np.linspace(0.0, 1.0, 24, dtype=np.float64)
+    # Give one Class B bout a score lower than every Class A bout
+    scores[12] = -0.5
+
+    tagged = _select_border_zone(idx_a, idx_b, scores, cohort.X_std, max_tiles=10, resample_seed=0)
+    assert tagged[0] == (0, "pole_a")
+    assert tagged[-1][1] == "pole_b"
+    assert tagged[-1][0] in set(idx_b.tolist())
+
+    # Same-class small subset <= max_tiles must never duplicate records
+    dup_tagged = _select_border_zone(
+        idx_a[:4], idx_a[:4], scores, cohort.X_std, max_tiles=12, resample_seed=0
+    )
+    chosen_idxs = [idx for idx, _role in dup_tagged]
+    assert len(chosen_idxs) == 4
+    assert len(set(chosen_idxs)) == 4
+
+    # Matched Twins computes bounded pairs identically without 3D intermediates
+    twins = _select_matched_twin_rows("BodyTwitch", "Startle", cohort, 4, frozenset())
+    assert len(twins) == 8
+    cols_a = [p.bout_index for p in twins if p.role_tag == "twin_a"]
+    cols_b = [p.bout_index for p in twins if p.role_tag == "twin_b"]
+    assert len(set(cols_a)) == 4
+    assert len(set(cols_b)) == 4

@@ -329,10 +329,14 @@ def _read_video_external_identities(
     vm = getattr(project, "video_manager", None) if project is not None else None
     pose_path: object = None
     if vm is not None:
-        if hasattr(vm, "get_cached_pose_path"):
-            pose_path = vm.get_cached_pose_path(video)
-        elif hasattr(vm, "pose_path"):
-            pose_path = vm.pose_path(video)
+        try:
+            if hasattr(vm, "get_cached_pose_path"):
+                pose_path = vm.get_cached_pose_path(video)
+            elif hasattr(vm, "pose_path"):
+                pose_path = vm.pose_path(video)
+        except (OSError, ValueError, KeyError, AttributeError):
+            logger.debug("Could not resolve pose path for %s", video, exc_info=True)
+            pose_path = None
     if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
         pose_file = Path(pose_path)
         try:

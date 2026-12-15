@@ -213,11 +213,15 @@ def build_bale_scaled_matrix(
     Returns:
         Tuple ``(X_repr, kept_feature_names)`` with shape ``(n_bouts, n_active_dims)``.
     """
+    labeled_indices = [
+        i for i, rec in enumerate(feature_matrix.records) if rec.source == "labeled"
+    ]
     scaled = scale_bale_feature_matrix(
         feature_matrix,
         stat_feature_weights=diagnostics.stat_feature_weights,
         feature_lens=feature_lens,
         space=space,
+        fit_indices=labeled_indices if labeled_indices else None,
         clip_sd=_CLIP_SD,
     )
     active_idx = np.flatnonzero(scaled.std_mask)

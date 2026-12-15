@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import MappingProxyType
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -11,6 +12,8 @@ from jabs.continuum.models import ReviewDensity
 
 from .playback_bar import make_combo, make_field_label
 from .theme import DARK_DIVIDER
+
+logger = logging.getLogger(__name__)
 
 DENSITY_GRID_SHAPES: MappingProxyType[ReviewDensity, tuple[str, int, int]] = MappingProxyType(
     {

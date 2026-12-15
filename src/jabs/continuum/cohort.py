@@ -22,6 +22,7 @@ from jabs.bale.outlier_and_confusion import compute_confusion_and_outliers
 from jabs.bale.prediction_extractor import collect_predicted_bout_records
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.project.track_labels import TrackLabels
 
 from .filters import extract_bout_comments
 from .models import BvLensKey, CohortScope, ContinuumCohort, ContinuumCohortBundle
@@ -87,8 +88,8 @@ def _find_overlapping_manual_label(
     start_frame: int,
     end_frame: int,
     is_multiclass: bool,
-) -> tuple[str, str, bool] | None:
-    """Return ``(behavior, class_name, is_positive)`` if ``doc`` overlaps the span."""
+) -> tuple[str, str, bool, int, int] | None:
+    """Return ``(behavior, class_name, is_positive, start_frame, end_frame)`` on overlap."""
     if not isinstance(doc, dict):
         return None
     labels_root = doc.get("unfragmented_labels") or doc.get("labels") or {}
@@ -97,6 +98,7 @@ def _find_overlapping_manual_label(
     beh_map = labels_root.get(str(identity))
     if not isinstance(beh_map, dict):
         return None
+    best: tuple[int, tuple[str, str, bool, int, int]] | None = None
     for beh_name, blocks in beh_map.items():
         if not isinstance(beh_name, str) or not isinstance(blocks, list):
             continue
@@ -117,8 +119,11 @@ def _find_overlapping_manual_label(
                 else:
                     is_pos = bool(blk.get("present", True))
                     cls_name = beh_name if is_pos else f"Not-{beh_name}"
-                return beh_name, cls_name, is_pos
-    return None
+                overlap = min(b_end, end_frame) - max(b_start, start_frame) + 1
+                candidate = (beh_name, cls_name, is_pos, b_start, b_end)
+                if best is None or overlap > best[0]:
+                    best = (overlap, candidate)
+    return best[1] if best is not None else None
 
 
 def _infer_bookmark_prediction(
@@ -205,14 +210,24 @@ def _infer_bookmark_prediction(
         )
 
     if isinstance(cached, tuple) and len(cached) >= 2:
-        _, probs_d = cached[0], cached[1]
+        preds_d, probs_d = cached[0], cached[1]
+        pred_arr = _lookup_identity_array(preds_d, identity)
         prob_arr = _lookup_identity_array(probs_d, identity)
-        if isinstance(prob_arr, np.ndarray) and prob_arr.size > 0:
-            flat = np.asarray(prob_arr, dtype=np.float64).ravel()
-            s = max(0, min(start_frame, flat.shape[0] - 1))
-            e = max(s, min(end_frame, flat.shape[0] - 1))
-            mean_p = float(np.mean(flat[s : e + 1]))
-            is_pos = mean_p >= 0.5
+        if isinstance(pred_arr, np.ndarray) and pred_arr.size > 0:
+            flat_pred = np.asarray(pred_arr).ravel()
+            s = max(0, min(start_frame, flat_pred.shape[0] - 1))
+            e = max(s, min(end_frame, flat_pred.shape[0] - 1))
+            pos_mask = flat_pred[s : e + 1] == TrackLabels.Label.BEHAVIOR.value
+            is_pos = bool(np.mean(pos_mask) >= 0.5)
+            mean_p = float("nan")
+            if isinstance(prob_arr, np.ndarray) and prob_arr.size > 0:
+                flat_prob = np.asarray(prob_arr, dtype=np.float64).ravel()
+                if s < flat_prob.shape[0]:
+                    e_p = min(e, flat_prob.shape[0] - 1)
+                    conf_sl = flat_prob[s : e_p + 1]
+                    p_beh = np.where(pos_mask[: conf_sl.shape[0]], conf_sl, 1.0 - conf_sl)
+                    if p_beh.size > 0:
+                        mean_p = float(np.mean(p_beh))
             cls_name = eff_behavior if is_pos else f"Not-{eff_behavior}"
             return _BookmarkPrediction(
                 behavior=eff_behavior,
@@ -256,15 +271,17 @@ def collect_bookmarked_bout_records(
 
     records: list[BoutRecord] = []
     pred_cache: dict[str, object] = {}
+    seen_manual_blocks: set[tuple[str, int, int, int, str]] = set()
     next_id = int(start_bout_id)
 
     for video in sorted(comment_map.keys()):
         doc = docs.get(video)
         for ann in comment_map[video]:
-            identity = 0 if ann.identity is None else int(ann.identity)
+            if ann.identity is None:
+                continue
+            identity = int(ann.identity)
             start_frame = max(0, int(ann.start))
             end_frame = max(start_frame, int(ann.end))
-            dur = end_frame - start_frame + 1
 
             manual = _find_overlapping_manual_label(
                 doc,
@@ -274,17 +291,25 @@ def collect_bookmarked_bout_records(
                 is_multiclass=is_multiclass,
             )
             if manual is not None:
-                beh, cls_name, is_pos = manual
+                beh, cls_name, is_pos, m_start, m_end = manual
+                rec_start = max(0, m_start)
+                rec_end = max(rec_start, m_end)
+                block_key = (video, identity, rec_start, rec_end, cls_name)
+                if block_key in seen_manual_blocks:
+                    continue
+                seen_manual_blocks.add(block_key)
                 source = "labeled"
                 mean_prob = float("nan")
             else:
+                rec_start = start_frame
+                rec_end = end_frame
                 pred_summary = _infer_bookmark_prediction(
                     pred_cache,
                     project,
                     video,
                     identity=identity,
-                    start_frame=start_frame,
-                    end_frame=end_frame,
+                    start_frame=rec_start,
+                    end_frame=rec_end,
                     is_multiclass=is_multiclass,
                     eff_behavior=eff_behavior,
                 )
@@ -294,6 +319,7 @@ def collect_bookmarked_bout_records(
                 mean_prob = pred_summary.mean_pred_prob
                 source = "predicted"
 
+            dur = rec_end - rec_start + 1
             records.append(
                 BoutRecord(
                     bout_id=next_id,
@@ -303,8 +329,8 @@ def collect_bookmarked_bout_records(
                     behavior=beh,
                     class_name=cls_name,
                     is_positive=is_pos,
-                    start_frame=start_frame,
-                    end_frame=end_frame,
+                    start_frame=rec_start,
+                    end_frame=rec_end,
                     duration_frames=dur,
                     mean_pred_prob=mean_prob,
                 )

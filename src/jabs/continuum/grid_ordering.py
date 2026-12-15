@@ -8,6 +8,7 @@ from collections.abc import Set as AbstractSet
 
 import numpy as np
 import numpy.typing as npt
+from scipy.spatial.distance import cdist
 
 from jabs.bale.models import BoutRecord
 
@@ -125,24 +126,34 @@ def _select_matched_twin_rows(
         prox_sub = np.asarray(cohort.rf_proximity[np.ix_(idx_a, idx_b)], dtype=np.float64)
         dist_mat = np.sqrt(np.clip(1.0 - prox_sub, 0.0, 1.0))
     elif cohort.X_std.shape[1] > 0:
-        xa = cohort.X_std[idx_a]
-        xb = cohort.X_std[idx_b]
-        dist_mat = np.linalg.norm(xa[:, None, :] - xb[None, :, :], axis=2)
+        xa = np.asarray(cohort.X_std[idx_a], dtype=np.float64)
+        xb = np.asarray(cohort.X_std[idx_b], dtype=np.float64)
+        dist_mat = cdist(xa, xb, metric="euclidean")
     else:
         return []
+
+    n_b = len(idx_b)
+    k_per_row = min(n_b, max(1, int(n_cols)))
+    candidates: list[tuple[float, int, int]] = []
+    for ia in range(len(idx_a)):
+        row = dist_mat[ia]
+        col_idxs = (
+            np.argpartition(row, k_per_row - 1)[:k_per_row] if k_per_row < n_b else range(n_b)
+        )
+        for ib_raw in col_idxs:
+            ib = int(ib_raw)
+            candidates.append((float(row[ib]), ia, ib))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
 
     used_a: set[int] = set()
     used_b: set[int] = set()
     pairs: list[tuple[float, int, int]] = []
-    n_b = len(idx_b)
-    for flat_idx in np.argsort(dist_mat, axis=None, kind="mergesort"):
-        ia = int(flat_idx // n_b)
-        ib = int(flat_idx % n_b)
+    for dist, ia, ib in candidates:
         if ia in used_a or ib in used_b:
             continue
         used_a.add(ia)
         used_b.add(ib)
-        pairs.append((float(dist_mat[ia, ib]), idx_a[ia], idx_b[ib]))
+        pairs.append((dist, idx_a[ia], idx_b[ib]))
         if len(pairs) >= n_cols:
             break
 

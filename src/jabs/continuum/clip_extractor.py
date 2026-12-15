@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
+from jabs.pose_estimation.errors import PoseOpenError
 from jabs.video_reader.video_reader import VideoReader
 
 from .clip_cache import ClipBufferCache
@@ -65,6 +66,7 @@ class _SampleWindowPlan:
     bout_end_frame: int
     frame_indices: npt.NDArray[np.int32]
     transforms: list[EgocentricTransform]
+    decimated: bool = False
 
 
 def resolve_adaptive_tile_sizes(n_tiles: int) -> tuple[int, int]:
@@ -220,12 +222,22 @@ def _enforce_buffer_budget(
 
     adjusted: list[_SampleWindowPlan] = []
     for plan in plans:
-        idx_sub = plan.frame_indices[::step]
-        tx_sub = plan.transforms[::step]
-        if len(idx_sub) == 0 and len(plan.frame_indices) > 0:
-            idx_sub = plan.frame_indices[:1]
-            tx_sub = plan.transforms[:1]
-        adjusted.append(replace(plan, frame_indices=idx_sub, transforms=tx_sub))
+        if len(plan.frame_indices) == 0:
+            adjusted.append(plan)
+            continue
+        matches = np.flatnonzero(plan.frame_indices == plan.anchor_frame)
+        anchor_pos = (
+            int(matches[0])
+            if len(matches) > 0
+            else int(np.argmin(np.abs(plan.frame_indices - plan.anchor_frame)))
+        )
+        phase = anchor_pos % step
+        idx_sub = plan.frame_indices[phase::step]
+        tx_sub = plan.transforms[phase::step]
+        if len(idx_sub) == 0:
+            idx_sub = plan.frame_indices[anchor_pos : anchor_pos + 1]
+            tx_sub = plan.transforms[anchor_pos : anchor_pos + 1]
+        adjusted.append(replace(plan, frame_indices=idx_sub, transforms=tx_sub, decimated=True))
     return adjusted
 
 
@@ -471,7 +483,7 @@ def _run_decode_batches(
             return False
         batch_bufs: list[TileFrameBuffer] = []
         for plan, decoded in group:
-            if clip_cache is not None:
+            if clip_cache is not None and not plan.decimated:
                 clip_cache.put(plan.cache_key, decoded)
             buf = _buffer_from_decoded(plan.sample, decoded)
             buffers_by_pos[plan.sample_pos] = buf
@@ -530,7 +542,7 @@ def _resolve_samples_with_true_fps(
             with project.load_pose_est(vid_path) as pose:
                 pose_fps = positive_finite(getattr(pose, "fps", None))
                 fps_by_video[vid] = pose_fps if pose_fps is not None else DEFAULT_FPS
-        except OSError:
+        except (PoseOpenError, OSError, ValueError, RuntimeError, KeyError):
             fps_by_video[vid] = positive_finite(sample.fps) or DEFAULT_FPS
     return [replace(s, fps=fps_by_video.get(s.record.video, s.fps)) for s in samples]
 

@@ -1135,6 +1135,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             )
             if ok:
                 self._coordinator.invalidate_cohort_cache()
+                self._controls_bar.set_refresh_visible(True)
                 self._refresh_edited_tiles([(slot, buf.sample.record)])
             return
 
@@ -1148,6 +1149,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             return
         edited_ids = {r.bout_id for r in edited}
         self._coordinator.invalidate_cohort_cache()
+        self._controls_bar.set_refresh_visible(True)
         self._refresh_edited_tiles(
             [(s, b.sample.record) for s, b in targets if b.sample.record.bout_id in edited_ids]
         )
@@ -1159,6 +1161,7 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         if not entries:
             return
         self._coordinator.invalidate_cohort_cache()
+        self._controls_bar.set_refresh_visible(True)
         pairs: list[tuple[int, BoutRecord]] = []
         for entry in entries:
             slot = self._grid_panel.find_slot_for_bout_id(entry.record.bout_id)

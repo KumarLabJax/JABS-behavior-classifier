@@ -30,6 +30,7 @@ from jabs.continuum.ordering import select_continuum_samples, select_review_page
 from jabs.core.enums import ClassifierMode
 from jabs.pose_estimation import open_pose_file
 from jabs.project import Project
+from jabs.project.track_labels import TrackLabels
 
 
 def _make_diagnosed_cohort() -> ContinuumCohort:
@@ -338,7 +339,11 @@ def test_collect_bookmarked_bout_records_and_bookmarks_bundle(
         behavior_names = ("BodyTwitch", "Flinch_Turn", "Startle")
 
     class _PmStub:
-        def load_multiclass_predictions(self, video: str):
+        def load_multiclass_predictions(
+            self, video: str
+        ) -> tuple[
+            dict[object, object], dict[object, object], dict[object, object], list[str] | None
+        ]:
             if video == "v_unlab.mp4":
                 return ({}, {1: probs_arr}, {}, ["None", "BodyTwitch", "Flinch_Turn", "Startle"])
             return ({}, {}, {}, None)
@@ -362,8 +367,10 @@ def test_collect_bookmarked_bout_records_and_bookmarks_bundle(
     recs = collect_bookmarked_bout_records(proj)
     assert len(recs) == 3
     by_tag = {(r.video, r.start_frame): r for r in recs}
-    r_lab = by_tag[("v_lab.mp4", 12)]
+    r_lab = by_tag[("v_lab.mp4", 10)]
     assert r_lab.source == "labeled"
+    assert r_lab.start_frame == 10
+    assert r_lab.end_frame == 18
     assert r_lab.class_name == "Startle"
     assert r_lab.is_positive is True
 
@@ -445,10 +452,10 @@ def test_bookmark_mc_none_present_false_labels_fallback_and_binary_unpredicted(
         behavior_names = ("BodyTwitch", "Startle")
 
     class _EmptyPm:
-        def load_multiclass_predictions(self, _video: str):
+        def load_multiclass_predictions(self, _video: str) -> None:
             return None
 
-        def load_predictions(self, _video: str, _beh: str):
+        def load_predictions(self, _video: str, _beh: str) -> None:
             return None
 
     class _McVm:
@@ -532,3 +539,105 @@ def test_real_sample_pose_v6_egocentric_and_peak_motion_smoke() -> None:
         )
         assert len(transforms) == 22
         assert any(t.valid for t in transforms)
+
+
+def test_bookmarks_skip_identityless_and_use_binary_class_confidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Identity-less bookmarks are skipped; binary bookmarks derive polarity and P(beh) cleanly."""
+    docs = {
+        "v_bin.mp4": {
+            "unfragmented_labels": {
+                "0": {"HTR": [{"start": 10, "end": 22, "present": True}]},
+            }
+        }
+    }
+    anns = {
+        "v_bin.mp4": [
+            VideoCommentAnnotation(
+                start=2,
+                end=6,
+                tag="video_note",
+                hashtags=("video_note",),
+                description="#video_note",
+                identity=None,
+            ),
+            VideoCommentAnnotation(
+                start=14,
+                end=17,
+                tag="check_manual",
+                hashtags=("check_manual",),
+                description="#check_manual",
+                identity=0,
+            ),
+            VideoCommentAnnotation(
+                start=30,
+                end=34,
+                tag="hard_neg_check",
+                hashtags=("hard_neg_check",),
+                description="#hard_neg_check",
+                identity=0,
+            ),
+            VideoCommentAnnotation(
+                start=45,
+                end=49,
+                tag="high_pos_check",
+                hashtags=("high_pos_check",),
+                description="#high_pos_check",
+                identity=0,
+            ),
+        ]
+    }
+    preds_arr = np.full(60, TrackLabels.Label.NOT_BEHAVIOR.value, dtype=np.int8)
+    preds_arr[45:50] = TrackLabels.Label.BEHAVIOR.value
+    # High confidence (0.90) on NOT_BEHAVIOR frames => P(HTR) = 0.10, is_positive = False
+    conf_arr = np.full(60, 0.90, dtype=np.float32)
+    conf_arr[45:50] = 0.88
+
+    class _BinSm:
+        classifier_mode = ClassifierMode.BINARY
+        behavior_names = ("HTR",)
+
+    class _BinPm:
+        def load_predictions(
+            self, _video: str, _beh: str
+        ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], dict[int, np.ndarray]]:
+            return ({0: preds_arr}, {0: conf_arr}, {})
+
+    class _BinVm:
+        videos = ("v_bin.mp4",)
+
+    class _BinProj:
+        settings_manager = _BinSm()
+        prediction_manager = _BinPm()
+        video_manager = _BinVm()
+
+    monkeypatch.setattr("jabs.continuum.cohort.load_project_annotation_docs", lambda _p: docs)
+    monkeypatch.setattr(
+        "jabs.continuum.cohort.load_project_comment_annotations",
+        lambda _p, docs=None: anns,
+    )
+    recs = collect_bookmarked_bout_records(cast(Project, _BinProj()), behavior="HTR")
+    # Video-wide identity=None annotation was skipped cleanly
+    assert len(recs) == 3
+
+    by_start = {r.start_frame: r for r in recs}
+    # Manual block bounds [10..22] adopted rather than [14..17] bookmark span
+    r_man = by_start[10]
+    assert r_man.source == "labeled"
+    assert r_man.end_frame == 22
+    assert r_man.duration_frames == 13
+
+    # Binary negative span with 0.90 confidence -> Not-HTR and P(HTR) ~= 0.10
+    r_neg = by_start[30]
+    assert r_neg.source == "predicted"
+    assert r_neg.class_name == "Not-HTR"
+    assert r_neg.is_positive is False
+    assert np.isclose(r_neg.mean_pred_prob, 0.10, atol=1e-5)
+
+    # Binary positive span with 0.88 confidence -> HTR and P(HTR) ~= 0.88
+    r_pos = by_start[45]
+    assert r_pos.source == "predicted"
+    assert r_pos.class_name == "HTR"
+    assert r_pos.is_positive is True
+    assert np.isclose(r_pos.mean_pred_prob, 0.88, atol=1e-5)

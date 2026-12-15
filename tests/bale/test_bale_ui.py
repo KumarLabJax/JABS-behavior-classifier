@@ -8062,3 +8062,114 @@ def test_bale_durations_use_actual_video_fps(
             confirm_60.close()
     finally:
         dlg.close()
+
+
+def test_bale_undo_clicked_keeps_ui_and_disk_stacks_in_sync_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Failed or partially-saved BALE Undo keeps _ui_undo_history synchronized with _undo_stack."""
+    from dataclasses import replace as dc_replace
+
+    from jabs.bale.relabel_guard import (
+        BaleUndoStack,
+        BatchEditSnapshot,
+        BoutEditSnapshot,
+    )
+    from jabs.ui.dialogs.message_dialog import MessageDialog
+
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "undo_sync")
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        assert dlg._report is not None
+        recs = dlg._report.feature_matrix.records
+        recs[0].video = "v0.mp4"
+        recs[1].video = "v1.mp4"
+        rec0_orig = dc_replace(recs[0])
+        rec1_orig = dc_replace(recs[1])
+
+        snap0 = BoutEditSnapshot(
+            description="flip v0",
+            video="v0.mp4",
+            identity=0,
+            blocks_by_behavior_before={},
+            blocks_by_behavior_after={},
+            touched_spans=[(10, 20)],
+            span_slices_before={},
+            span_slices_after={},
+        )
+        snap1 = dc_replace(snap0, description="flip v1", video="v1.mp4")
+
+        def _make_item(b_idx: int, rec_b: BoutRecord) -> dict[str, object]:
+            return {
+                "b_idx": b_idx,
+                "rec_before": dc_replace(rec_b),
+                "was_reviewed": False,
+                "was_examined_only": False,
+                "was_pinned": False,
+                "was_deleted": False,
+                "was_unlabeled": False,
+                "prev_note": None,
+                "prev_examined_entry": None,
+                "prev_trim": None,
+                "prev_split": None,
+            }
+
+        stack = BaleUndoStack()
+        stack.push(
+            BatchEditSnapshot(
+                description="batch",
+                snapshots=[snap0, snap1],
+                videos_written=["v0.mp4", "v1.mp4"],
+            )
+        )
+        dlg._undo_stack = stack
+        dlg._ui_undo_history.append(
+            {
+                "disk_mutated": True,
+                "is_batch": True,
+                "selected_before": 0,
+                "touched_videos": ["v0.mp4", "v1.mp4"],
+                "items": [_make_item(0, rec0_orig), _make_item(1, rec1_orig)],
+            }
+        )
+        recs[0].class_name = "Turn_Right"
+        recs[1].class_name = "Turn_Right"
+
+        def _partial_restore_batch(
+            _proj: object,
+            snapshots: object,
+            *,
+            use_before: bool = True,
+            on_video_labels_saved: object = None,
+        ) -> None:
+            for snap_item in snapshots:  # type: ignore[attr-defined]
+                if snap_item.video == "v1.mp4":
+                    raise RuntimeError("disk write error")
+                if callable(on_video_labels_saved):
+                    on_video_labels_saved(snap_item.video, SimpleNamespace())
+
+        err_msgs: list[str] = []
+        monkeypatch.setattr(
+            "jabs.bale.relabel_guard._restore_batch_snapshot_state", _partial_restore_batch
+        )
+        monkeypatch.setattr(
+            MessageDialog,
+            "error",
+            staticmethod(lambda _parent, title="", message="": err_msgs.append(str(message))),
+        )
+
+        dlg._on_undo_clicked()
+        assert len(err_msgs) == 1
+        assert len(dlg._undo_stack._undo_stack) == 1
+        assert len(dlg._ui_undo_history) == 1
+        remaining_items = dlg._ui_undo_history[-1]["items"]
+        assert len(remaining_items) == 1
+        assert remaining_items[0]["rec_before"].video == "v1.mp4"
+        assert dlg._report.feature_matrix.records[0].class_name == rec0_orig.class_name
+        assert dlg._report.feature_matrix.records[1].class_name == "Turn_Right"
+    finally:
+        dlg.close()

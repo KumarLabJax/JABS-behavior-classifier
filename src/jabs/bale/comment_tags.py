@@ -93,7 +93,7 @@ def normalize_comment_tag(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     norm = raw.strip().lstrip("#").strip().lower()
-    if not norm or norm in _SYSTEM_ANNOTATION_TAGS or not any(c.isalpha() for c in norm):
+    if not norm or norm in _SYSTEM_ANNOTATION_TAGS:
         return ""
     return norm
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import cast
 
@@ -20,6 +21,8 @@ from jabs.continuum.representation import (
     default_order_for_mode,
     orders_for_mode,
 )
+
+logger = logging.getLogger(__name__)
 
 SECTION_HEADER_ROLE = Qt.ItemDataRole.UserRole + 2
 REQ_SUPERVISED_ROLE = Qt.ItemDataRole.UserRole + 1

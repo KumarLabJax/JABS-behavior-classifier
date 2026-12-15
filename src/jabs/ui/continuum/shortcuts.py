@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -15,6 +16,8 @@ from .controls import ContinuumControlsBar
 from .grid_panel import ContinuumGridPanel
 from .playback_bar import ContinuumPlaybackBar
 from .playback_controller import PlaybackController
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)

@@ -81,10 +81,17 @@ class ContinuumCohortWorker(QtCore.QRunnable):
         self._scope = scope
         self._behavior = behavior
         self._cancel_event = cancel_event
+        self._started = threading.Event()
         self.signals = ContinuumCohortSignals()
+
+    @property
+    def has_started(self) -> bool:
+        """Whether ``run()`` has begun executing on a worker thread."""
+        return self._started.is_set()
 
     def run(self) -> None:
         """Execute cohort bundle construction and emit ``finished``, ``cancelled``, or ``error``."""
+        self._started.set()
         if self._cancel_event.is_set():
             _safe_emit(self.signals.cancelled, self.request_id)
             return
@@ -94,7 +101,7 @@ class ContinuumCohortWorker(QtCore.QRunnable):
                 scope=self._scope,
                 behavior=self._behavior,
             )
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        except Exception as exc:
             logger.exception("Bout-Visualizer cohort load failed for request %s", self.request_id)
             _safe_emit(self.signals.error, self.request_id, str(exc))
             return
@@ -145,7 +152,13 @@ class ContinuumClipWorker(QtCore.QRunnable):
         self._clip_cache = clip_cache
         self._cancel_event = cancel_event
         self._on_progress = on_progress
+        self._started = threading.Event()
         self.signals = ContinuumClipSignals()
+
+    @property
+    def has_started(self) -> bool:
+        """Whether ``run()`` has begun executing on a worker thread."""
+        return self._started.is_set()
 
     def _emit_batch_progress(self, done: int, total: int, batch: list[TileFrameBuffer]) -> None:
         """Forward completed video decode batch to custom callback or Qt progress signal."""
@@ -157,6 +170,7 @@ class ContinuumClipWorker(QtCore.QRunnable):
 
     def run(self) -> None:
         """Extract frame buffers on the worker thread and emit results safely."""
+        self._started.set()
         if self._cancel_event.is_set():
             _safe_emit(self.signals.cancelled, self.request_id)
             return
@@ -172,7 +186,7 @@ class ContinuumClipWorker(QtCore.QRunnable):
                 on_batch_ready=self._emit_batch_progress,
                 cancel_check=self._cancel_event.is_set,
             )
-        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        except Exception as exc:
             logger.exception("Bout-Visualizer clip load failed for request %s", self.request_id)
             _safe_emit(self.signals.error, self.request_id, str(exc))
             return

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Literal
 
@@ -16,6 +17,8 @@ from jabs.bale.models import (
     FeatureLens,
     RepresentationSpace,
 )
+
+logger = logging.getLogger(__name__)
 
 ContinuumViewMode = Literal["review", "continuum", "rows", "paired", "neighbors"]
 AlignmentMode = Literal["onset_12h", "spine_locked"]

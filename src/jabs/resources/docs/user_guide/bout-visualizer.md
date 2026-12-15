@@ -25,10 +25,10 @@ BV runs as a non-modal window alongside both the main JABS player and **BALE (Bo
 
 ## Alignment, Timing & Blind Inspection
 
-- **Pose Centering (`12h` vs `Spine-Locked`):** Open **View** in the secondary toolbar to switch between locking mouse heading upright at bout start (`12h`) or continuously tracking body heading per frame (`Spine-Locked`). Hold **`A`** (or toggle **Arena (A)**) to temporarily widen the crop and inspect surrounding cage context without losing your place.
+- **Pose Centering (`12h` vs `Spine-Locked`):** Open **View** in the secondary toolbar to switch between locking mouse heading upright at the active sync anchor (`12h` — bout start under **Bout Start** sync, or peak frame under **Peak Motion** sync) or continuously tracking body heading per frame (`Spine-Locked`). Hold **`A`** (or toggle **Arena (A)**) to temporarily widen the crop and inspect surrounding cage context without losing your place.
 - **Bout Timing & Buffer:** Align tiles either on **Bout Start** (`onset`, default) or **Peak Motion**, and adjust pre-bout and post-bout context padding in seconds (default **`0.2 s`** before and after each bout).
 - **Zero-Lag Zoom:** Adjust **Zoom** (`0.75x` to `3.0x`) or press **`+`** / **`-`** / **`0`** to zoom all tiles simultaneously without re-decoding video clips.
-- **Blind Inspection (`B`):** Toggle **Blind (B)** to hide class color dots and behavior names across tiles, readouts, and the **Relabel** menu while judging kinematics objectively.
+- **Blind Inspection (`B`):** Toggle **Blind (B)** to hide class color dots, badges, timeline colors, and the current-class checkmark while keeping destination choices in the **Relabel** menu so blind bouts can still be labeled objectively.
 
 ---
 
@@ -43,7 +43,7 @@ BV runs as a non-modal window alongside both the main JABS player and **BALE (Bo
 
 - **Single & Batch Relabeling:** Select one tile or multiple tiles (`Cmd+A` selects every tile on the page), then choose a target class or **Clear Manual Label(s)** from either the bottom-bar **Relabel** dropdown or right-click menu. Every edit updates project annotations immediately, keeps **`Ctrl+Z` / `Cmd+Z`** Undo and Redo synchronized, and refreshes JABS and BALE.
 - **Copy Bout Information:** Right-click any single tile or multi-selection to copy BALE-compatible tab-separated bout rows (**Copy Bout Info**) or video filenames (**Copy Video Name**).
-- **Linked JABS & BALE Navigation:** Double-click a tile (or press **`Enter`**) to seek the main JABS video player and timeline directly to that bout. Right-click any tile and choose **Show in BALE** to raise BALE and highlight that bout, or click any row in open BALE to jump straight to that bout in BV.
+- **Linked JABS & BALE Navigation:** Double-click a tile (or press **`Enter`**) to seek the main JABS video player and timeline directly to that bout. Right-click any tile and choose **Show in BALE** to raise BALE and highlight that bout, or click any row in open BALE to highlight it in BV (auto-jumping to its page in **Review** mode, or showing a status hint in **Continuum** and **Grid** so comparison layouts stay intact).
 
 ---
 

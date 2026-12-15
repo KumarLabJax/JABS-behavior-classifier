@@ -27,6 +27,7 @@ from jabs.continuum.models import (
     DecodedClipFrames,
 )
 from jabs.core.pose_skeleton import KeypointIndex
+from jabs.pose_estimation.errors import PoseOpenError
 from jabs.project import Project
 
 
@@ -693,3 +694,74 @@ def test_equalize_window_uses_true_60fps_pose_rate_with_cache_reuse(tmp_path: Pa
     )
     assert len(cached) == 2
     assert proj.pose_open_calls == []
+
+
+def test_budget_decimation_keeps_anchor_and_skips_cache(tmp_path: Path) -> None:
+    """Budget decimation retains anchor_frame at relative t=0 and does not pollute ClipBufferCache."""
+    vid = tmp_path / "v_dec.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (96, 96))
+    for frame_i in range(60):
+        writer.write(np.full((96, 96, 3), 50 + frame_i, dtype=np.uint8))
+    writer.release()
+
+    pts, mask = _make_pose_frames(60, [0.0] * 60, [(48.0, 48.0)] * 60, body_len=28.0)
+    pose = _StubPose(pts, mask, fps=30.0)
+    proj = _StubProject(tmp_path, {"v_dec.mp4": pose})
+
+    # Pre-window of 5 frames @ 30fps (0.17s) puts anchor_frame at odd index 5 before budget decimation
+    sample = ContinuumSample(
+        bout_index=0,
+        record=BoutRecord(0, "labeled", "v_dec.mp4", 0, "HTR", "HTR", True, 15, 25, 11),
+        continuum_score=0.0,
+        rank=1,
+        role_tag="core",
+        anchor_frame=15,
+        fps=30.0,
+        context_start_frame=0,
+        context_end_frame=59,
+    )
+    cache = ClipBufferCache()
+    bufs = extract_tile_buffers(
+        cast(Project, proj),
+        [sample],
+        sync_mode="onset",
+        window_config=BufferWindowConfig(pre_seconds=0.17, post_seconds=0.17),
+        tile_size_px=96,
+        arena_size_px=80,
+        max_buffer_bytes=120_000,  # Forces step >= 2 decimation
+        clip_cache=cache,
+        equalize_window=False,
+    )
+    assert len(bufs) == 1
+    assert any(abs(t) < 1e-6 for t in bufs[0].relative_time_sec)
+    assert cache.entry_count == 0
+
+
+def test_resolve_fps_handles_pose_open_error_gracefully(tmp_path: Path) -> None:
+    """PoseOpenError during FPS lookup falls back cleanly to sample FPS instead of crashing."""
+    from jabs.continuum.clip_extractor import _resolve_samples_with_true_fps
+
+    class _BadVm:
+        def video_path(self, vid: str) -> Path:
+            return tmp_path / vid
+
+    class _BadProj:
+        video_manager = _BadVm()
+
+        def load_pose_est(self, p: Path) -> object:
+            raise PoseOpenError(p, "corrupt pose file")
+
+    sample = ContinuumSample(
+        bout_index=0,
+        record=BoutRecord(0, "labeled", "bad.mp4", 0, "HTR", "HTR", True, 5, 10, 6),
+        continuum_score=0.0,
+        rank=1,
+        role_tag="core",
+        anchor_frame=5,
+        fps=42.0,
+        context_start_frame=0,
+        context_end_frame=20,
+    )
+    resolved = _resolve_samples_with_true_fps(cast(Project, _BadProj()), [sample], None, None)
+    assert len(resolved) == 1
+    assert resolved[0].fps == 42.0

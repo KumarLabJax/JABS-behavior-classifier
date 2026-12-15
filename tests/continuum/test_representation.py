@@ -143,3 +143,39 @@ def test_preds_only_bundle_runs_unsupervised_bale_and_clears_frame_features(
     assert cohort.coords_pca_2d is not None
     assert cohort.coords_tsne_2d is not None
     assert cohort.coords_mds_2d is None
+
+
+def test_bale_scaled_matrix_fits_only_labeled_bouts_when_predictions_included() -> None:
+    """In labeled_and_preds scope, BV fits scale stats on labeled bouts only, matching BALE."""
+    labeled_recs = [
+        make_bout_record(i, "HTR" if i % 2 == 0 else "Startle", source="labeled")
+        for i in range(12)
+    ]
+    pred_recs = [make_bout_record(100 + i, "HTR", source="predicted") for i in range(12)]
+    all_recs = labeled_recs + pred_recs
+
+    rng = np.random.default_rng(19)
+    X_lab = rng.normal(loc=0.0, scale=1.0, size=(12, 3)).astype(np.float32)
+    X_pred = rng.normal(loc=50.0, scale=10.0, size=(12, 3)).astype(np.float32)
+    fm = BoutFeatureMatrix(
+        records=all_recs,
+        X_bout=np.vstack([X_lab, X_pred]),
+        stat_names=["f0_m", "f1_m", "f2_m"],
+        base_feature_names=["f0", "f1", "f2"],
+        stat_to_base_idx=np.array([0, 1, 2], dtype=np.int32),
+    )
+    from jabs.bale.clustering_and_embedding import scale_bale_feature_matrix
+    from jabs.bale.outlier_and_confusion import compute_confusion_and_outliers
+
+    diag = compute_confusion_and_outliers(fm)
+    X_bv, _ = build_bale_scaled_matrix(fm, diag, feature_lens="all", space="unsupervised")
+    bale_scaled = scale_bale_feature_matrix(
+        fm,
+        stat_feature_weights=diag.stat_feature_weights,
+        feature_lens="all",
+        space="unsupervised",
+        fit_indices=list(range(12)),
+        clip_sd=3.5,
+    )
+    assert np.allclose(X_bv, bale_scaled.X_repr, atol=1e-6)
+    assert abs(float(np.median(X_bv[:12]))) < 1.0

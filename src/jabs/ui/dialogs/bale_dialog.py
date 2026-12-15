@@ -11324,86 +11324,143 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._execute_guarded_edit("delete")
 
+    def _apply_batch_ui_undo_items(
+        self,
+        item_snaps: list[dict[str, Any]],
+        *,
+        disk_mutated: bool,
+        touched_videos: Sequence[str],
+    ) -> None:
+        """Apply in-memory UI state rollback for completed batch undo items."""
+        if self._report is None:
+            return
+        for item_snap in reversed(item_snaps):
+            b_idx = int(item_snap["b_idx"])
+            rec_before: BoutRecord = item_snap["rec_before"]
+            self._report.feature_matrix.records[b_idx] = rec_before
+            self._report.diagnostics.suggested_trim_bounds[b_idx] = item_snap.get("prev_trim")
+            self._report.diagnostics.suggested_split_frame[b_idx] = item_snap.get("prev_split")
+
+            if item_snap["was_reviewed"]:
+                self._reviewed_bout_ids.add(rec_before.bout_id)
+            else:
+                self._reviewed_bout_ids.discard(rec_before.bout_id)
+            if item_snap.get("was_examined_only", False):
+                self._examined_only_bout_ids.add(rec_before.bout_id)
+            else:
+                self._examined_only_bout_ids.discard(rec_before.bout_id)
+            if item_snap.get("was_pinned", False):
+                self._pinned_needs_review_bout_ids.add(rec_before.bout_id)
+            else:
+                self._pinned_needs_review_bout_ids.discard(rec_before.bout_id)
+            if item_snap["was_deleted"]:
+                self._deleted_bout_ids.add(rec_before.bout_id)
+            else:
+                self._deleted_bout_ids.discard(rec_before.bout_id)
+            if item_snap.get("was_unlabeled", False):
+                self._unlabeled_bout_ids.add(rec_before.bout_id)
+            else:
+                self._unlabeled_bout_ids.discard(rec_before.bout_id)
+            if item_snap["prev_note"] is not None:
+                self._saved_notes_by_bout[rec_before.bout_id] = item_snap["prev_note"]
+            else:
+                self._saved_notes_by_bout.pop(rec_before.bout_id, None)
+
+            self._examined_store.unmark(rec_before, persist=False)
+            prev_ex_ent = item_snap.get("prev_examined_entry")
+            if isinstance(prev_ex_ent, dict):
+                self._examined_store.restore_entry(prev_ex_ent, persist=False)
+        self._examined_store.save()
+
+        if disk_mutated:
+            self._pending_recalc_count = max(0, self._pending_recalc_count - len(item_snaps))
+            self._update_recalc_button_badge()
+            touched_vids = set(touched_videos)
+            self._refresh_cv_badge_from_project(touched_vids or None)
+
+        if self._queue_filter == "reviewed" and any(
+            not it_s["was_reviewed"] for it_s in item_snaps
+        ):
+            self._set_queue_filter("needs_review", redraw=False)
+        self._populate_table(redraw_scatter_on_change=False)
+        self._draw_scatter()
+
     def _on_undo_clicked(self) -> None:
         self._cancel_pending_auto_advance()
         if not self._ui_undo_history:
             return
-        ui_snap = self._ui_undo_history.pop()
+        ui_snap = self._ui_undo_history[-1]
         disk_mutated = bool(ui_snap.get("disk_mutated", True))
 
         if disk_mutated:
+            saved_videos: set[str] = set()
+
+            def _track_saved_undo(vid: str, lbls: Any) -> None:
+                saved_videos.add(vid)
+                self._sync_central_video_labels(vid, lbls)
+
             self._ignoring_self_label_signal = True
             try:
                 snap = self._undo_stack.undo(
-                    self._project, on_video_labels_saved=self._sync_central_video_labels
+                    self._project, on_video_labels_saved=_track_saved_undo
                 )
+            except Exception as exc:
+                logger.exception("BALE undo failed")
+                if ui_snap.get("is_batch") and saved_videos:
+                    all_items: list[dict[str, Any]] = list(ui_snap.get("items", []))
+                    done_items = [it for it in all_items if it["rec_before"].video in saved_videos]
+                    pending_items = [
+                        it for it in all_items if it["rec_before"].video not in saved_videos
+                    ]
+                    if pending_items:
+                        updated_snap = dict(ui_snap)
+                        updated_snap["items"] = pending_items
+                        updated_snap["touched_videos"] = sorted(
+                            {it["rec_before"].video for it in pending_items}
+                        )
+                        self._ui_undo_history[-1] = updated_snap
+                    else:
+                        self._ui_undo_history.pop()
+                    if done_items:
+                        self._video_report_key = None
+                        self._video_labels_dirty = True
+                        self._apply_batch_ui_undo_items(
+                            done_items,
+                            disk_mutated=True,
+                            touched_videos=sorted(saved_videos),
+                        )
+                self._update_undo_button()
+                MessageDialog.error(
+                    self,
+                    title="Undo Failed",
+                    message=f"Could not undo edit on disk: {exc}",
+                )
+                return
             finally:
                 self._ignoring_self_label_signal = False
+            self._ui_undo_history.pop()
             if snap is None:
                 self._update_undo_button()
                 return
             self._video_report_key = None
             self._video_labels_dirty = True
+        else:
+            self._ui_undo_history.pop()
 
         self._update_undo_button()
 
         if self._report is not None and ui_snap.get("is_batch"):
             item_snaps: list[dict[str, Any]] = list(ui_snap.get("items", []))
-            for item_snap in reversed(item_snaps):
-                b_idx = int(item_snap["b_idx"])
-                rec_before: BoutRecord = item_snap["rec_before"]
-                self._report.feature_matrix.records[b_idx] = rec_before
-                self._report.diagnostics.suggested_trim_bounds[b_idx] = item_snap.get("prev_trim")
-                self._report.diagnostics.suggested_split_frame[b_idx] = item_snap.get("prev_split")
-
-                if item_snap["was_reviewed"]:
-                    self._reviewed_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._reviewed_bout_ids.discard(rec_before.bout_id)
-                if item_snap.get("was_examined_only", False):
-                    self._examined_only_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._examined_only_bout_ids.discard(rec_before.bout_id)
-                if item_snap.get("was_pinned", False):
-                    self._pinned_needs_review_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._pinned_needs_review_bout_ids.discard(rec_before.bout_id)
-                if item_snap["was_deleted"]:
-                    self._deleted_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._deleted_bout_ids.discard(rec_before.bout_id)
-                if item_snap.get("was_unlabeled", False):
-                    self._unlabeled_bout_ids.add(rec_before.bout_id)
-                else:
-                    self._unlabeled_bout_ids.discard(rec_before.bout_id)
-                if item_snap["prev_note"] is not None:
-                    self._saved_notes_by_bout[rec_before.bout_id] = item_snap["prev_note"]
-                else:
-                    self._saved_notes_by_bout.pop(rec_before.bout_id, None)
-
-                self._examined_store.unmark(rec_before, persist=False)
-                prev_ex_ent = item_snap.get("prev_examined_entry")
-                if isinstance(prev_ex_ent, dict):
-                    self._examined_store.restore_entry(prev_ex_ent, persist=False)
-            self._examined_store.save()
-
-            if disk_mutated:
-                self._pending_recalc_count = max(0, self._pending_recalc_count - len(item_snaps))
-                self._update_recalc_button_badge()
-                touched_vids = set(ui_snap.get("touched_videos", []))
-                self._refresh_cv_badge_from_project(touched_vids or None)
-
+            self._apply_batch_ui_undo_items(
+                item_snaps,
+                disk_mutated=disk_mutated,
+                touched_videos=list(ui_snap.get("touched_videos", [])),
+            )
             sel_before = ui_snap.get("selected_before")
             self._selected_bout_idx = int(sel_before) if sel_before is not None else None
             self._last_card_bout_idx = None
             self._last_table_multi_sel_count = 0
             self._last_table_multi_sel_rows = ()
-            if self._queue_filter == "reviewed" and any(
-                not it_s["was_reviewed"] for it_s in item_snaps
-            ):
-                self._set_queue_filter("needs_review", redraw=False)
-            self._populate_table(redraw_scatter_on_change=False)
-            self._draw_scatter()
             n_undone = len(item_snaps)
             n_vids = len(ui_snap.get("touched_videos", []))
             self.status_summary_label.setText(

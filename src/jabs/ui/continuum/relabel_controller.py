@@ -188,7 +188,7 @@ class RelabelController:
                 undo_stack=self._undo_stack,
                 on_video_labels_saved=self._emit_sync,
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             logger.exception("Bout Continuum %s failed for %s", failure_action_text, rec.video)
             MessageDialog.warning(
                 parent,
@@ -579,7 +579,7 @@ class RelabelController:
                 undo_stack=self._undo_stack,
                 on_video_labels_saved=_on_saved,
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             logger.exception("Bout Continuum batch %s failed", batch_action)
             partial_edited: list[BoutRecord] = []
             if written_videos:
@@ -745,7 +745,7 @@ class RelabelController:
                 self._undo_stack.redo(self._project, on_video_labels_saved=_on_saved)
             else:
                 self._undo_stack.undo(self._project, on_video_labels_saved=_on_saved)
-        except (OSError, ValueError, RuntimeError) as exc:
+        except Exception as exc:
             first_vid = entries[0].record.video if entries else ""
             action = "redo" if forward else "undo"
             logger.exception("Bout Continuum %s failed for %s", action, first_vid)

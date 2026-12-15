@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from types import MappingProxyType
 
@@ -10,6 +11,8 @@ import numpy.typing as npt
 
 from .cohort import compute_continuum_axis, compute_rf_contrast_scores
 from .models import ContinuumCohort, EmbeddingOrderMethod
+
+logger = logging.getLogger(__name__)
 
 
 def _orient_1d_axis(
