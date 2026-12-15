@@ -59,6 +59,10 @@ class RecordingStore(AnnotationStore):
         self.deleted.append(video_name)
         return self.documents.pop(annotation_filename(video_name), None) is not None
 
+    def document_filenames(self) -> list[str]:
+        """List the in-memory documents' filenames."""
+        return sorted(self.documents)
+
     def has_document(self, video_name: str) -> bool:
         """Report whether this store holds a document for the video."""
         return annotation_filename(video_name) in self.documents

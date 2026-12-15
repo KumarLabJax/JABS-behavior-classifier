@@ -12,7 +12,7 @@ from jabs.io.internal.pose_file.convert.inspect import LegacyLayout, inspect_leg
 from jabs.io.internal.pose_file.convert.objects import object_components
 from jabs.io.internal.pose_file.convert.plan import PlacementPlan, plan_placement
 from jabs.io.internal.pose_file.convert.segmentation import segmentation_components
-from jabs.io.internal.pose_file.convert.sources import pose_components
+from jabs.io.internal.pose_file.convert.sources import legacy_external_ids, pose_components
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +32,7 @@ __all__ = [
     "VideoOverrides",
     "convert_legacy",
     "inspect_legacy",
+    "legacy_external_ids",
     "object_components",
     "plan_placement",
     "pose_components",

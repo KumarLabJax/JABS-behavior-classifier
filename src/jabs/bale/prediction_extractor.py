@@ -21,7 +21,6 @@ import numpy as np
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils import contiguous_true_runs
-from jabs.io.annotations import read_document
 from jabs.project.track_labels import TrackLabels
 
 from .bout_extractor import resolve_behavior_settings, resolve_project_video_name
@@ -57,17 +56,16 @@ def _load_annotated_frame_masks(
     behavior: str | bool | None = None,
     is_multiclass: bool | None = None,
 ) -> dict[tuple[str, int], list[tuple[int, int]]]:
-    """Return existing human-annotated `(start, end)` spans per `(video_name, identity)`."""
+    """Return existing human-annotated `(start, end)` spans per `(video_name, identity)`.
+
+    Annotation documents are read through ``project.annotation_store``; ``project_dir``
+    is accepted for the call signature (or carries the behavior in the older
+    ``(project, behavior, is_multiclass)`` form) but no longer locates them.
+    """
     if is_multiclass is None and isinstance(behavior, bool):
         eff_is_multiclass = behavior
         eff_behavior = project_dir if isinstance(project_dir, str) else None
-        eff_project_dir = Path(project.project_paths.project_dir)
     else:
-        eff_project_dir = (
-            Path(project_dir)
-            if isinstance(project_dir, Path | str)
-            else Path(project.project_paths.project_dir)
-        )
         eff_behavior = behavior if isinstance(behavior, str) else None
         eff_is_multiclass = bool(is_multiclass)
 
@@ -104,17 +102,17 @@ def _load_annotated_frame_masks(
             if intervals:
                 spans_by_track.setdefault((video_name, identity), []).extend(intervals)
 
-    anno_dir = eff_project_dir / "jabs" / "annotations"
+    store = project.annotation_store
     seen_json_videos: set[str] = set()
-    if anno_dir.is_dir():
-        for anno_path in sorted(anno_dir.glob("*.json")):
-            doc = read_document(anno_path)
-            if not doc:
-                continue
-            video_name = resolve_project_video_name(project, anno_path.name, doc)
-            seen_json_videos.add(video_name)
-            _collect_from_label_dict(video_name, doc.get("unfragmented_labels"))
-            _collect_from_label_dict(video_name, doc.get("labels"))
+    for doc_name in store.document_filenames():
+        loaded = store.load_document(doc_name)
+        doc = loaded.content if loaded is not None else None
+        if not doc:
+            continue
+        video_name = resolve_project_video_name(project, doc_name, doc)
+        seen_json_videos.add(video_name)
+        _collect_from_label_dict(video_name, doc.get("unfragmented_labels"))
+        _collect_from_label_dict(video_name, doc.get("labels"))
 
     try:
         vm = getattr(project, "video_manager", None)

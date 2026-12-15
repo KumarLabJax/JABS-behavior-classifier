@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
-import pyarrow.parquet as pq
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CacheFormat, ClassifierMode
@@ -34,7 +33,6 @@ from jabs.feature_extraction.landmark_features.landmark_group import LandmarkFea
 from jabs.feature_extraction.segmentation_features.segment_group import SegmentationFeatureGroup
 from jabs.feature_extraction.social_features.huddle_features import HuddleFeatures
 from jabs.feature_extraction.social_features.social_group import SocialFeatureGroup
-from jabs.io.annotations import read_document
 from jabs.io.feature_cache import detect_cache_format, inspect_identity_cache
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheReader
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader
@@ -501,36 +499,16 @@ def _load_track_per_frame_array_with_status(
         if cached is not None:
             return cached, "ok"
 
-        schema = pq.read_schema(parquet_path)
-        all_cols = schema.names
-        feat_cols = _select_active_feature_columns(
-            all_cols,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
-            disabled_landmark_prefixes=disabled_landmark_prefixes,
+        X_track, valid_mask, feat_cols = reader.read_per_frame_columns(
+            identity_dir,
+            lambda all_cols: _select_active_feature_columns(
+                all_cols,
+                use_social=use_social,
+                use_segmentation=use_segmentation,
+                disabled_landmark_prefixes=disabled_landmark_prefixes,
+            ),
         )
-        read_cols = list(feat_cols)
-        has_valid_col = "_jabs_frame_valid" in all_cols
-        if has_valid_col:
-            read_cols = ["_jabs_frame_valid", *feat_cols]
-
-        table = pq.read_table(parquet_path, columns=read_cols, use_threads=True)
-        n_rows = table.num_rows
-
-        if has_valid_col:
-            valid_arr = table.column("_jabs_frame_valid").to_numpy(zero_copy_only=False)
-            valid_mask = np.asarray(valid_arr, dtype=np.uint8) > 0
-        else:
-            valid_mask = np.ones(n_rows, dtype=bool)
-
-        if feat_cols and n_rows > 0:
-            X_track = np.empty((n_rows, len(feat_cols)), dtype=np.float32)
-            for j, c_name in enumerate(feat_cols):
-                col_np = table.column(c_name).to_numpy(zero_copy_only=False)
-                X_track[:, j] = np.asarray(col_np, dtype=np.float32)
-            np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-        else:
-            X_track = np.zeros((n_rows, len(feat_cols)), dtype=np.float32)
+        np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
         result = (X_track, valid_mask, feat_cols)
         _cache_put_track_array(cache_key, result)
@@ -717,8 +695,7 @@ def collect_labeled_bout_records(
     min_bout_frames: int = 2,
 ) -> list[BoutRecord]:
     """Scan `jabs/annotations/*.json` and return `BoutRecord` items for human-labeled bouts."""
-    project_dir = Path(project.project_paths.project_dir)
-    anno_dir = project_dir / "jabs" / "annotations"
+    store = project.annotation_store
     is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
     behavior_names = list(project.settings_manager.behavior_names)
 
@@ -728,11 +705,12 @@ def collect_labeled_bout_records(
     records: list[BoutRecord] = []
     bout_id = 0
 
-    for anno_path in sorted(anno_dir.glob("*.json")):
-        doc = read_document(anno_path)
+    for doc_name in store.document_filenames():
+        loaded = store.load_document(doc_name)
+        doc = loaded.content if loaded is not None else None
         if not doc:
             continue
-        video_name = resolve_project_video_name(project, anno_path.name, doc)
+        video_name = resolve_project_video_name(project, doc_name, doc)
         if project.settings_manager.is_video_excluded(video_name):
             continue
 
