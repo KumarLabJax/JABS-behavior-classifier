@@ -564,8 +564,8 @@ def export_bale_summary_figure(
 
         # Panel B: Confusion / Doubt vs Kinematic Outlier Score
         ax_b = axes[0, 1]
-        ax_b.axvspan(0.70, 1.03, color="#F1F5F9", zorder=0)
-        ax_b.axvline(0.70, color="#B91C1C", linestyle="--", linewidth=1.2)
+        ax_b.axvspan(FLAGGED_CONFUSION_THRESHOLD, 1.03, color="#F1F5F9", zorder=0)
+        ax_b.axvline(FLAGGED_CONFUSION_THRESHOLD, color="#B91C1C", linestyle="--", linewidth=1.2)
         ax_b.axhline(0.70, color="#475569", linestyle=":", linewidth=1.1)
 
         if np.any(~is_pred):
@@ -592,7 +592,7 @@ def export_bale_summary_figure(
                 label=f"Predicted Bouts (n={int(np.sum(is_pred))})",
             )
         ax_b.text(
-            0.715,
+            FLAGGED_CONFUSION_THRESHOLD + 0.015,
             0.98,
             f"Suspect / Doubt >= {FLAGGED_CONFUSION_THRESHOLD:.2f}\n"
             f"(n = {int(np.sum(is_suspect))} bouts)",
