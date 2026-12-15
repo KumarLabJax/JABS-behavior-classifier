@@ -547,14 +547,16 @@ def test_merge_id_and_legacy_dedup_semantics() -> None:
     assert by_desc["distinct ID on same span survives"]["custom"] == {"score": 0.9}
 
 
-def test_load_rejects_invalid_identity_and_strips_reserved_display_fields(caplog) -> None:
-    """load() rejects bool/negative/non-int identity and strips display_identity/extras."""
+def test_load_normalizes_string_identity_and_strips_reserved_display_fields(caplog) -> None:
+    """load() accepts numeric string identity, rejects invalid values, and strips reserved keys."""
     with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
         ta = TimelineAnnotations.load(
             [
                 {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": True},
                 {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": -1},
-                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": "0"},
+                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": 1.5},
+                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": "abc"},
+                {"start": 1, "end": 2, "tag": "str_id", "color": "#222", "identity": "2"},
                 {
                     "start": 3,
                     "end": 4,
@@ -567,9 +569,19 @@ def test_load_rejects_invalid_identity_and_strips_reserved_display_fields(caplog
                 },
             ]
         )
-    assert len(ta) == 1
-    assert sum("non-negative integer" in r.getMessage() for r in caplog.records) == 3
-    assert ta.serialize() == [
+    assert len(ta) == 2
+    assert sum("non-negative integer" in r.getMessage() for r in caplog.records) == 4
+    anns_by_tag = {ann.tag: ann for ann in ta.iter_annotations()}
+    assert anns_by_tag["str_id"].identity_index == 2
+    assert anns_by_tag["str_id"].display_identity == "2"
+    assert sorted(ta.serialize(), key=lambda d: d["start"]) == [
+        {
+            "start": 1,
+            "end": 2,
+            "tag": "str_id",
+            "color": "#222",
+            "identity": 2,
+        },
         {
             "start": 3,
             "end": 4,
@@ -577,7 +589,7 @@ def test_load_rejects_invalid_identity_and_strips_reserved_display_fields(caplog
             "color": "#111",
             "identity": 0,
             "author": "vkumar",
-        }
+        },
     ]
 
 
@@ -626,3 +638,61 @@ def test_merge_deterministic_with_mixed_id_and_legacy_same_span() -> None:
     # ID'd entry is processed first, then legacy finds existing match on (5, 8, shake, None),
     # yielding a single deterministic result regardless of tree insertion order.
     assert [entry["description"] for entry in dest.serialize()] == ["with-id"]
+
+
+def test_merge_dedupes_legacy_and_identified_entries_symmetrically() -> None:
+    """Legacy and ID'd matches dedup symmetrically, while distinct IDs coexist."""
+    # Direction 1: legacy destination + ID'd source -> deduped to 1 (destination wins).
+    legacy_dest = TimelineAnnotations.load(
+        [{"start": 10, "end": 12, "tag": "shake", "color": "#111", "description": "dest legacy"}]
+    )
+    id_src = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222",
+                "description": "src with id",
+            }
+        ]
+    )
+    legacy_dest.merge(id_src)
+    assert [e["description"] for e in legacy_dest.serialize()] == ["dest legacy"]
+
+    # Direction 2: ID'd destination + legacy source -> deduped to 1 (destination wins).
+    id_dest = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222",
+                "description": "dest with id",
+            }
+        ]
+    )
+    legacy_src = TimelineAnnotations.load(
+        [{"start": 10, "end": 12, "tag": "shake", "color": "#111", "description": "src legacy"}]
+    )
+    id_dest.merge(legacy_src)
+    assert [e["description"] for e in id_dest.serialize()] == ["dest with id"]
+
+    # Distinct IDs on the same span coexist.
+    other_id_src = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-2",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#333",
+                "description": "src distinct id",
+            }
+        ]
+    )
+    id_dest.merge(other_id_src)
+    by_id = {e["id"]: e for e in id_dest.serialize()}
+    assert set(by_id) == {"u-1", "u-2"}

@@ -64,11 +64,12 @@ class AnnotationEditDialog(QDialog):
         identity_scoped: Scope value (for editing existing annotation).
         identity_index: Index of the identity this annotation applies to (if any).
         display_identity: Display name of the identity (if any).
+        annotation_id: Optional stable annotation ID to preserve on delete.
         edit_mode: If True, the dialog is in edit mode (editing existing annotation).
 
     Emits:
         annotation_deleted: Emitted when an annotation is deleted, with payload containing
-            start, end, tag, and identity_index.
+            id (when provided), start, end, tag, and identity_index.
 
     In edit_mode, you can change tag/color/description or delete. Interval and scope are currently locked
     to the initial values.
@@ -91,6 +92,7 @@ class AnnotationEditDialog(QDialog):
         identity_scoped: bool | None = None,
         identity_index: int | None = None,
         display_identity: str | None = None,
+        annotation_id: str | None = None,
         edit_mode: bool = False,
     ):
         super().__init__(parent)
@@ -99,6 +101,7 @@ class AnnotationEditDialog(QDialog):
         self._end = end
         self._identity_index = identity_index
         self._initial_tag_value = tag
+        self._annotation_id = annotation_id
 
         if edit_mode and None in (tag, color, identity_scoped):
             raise ValueError("In edit mode, tag, color, and identity_scoped must be provided.")
@@ -333,6 +336,7 @@ class AnnotationEditDialog(QDialog):
         )
         if reply:
             payload = {
+                "id": self._annotation_id,
                 "start": self._start,
                 "end": self._end,
                 "tag": self._initial_tag_value,

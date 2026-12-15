@@ -830,7 +830,7 @@ def test_remap_labels_for_video_suppresses_duplicate_annotations():
     ]
 
 
-def test_remap_labels_for_video_preserves_annotation_ids_and_extras():
+def test_remap_labels_for_video_preserves_annotation_ids_and_extras() -> None:
     """Remapping keeps IDs and extras, allows same-span IDs, and mints IDs on splits."""
     src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
     absent = np.full_like(src_boxes, np.nan)
@@ -935,7 +935,7 @@ def test_remap_labels_for_video_preserves_annotation_ids_and_extras():
     assert all(e["author"] == "split_user" for e in split_entries)
 
 
-def test_remap_labels_for_video_skips_orphan_and_invalid_timeline_identities(capsys):
+def test_remap_labels_for_video_skips_orphan_and_invalid_timeline_identities(capsys) -> None:
     """Out-of-range, negative, and bool timeline annotation identities warn and skip."""
     src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
     dst_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
@@ -990,7 +990,7 @@ def test_remap_labels_for_video_skips_orphan_and_invalid_timeline_identities(cap
     assert "tag=bool_note" in stderr and "invalid identity True" in stderr
 
 
-def test_remap_labels_for_video_keeps_id_when_split_has_single_accepted_run():
+def test_remap_labels_for_video_keeps_id_when_split_has_single_accepted_run() -> None:
     """A 2-run split where only 1 run meets IoU preserves the original annotation ID."""
     src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
     absent = np.full_like(src_boxes, np.nan)
@@ -1237,7 +1237,9 @@ def test_orphan_identities_in_annotation_detects_timeline_annotation_identity(tm
     assert update_pose._orphan_identities_in_annotation(annotation_path, 2) == [5]
 
 
-def test_orphan_identities_in_annotation_ignores_bool_and_negative_identities(tmp_path):
+def test_orphan_identities_in_annotation_ignores_bool_and_negative_identities(
+    tmp_path: Path,
+) -> None:
     """Boolean and negative identity values in annotations are ignored by orphan scan."""
     annotation_path = tmp_path / "video1.json"
     annotation_path.write_text(

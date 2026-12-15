@@ -29,6 +29,34 @@ def new_annotation_id() -> str:
     return str(uuid.uuid4())
 
 
+def parse_nonneg_identity(raw_identity: object) -> int:
+    """Parse a serialized identity into a non-negative integer index.
+
+    Accepts integral numbers and numeric strings (for example ``"1"`` from
+    external or older writers) while rejecting booleans, floats, and negative
+    values.
+
+    Args:
+        raw_identity: Candidate identity index from JSON or annotation data.
+
+    Returns:
+        int: Parsed non-negative integer identity index.
+
+    Raises:
+        ValueError: If ``raw_identity`` is boolean, non-numeric text, or negative.
+        TypeError: If ``raw_identity`` is not an integral or string value.
+    """
+    if isinstance(raw_identity, bool):
+        raise ValueError(f"boolean identity {raw_identity!r}")
+    if isinstance(raw_identity, numbers.Integral | str):
+        parsed = int(raw_identity)
+    else:
+        raise TypeError(f"non-integer identity {raw_identity!r}")
+    if parsed < 0:
+        raise ValueError(f"negative identity {parsed}")
+    return parsed
+
+
 def _normalize_annotation_id(raw_id: object) -> str | None:
     """Return a stripped non-empty annotation ID string, or None when invalid/empty."""
     if not isinstance(raw_id, str):
@@ -224,18 +252,15 @@ class TimelineAnnotations:
             # Note: description and identity are optional fields
             raw_identity = entry.get("identity")
             if raw_identity is not None:
-                if (
-                    isinstance(raw_identity, bool)
-                    or not isinstance(raw_identity, numbers.Integral)
-                    or int(raw_identity) < 0
-                ):
+                try:
+                    identity_index: int | None = parse_nonneg_identity(raw_identity)
+                except (TypeError, ValueError):
                     logger.warning(
                         "Annotation identity must be a non-negative integer, skipping annotation: "
                         "\n\t%s",
                         entry,
                     )
                     continue
-                identity_index: int | None = int(raw_identity)
                 if id_index_to_display:
                     display_identity = id_index_to_display(identity_index)
                 else:
@@ -424,27 +449,32 @@ class TimelineAnnotations:
             end (int): The end frame of the annotation (inclusive).
             tag (str): The annotation tag to match (case-insensitive).
             identity_index (int | None): The identity index to match, or None.
-            annotation_id (str | None): Optional stable ID; when non-empty, checks
-                for a matching ID rather than matching ``(start, end, tag, identity)``.
+            annotation_id (str | None): Optional stable ID; when non-empty, matches
+                either an existing interval with the same ID or a legacy (no-ID)
+                interval with the same ``(start, end, tag, identity_index)`` key.
 
         Returns:
             bool: True if a matching annotation exists, False otherwise.
         """
         normalized_id = _normalize_annotation_id(annotation_id)
-        if normalized_id is not None:
-            return bool(self.find_by_id(normalized_id))
-        return bool(
-            self.find_matching_intervals(
-                start=start, end=end, tag=tag, identity_index=identity_index
-            )
+        matching_key = self.find_matching_intervals(
+            start=start, end=end, tag=tag, identity_index=identity_index
         )
+        if normalized_id is not None:
+            if self.find_by_id(normalized_id):
+                return True
+            return any(
+                _normalize_annotation_id((iv.data or {}).get("id")) is None for iv in matching_key
+            )
+        return bool(matching_key)
 
     def merge(self, other: TimelineAnnotations) -> None:
         """Merge annotations from ``other`` into this instance, destination wins.
 
-        Entries carrying an ``id`` are deduplicated by ``id``, allowing distinct
-        identified annotations on the same span to coexist. Legacy entries without
-        an ``id`` fall back to ``(start, end, tag, identity_index)`` matching.
+        Entries carrying an ``id`` are deduplicated by ``id`` (and against legacy
+        no-ID entries with the same ``(start, end, tag, identity_index)`` key so
+        legacy-vs-ID merges are symmetric), while allowing distinct identified
+        annotations on the same span to coexist.
 
         Args:
             other (TimelineAnnotations): Source timeline annotations to merge from.

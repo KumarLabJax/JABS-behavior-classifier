@@ -45,7 +45,6 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import numbers
 import os
 import shlex
 import shutil
@@ -79,7 +78,11 @@ from jabs.pose_estimation.conversion_cache import converted_path
 from jabs.pose_estimation.pose import Pose
 from jabs.project import Project
 from jabs.project.parallel_workers import PoseConversionJobSpec, convert_pose
-from jabs.project.timeline_annotations import TimelineAnnotations, new_annotation_id
+from jabs.project.timeline_annotations import (
+    TimelineAnnotations,
+    new_annotation_id,
+    parse_nonneg_identity,
+)
 from jabs.project.video_labels import VideoLabels
 from jabs.scripts.initialize_project import (
     DEFAULT_PROCESSES,
@@ -309,19 +312,6 @@ def _annotate_split(
     )
 
 
-def _parse_nonneg_identity(raw_identity: object) -> int:
-    """Parse a serialized identity into a non-negative integer index."""
-    if isinstance(raw_identity, bool):
-        raise ValueError(f"boolean identity {raw_identity!r}")
-    if isinstance(raw_identity, numbers.Integral | str):
-        parsed = int(raw_identity)
-    else:
-        raise TypeError(f"non-integer identity {raw_identity!r}")
-    if parsed < 0:
-        raise ValueError(f"negative identity {parsed}")
-    return parsed
-
-
 def _add_timeline_annotation(
     dest_labels: VideoLabels, annotation: TimelineAnnotations.Annotation
 ) -> None:
@@ -444,7 +434,7 @@ def _remap_labels_for_video(
                 )
             else:
                 try:
-                    src_annotation_identity = _parse_nonneg_identity(annotation.identity_index)
+                    src_annotation_identity = parse_nonneg_identity(annotation.identity_index)
                 except (TypeError, ValueError):
                     print(
                         f"WARNING: {video} annotation tag={annotation.tag} "
@@ -716,7 +706,7 @@ def _orphan_identities_in_annotation(
         if identity is None:
             continue
         try:
-            identity_index = _parse_nonneg_identity(identity)
+            identity_index = parse_nonneg_identity(identity)
         except (TypeError, ValueError):
             continue
         if identity_index >= num_identities:

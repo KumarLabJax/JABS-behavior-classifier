@@ -3015,6 +3015,7 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
     cw_stub._labels = SimpleNamespace(
         timeline_annotations=SimpleNamespace(
             annotation_exists=lambda **_kw: False,
+            find_matching_intervals=lambda **_kw: [],
             remove_annotation_by_key=MagicMock(),
             add_annotation=MagicMock(),
         )
