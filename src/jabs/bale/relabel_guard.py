@@ -1389,6 +1389,25 @@ def _tracked_behaviors_for_edit(
     return tracked
 
 
+def split_gap_frames(start_frame: int, end_frame: int, split_frame: int) -> tuple[int, int]:
+    """Return the frames a split clears between a bout's two parts.
+
+    The gap is the split frame and one frame either side, but never the bout's first
+    or last frame, so each part keeps at least one frame. The first part is
+    ``start_frame`` to ``gap_start - 1`` and the second is ``gap_end + 1`` to
+    ``end_frame``; when ``gap_start > gap_end`` nothing is cleared.
+
+    Args:
+        start_frame: The bout's first frame.
+        end_frame: The bout's last frame.
+        split_frame: The frame to split at.
+
+    Returns:
+        ``(gap_start, gap_end)``.
+    """
+    return max(start_frame + 1, split_frame - 1), min(end_frame - 1, split_frame + 1)
+
+
 def _write_track_span(
     video_labels: VideoLabels,
     ident_str: str,
@@ -1617,8 +1636,7 @@ def apply_bout_edit(
             )
     elif action == "split":
         sf = int(split_frame) if split_frame is not None else (s + e) // 2
-        gap_s = max(s + 1, sf - 1)
-        gap_e = min(e - 1, sf + 1)
+        gap_s, gap_e = split_gap_frames(s, e, sf)
         if source_is_predicted:
             new_pos = True if target_is_positive is None else bool(target_is_positive)
             if s <= gap_s - 1:
