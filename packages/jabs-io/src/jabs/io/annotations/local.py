@@ -120,6 +120,14 @@ class LocalAnnotationStore(AnnotationStore):
         """
         return self._annotations_dir / annotation_filename(video_name)
 
+    def document_filenames(self) -> list[str]:
+        """Return the names of the ``*.json`` files in the annotations directory, sorted.
+
+        Returns:
+            The document filenames; empty when the directory does not exist.
+        """
+        return sorted(path.name for path in self._annotations_dir.glob("*.json"))
+
     def ensure_local(self, video_name: str) -> Path:
         """Return the document path; a local store has nothing to fetch.
 

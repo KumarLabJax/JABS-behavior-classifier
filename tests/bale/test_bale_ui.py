@@ -21,6 +21,7 @@ from jabs.bale import run_bale
 from jabs.bale.models import BoutRecord
 from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
 from jabs.core.enums import ClassifierMode
+from jabs.io.annotations import LocalAnnotationStore
 from jabs.project import VideoLabels
 
 try:
@@ -981,6 +982,7 @@ def _build_mc_ui_test_harness(tmp_path: Path, *, all_multiclass: bool = False):
     proj.feature_dir = proj_dir / "jabs" / "features"
     proj.classifier_dir = proj_dir / "jabs" / "classifiers"
     proj.project_paths.project_dir = proj_dir
+    proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.video_manager.videos = [vid]
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
     proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
@@ -4063,6 +4065,7 @@ def test_pr608_round4_mc_single_video_edit_undo_stale_notice_and_queued_video_sc
     mc_proj = MagicMock()
     mc_proj.dir = mc_dir
     mc_proj.project_paths.project_dir = mc_dir
+    mc_proj.annotation_store = LocalAnnotationStore(Path(mc_dir) / "jabs" / "annotations")
     mc_proj.project_paths.annotations_dir = mc_dir / "jabs" / "annotations"
     mc_proj.project_paths.feature_dir = mc_dir / "jabs" / "features"
     mc_proj.project_paths.prediction_dir = mc_dir / "jabs" / "predictions"

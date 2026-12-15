@@ -32,7 +32,6 @@ from jabs.feature_extraction.landmark_features.landmark_group import LandmarkFea
 from jabs.feature_extraction.segmentation_features.segment_group import SegmentationFeatureGroup
 from jabs.feature_extraction.social_features.huddle_features import HuddleFeatures
 from jabs.feature_extraction.social_features.social_group import SocialFeatureGroup
-from jabs.io.annotations import read_document
 from jabs.io.feature_cache import detect_cache_format, inspect_identity_cache
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheReader
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader
@@ -702,8 +701,7 @@ def collect_labeled_bout_records(
     min_bout_frames: int = 2,
 ) -> list[BoutRecord]:
     """Scan `jabs/annotations/*.json` and return `BoutRecord` items for human-labeled bouts."""
-    project_dir = Path(project.project_paths.project_dir)
-    anno_dir = project_dir / "jabs" / "annotations"
+    store = project.annotation_store
     is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
     behavior_names = list(project.settings_manager.behavior_names)
 
@@ -713,11 +711,12 @@ def collect_labeled_bout_records(
     records: list[BoutRecord] = []
     bout_id = 0
 
-    for anno_path in sorted(anno_dir.glob("*.json")):
-        doc = read_document(anno_path)
+    for doc_name in store.document_filenames():
+        loaded = store.load_document(doc_name)
+        doc = loaded.content if loaded is not None else None
         if not doc:
             continue
-        video_name = resolve_project_video_name(project, anno_path.name, doc)
+        video_name = resolve_project_video_name(project, doc_name, doc)
         if project.settings_manager.is_video_excluded(video_name):
             continue
 
