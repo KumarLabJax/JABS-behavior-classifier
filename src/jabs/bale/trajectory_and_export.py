@@ -15,6 +15,7 @@ import numpy.typing as npt
 
 from jabs.bale.models import BaleReport
 from jabs.bale.plot_style import BALE_MPL_RC
+from jabs.bale.triage import FLAGGED_CONFUSION_THRESHOLD
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -476,7 +477,7 @@ def export_bale_summary_figure(
         )
         is_pos = np.array([r.is_positive for r in records], dtype=bool)
         is_pred = np.array([r.source == "predicted" for r in records], dtype=bool)
-        is_suspect = conf_scores >= 0.70
+        is_suspect = conf_scores >= FLAGGED_CONFUSION_THRESHOLD
 
         lbl_pos = finite_xy & (~is_pred) & is_pos
         lbl_neg = finite_xy & (~is_pred) & (~is_pos)
@@ -593,7 +594,8 @@ def export_bale_summary_figure(
         ax_b.text(
             0.715,
             0.98,
-            f"Suspect / Doubt >= 0.70\n(n = {int(np.sum(is_suspect))} bouts)",
+            f"Suspect / Doubt >= {FLAGGED_CONFUSION_THRESHOLD:.2f}\n"
+            f"(n = {int(np.sum(is_suspect))} bouts)",
             fontsize=10.5,
             fontweight="bold",
             color="#B91C1C",

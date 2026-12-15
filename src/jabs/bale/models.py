@@ -9,7 +9,12 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
-from .triage import recommended_action
+from .triage import (
+    AUDIT_OUTLIER_VOTES,
+    AUDIT_TRANSITION_THRESHOLD,
+    FLAGGED_CONFUSION_THRESHOLD,
+    recommended_action,
+)
 
 if TYPE_CHECKING:
     from .comment_tags import VideoCommentAnnotation
@@ -309,17 +314,29 @@ class BaleReport:
             "skipped_stale_cache_tracks": int(self.feature_matrix.skipped_stale_cache_tracks),
             "skipped_missing_cache_tracks": int(self.feature_matrix.skipped_missing_cache_tracks),
             "high_confusion_labeled_count": int(
-                (labeled_df["confusion_or_doubt_score"] >= 0.70).sum()
+                (labeled_df["confusion_or_doubt_score"] >= FLAGGED_CONFUSION_THRESHOLD).sum()
             )
             if not labeled_df.empty
             else 0,
-            "chimeric_labeled_count": int((labeled_df["transition_score"] >= 0.55).sum())
+            "chimeric_labeled_count": int(
+                (
+                    (labeled_df["transition_score"] >= AUDIT_TRANSITION_THRESHOLD)
+                    & (
+                        labeled_df["suggested_trim_start"].notna()
+                        | labeled_df["suggested_split_frame"].notna()
+                    )
+                ).sum()
+            )
             if not labeled_df.empty
             else 0,
-            "outlier_labeled_count": int((labeled_df["outlier_score"] >= 0.80).sum())
+            "outlier_labeled_count": int(
+                (labeled_df["outlier_votes_5"] >= AUDIT_OUTLIER_VOTES).sum()
+            )
             if not labeled_df.empty
             else 0,
-            "high_doubt_predicted_count": int((pred_df["confusion_or_doubt_score"] >= 0.70).sum())
+            "high_doubt_predicted_count": int(
+                (pred_df["confusion_or_doubt_score"] >= FLAGGED_CONFUSION_THRESHOLD).sum()
+            )
             if not pred_df.empty
             else 0,
             "cv_groups_count": self.cv_groups_count,

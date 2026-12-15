@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The Audit Labels and Sub-Types issue badges (jabs.ui.bale.bout_diagnosis) use these too.
-# recommended_action, used by the bout export, uses these too.
+# The bout export (recommended_action and its summary counts) uses these too.
 # A labeled bout needs review in Audit Labels mode at or above this confusion score.
 AUDIT_CONFUSION_THRESHOLD = 0.55
 # A suggested trim or split counts only at or above this transition score.
