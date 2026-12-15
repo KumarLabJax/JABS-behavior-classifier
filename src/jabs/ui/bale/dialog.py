@@ -72,7 +72,6 @@ from jabs.bale import (
     matches_tag_filter,
     nearest_bouts,
     normalize_tag_selection,
-    relabel_record,
     resolve_video_fps,
     run_bale,
     select_batch_targets,
@@ -114,6 +113,7 @@ from jabs.bale.relabel_guard import (
 from jabs.bale.review_state import (
     UNDO_HISTORY_DEPTH,
     ReviewState,
+    apply_batch_edit_to_review,
     apply_edit_to_review,
     ensure_origin_snapshot,
     mark_bout_kept,
@@ -9064,40 +9064,15 @@ class BaleDialog(QtWidgets.QDialog):
             rec = records[b_idx]
             diag.suggested_trim_bounds[b_idx] = None
             diag.suggested_split_frame[b_idx] = None
-            if action == "clear_label":
-                if rec.origin_source == "predicted":
-                    rec.source = "predicted"
-                    rec.behavior = rec.origin_behavior
-                    rec.class_name = rec.origin_class_name
-                    rec.is_positive = rec.origin_is_positive
-                    self._unlabeled_bout_ids.add(rec.bout_id)
-                    self._examined_only_bout_ids.discard(rec.bout_id)
-                    self._reviewed_bout_ids.add(rec.bout_id)
-                    self._pinned_needs_review_bout_ids.add(rec.bout_id)
-                    note = "○ Batch cleared label"
-                    self._saved_notes_by_bout[rec.bout_id] = note
-                    self._examined_store.mark(rec, action="no_label", note=note, persist=False)
-                else:
-                    self._deleted_bout_ids.add(rec.bout_id)
-                    self._unlabeled_bout_ids.discard(rec.bout_id)
-                    self._examined_only_bout_ids.discard(rec.bout_id)
-                    self._saved_notes_by_bout[rec.bout_id] = "Batch removed label"
-                    self._examined_store.unmark(rec, persist=False)
-            else:
-                new_cls = relabel_record(
-                    rec,
-                    target_behavior=eff_target_beh,
-                    is_positive=(action == "set_behavior"),
-                    is_multiclass=self._report.is_multiclass,
-                    default_behavior=self._report.behavior,
-                )
-                self._unlabeled_bout_ids.discard(rec.bout_id)
-                self._examined_only_bout_ids.discard(rec.bout_id)
-                self._reviewed_bout_ids.add(rec.bout_id)
-                self._pinned_needs_review_bout_ids.add(rec.bout_id)
-                note = f"✓ Batch marked {new_cls}"
-                self._saved_notes_by_bout[rec.bout_id] = note
-                self._examined_store.mark(rec, action="batch", note=note, persist=False)
+            apply_batch_edit_to_review(
+                rec,
+                self._review_state(),
+                self._examined_store,
+                action=action,
+                target_behavior=eff_target_beh,
+                is_multiclass=self._report.is_multiclass,
+                default_behavior=self._report.behavior,
+            )
 
         self._examined_store.save()
         self._pending_recalc_count += len(applied_indices)
