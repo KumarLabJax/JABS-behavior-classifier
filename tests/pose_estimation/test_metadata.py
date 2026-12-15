@@ -4,6 +4,7 @@ import dataclasses
 import json
 import shutil
 from pathlib import Path
+from unittest import mock
 
 import h5py
 import numpy as np
@@ -14,7 +15,7 @@ from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import ComponentReader
 from jabs.io.internal.pose_file import reader as pose_file_reader
 from jabs.io.internal.pose_file.convert import LegacyConversionError
-from jabs.pose_estimation import PoseOpenError, open_pose_file
+from jabs.pose_estimation import PoseOpenError, metadata, open_pose_file
 from jabs.pose_estimation.conversion_cache import ensure_converted
 from jabs.pose_estimation.metadata import (
     PoseMetadata,
@@ -368,8 +369,15 @@ def test_read_external_identities_legacy_agrees_with_its_conversion(tmp_path: Pa
     assert read_external_identities(legacy) == written
 
 
-def test_read_external_identities_legacy_without_names(tmp_path: Path) -> None:
-    """A legacy pose file without the dataset has no names."""
+def test_read_external_identities_legacy_without_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy pose file without the dataset has no names, and is not inspected for them."""
+    monkeypatch.setattr(
+        metadata,
+        "inspect_legacy",
+        mock.Mock(side_effect=AssertionError("inspected a file without names")),
+    )
     assert read_external_identities(_named_legacy(tmp_path, None)) is None
 
 

@@ -43,6 +43,9 @@ from .pose import (
 
 logger = logging.getLogger(__name__)
 
+# Where a legacy pose file keeps each identity's external name.
+_LEGACY_EXTERNAL_IDS_DATASET = "poseest/external_identity_mapping"
+
 __all__ = [
     "PoseMetadata",
     "scan_model_metadata",
@@ -284,7 +287,7 @@ def read_external_identities(path: Path) -> list[str] | None:
     component. A legacy ``*_pose_est_v<N>.h5`` file gives the names its conversion
     would write to that component (from ``poseest/external_identity_mapping``), in
     the mode :func:`strict_conversion` gives, so both kinds of file agree with what
-    :class:`Pose` shows.
+    :class:`Pose` shows. A legacy file without that dataset is not inspected.
 
     Args:
         path: The pose file.
@@ -295,8 +298,8 @@ def read_external_identities(path: Path) -> list[str] | None:
     Raises:
         OSError: If the file can't be read.
         PoseFileError: If a unified pose file is malformed.
-        LegacyConversionError: If the converter would refuse a legacy pose file,
-            or one of its names is not UTF-8.
+        LegacyConversionError: If the converter would refuse a legacy pose file
+            that has names, or one of its names is not UTF-8.
     """
     if is_unified_pose_file(path):
         with ComponentReader(path) as reader:
@@ -305,6 +308,11 @@ def read_external_identities(path: Path) -> list[str] | None:
                 return None
             names = reader.read(EXTERNAL_IDS_COMPONENT)
             return [str(name) for name in names.tolist()]
+    with h5py.File(path, "r") as pose_h5:
+        if _LEGACY_EXTERNAL_IDS_DATASET not in pose_h5:
+            # Most legacy files have no names. Skip the inspection, which reads
+            # every embed id to count identities when a file has no centers.
+            return None
     # in the mode its conversion uses, like _scan_legacy
     layout = inspect_legacy(path, strict=strict_conversion(), check_spare_rows=False)
     return legacy_external_ids(path, layout)
