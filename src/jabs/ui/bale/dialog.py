@@ -72,7 +72,6 @@ from jabs.bale import (
     matches_tag_filter,
     nearest_bouts,
     normalize_tag_selection,
-    recompute_embedding_only,
     relabel_record,
     resolve_video_fps,
     run_bale,
@@ -89,10 +88,17 @@ from jabs.bale.comment_tags import (
     build_comment_search_text,
     format_comment_summary,
 )
+from jabs.bale.embedding_params import (
+    EmbeddingParams,
+    effective_feature_lens,
+    effective_forced_k,
+    effective_space,
+    effective_subtype_scope,
+    embedding_needs_recompute,
+    recompute_embedding,
+)
 from jabs.bale.models import ExplorerWorkflowMode
 from jabs.bale.relabel_guard import (
-    MIN_DUAL_CLASS_CV_TRACKS,
-    MIN_DUAL_CLASS_FRAMES_PER_TRACK,
     _project_cv_grouping,
     collect_multiclass_counts_by_behavior,
     refresh_multiclass_video_counts,
@@ -186,6 +192,7 @@ from .plot_layout import (
     video_timeline_xlabel,
 )
 from .plot_layout import video_ethogram_target_height as _video_ethogram_target_height
+from .status_text import cv_badge, skipped_cache_notice
 from .theme import (
     AMBER_ACCENT,
     AMBER_TEXT,
@@ -3796,28 +3803,16 @@ class BaleDialog(QtWidgets.QDialog):
         return out
 
     def _effective_subtype_scope(self) -> SubtypeScope:
-        if self._mode != "subtypes":
-            return "all_labeled"
-        return self._subtypes_scope
+        """Return the Sub-Types scope in effect for the current mode."""
+        return effective_subtype_scope(self._mode, self._subtypes_scope)
 
     def _effective_feature_lens(self) -> FeatureLens:
-        if self._mode != "subtypes":
-            return "all"
-        if self._subtypes_lens_ui == "rf_proximity":
-            return "all"
-        if self._subtypes_lens_ui in (
-            "all",
-            "intrinsic",
-            "locomotion",
-            "posture",
-            "social",
-            "classifier_weighted",
-        ):
-            return self._subtypes_lens_ui  # type: ignore[return-value]
-        return "intrinsic"
+        """Return the feature lens in effect for the current mode and Sub-Types lens."""
+        return effective_feature_lens(self._mode, self._subtypes_lens_ui)
 
     def _effective_forced_k(self) -> int | None:
-        return self._subtypes_forced_k if self._mode == "subtypes" else None
+        """Return the fixed Sub-Types group count in effect, or None."""
+        return effective_forced_k(self._mode, self._subtypes_forced_k)
 
     def _effective_subtype_target_behavior(self) -> str | None:
         if (
@@ -3828,15 +3823,18 @@ class BaleDialog(QtWidgets.QDialog):
         return self._selected_single_behavior()
 
     def _effective_space(self) -> RepresentationSpace:
-        if self._space_override != "auto":
-            return self._space_override
-        if self._mode == "subtypes":
-            if self._subtypes_lens_ui == "rf_proximity":
-                return "rf_proximity"
-            if self._subtypes_lens_ui == "classifier_weighted":
-                return "classifier"
-            return "unsupervised"
-        return "classifier"
+        """Return the representation space in effect for the mode, lens and Space menu."""
+        return effective_space(self._mode, self._space_override, self._subtypes_lens_ui)
+
+    def _embedding_params(self) -> EmbeddingParams:
+        """Return the settings the map's embedding should be computed with."""
+        return EmbeddingParams(
+            space=self._effective_space(),
+            subtype_scope=self._effective_subtype_scope(),
+            feature_lens=self._effective_feature_lens(),
+            target_behavior=self._effective_subtype_target_behavior(),
+            forced_k=self._effective_forced_k(),
+        )
 
     def _effective_color_mode(self) -> str:
         if self._color_override != "auto":
@@ -3912,16 +3910,8 @@ class BaleDialog(QtWidgets.QDialog):
         self._clear_custom_selection_state()
         self._scatter_view_limits = None
         self._sync_zoom_reset_button()
-        target_space = self._effective_space()
-        self._report = recompute_embedding_only(
-            self._report,
-            space=target_space,
-            subtype_scope=self._effective_subtype_scope(),
-            feature_lens=self._effective_feature_lens(),
-            target_behavior=self._effective_subtype_target_behavior(),
-            compute_tsne=(self._proj_method == "tsne"),
-            compute_mds=(target_space == "rf_proximity" or self._proj_method == "mds"),
-            forced_k=self._effective_forced_k(),
+        self._report = recompute_embedding(
+            self._report, self._embedding_params(), projection=self._proj_method
         )
         self._repr_matrix_cache = None
         self._sync_subtypes_bar_from_report()
@@ -4087,34 +4077,10 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Otherwise warm-switch geometry in < 60 ms without touching disk!
         if self._report is not None:
-            target_space = self._effective_space()
-            target_scope = self._effective_subtype_scope()
-            target_lens = self._effective_feature_lens()
-            target_beh = self._effective_subtype_target_behavior()
-            target_k = self._effective_forced_k()
-            emb = self._report.embedding
-            need_tsne = self._proj_method == "tsne" and emb.coords_tsne_2d is None
-            need_mds = (
-                target_space == "rf_proximity" or self._proj_method == "mds"
-            ) and emb.coords_mds_2d is None
-            if (
-                target_space != self._report.space
-                or target_scope != emb.subtype_scope
-                or target_lens != emb.feature_lens
-                or target_beh != emb.target_behavior
-                or target_k != emb.forced_k
-                or need_tsne
-                or need_mds
-            ):
-                self._report = recompute_embedding_only(
-                    self._report,
-                    space=target_space,
-                    subtype_scope=target_scope,
-                    feature_lens=target_lens,
-                    target_behavior=target_beh,
-                    compute_tsne=self._proj_method == "tsne",
-                    compute_mds=(target_space == "rf_proximity" or self._proj_method == "mds"),
-                    forced_k=target_k,
+            params = self._embedding_params()
+            if embedding_needs_recompute(self._report, params, projection=self._proj_method):
+                self._report = recompute_embedding(
+                    self._report, params, projection=self._proj_method
                 )
                 self._repr_matrix_cache = None
             self._sync_subtypes_bar_from_report()
@@ -4386,16 +4352,8 @@ class BaleDialog(QtWidgets.QDialog):
             (method == "tsne" and self._report.embedding.coords_tsne_2d is None)
             or (method == "mds" and self._report.embedding.coords_mds_2d is None)
         ):
-            target_space = self._effective_space()
-            self._report = recompute_embedding_only(
-                self._report,
-                space=target_space,
-                subtype_scope=self._effective_subtype_scope(),
-                feature_lens=self._effective_feature_lens(),
-                target_behavior=self._effective_subtype_target_behavior(),
-                compute_tsne=(method == "tsne"),
-                compute_mds=(target_space == "rf_proximity" or method == "mds"),
-                forced_k=self._effective_forced_k(),
+            self._report = recompute_embedding(
+                self._report, self._embedding_params(), projection=method
             )
             self._sync_subtypes_bar_from_report()
         if self._report is not None:
@@ -4423,15 +4381,8 @@ class BaleDialog(QtWidgets.QDialog):
         if self._report is not None:
             target_space = self._effective_space()
             if target_space != self._report.space:
-                self._report = recompute_embedding_only(
-                    self._report,
-                    space=target_space,
-                    subtype_scope=self._effective_subtype_scope(),
-                    feature_lens=self._effective_feature_lens(),
-                    target_behavior=self._effective_subtype_target_behavior(),
-                    compute_tsne=self._proj_method == "tsne",
-                    compute_mds=(target_space == "rf_proximity" or self._proj_method == "mds"),
-                    forced_k=self._effective_forced_k(),
+                self._report = recompute_embedding(
+                    self._report, self._embedding_params(), projection=self._proj_method
                 )
                 self._repr_matrix_cache = None
                 self._sync_subtypes_bar_from_report()
@@ -4695,16 +4646,9 @@ class BaleDialog(QtWidgets.QDialog):
                 self.subtypes_scope_combo.setCurrentIndex(idx_all)
                 self.subtypes_scope_combo.blockSignals(False)
             if self._report is not None:
-                target_space = self._effective_space()
-                self._report = recompute_embedding_only(
-                    self._report,
-                    space=target_space,
-                    subtype_scope="all_labeled",
-                    feature_lens=self._effective_feature_lens(),
-                    target_behavior=self._effective_subtype_target_behavior(),
-                    compute_tsne=(self._proj_method == "tsne"),
-                    compute_mds=(target_space == "rf_proximity" or self._proj_method == "mds"),
-                    forced_k=self._effective_forced_k(),
+                # In Sub-Types mode, the scope just set to "all_labeled" is the one in effect
+                self._report = recompute_embedding(
+                    self._report, self._embedding_params(), projection=self._proj_method
                 )
                 self._repr_matrix_cache = None
                 self._sync_subtypes_bar_from_report()
@@ -4979,34 +4923,9 @@ class BaleDialog(QtWidgets.QDialog):
             self.refresh_analysis()
             return
 
-        target_space = self._effective_space()
-        target_scope = self._effective_subtype_scope()
-        target_lens = self._effective_feature_lens()
-        target_beh = self._effective_subtype_target_behavior()
-        target_k = self._effective_forced_k()
-        need_tsne = self._proj_method == "tsne" and report.embedding.coords_tsne_2d is None
-        need_mds = (
-            target_space == "rf_proximity" or self._proj_method == "mds"
-        ) and report.embedding.coords_mds_2d is None
-        if (
-            report.space != target_space
-            or report.embedding.subtype_scope != target_scope
-            or report.embedding.feature_lens != target_lens
-            or report.embedding.target_behavior != target_beh
-            or report.embedding.forced_k != target_k
-            or need_tsne
-            or need_mds
-        ):
-            report = recompute_embedding_only(
-                report,
-                space=target_space,
-                subtype_scope=target_scope,
-                feature_lens=target_lens,
-                target_behavior=target_beh,
-                compute_tsne=self._proj_method == "tsne",
-                compute_mds=(target_space == "rf_proximity" or self._proj_method == "mds"),
-                forced_k=target_k,
-            )
+        params = self._embedding_params()
+        if embedding_needs_recompute(report, params, projection=self._proj_method):
+            report = recompute_embedding(report, params, projection=self._proj_method)
 
         self._report = report
         self._consume_central_edit()
@@ -5226,59 +5145,20 @@ class BaleDialog(QtWidgets.QDialog):
     def _update_cv_badge_from_counts(
         self, cv_groups: int, jabs_met: bool, dual_class_cv_met: bool
     ) -> None:
+        """Show the CV readiness badge and menu entry for the dual-class track count."""
         self._cv_badge_last_counts = (int(cv_groups), bool(jabs_met), bool(dual_class_cv_met))
-        min_tracks = MIN_DUAL_CLASS_CV_TRACKS
-        min_frames = MIN_DUAL_CLASS_FRAMES_PER_TRACK
-        status_word = (
-            "Ready"
-            if dual_class_cv_met
-            else (f"Low (<{min_tracks})" if jabs_met else "Too Low (<2)")
-        )
-        self.cv_status_menu_action.setText(
-            f"Dual-Class CV Tracks: {cv_groups}/{min_tracks} ({status_word})"
-        )
-        if dual_class_cv_met:
-            self.cv_badge.setText(f"✓ {cv_groups} CV Tracks")
-            self.cv_badge.setStyleSheet(cv_badge_qss("ok"))
-            self.cv_badge.setVisible(False)
-        elif jabs_met:
-            self.cv_badge.setText(f"⚠ {cv_groups}/{min_tracks} CV Tracks")
-            self.cv_badge.setStyleSheet(cv_badge_qss("warn"))
-            self.cv_badge.setVisible(True)
-        else:
-            self.cv_badge.setText(f"✗ {cv_groups} CV Tracks")
-            self.cv_badge.setStyleSheet(cv_badge_qss("error"))
-            self.cv_badge.setVisible(True)
-        self.cv_badge.setToolTip(
-            f"{cv_groups} animal track(s) contain ≥{min_frames} labeled frames of each class.\n"
-            f"JABS needs ≥{min_frames} frames per class in ≥2 tracks to Train, "
-            f"and ≥{min_tracks} dual-class tracks for reliable CV."
-        )
+        badge = cv_badge(cv_groups, jabs_met, dual_class_cv_met)
+        self.cv_status_menu_action.setText(badge.menu_text)
+        self.cv_badge.setText(badge.text)
+        self.cv_badge.setStyleSheet(cv_badge_qss(badge.severity))
+        self.cv_badge.setVisible(badge.visible)
+        self.cv_badge.setToolTip(badge.tooltip)
 
     def _skipped_cache_notice(self, report: BaleReport | None) -> str | None:
         """Build a concise notice when tracks were skipped for stale or missing feature caches."""
         if report is None:
             return None
-        fm = report.feature_matrix
-        n_stale = int(getattr(fm, "skipped_stale_cache_tracks", 0))
-        n_miss = int(getattr(fm, "skipped_missing_cache_tracks", 0))
-        n_skip = n_stale + n_miss
-        if n_skip <= 0:
-            return None
-        if n_stale > 0 and n_miss == 0:
-            return (
-                f"{n_stale} track{'s have' if n_stale != 1 else ' has'} out-of-date features "
-                "— open Train or Classify in JABS to recompute"
-            )
-        if n_stale == 0 and n_miss > 0:
-            return (
-                f"{n_miss} track{'s have' if n_miss != 1 else ' has'} missing cached features "
-                "— open Train or Classify in JABS to compute"
-            )
-        return (
-            f"{n_skip} tracks skipped ({n_stale} out-of-date, {n_miss} missing features) "
-            "— open Train or Classify in JABS to recompute"
-        )
+        return skipped_cache_notice(report.feature_matrix)
 
     def _refresh_cv_badge_from_project(
         self,
