@@ -13,15 +13,25 @@ def _make_match_result(
     tp_flags: list[bool],
     scores: list[float],
     num_gt: int,
+    ignore_flags: list[bool] | None = None,
 ) -> MatchResult:
-    """Create a MatchResult from simple lists."""
+    """Create a MatchResult from simple lists.
+
+    ``ignore_flags`` defaults to None, which leaves the field at its own empty
+    default - the way a caller that does not deal in crowd ground truths builds
+    one.
+    """
     n = len(tp_flags)
+    optional = (
+        {} if ignore_flags is None else {"ignore_flags": np.array(ignore_flags, dtype=np.bool_)}
+    )
     return MatchResult(
         tp_flags=np.array(tp_flags, dtype=np.bool_),
         scores=np.array(scores, dtype=np.float64),
         num_gt=num_gt,
         det_indices=np.arange(n, dtype=np.intp),
         gt_assignments=np.full(n, -1, dtype=np.intp),
+        **optional,
     )
 
 
@@ -105,5 +115,50 @@ class TestComputeAPAR:
     def test_empty_match_results_list(self) -> None:
         """Empty list of match results returns zeros."""
         ap, ar = compute_ap_ar([])
+        assert ap == pytest.approx(0.0)
+        assert ar == pytest.approx(0.0)
+
+    def test_ignored_detection_is_not_a_false_positive(self) -> None:
+        """A crowd-matched detection is dropped instead of counting against precision."""
+        mr = _make_match_result(
+            tp_flags=[True, False],
+            scores=[0.9, 0.8],
+            num_gt=1,
+            ignore_flags=[False, True],
+        )
+        ap, ar = compute_ap_ar([mr])
+        assert ar == pytest.approx(1.0)
+        assert ap == pytest.approx(1.0)
+
+    def test_ignored_detections_dropped_when_another_image_omits_flags(self) -> None:
+        """Ignore flags still apply when another image leaves ``ignore_flags`` empty.
+
+        ``ignore_flags`` is optional on MatchResult, so an image with no crowd
+        ground truths may leave it empty. That must not stop the crowd-matched
+        detections of the other images from being dropped.
+        """
+        # one TP plus one crowd-matched detection that must be dropped
+        with_crowd = _make_match_result(
+            tp_flags=[True, False],
+            scores=[0.9, 0.8],
+            num_gt=1,
+            ignore_flags=[False, True],
+        )
+        # a second image, built without ignore flags at all
+        without_crowd = _make_match_result(tp_flags=[True], scores=[0.7], num_gt=1)
+
+        ap, ar = compute_ap_ar([with_crowd, without_crowd])
+        assert ar == pytest.approx(1.0)
+        assert ap == pytest.approx(1.0)
+
+    def test_every_detection_ignored_returns_zeros(self) -> None:
+        """Dropping every detection leaves nothing to build a PR curve from."""
+        mr = _make_match_result(
+            tp_flags=[False],
+            scores=[0.9],
+            num_gt=1,
+            ignore_flags=[True],
+        )
+        ap, ar = compute_ap_ar([mr])
         assert ap == pytest.approx(0.0)
         assert ar == pytest.approx(0.0)
