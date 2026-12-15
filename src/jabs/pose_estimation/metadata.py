@@ -13,13 +13,16 @@ from pathlib import Path
 from typing import Any
 
 import h5py
-import numpy as np
 
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import parse_model_metadata
 from jabs.core.utils.static_objects import lixit_keypoint_count
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
-from jabs.io.internal.pose_file.convert import LegacyConversionError, inspect_legacy
+from jabs.io.internal.pose_file.convert import (
+    LegacyConversionError,
+    inspect_legacy,
+    legacy_external_ids,
+)
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
 
 from .conversion_cache import strict_conversion
@@ -39,9 +42,6 @@ from .pose import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Where a legacy pose file keeps each identity's external name.
-_LEGACY_EXTERNAL_IDS_DATASET = "poseest/external_identity_mapping"
 
 __all__ = [
     "PoseMetadata",
@@ -281,8 +281,10 @@ def read_external_identities(path: Path) -> list[str] | None:
     """Read each identity's external name from a pose file, without loading keypoints.
 
     A unified ``*_pose.h5`` file keeps them in the ``jabs.identity.external_ids``
-    component; a legacy ``*_pose_est_v<N>.h5`` file in
-    ``poseest/external_identity_mapping``.
+    component. A legacy ``*_pose_est_v<N>.h5`` file gives the names its conversion
+    would write to that component (from ``poseest/external_identity_mapping``), in
+    the mode :func:`strict_conversion` gives, so both kinds of file agree with what
+    :class:`Pose` shows.
 
     Args:
         path: The pose file.
@@ -293,6 +295,8 @@ def read_external_identities(path: Path) -> list[str] | None:
     Raises:
         OSError: If the file can't be read.
         PoseFileError: If a unified pose file is malformed.
+        LegacyConversionError: If the converter would refuse a legacy pose file,
+            or one of its names is not UTF-8.
     """
     if is_unified_pose_file(path):
         with ComponentReader(path) as reader:
@@ -301,10 +305,6 @@ def read_external_identities(path: Path) -> list[str] | None:
                 return None
             names = reader.read(EXTERNAL_IDS_COMPONENT)
             return [str(name) for name in names.tolist()]
-    with h5py.File(path, "r") as pose_h5:
-        if _LEGACY_EXTERNAL_IDS_DATASET not in pose_h5:
-            return None
-        raw_ids = pose_h5[_LEGACY_EXTERNAL_IDS_DATASET][:]
-        if np.issubdtype(raw_ids.dtype, np.integer):
-            return [str(x) for x in raw_ids.tolist()]
-        return [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in raw_ids.tolist()]
+    # in the mode its conversion uses, like _scan_legacy
+    layout = inspect_legacy(path, strict=strict_conversion(), check_spare_rows=False)
+    return legacy_external_ids(path, layout)

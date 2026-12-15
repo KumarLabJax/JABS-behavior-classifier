@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import shutil
 import sys
 import threading
 import time
@@ -183,10 +184,14 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
 
     import h5py
 
-    pose_h5_path = proj_dir / "cage_01_pose_est_v8.h5"
-    with h5py.File(pose_h5_path, "w") as h5f:
-        grp = h5f.create_group("poseest")
-        grp.create_dataset("external_identity_mapping", data=np.array([b"EAR-L", b"EAR-R"]))
+    # A real legacy file: the converter refuses anything else, so its names would not show
+    pose_h5_path = proj_dir / "cage_01_pose_est_v4.h5"
+    shutil.copyfile(Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5", pose_h5_path)
+    with h5py.File(pose_h5_path, "r+") as h5f:
+        h5f["poseest"].create_dataset(
+            "external_identity_mapping",
+            data=np.array([b"EAR-L", b"EAR-R", b"EAR-3", b"EAR-4", b"EAR-5"]),
+        )
     # Simulate real VideoManager where `get_cached_pose_path` exists and `pose_path` does NOT exist
     from types import SimpleNamespace
 
