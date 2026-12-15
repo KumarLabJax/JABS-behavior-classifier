@@ -1,4 +1,4 @@
-"""Metadata-only scan of a pose file, unified or legacy.
+"""Metadata-only reads of a pose file, unified or legacy.
 
 The project scan needs a handful of small facts about every pose file (frame
 count, identities, static objects, scale, capabilities) without loading any
@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import h5py
+import numpy as np
 
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import parse_model_metadata
@@ -26,6 +27,7 @@ from .discovery import POSE_FILE_GLOBS, is_legacy_pose_file, is_unified_pose_fil
 from .errors import PoseOpenError
 from .pose import (
     BBOX_COMPONENT,
+    EXTERNAL_IDS_COMPONENT,
     STATIC_OBJECT_PREFIX,
     _last_convert_entry,
     check_manifest,
@@ -37,6 +39,9 @@ from .pose import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Where a legacy pose file keeps each identity's external name.
+_LEGACY_EXTERNAL_IDS_DATASET = "poseest/external_identity_mapping"
 
 __all__ = [
     "PoseMetadata",
@@ -270,3 +275,36 @@ def scan_model_metadata(path: Path) -> dict[str, Any] | None:
             be read or is malformed.
     """
     return parse_model_metadata(scan_raw_model_metadata(path))
+
+
+def read_external_identities(path: Path) -> list[str] | None:
+    """Read each identity's external name from a pose file, without loading keypoints.
+
+    A unified ``*_pose.h5`` file keeps them in the ``jabs.identity.external_ids``
+    component; a legacy ``*_pose_est_v<N>.h5`` file in
+    ``poseest/external_identity_mapping``.
+
+    Args:
+        path: The pose file.
+
+    Returns:
+        The names, by identity index, or None when the file has none.
+
+    Raises:
+        OSError: If the file can't be read.
+        PoseFileError: If a unified pose file is malformed.
+    """
+    if is_unified_pose_file(path):
+        with ComponentReader(path) as reader:
+            component_ids = {spec["id"] for spec in reader.manifest["components"]}
+            if EXTERNAL_IDS_COMPONENT not in component_ids:
+                return None
+            names = reader.read(EXTERNAL_IDS_COMPONENT)
+            return [str(name) for name in names.tolist()]
+    with h5py.File(path, "r") as pose_h5:
+        if _LEGACY_EXTERNAL_IDS_DATASET not in pose_h5:
+            return None
+        raw_ids = pose_h5[_LEGACY_EXTERNAL_IDS_DATASET][:]
+        if np.issubdtype(raw_ids.dtype, np.integer):
+            return [str(x) for x in raw_ids.tolist()]
+        return [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in raw_ids.tolist()]

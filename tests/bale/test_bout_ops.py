@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import h5py
-import numpy as np
 import pytest
 
 from jabs.bale.bout_ops import (
@@ -17,7 +14,6 @@ from jabs.bale.bout_ops import (
     filter_batch_action_indices,
     frames_to_seconds,
     is_manual_label,
-    read_external_identities,
     relabel_record,
     resolve_video_fps,
     select_batch_targets,
@@ -330,45 +326,3 @@ def test_resolve_video_fps_defaults_for_invalid_values(
 def test_frames_to_seconds(frames: int, fps: float, expected_sec: float) -> None:
     """Verify frame-to-second conversion with invalid fps fallback."""
     assert frames_to_seconds(frames, fps) == pytest.approx(expected_sec)
-
-
-def test_read_external_identities_from_a_unified_pose_file(
-    tmp_path: Path, write_unified_pose: Callable[..., Path]
-) -> None:
-    """A unified pose file's names come from its jabs.identity.external_ids component."""
-    path = write_unified_pose(tmp_path / "v_pose.h5", ["EAR-L", "EAR-R"])
-    assert read_external_identities(path) == ["EAR-L", "EAR-R"]
-
-
-def test_read_external_identities_unified_without_names(
-    tmp_path: Path, write_unified_pose: Callable[..., Path]
-) -> None:
-    """A unified pose file without the component has no names."""
-    assert read_external_identities(write_unified_pose(tmp_path / "v_pose.h5", None)) is None
-
-
-@pytest.mark.parametrize(
-    ("data", "expected"),
-    [
-        (np.array([b"EAR-L", b"EAR-R"]), ["EAR-L", "EAR-R"]),
-        (np.array(["A", "B"], dtype=h5py.string_dtype()), ["A", "B"]),
-        (np.array([101, 102]), ["101", "102"]),
-    ],
-    ids=["bytes", "strings", "integers"],
-)
-def test_read_external_identities_from_a_legacy_pose_file(
-    tmp_path: Path, data: np.ndarray, expected: list[str]
-) -> None:
-    """A legacy pose file's names come from poseest/external_identity_mapping."""
-    path = tmp_path / "v_pose_est_v6.h5"
-    with h5py.File(path, "w") as pose_h5:
-        pose_h5.create_group("poseest").create_dataset("external_identity_mapping", data=data)
-    assert read_external_identities(path) == expected
-
-
-def test_read_external_identities_legacy_without_names(tmp_path: Path) -> None:
-    """A legacy pose file without the dataset has no names."""
-    path = tmp_path / "v_pose_est_v6.h5"
-    with h5py.File(path, "w") as pose_h5:
-        pose_h5.create_group("poseest")
-    assert read_external_identities(path) is None

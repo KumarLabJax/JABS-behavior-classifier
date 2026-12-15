@@ -48,7 +48,8 @@ _SLOT_OCCUPIED = "jabs.pose.slot_occupied"
 _SLOT_USABLE = "jabs.pose.slot_usable"
 _TRACKLET_ID = "jabs.pose.tracklet_id"
 BBOX_COMPONENT = "jabs.pose.bbox"
-_EXTERNAL_IDS = "jabs.identity.external_ids"
+# Each identity's external name, e.g. an RFID or ear tag.
+EXTERNAL_IDS_COMPONENT = "jabs.identity.external_ids"
 STATIC_OBJECT_PREFIX = "jabs.static_objects."
 _DYNAMIC_PREFIX = "jabs.dynamic_objects."
 _DYNAMIC_PARTS = ("frame_index", "points", "counts")
@@ -394,8 +395,8 @@ class Pose:
         self._load_pose(num_identities, body_parts, extra)
         self._load_objects(manifest)
         self._external_identities: list[str] | None = None
-        if _EXTERNAL_IDS in self._component_ids:
-            names = self._reader.read(_EXTERNAL_IDS)
+        if EXTERNAL_IDS_COMPONENT in self._component_ids:
+            names = self._reader.read(EXTERNAL_IDS_COMPONENT)
             self._external_identities = [str(name) for name in names.tolist()]
 
         self._has_segmentation = has_segmentation_components(self._component_ids)

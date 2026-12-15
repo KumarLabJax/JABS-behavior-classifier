@@ -15,7 +15,12 @@ from jabs.io.internal.pose_file import ComponentReader
 from jabs.io.internal.pose_file import reader as pose_file_reader
 from jabs.pose_estimation import PoseOpenError, open_pose_file
 from jabs.pose_estimation.conversion_cache import ensure_converted
-from jabs.pose_estimation.metadata import PoseMetadata, scan_model_metadata, scan_pose_metadata
+from jabs.pose_estimation.metadata import (
+    PoseMetadata,
+    read_external_identities,
+    scan_model_metadata,
+    scan_pose_metadata,
+)
 
 from .conftest import build_pose_file
 from .contract import sample_path
@@ -314,3 +319,41 @@ def test_scan_refuses_a_skeleton_pose_refuses(tmp_path: Path) -> None:
         open_pose_file(path)
     with pytest.raises(PoseOpenError, match="12-keypoint mouse skeleton"):
         scan_pose_metadata(path)
+
+
+def test_read_external_identities_from_a_unified_pose_file(tmp_path: Path) -> None:
+    """A unified pose file's names come from its jabs.identity.external_ids component."""
+    path = build_pose_file(tmp_path / "v_pose.h5", external_ids=["EAR-L", "EAR-R"])
+    assert read_external_identities(path) == ["EAR-L", "EAR-R"]
+
+
+def test_read_external_identities_unified_without_names(tmp_path: Path) -> None:
+    """A unified pose file without the component has no names."""
+    assert read_external_identities(build_pose_file(tmp_path / "v_pose.h5")) is None
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (np.array([b"EAR-L", b"EAR-R"]), ["EAR-L", "EAR-R"]),
+        (np.array(["A", "B"], dtype=h5py.string_dtype()), ["A", "B"]),
+        (np.array([101, 102]), ["101", "102"]),
+    ],
+    ids=["bytes", "strings", "integers"],
+)
+def test_read_external_identities_from_a_legacy_pose_file(
+    tmp_path: Path, data: np.ndarray, expected: list[str]
+) -> None:
+    """A legacy pose file's names come from poseest/external_identity_mapping."""
+    path = tmp_path / "v_pose_est_v6.h5"
+    with h5py.File(path, "w") as pose_h5:
+        pose_h5.create_group("poseest").create_dataset("external_identity_mapping", data=data)
+    assert read_external_identities(path) == expected
+
+
+def test_read_external_identities_legacy_without_names(tmp_path: Path) -> None:
+    """A legacy pose file without the dataset has no names."""
+    path = tmp_path / "v_pose_est_v6.h5"
+    with h5py.File(path, "w") as pose_h5:
+        pose_h5.create_group("poseest")
+    assert read_external_identities(path) is None

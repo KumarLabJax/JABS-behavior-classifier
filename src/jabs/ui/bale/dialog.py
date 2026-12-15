@@ -81,7 +81,6 @@ from jabs.bale import (
     summarize_project_videos,
     tally_comment_tags,
 )
-from jabs.bale.bout_ops import read_external_identities
 from jabs.bale.comment_tags import (
     UNTAGGED_FILTER_KEY,
     VideoCommentAnnotation,
@@ -140,6 +139,7 @@ from jabs.bale.video_seen import pinned_videos_to_drop, update_videos_seen
 from jabs.behavior_search import SearchHit
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.pose_estimation.metadata import read_external_identities
 from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_color_map
 
 from ..dialogs.message_dialog import MessageDialog
