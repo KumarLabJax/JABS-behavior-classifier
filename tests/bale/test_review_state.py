@@ -384,6 +384,25 @@ def test_apply_edit_relabel_keeps_polarity_without_a_target() -> None:
     assert rec.is_positive is True
 
 
+@pytest.mark.parametrize(
+    ("split_frame", "note", "end_frame"),
+    [
+        (20, "✓ Split into 10\u201318 & 22\u201330", 18),
+        (11, "✓ Split into 10\u201310 & 13\u201330", 10),
+        (10, "✓ Split into 10\u201310 & 12\u201330", 10),
+        (30, "✓ Split into 10\u201328 & 30\u201330", 28),
+    ],
+    ids=["middle", "next-to-start", "at-start", "at-end"],
+)
+def test_apply_edit_split_matches_the_saved_labels(
+    split_frame: int, note: str, end_frame: int
+) -> None:
+    """The split note and the first part's frames match what the label write saves."""
+    rec = _bout(3, start_frame=10, end_frame=30)
+    assert _apply(rec, _state(), action="split", split_frame=split_frame) == note
+    assert rec.end_frame == end_frame
+
+
 def _batch(rec: BoutRecord, state: ReviewState, action: str) -> mock.Mock:
     """Call ``apply_batch_edit_to_review`` for a binary Grooming batch; return the store."""
     store = mock.Mock()

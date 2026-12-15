@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import json
+import shutil
 import sys
 import threading
 import time
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -132,7 +134,9 @@ def test_short_video_name_formatting() -> None:
     assert _short_video_name("cage_00.mp4") == "cage_00"
 
 
-def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path) -> None:
+def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
+    tmp_path: Path, write_unified_pose: Callable[..., Path]
+) -> None:
     """Verify consistent `[1]` Keep/Confirm vs `[2]` Switch/Reject, `< 100 ms` edits, Undo, 1-based Animal IDs, and Sub-Types."""
     _ensure_qapp()
     project, proj_dir = _build_synthetic_explorer_project(tmp_path)
@@ -181,10 +185,14 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
 
     import h5py
 
-    pose_h5_path = proj_dir / "cage_01_pose_est_v8.h5"
-    with h5py.File(pose_h5_path, "w") as h5f:
-        grp = h5f.create_group("poseest")
-        grp.create_dataset("external_identity_mapping", data=np.array([b"EAR-L", b"EAR-R"]))
+    # A real legacy file: the converter refuses anything else, so its names would not show
+    pose_h5_path = proj_dir / "cage_01_pose_est_v4.h5"
+    shutil.copyfile(Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5", pose_h5_path)
+    with h5py.File(pose_h5_path, "r+") as h5f:
+        h5f["poseest"].create_dataset(
+            "external_identity_mapping",
+            data=np.array([b"EAR-L", b"EAR-R", b"EAR-3", b"EAR-4", b"EAR-5"]),
+        )
     # Simulate real VideoManager where `get_cached_pose_path` exists and `pose_path` does NOT exist
     from types import SimpleNamespace
 
@@ -196,6 +204,14 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(tmp_path: Path
     )
     assert dlg._animal_display_text("cage_01.mp4", 0) == "Animal EAR-L"
     assert dlg._animal_display_text("cage_01.mp4", 1) == "Animal EAR-R"
+    # A unified pose file keeps the names in its jabs.identity.external_ids component
+    unified_path = write_unified_pose(proj_dir / "cage_02_pose.h5", ["TAG-A", "TAG-B"])
+    project.video_manager = SimpleNamespace(
+        videos=orig_vm.videos,
+        video_path=orig_vm.video_path,
+        get_cached_pose_path=lambda vid: unified_path if vid == "cage_02.mp4" else None,
+    )
+    assert dlg._animal_display_text("cage_02.mp4", 1) == "Animal TAG-B"
     project.video_manager = orig_vm
     dlg._identity_label_cache.clear()
     dlg._video_ext_id_cache.clear()

@@ -144,11 +144,7 @@ def pose_components(
         embedding = pose["identity_embeds"].shape[2] if layout.has_embeddings else 0
         centers = pose.get("instance_id_center")
         centers = centers[...].astype(np.float32) if centers is not None else None
-        names = pose.get("external_identity_mapping")
-        if layout.leaves_behind("poseest/external_identity_mapping"):
-            # a lenient inspection waived it: not one name per identity
-            names = None
-        names = _identity_names(path, names) if names is not None else None
+        names = _external_id_names(path, pose, layout)
 
     if layout.has_embeddings:
         components.append(
@@ -170,9 +166,7 @@ def pose_components(
                 missing={"policy": "none"},
             )
         )
-    # Inspection refused a length other than the identity count; with no
-    # identity there is nothing to name.
-    if names is not None and names.size > 0:
+    if names is not None:
         components.append(
             Component(
                 id="jabs.identity.external_ids",
@@ -203,6 +197,44 @@ def check_block_frames(block_frames: int, rows: int = 1, frames: int = 0) -> Non
         raise ValueError(
             f"block_frames must be a multiple of the {rows}-frame chunk rows, got {block_frames}"
         )
+
+
+def legacy_external_ids(path: Path, layout: LegacyLayout) -> list[str] | None:
+    """Return a legacy file's external identity names as its conversion writes them.
+
+    These are the names its ``jabs.identity.external_ids`` component would
+    hold, read without the rest of the conversion: none when the file has no
+    ``external_identity_mapping``, no names, or names a lenient inspection left
+    behind because there was not one per identity.
+
+    Args:
+        path: The legacy file.
+        layout: What ``inspect_legacy`` found in it.
+
+    Returns:
+        The names, by identity index, or None.
+
+    Raises:
+        OSError: If the file can't be read.
+        LegacyConversionError: If a name is bytes that are not UTF-8.
+    """
+    with h5py.File(path, "r") as h5:
+        names = _external_id_names(path, h5["poseest"], layout)
+    return None if names is None else [str(name) for name in names.tolist()]
+
+
+def _external_id_names(
+    path: Path, pose: h5py.Group, layout: LegacyLayout
+) -> npt.NDArray[np.object_] | None:
+    """Return the names ``jabs.identity.external_ids`` holds, or None when it is not written."""
+    dataset = pose.get("external_identity_mapping")
+    if dataset is None or layout.leaves_behind("poseest/external_identity_mapping"):
+        # a lenient inspection leaves it behind when there is not one name per identity
+        return None
+    names = _identity_names(path, dataset)
+    # Inspection refused a length other than the identity count; with no
+    # identity there is nothing to name.
+    return names if names.size > 0 else None
 
 
 def _identity_names(path: Path, dataset: h5py.Dataset) -> npt.NDArray[np.object_]:
