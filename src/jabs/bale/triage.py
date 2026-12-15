@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The Audit Labels and Sub-Types issue badges (jabs.ui.bale.bout_diagnosis) use these too.
 # A labeled bout needs review in Audit Labels mode at or above this confusion score.
 AUDIT_CONFUSION_THRESHOLD = 0.55
 # A suggested trim or split counts only at or above this transition score.
@@ -179,7 +180,9 @@ def bout_priority_score(
         max(
             diag.confusion_scores[b_idx],
             0.88 * diag.transition_scores[b_idx] if (has_trim or has_split) else 0.0,
-            0.75 * diag.outlier_scores[b_idx] if int(diag.outlier_votes[b_idx]) >= 4 else 0.0,
+            0.75 * diag.outlier_scores[b_idx]
+            if int(diag.outlier_votes[b_idx]) >= AUDIT_OUTLIER_VOTES
+            else 0.0,
         )
     )
 

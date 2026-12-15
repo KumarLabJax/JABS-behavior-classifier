@@ -10,6 +10,7 @@ from jabs.bale.models import BoutRecord
 from jabs.bale.review_state import (
     UNDO_HISTORY_DEPTH,
     ReviewState,
+    apply_batch_edit_to_review,
     apply_edit_to_review,
     ensure_origin_snapshot,
     mark_bout_kept,
@@ -400,3 +401,60 @@ def test_apply_edit_split_matches_the_saved_labels(
     rec = _bout(3, start_frame=10, end_frame=30)
     assert _apply(rec, _state(), action="split", split_frame=split_frame) == note
     assert rec.end_frame == end_frame
+
+
+def _batch(rec: BoutRecord, state: ReviewState, action: str) -> mock.Mock:
+    """Call ``apply_batch_edit_to_review`` for a binary Grooming batch; return the store."""
+    store = mock.Mock()
+    apply_batch_edit_to_review(
+        rec,
+        state,
+        store,
+        action=action,
+        target_behavior="Grooming",
+        is_multiclass=False,
+        default_behavior="Grooming",
+    )
+    return store
+
+
+def test_batch_clear_restores_a_former_prediction() -> None:
+    """Clearing a former prediction restores it and leaves it unlabeled."""
+    rec = _bout(3)
+    rec.origin_source = "predicted"
+    rec.origin_class_name = "Rearing"
+    rec.origin_behavior = "Rearing"
+    state = _state(examined_only_ids={3})
+    store = _batch(rec, state, "clear_label")
+    assert (rec.source, rec.class_name) == ("predicted", "Rearing")
+    assert state == _state(
+        reviewed_ids={3}, pinned_ids={3}, unlabeled_ids={3}, notes={3: "○ Batch cleared label"}
+    )
+    store.mark.assert_called_once_with(
+        rec, action="no_label", note="○ Batch cleared label", persist=False
+    )
+
+
+def test_batch_clear_deletes_a_manual_label() -> None:
+    """Clearing a manual label deletes it and removes its store entry."""
+    rec = _bout(3)
+    state = _state(unlabeled_ids={3}, examined_only_ids={3}, reviewed_ids={3})
+    store = _batch(rec, state, "clear_label")
+    assert state == _state(reviewed_ids={3}, deleted_ids={3}, notes={3: "Batch removed label"})
+    store.unmark.assert_called_once_with(rec, persist=False)
+    store.save.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("action", "class_name"),
+    [("set_behavior", "Grooming"), ("set_not_behavior", "Not-Grooming")],
+)
+def test_batch_relabel(action: str, class_name: str) -> None:
+    """Other batch actions relabel the bout and mark it reviewed."""
+    rec = _bout(3, source="predicted")
+    state = _state(unlabeled_ids={3})
+    store = _batch(rec, state, action)
+    assert (rec.source, rec.class_name) == ("labeled", class_name)
+    note = f"✓ Batch marked {class_name}"
+    assert state == _state(reviewed_ids={3}, pinned_ids={3}, notes={3: note})
+    store.mark.assert_called_once_with(rec, action="batch", note=note, persist=False)
