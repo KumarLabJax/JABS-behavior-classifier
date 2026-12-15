@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -407,6 +408,55 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         self._validate(metadata)
 
         return metadata
+
+    def read_per_frame_columns(
+        self,
+        identity_dir: Path,
+        select_columns: Callable[[list[str]], list[str]],
+    ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], list[str]]:
+        """Read only some feature columns of ``per_frame.parquet``, plus the frame-valid mask.
+
+        Reads the file's schema, asks ``select_columns`` which columns to load, and
+        reads only those (and ``_jabs_frame_valid`` when present). Unlike
+        :meth:`read_per_frame`, this neither validates the metadata nor deletes an
+        unreadable cache: call :meth:`read_metadata` first.
+
+        Args:
+            identity_dir: Directory for this identity's cache.
+            select_columns: Given every column name in the file, returns the
+                feature columns to load, in order.
+
+        Returns:
+            ``(features, frame_valid, columns)``: a float32 array of shape
+            ``(n_frames, len(columns))`` (NaN kept), a bool mask of valid frames
+            (all True when the file has no frame-valid column), and the columns
+            loaded.
+
+        Raises:
+            OSError: If ``per_frame.parquet`` is missing.
+            pyarrow.ArrowException: If it cannot be parsed.
+        """
+        parquet_path = identity_dir / _PER_FRAME_FILENAME
+        all_cols = pq.read_schema(parquet_path).names
+        feat_cols = select_columns(all_cols)
+        has_valid_col = _COL_FRAME_VALID in all_cols
+        read_cols = [_COL_FRAME_VALID, *feat_cols] if has_valid_col else list(feat_cols)
+
+        table = pq.read_table(parquet_path, columns=read_cols, use_threads=True)
+        n_rows = table.num_rows
+
+        if has_valid_col:
+            valid_arr = table.column(_COL_FRAME_VALID).to_numpy(zero_copy_only=False)
+            frame_valid = np.asarray(valid_arr, dtype=np.uint8) > 0
+        else:
+            frame_valid = np.ones(n_rows, dtype=bool)
+
+        features = np.zeros((n_rows, len(feat_cols)), dtype=np.float32)
+        if feat_cols and n_rows > 0:
+            for j, c_name in enumerate(feat_cols):
+                col_np = table.column(c_name).to_numpy(zero_copy_only=False)
+                features[:, j] = np.asarray(col_np, dtype=np.float32)
+        return features, frame_valid, feat_cols
 
     def read_per_frame(self, identity_dir: Path) -> PerFrameCacheData:
         """Read per-frame features and auxiliary arrays from ``per_frame.parquet``.

@@ -9,6 +9,13 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from .triage import (
+    AUDIT_OUTLIER_VOTES,
+    AUDIT_TRANSITION_THRESHOLD,
+    FLAGGED_CONFUSION_THRESHOLD,
+    recommended_action,
+)
+
 if TYPE_CHECKING:
     from .comment_tags import VideoCommentAnnotation
 
@@ -208,34 +215,7 @@ class BaleReport:
             )
             top_feat_str = "; ".join(f"{name} ({z:+.2f}SD)" for name, z in top_feats[:3])
 
-            if rec.source == "predicted":
-                if rec.is_label_halo:
-                    side_lbl = (
-                        "onset"
-                        if rec.halo_side == "before"
-                        else ("offset" if rec.halo_side == "after" else "bridge")
-                    )
-                    action = f"Label Edge ({side_lbl} halo, {rec.start_frame}-{rec.end_frame})"
-                elif diag.confusion_scores[idx] >= 0.70 and diag.knn_disagreement[idx] >= 0.50:
-                    action = f"Mark False Pos -> Add Neg ({rec.start_frame}-{rec.end_frame})"
-                elif rec.postproc_fragility >= 0.35:
-                    action = "Split Stitched Gap"
-                elif diag.ood_scores[idx] >= 0.85:
-                    action = "Inspect OOD Novelty"
-                else:
-                    action = f"Confirm -> Add Pos ({rec.start_frame}-{rec.end_frame})"
-            else:
-                if trim is not None and diag.transition_scores[idx] >= 0.55:
-                    action = f"Trim Ends -> {trim[0]}-{trim[1]}"
-                elif split_f is not None and diag.transition_scores[idx] >= 0.55:
-                    action = f"Split @ {split_f}"
-                elif diag.confusion_scores[idx] >= 0.70:
-                    target = "Neg" if rec.is_positive else "Pos"
-                    action = f"Flip -> {target} (Inspect)"
-                elif diag.outlier_scores[idx] >= 0.80:
-                    action = f"Inspect Outlier ({int(diag.outlier_votes[idx])}/5 votes)"
-                else:
-                    action = "Keep (Clean)"
+            action = recommended_action(rec, idx, diag)
 
             row_dict: dict[str, Any] = {
                 "bout_id": rec.bout_id,
@@ -334,17 +314,29 @@ class BaleReport:
             "skipped_stale_cache_tracks": int(self.feature_matrix.skipped_stale_cache_tracks),
             "skipped_missing_cache_tracks": int(self.feature_matrix.skipped_missing_cache_tracks),
             "high_confusion_labeled_count": int(
-                (labeled_df["confusion_or_doubt_score"] >= 0.70).sum()
+                (labeled_df["confusion_or_doubt_score"] >= FLAGGED_CONFUSION_THRESHOLD).sum()
             )
             if not labeled_df.empty
             else 0,
-            "chimeric_labeled_count": int((labeled_df["transition_score"] >= 0.55).sum())
+            "chimeric_labeled_count": int(
+                (
+                    (labeled_df["transition_score"] >= AUDIT_TRANSITION_THRESHOLD)
+                    & (
+                        labeled_df["suggested_trim_start"].notna()
+                        | labeled_df["suggested_split_frame"].notna()
+                    )
+                ).sum()
+            )
             if not labeled_df.empty
             else 0,
-            "outlier_labeled_count": int((labeled_df["outlier_score"] >= 0.80).sum())
+            "outlier_labeled_count": int(
+                (labeled_df["outlier_votes_5"] >= AUDIT_OUTLIER_VOTES).sum()
+            )
             if not labeled_df.empty
             else 0,
-            "high_doubt_predicted_count": int((pred_df["confusion_or_doubt_score"] >= 0.70).sum())
+            "high_doubt_predicted_count": int(
+                (pred_df["confusion_or_doubt_score"] >= FLAGGED_CONFUSION_THRESHOLD).sum()
+            )
             if not pred_df.empty
             else 0,
             "cv_groups_count": self.cv_groups_count,

@@ -13,10 +13,8 @@ import numbers
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from jabs.io.annotations import read_document
 from jabs.project.timeline_annotations import MAX_TAG_LEN
 
 from .bout_extractor import resolve_project_video_name
@@ -227,20 +225,18 @@ def load_project_annotation_docs(project: Project) -> dict[str, dict[str, Any]]:
         Mapping from canonical non-excluded video filename to parsed annotation JSON dict.
     """
     sm = project.settings_manager
-    project_dir = Path(project.project_paths.project_dir)
-    anno_dir = project_dir / "jabs" / "annotations"
+    store = project.annotation_store
 
     docs: dict[str, dict[str, Any]] = {}
-    if not anno_dir.is_dir():
-        return docs
-    for anno_path in sorted(anno_dir.glob("*.json")):
-        cand_name = resolve_project_video_name(project, anno_path.name)
+    for doc_name in store.document_filenames():
+        cand_name = resolve_project_video_name(project, doc_name)
         if sm.is_video_excluded(cand_name):
             continue
-        doc = read_document(anno_path)
+        loaded = store.load_document(doc_name)
+        doc = loaded.content if loaded is not None else None
         if not doc:
             continue
-        video_name = resolve_project_video_name(project, anno_path.name, doc=doc)
+        video_name = resolve_project_video_name(project, doc_name, doc=doc)
         if sm.is_video_excluded(video_name):
             continue
         docs[video_name] = doc

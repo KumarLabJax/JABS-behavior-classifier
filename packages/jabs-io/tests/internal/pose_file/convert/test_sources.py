@@ -13,6 +13,7 @@ from jabs.io.internal.pose_file.convert import (
     LegacyLayout,
     PlacementPlan,
     inspect_legacy,
+    legacy_external_ids,
     plan_placement,
 )
 from jabs.io.internal.pose_file.convert.inspect import BLOCK_FRAMES
@@ -328,6 +329,41 @@ def test_external_ids_that_are_not_utf8_are_refused(tmp_path: Path) -> None:
     gen.write_legacy(path, **gen.SMALL, version=gen.V8, seg=False, edits=name)
     with pytest.raises(LegacyConversionError, match="poseest/external_identity_mapping"):
         _components(path)
+
+
+def test_legacy_external_ids_are_what_the_conversion_writes() -> None:
+    """legacy_external_ids reads the names jabs.identity.external_ids is written with."""
+    path = legacy("v8-with-centers.h5")
+    names = legacy_external_ids(path, inspect_legacy(path))
+    assert names == _arrays(path)["jabs.identity.external_ids"].tolist()
+    assert names == list(generator().EXTERNAL_IDS)
+
+
+def test_legacy_external_ids_left_behind_by_a_lenient_inspection(tmp_path: Path) -> None:
+    """Names that are not one per identity are not read, as the conversion writes none."""
+    gen = generator()
+
+    def name(h5: h5py.File) -> None:
+        """Store two names for three identities."""
+        h5["poseest"].create_dataset("external_identity_mapping", data=np.array([b"a", b"b"]))
+
+    path = tmp_path / "short.h5"
+    gen.write_legacy(path, **gen.SMALL, version=gen.V8, seg=False, edits=name)
+    with pytest.raises(LegacyConversionError, match="2 names, but the file has 3 identities"):
+        inspect_legacy(path)
+    layout = inspect_legacy(path, strict=False)
+    assert legacy_external_ids(path, layout) is None
+    with h5py.File(path, "r") as h5:
+        plan = plan_placement(h5, layout)
+    written = {c.id for c in pose_components(path, layout, plan, block_frames=BLOCK_FRAMES)}
+    assert "jabs.identity.external_ids" not in written
+
+
+def test_legacy_external_ids_without_names() -> None:
+    """A file without external_identity_mapping has no names."""
+    path = legacy("v8-without-centers.h5")
+    assert legacy_external_ids(path, inspect_legacy(path)) is None
+    assert "jabs.identity.external_ids" not in _components(path)
 
 
 def test_without_centers_omits_identity_and_tracklets() -> None:

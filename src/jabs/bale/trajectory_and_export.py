@@ -15,6 +15,7 @@ import numpy.typing as npt
 
 from jabs.bale.models import BaleReport
 from jabs.bale.plot_style import BALE_MPL_RC
+from jabs.bale.triage import FLAGGED_CONFUSION_THRESHOLD
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.project import Project
 
@@ -477,7 +478,7 @@ def export_bale_summary_figure(
         )
         is_pos = np.array([r.is_positive for r in records], dtype=bool)
         is_pred = np.array([r.source == "predicted" for r in records], dtype=bool)
-        is_suspect = conf_scores >= 0.70
+        is_suspect = conf_scores >= FLAGGED_CONFUSION_THRESHOLD
 
         lbl_pos = finite_xy & (~is_pred) & is_pos
         lbl_neg = finite_xy & (~is_pred) & (~is_pos)
@@ -564,8 +565,8 @@ def export_bale_summary_figure(
 
         # Panel B: Confusion / Doubt vs Kinematic Outlier Score
         ax_b = axes[0, 1]
-        ax_b.axvspan(0.70, 1.03, color="#F1F5F9", zorder=0)
-        ax_b.axvline(0.70, color="#B91C1C", linestyle="--", linewidth=1.2)
+        ax_b.axvspan(FLAGGED_CONFUSION_THRESHOLD, 1.03, color="#F1F5F9", zorder=0)
+        ax_b.axvline(FLAGGED_CONFUSION_THRESHOLD, color="#B91C1C", linestyle="--", linewidth=1.2)
         ax_b.axhline(0.70, color="#475569", linestyle=":", linewidth=1.1)
 
         if np.any(~is_pred):
@@ -592,9 +593,10 @@ def export_bale_summary_figure(
                 label=f"Predicted Bouts (n={int(np.sum(is_pred))})",
             )
         ax_b.text(
-            0.715,
+            FLAGGED_CONFUSION_THRESHOLD + 0.015,
             0.98,
-            f"Suspect / Doubt >= 0.70\n(n = {int(np.sum(is_suspect))} bouts)",
+            f"Suspect / Doubt >= {FLAGGED_CONFUSION_THRESHOLD:.2f}\n"
+            f"(n = {int(np.sum(is_suspect))} bouts)",
             fontsize=10.5,
             fontweight="bold",
             color="#B91C1C",

@@ -1,6 +1,7 @@
 """BALE's per-bout triage rules (``jabs.bale.triage``)."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -13,6 +14,7 @@ from jabs.bale.triage import (
     bout_needs_review,
     bout_priority_score,
     bout_state_key,
+    recommended_action,
 )
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 
@@ -299,3 +301,88 @@ def test_bout_state_key(
     key = bout_state_key(rec, 0, diag, mode=mode, reviewed_ids=reviewed, deleted_ids=NO_IDS)
 
     assert key == expected
+
+
+def _export_diag(**kw: Any) -> SimpleNamespace:
+    """Build single-bout diagnostics with every score the export reads, all low unless given."""
+    fields: dict[str, Any] = {
+        "confusion": 0.0,
+        "knn": 0.0,
+        "transition": 0.0,
+        "ood": 0.0,
+        "votes": 0,
+        "trim": None,
+        "split": None,
+    }
+    fields.update(kw)
+    return SimpleNamespace(
+        confusion_scores=np.array([fields["confusion"]]),
+        knn_disagreement=np.array([fields["knn"]]),
+        transition_scores=np.array([fields["transition"]]),
+        ood_scores=np.array([fields["ood"]]),
+        outlier_votes=np.array([fields["votes"]]),
+        suggested_trim_bounds=[fields["trim"]],
+        suggested_split_frame=[fields["split"]],
+    )
+
+
+@pytest.mark.parametrize(
+    ("kw", "expected"),
+    [
+        ({"confusion": 0.65}, "Flip -> Neg (Inspect)"),
+        ({"confusion": 0.65, "transition": 0.9, "trim": (2, 7)}, "Flip -> Neg (Inspect)"),
+        ({"transition": 0.50, "trim": (2, 7)}, "Trim Ends -> 2-7"),
+        ({"transition": 0.50, "split": 5}, "Split @ 5"),
+        ({"transition": 0.49, "trim": (2, 7)}, "Keep (Clean)"),
+        ({"confusion": 0.55}, "Borderline -> Keep or Flip to Neg (Inspect)"),
+        ({"votes": 4}, "Inspect Outlier (4/5 votes)"),
+        ({"votes": 3}, "Keep (Clean)"),
+        ({}, "Keep (Clean)"),
+    ],
+    ids=[
+        "mislabel",
+        "mislabel-before-trim",
+        "trim",
+        "split",
+        "weak-transition",
+        "borderline",
+        "outlier",
+        "few-votes",
+        "clean",
+    ],
+)
+def test_recommended_action_for_a_label(kw: dict[str, Any], expected: str) -> None:
+    """A label gets the Audit Labels badge's action, with the queue's thresholds."""
+    assert recommended_action(_bout(), 0, _export_diag(**kw)) == expected
+
+
+def test_recommended_action_flips_a_negative_label_to_positive() -> None:
+    """A negative label's flip target is Pos."""
+    rec = _bout(is_positive=False)
+    assert recommended_action(rec, 0, _export_diag(confusion=0.7)) == "Flip -> Pos (Inspect)"
+
+
+@pytest.mark.parametrize(
+    ("kw", "expected"),
+    [
+        ({"confusion": 0.65, "knn": 0.5}, "Mark False Pos -> Add Neg (0-9)"),
+        ({"confusion": 0.65, "knn": 0.49}, "Confirm -> Add Pos (0-9)"),
+        ({"ood": 0.85}, "Inspect OOD Novelty"),
+        ({}, "Confirm -> Add Pos (0-9)"),
+    ],
+    ids=["false-positive", "neighbors-agree", "novel", "confirm"],
+)
+def test_recommended_action_for_a_prediction(kw: dict[str, Any], expected: str) -> None:
+    """A prediction is flagged as a false positive at the Flagged confusion threshold."""
+    assert recommended_action(_bout("predicted"), 0, _export_diag(**kw)) == expected
+
+
+def test_recommended_action_for_a_label_edge_and_stitched_gap() -> None:
+    """Label Edge halos and stitched gaps keep their own actions."""
+    halo = _bout("predicted", is_label_halo=True)
+    halo.halo_side = "after"
+    assert recommended_action(halo, 0, _export_diag(confusion=0.9, knn=0.9)) == (
+        "Label Edge (offset halo, 0-9)"
+    )
+    gap = _bout("predicted", postproc_fragility=0.35)
+    assert recommended_action(gap, 0, _export_diag()) == "Split Stitched Gap"
