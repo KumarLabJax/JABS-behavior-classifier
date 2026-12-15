@@ -26,7 +26,7 @@ import pandas as pd
 from jabs.classifier.classifier_utils import LABEL_THRESHOLD as _DUAL_CLASS_FRAME_THRESHOLD
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.core.utils import contiguous_true_runs
+from jabs.core.utils import contiguous_true_runs, dilate_mask, runs_to_mask
 from jabs.project.project import count_behavior_label_blocks
 from jabs.project.track_labels import TrackLabels
 
@@ -488,25 +488,6 @@ def _load_video_annotation_details(
             entry["pos_spans"] = sorted(set(entry["pos_spans"]))
             entry["neg_spans"] = sorted(set(entry["neg_spans"]))
     return details
-
-
-def _spans_to_mask(spans: list[tuple[int, int]], n_frames: int) -> np.ndarray:
-    """Convert inclusive `(start, end)` intervals to a boolean array of length `n_frames`."""
-    mask = np.zeros(max(0, int(n_frames)), dtype=bool)
-    for s, e in spans:
-        lo = max(0, int(s))
-        hi = min(n_frames, int(e) + 1)
-        if hi > lo:
-            mask[lo:hi] = True
-    return mask
-
-
-def _dilate_bool_mask(mask: np.ndarray, pad: int) -> np.ndarray:
-    """Dilate a 1D boolean mask by `pad` frames on each side to exclude bout-edge shoulders."""
-    if pad <= 0 or mask.size == 0 or not np.any(mask):
-        return mask
-    kernel = np.ones(2 * pad + 1, dtype=np.int32)
-    return np.convolve(mask.astype(np.int32, copy=False), kernel, mode="same") > 0
 
 
 def _binary_prob_confidence(
@@ -1231,12 +1212,12 @@ def summarize_project_videos(
                             # Human label overlap / disagreement
                             tr_ann = vid_anno.get(ident)
                             ann_pos_mask = (
-                                _spans_to_mask(tr_ann["pos_spans"], n_f)
+                                runs_to_mask(tr_ann["pos_spans"], n_f)
                                 if tr_ann
                                 else np.zeros(n_f, dtype=bool)
                             )
                             ann_neg_mask = (
-                                _spans_to_mask(tr_ann["neg_spans"], n_f)
+                                runs_to_mask(tr_ann["neg_spans"], n_f)
                                 if tr_ann
                                 else np.zeros(n_f, dtype=bool)
                             )
@@ -1352,9 +1333,7 @@ def summarize_project_videos(
 
                             # E3b: Genuine raw-None near-miss spans (excluding postproc-suppressed raw
                             # positives and ±pad shoulders around any raw or postprocessed positive bout)
-                            near_pos_shoulder = _dilate_bool_mask(
-                                raw_pos | act_pos, shoulder_pad_frames
-                            )
+                            near_pos_shoulder = dilate_mask(raw_pos | act_pos, shoulder_pad_frames)
                             base_none_e3b = raw_none & act_none & prob_valid & ~near_pos_shoulder
                             if eff_all_mc:
                                 low_none_mask = base_none_e3b & (
@@ -1485,12 +1464,12 @@ def summarize_project_videos(
 
                         tr_ann = vid_anno.get(ident)
                         ann_pos_mask = (
-                            _spans_to_mask(tr_ann["pos_spans"], n_f)
+                            runs_to_mask(tr_ann["pos_spans"], n_f)
                             if tr_ann
                             else np.zeros(n_f, dtype=bool)
                         )
                         ann_neg_mask = (
-                            _spans_to_mask(tr_ann["neg_spans"], n_f)
+                            runs_to_mask(tr_ann["neg_spans"], n_f)
                             if tr_ann
                             else np.zeros(n_f, dtype=bool)
                         )
@@ -1588,9 +1567,7 @@ def summarize_project_videos(
 
                         # E3b: Genuine raw Not-Behavior near-miss spans (excluding postproc-suppressed
                         # raw positives, NaN probabilities, and ±pad shoulders around positive bouts)
-                        near_pos_shoulder = _dilate_bool_mask(
-                            raw_pos | act_pos, shoulder_pad_frames
-                        )
+                        near_pos_shoulder = dilate_mask(raw_pos | act_pos, shoulder_pad_frames)
                         p_none_arr = np.where(
                             prob_valid,
                             np.where(raw_sub == not_beh_val, conf_pred_arr, 1.0 - p_pos_arr),
