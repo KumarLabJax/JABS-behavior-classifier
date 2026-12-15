@@ -305,8 +305,9 @@ class VideoLabels:
     def merge(self, other: "VideoLabels", strategy: "MergeStrategy") -> None:
         """Merges another VideoLabels object into this one.
 
-        For each identity and behavior present in the other VideoLabels object, merges the corresponding
-        TrackLabels into this instance according to the provided merge strategy.
+        For each identity and behavior present in the other VideoLabels object, merges the
+        corresponding TrackLabels into this instance according to the provided merge strategy,
+        then merges non-behavior timeline annotations (destination wins on matching ID or key).
 
         Args:
             other (VideoLabels): The VideoLabels object to merge from.
@@ -319,6 +320,7 @@ class VideoLabels:
             for behavior, other_track_labels in behaviors.items():
                 track_labels = self.get_track_labels(identity, behavior)
                 track_labels.merge(other_track_labels, strategy)
+        self._annotations.merge(other._annotations)
 
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior across all identities in this VideoLabels object.

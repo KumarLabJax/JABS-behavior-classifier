@@ -45,6 +45,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import numbers
 import os
 import shlex
 import shutil
@@ -78,7 +79,7 @@ from jabs.pose_estimation.conversion_cache import converted_path
 from jabs.pose_estimation.pose import Pose
 from jabs.project import Project
 from jabs.project.parallel_workers import PoseConversionJobSpec, convert_pose
-from jabs.project.timeline_annotations import TimelineAnnotations
+from jabs.project.timeline_annotations import TimelineAnnotations, new_annotation_id
 from jabs.project.video_labels import VideoLabels
 from jabs.scripts.initialize_project import (
     DEFAULT_PROCESSES,
@@ -308,15 +309,29 @@ def _annotate_split(
     )
 
 
+def _parse_nonneg_identity(raw_identity: object) -> int:
+    """Parse a serialized identity into a non-negative integer index."""
+    if isinstance(raw_identity, bool):
+        raise ValueError(f"boolean identity {raw_identity!r}")
+    if isinstance(raw_identity, numbers.Integral | str):
+        parsed = int(raw_identity)
+    else:
+        raise TypeError(f"non-integer identity {raw_identity!r}")
+    if parsed < 0:
+        raise ValueError(f"negative identity {parsed}")
+    return parsed
+
+
 def _add_timeline_annotation(
     dest_labels: VideoLabels, annotation: TimelineAnnotations.Annotation
 ) -> None:
-    """Add ``annotation`` to ``dest_labels`` unless an identical one is already there."""
+    """Add ``annotation`` to ``dest_labels`` unless the same ID or legacy key exists."""
     if not dest_labels.timeline_annotations.annotation_exists(
         start=annotation.start,
         end=annotation.end,
         tag=annotation.tag,
         identity_index=annotation.identity_index,
+        annotation_id=annotation.id,
     ):
         dest_labels.add_annotation(annotation)
 
@@ -408,45 +423,61 @@ def _remap_labels_for_video(
     dest_labels = VideoLabels(video, dest_pose.num_frames)
 
     if not drop_timeline_annotations:
-        for annotation in source_labels.timeline_annotations.serialize():
-            start = annotation["start"]
-            end = annotation["end"]
-            tag = annotation["tag"]
-            color = annotation["color"]
-            description = annotation.get("description")
-            src_annotation_identity = annotation.get("identity")
-
-            if src_annotation_identity is None:
+        ordered_annotations = sorted(
+            source_labels.timeline_annotations.iter_annotations(),
+            key=lambda ann: (ann.id is None, ann.start, ann.end, ann.tag.lower(), ann.id or ""),
+        )
+        for annotation in ordered_annotations:
+            if annotation.identity_index is None:
                 # video-level annotations are copied as-is
                 _add_timeline_annotation(
                     dest_labels,
                     TimelineAnnotations.Annotation(
-                        start=start, end=end, tag=tag, color=color, description=description
+                        start=annotation.start,
+                        end=annotation.end,
+                        tag=annotation.tag,
+                        color=annotation.color,
+                        description=annotation.description,
+                        id=annotation.id,
+                        extras=annotation.extras,
                     ),
                 )
             else:
                 try:
-                    src_annotation_identity = int(src_annotation_identity)
+                    src_annotation_identity = _parse_nonneg_identity(annotation.identity_index)
                 except (TypeError, ValueError):
                     print(
-                        f"WARNING: {video} annotation tag={tag} frames={start}-{end} has non-integer "
-                        f"identity {src_annotation_identity!r}; skipping annotation.",
+                        f"WARNING: {video} annotation tag={annotation.tag} "
+                        f"frames={annotation.start}-{annotation.end} has invalid "
+                        f"identity {annotation.identity_index!r}; skipping annotation.",
+                        file=sys.stderr,
+                    )
+                    continue
+                if src_annotation_identity >= source_pose.num_identities:
+                    print(
+                        f"WARNING: {video} annotation tag={annotation.tag} "
+                        f"src_id={src_annotation_identity} not present in source pose "
+                        f"(only {source_pose.num_identities} identities); skipping annotation.",
                         file=sys.stderr,
                     )
                     continue
 
-                runs = matcher.match_runs(src_annotation_identity, start, end)
+                runs = matcher.match_runs(
+                    src_annotation_identity, annotation.start, annotation.end
+                )
                 _report_split(
-                    f"{video} annotation tag={tag} src_id={src_annotation_identity}",
-                    start,
-                    end,
+                    f"{video} annotation tag={annotation.tag} src_id={src_annotation_identity}",
+                    annotation.start,
+                    annotation.end,
                     runs,
                 )
+                accepted_runs = sum(1 for run in runs if run.match.accepted)
+                split_with_id = annotation.id is not None and accepted_runs > 1
                 for run in runs:
                     match = run.match
                     context = (
-                        f"{video} annotation tag={tag} src_id={src_annotation_identity} "
-                        f"frames={run.start}-{run.end}"
+                        f"{video} annotation tag={annotation.tag} "
+                        f"src_id={src_annotation_identity} frames={run.start}-{run.end}"
                     )
                     if _warn_on_metric_disagreement(context, match) and annotate_failures:
                         _annotate_disagreement(
@@ -459,16 +490,19 @@ def _remap_labels_for_video(
                             file=sys.stderr,
                         )
                         continue
+                    run_id = new_annotation_id() if split_with_id else annotation.id
                     _add_timeline_annotation(
                         dest_labels,
                         TimelineAnnotations.Annotation(
                             start=run.start,
                             end=run.end,
-                            tag=tag,
-                            color=color,
-                            description=description,
+                            tag=annotation.tag,
+                            color=annotation.color,
+                            description=annotation.description,
                             identity_index=match.identity,
                             display_identity=dest_pose.identity_index_to_display(match.identity),
+                            id=run_id,
+                            extras=annotation.extras,
                         ),
                     )
 
@@ -676,11 +710,13 @@ def _orphan_identities_in_annotation(
             orphans.add(identity_index)
 
     for annotation in data.get("annotations", []):
+        if not isinstance(annotation, dict):
+            continue
         identity = annotation.get("identity")
         if identity is None:
             continue
         try:
-            identity_index = int(identity)
+            identity_index = _parse_nonneg_identity(identity)
         except (TypeError, ValueError):
             continue
         if identity_index >= num_identities:

@@ -830,6 +830,222 @@ def test_remap_labels_for_video_suppresses_duplicate_annotations():
     ]
 
 
+def test_remap_labels_for_video_preserves_annotation_ids_and_extras():
+    """Remapping keeps IDs and extras, allows same-span IDs, and mints IDs on splits."""
+    src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
+    absent = np.full_like(src_boxes, np.nan)
+    frame_idx = np.arange(10)[:, None, None]
+    dst_box_a = np.where(frame_idx < 5, src_boxes, absent)
+    dst_box_b = np.where(frame_idx >= 5, src_boxes, absent)
+
+    source_pose = _make_pose([0], {0: src_boxes})
+    dest_pose = _make_pose([1, 2], {1: dst_box_a, 2: dst_box_b})
+
+    source_labels = VideoLabels("video1.avi", 10)
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=0,
+            end=2,
+            tag="global_note",
+            color="#ffffff",
+            description="global",
+            id="id-global",
+            extras={"author": "vkumar"},
+        )
+    )
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=3,
+            tag="shake",
+            color="#111111",
+            description="first id",
+            identity_index=0,
+            id="id-same-1",
+            extras={"custom": 1},
+        )
+    )
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=3,
+            tag="shake",
+            color="#111111",
+            description="second id",
+            identity_index=0,
+            id="id-same-2",
+            extras={"custom": 2},
+        )
+    )
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=8,
+            tag="split_note",
+            color="#222222",
+            description="spans handoff",
+            identity_index=0,
+            id="id-split-src",
+            extras={"author": "split_user"},
+        )
+    )
+
+    label_source_project = MagicMock()
+    label_source_project.video_manager.video_path.return_value = Path("video1.avi")
+    label_source_project.video_manager.load_video_labels.return_value = source_labels
+    label_source_project.load_pose_est.return_value = source_pose
+
+    label_dest_project = MagicMock()
+    label_dest_project.video_manager.video_path.return_value = Path("video1.avi")
+    label_dest_project.load_pose_est.return_value = dest_pose
+    label_dest_project.project_paths.annotations_dir = Path("/tmp/stage-annotations")
+
+    update_pose._remap_labels_for_video(
+        "video1.avi",
+        label_source_project,
+        label_dest_project,
+        min_iou=0.5,
+    )
+
+    saved_labels = label_dest_project.save_annotations.call_args[0][0]
+    entries = saved_labels.timeline_annotations.serialize()
+    by_tag = {}
+    for entry in entries:
+        by_tag.setdefault(entry["tag"], []).append(entry)
+
+    assert len(by_tag["global_note"]) == 1
+    assert by_tag["global_note"][0]["id"] == "id-global"
+    assert by_tag["global_note"][0]["author"] == "vkumar"
+
+    same_ids = {e["id"]: e for e in by_tag["shake"]}
+    assert set(same_ids) == {"id-same-1", "id-same-2"}
+    assert same_ids["id-same-1"]["identity"] == 1
+    assert same_ids["id-same-1"]["custom"] == 1
+    assert same_ids["id-same-2"]["identity"] == 1
+    assert same_ids["id-same-2"]["custom"] == 2
+
+    split_entries = sorted(by_tag["split_note"], key=lambda e: e["start"])
+    assert len(split_entries) == 2
+    assert [(e["start"], e["end"], e["identity"]) for e in split_entries] == [
+        (1, 4, 1),
+        (5, 8, 2),
+    ]
+    assert split_entries[0]["id"] != split_entries[1]["id"]
+    assert all(e["id"] != "id-split-src" for e in split_entries)
+    assert all(e["author"] == "split_user" for e in split_entries)
+
+
+def test_remap_labels_for_video_skips_orphan_and_invalid_timeline_identities(capsys):
+    """Out-of-range, negative, and bool timeline annotation identities warn and skip."""
+    src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
+    dst_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
+
+    source_pose = _make_pose([0], {0: src_boxes}, num_identities=1)
+    dest_pose = _make_pose([0], {0: dst_boxes}, num_identities=1)
+
+    source_labels = VideoLabels("video1.avi", 10)
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1, end=2, tag="valid_note", color="#111111", identity_index=0, id="valid-id"
+        )
+    )
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1, end=2, tag="orphan_note", color="#222222", identity_index=2, id="orphan-id"
+        )
+    )
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1, end=2, tag="neg_note", color="#333333", identity_index=-1
+        )
+    )
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1, end=2, tag="bool_note", color="#444444", identity_index=True
+        )
+    )
+
+    label_source_project = MagicMock()
+    label_source_project.video_manager.video_path.return_value = Path("video1.avi")
+    label_source_project.video_manager.load_video_labels.return_value = source_labels
+    label_source_project.load_pose_est.return_value = source_pose
+
+    label_dest_project = MagicMock()
+    label_dest_project.video_manager.video_path.return_value = Path("video1.avi")
+    label_dest_project.load_pose_est.return_value = dest_pose
+    label_dest_project.project_paths.annotations_dir = Path("/tmp/stage-annotations")
+
+    update_pose._remap_labels_for_video(
+        "video1.avi",
+        label_source_project,
+        label_dest_project,
+        min_iou=0.5,
+    )
+
+    saved_labels = label_dest_project.save_annotations.call_args[0][0]
+    assert [e["id"] for e in saved_labels.timeline_annotations.serialize()] == ["valid-id"]
+    stderr = capsys.readouterr().err
+    assert "tag=orphan_note src_id=2 not present in source pose" in stderr
+    assert "tag=neg_note" in stderr and "invalid identity -1" in stderr
+    assert "tag=bool_note" in stderr and "invalid identity True" in stderr
+
+
+def test_remap_labels_for_video_keeps_id_when_split_has_single_accepted_run():
+    """A 2-run split where only 1 run meets IoU preserves the original annotation ID."""
+    src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
+    absent = np.full_like(src_boxes, np.nan)
+    low_iou_boxes = np.array([[[0.0, 0.0], [5.0, 5.0]]] * 10)
+    frame_idx = np.arange(10)[:, None, None]
+    dst_box_a = np.where(frame_idx < 5, src_boxes, absent)
+    dst_box_b = np.where(frame_idx >= 5, low_iou_boxes, absent)
+
+    source_pose = _make_pose([0], {0: src_boxes})
+    dest_pose = _make_pose([1, 2], {1: dst_box_a, 2: dst_box_b})
+
+    source_labels = VideoLabels("video1.avi", 10)
+    source_labels.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=8,
+            tag="partial_split",
+            color="#112233",
+            identity_index=0,
+            id="id-partial-orig",
+            extras={"author": "alice"},
+        )
+    )
+
+    label_source_project = MagicMock()
+    label_source_project.video_manager.video_path.return_value = Path("video1.avi")
+    label_source_project.video_manager.load_video_labels.return_value = source_labels
+    label_source_project.load_pose_est.return_value = source_pose
+
+    label_dest_project = MagicMock()
+    label_dest_project.video_manager.video_path.return_value = Path("video1.avi")
+    label_dest_project.load_pose_est.return_value = dest_pose
+    label_dest_project.project_paths.annotations_dir = Path("/tmp/stage-annotations")
+
+    update_pose._remap_labels_for_video(
+        "video1.avi",
+        label_source_project,
+        label_dest_project,
+        min_iou=0.5,
+    )
+
+    saved_labels = label_dest_project.save_annotations.call_args[0][0]
+    assert saved_labels.timeline_annotations.serialize() == [
+        {
+            "start": 1,
+            "end": 4,
+            "tag": "partial_split",
+            "color": "#112233",
+            "identity": 1,
+            "id": "id-partial-orig",
+            "author": "alice",
+        }
+    ]
+
+
 def test_remap_labels_for_video_drops_source_timeline_annotations():
     """Existing source timeline annotations should be discarded when requested."""
     src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
@@ -1019,6 +1235,24 @@ def test_orphan_identities_in_annotation_detects_timeline_annotation_identity(tm
     )
 
     assert update_pose._orphan_identities_in_annotation(annotation_path, 2) == [5]
+
+
+def test_orphan_identities_in_annotation_ignores_bool_and_negative_identities(tmp_path):
+    """Boolean and negative identity values in annotations are ignored by orphan scan."""
+    annotation_path = tmp_path / "video1.json"
+    annotation_path.write_text(
+        json.dumps(
+            {
+                "labels": {},
+                "annotations": [
+                    {"start": 0, "end": 1, "tag": "n", "color": "#fff", "identity": True},
+                    {"start": 2, "end": 3, "tag": "n", "color": "#fff", "identity": -2},
+                    {"start": 4, "end": 5, "tag": "n", "color": "#fff", "identity": 3},
+                ],
+            }
+        )
+    )
+    assert update_pose._orphan_identities_in_annotation(annotation_path, 1) == [3]
 
 
 def test_orphan_identities_in_annotation_handles_clean_files(tmp_path):

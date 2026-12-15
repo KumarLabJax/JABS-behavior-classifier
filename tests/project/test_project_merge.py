@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import h5py
 import pytest
 
-from jabs.project import Project
+from jabs.project import Project, TimelineAnnotations
 from jabs.project.project_merge import MergeStrategy, merge_projects
 from jabs.project.video_labels import VideoLabels
 
@@ -276,12 +276,31 @@ def _labels_document(project: "Project", video: str) -> dict:
     return json.loads(project.annotation_store.document_path(video).read_text())
 
 
-def _write_labels(project_dir: Path, video: str, blocks: list[tuple[int, int, bool]]) -> None:
+def _write_labels(
+    project_dir: Path,
+    video: str,
+    blocks: list[tuple[int, int, bool]],
+    annotations: list[dict] | None = None,
+) -> None:
     """Write an annotation document for identity 0 and behavior ``foo``."""
     labels = VideoLabels(video, 120)
     track = labels.get_track_labels("0", "foo")
     for start, end, present in blocks:
         (track.label_behavior if present else track.label_not_behavior)(start, end)
+    if annotations:
+        for ann in annotations:
+            labels.add_annotation(
+                TimelineAnnotations.Annotation(
+                    start=ann["start"],
+                    end=ann["end"],
+                    tag=ann["tag"],
+                    color=ann["color"],
+                    description=ann.get("description"),
+                    identity_index=ann.get("identity"),
+                    id=ann.get("id"),
+                    extras=ann.get("extras"),
+                )
+            )
     document = labels.as_dict(DummyPoseEst())
     document["external_identities"] = {"0": "mouse_a"}
     annotations_dir = project_dir / "jabs" / "annotations"
@@ -428,3 +447,65 @@ def test_merge_skips_a_video_whose_destination_pose_is_gone(
     annotations = tmp_path / "dest" / "jabs" / "annotations"
     assert _foo_blocks(json.loads((annotations / "bad.json").read_text())) == [(15, 30, False)]
     assert _foo_blocks(json.loads((annotations / "extra.json").read_text())) == [(30, 40, True)]
+
+
+@pytest.mark.parametrize("pose_file", [USABLE_POSE, UNUSABLE_POSE], ids=["usable", "unusable"])
+def test_merge_projects_merges_timeline_annotations_and_unknown_fields(
+    tmp_path: Path, pose_file: Path
+) -> None:
+    """merge_projects preserves timeline annotations, IDs, and extra fields from both projects."""
+    shared_id = "shared-ann-1"
+    src_only_id = "src-ann-2"
+    _write_labels(
+        tmp_path / "dest",
+        "shared.avi",
+        [(0, 5, True)],
+        annotations=[
+            {
+                "id": shared_id,
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#111111",
+                "description": "dest annotation",
+                "extras": {"author": "dest_user"},
+            }
+        ],
+    )
+    _write_labels(
+        tmp_path / "src",
+        "shared.avi",
+        [(20, 25, True)],
+        annotations=[
+            {
+                "id": shared_id,
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#999999",
+                "description": "src conflicting annotation",
+            },
+            {
+                "id": src_only_id,
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222222",
+                "description": "src distinct id annotation",
+                "extras": {"author": "src_user", "qc_flag": True},
+            },
+        ],
+    )
+    src = _real_project(tmp_path / "src", {"shared.avi": pose_file})
+    dest = _real_project(tmp_path / "dest", {"shared.avi": pose_file})
+
+    merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    document = _labels_document(dest, "shared.avi")
+    by_id = {entry["id"]: entry for entry in document["annotations"]}
+    assert set(by_id) == {shared_id, src_only_id}
+    assert by_id[shared_id]["description"] == "dest annotation"
+    assert by_id[shared_id]["author"] == "dest_user"
+    assert by_id[src_only_id]["description"] == "src distinct id annotation"
+    assert by_id[src_only_id]["author"] == "src_user"
+    assert by_id[src_only_id]["qc_flag"] is True
