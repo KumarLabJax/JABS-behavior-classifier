@@ -271,6 +271,7 @@ def _build_synthetic_explorer_project(tmp_path: Path) -> tuple[MagicMock, Path]:
     project = MagicMock()
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
+    project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     project.project_paths.annotations_dir = anno_dir
     project.project_paths.feature_dir = feat_dir
     project.project_paths.prediction_dir = pred_dir
@@ -783,6 +784,7 @@ def _make_mc_prediction_project(tmp_path: Path):
     proj.feature_dir = proj_dir / "jabs" / "features"
     proj.classifier_dir = proj_dir / "jabs" / "classifiers"
     proj.project_paths.project_dir = proj_dir
+    proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.video_manager.videos = list(videos)
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
     proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
@@ -1420,6 +1422,7 @@ def test_prediction_synthesis_when_h5_missing_multiclass_exclusivity(tmp_path: P
     proj = MagicMock()
     proj.dir = proj_dir
     proj.project_paths.project_dir = proj_dir
+    proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.project_paths.annotations_dir = anno_dir
     proj.project_paths.feature_dir = feat_dir
     proj.project_paths.prediction_dir = pred_dir
@@ -1823,6 +1826,7 @@ def test_video_screener_binary_high_frames_bouts_zero_and_50k_buckets(tmp_path: 
     project = MagicMock()
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
+    project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     project.project_paths.annotations_dir = anno_dir
     project.project_paths.prediction_dir = pred_dir
     project.settings_manager.classifier_mode = ClassifierMode.BINARY
@@ -1967,6 +1971,7 @@ def test_video_screener_multiclass_chiral_asymmetry_and_single_class_scope(tmp_p
     project = MagicMock()
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
+    project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     project.project_paths.annotations_dir = anno_dir
     project.project_paths.prediction_dir = pred_dir
     project.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -2065,6 +2070,7 @@ def test_video_screener_gap_interpolation_and_e3b_shoulder_separation(tmp_path: 
     project = MagicMock()
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
+    project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     project.project_paths.annotations_dir = anno_dir
     project.project_paths.prediction_dir = pred_dir
     project.settings_manager.classifier_mode = ClassifierMode.BINARY
@@ -2174,6 +2180,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
     project = MagicMock()
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
+    project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     project.project_paths.annotations_dir = anno_dir
     project.project_paths.prediction_dir = pred_dir
     project.settings_manager.classifier_mode = ClassifierMode.BINARY
@@ -2217,6 +2224,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
     mc_proj = MagicMock()
     mc_proj.dir = proj_dir
     mc_proj.project_paths.project_dir = proj_dir
+    mc_proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     mc_proj.project_paths.annotations_dir = anno_dir
     mc_proj.project_paths.prediction_dir = pred_dir
     mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -2742,6 +2750,7 @@ def test_pr608_review_hdf5_feature_cache_frame_valid_static_objects_and_invalida
     project = MagicMock()
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
+    project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     project.project_paths.feature_dir = feat_dir
     project.project_paths.annotations_dir = anno_dir
     project.project_paths.prediction_dir = proj_dir / "jabs" / "predictions"
@@ -3317,6 +3326,9 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
 
     scr_proj = MagicMock()
     scr_proj.project_paths.project_dir = tmp_path / "scr_grp_proj"
+    scr_proj.annotation_store = LocalAnnotationStore(
+        Path(tmp_path / "scr_grp_proj") / "jabs" / "annotations"
+    )
     (tmp_path / "scr_grp_proj" / "jabs" / "annotations").mkdir(parents=True, exist_ok=True)
     scr_proj.settings_manager.classifier_mode = ClassifierMode.BINARY
     scr_proj.settings_manager.behavior_names = ["Grooming"]
@@ -3456,6 +3468,9 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
 
     project = MagicMock()
     project.project_paths.project_dir = tmp_path / "no_annotations_written"
+    project.annotation_store = LocalAnnotationStore(
+        Path(tmp_path / "no_annotations_written") / "jabs" / "annotations"
+    )
     project.settings_manager.behavior_names = ["Grooming"]
     project.settings_manager.is_video_excluded.return_value = False
     project.video_manager.videos = [video_name]
@@ -4114,6 +4129,7 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
 
     proj = MagicMock()
     proj.project_paths.project_dir = proj_dir
+    proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
     proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
     proj.settings_manager.cv_grouping_strategy = None
@@ -4174,6 +4190,7 @@ def test_video_screener_multiclass_track_needs_two_classes_above_threshold(
 
     proj = MagicMock()
     proj.project_paths.project_dir = proj_dir
+    proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
     proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
     proj.settings_manager.cv_grouping_strategy = None
@@ -4221,6 +4238,7 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
     mc_store = LocalAnnotationStore(mc_anno)
     mc_proj = MagicMock()
     mc_proj.project_paths.project_dir = mc_dir
+    mc_proj.annotation_store = LocalAnnotationStore(Path(mc_dir) / "jabs" / "annotations")
     mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
     mc_proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
     mc_proj.settings_manager.cv_grouping_strategy = None
@@ -4302,6 +4320,7 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
     bin_store = LocalAnnotationStore(bin_anno)
     bin_proj = MagicMock()
     bin_proj.project_paths.project_dir = bin_dir
+    bin_proj.annotation_store = LocalAnnotationStore(Path(bin_dir) / "jabs" / "annotations")
     bin_proj.settings_manager.classifier_mode = ClassifierMode.BINARY
     bin_proj.settings_manager.behavior_names = ["Grooming"]
     bin_proj.settings_manager.cv_grouping_strategy = None

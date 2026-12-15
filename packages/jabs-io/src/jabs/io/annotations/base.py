@@ -124,6 +124,20 @@ class AnnotationStore(ABC):
         """
 
     @abstractmethod
+    def document_filenames(self) -> list[str]:
+        """Return the filenames of every annotation document the store holds, sorted.
+
+        The names are document filenames such as ``"video1.json"``, not video
+        filenames: the store does not know a video's extension. A document
+        filename can be passed to :meth:`load_document` in place of a video name,
+        since :func:`annotation_filename` maps it to itself. Listing reads no
+        document.
+
+        Returns:
+            The document filenames, in sorted order.
+        """
+
+    @abstractmethod
     def has_document(self, video_name: str) -> bool:
         """Return whether the store holds an annotation document for a video.
 
