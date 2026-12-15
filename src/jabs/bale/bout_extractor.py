@@ -27,6 +27,7 @@ from jabs.core.exceptions import (
     PoseHashException,
 )
 from jabs.core.utils.utilities import pose_file_stem
+from jabs.core.utils.video_files import VIDEO_FILE_EXTENSIONS
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.feature_extraction.landmark_features.landmark_group import LandmarkFeatureGroup
 from jabs.feature_extraction.segmentation_features.segment_group import SegmentationFeatureGroup
@@ -82,17 +83,10 @@ _TRACK_CACHE_BYTES = 0
 _VIDEO_NAME_INDEX_CACHE: dict[int, tuple[tuple[int, str, str], set[str], dict[str, str]]] = {}
 
 
-_KNOWN_VIDEO_EXTS: set[str] = {
-    ".mp4",
-    ".avi",
-    ".mov",
-    ".mkv",
-    ".m4v",
-    ".wmv",
-    ".mpg",
-    ".mpeg",
-}
-_KNOWN_SIDE_EXTS: set[str] = _KNOWN_VIDEO_EXTS | {
+# The video extensions the project scan recognizes, so a name is only treated as a
+# video file when the project could contain it.
+_KNOWN_VIDEO_EXTS: frozenset[str] = VIDEO_FILE_EXTENSIONS
+_KNOWN_SIDE_EXTS: frozenset[str] = _KNOWN_VIDEO_EXTS | {
     ".json",
     ".h5",
     ".hdf5",
@@ -248,7 +242,7 @@ def resolve_project_video_name(
     *,
     anno_doc: dict[str, object] | None = None,
 ) -> str:
-    """Resolve the exact video filename (e.g. `.mp4`, `.avi`, `.mov`) for `stem_or_name`."""
+    """Resolve the exact video filename (`.mp4` or `.avi`) for `stem_or_name`."""
     eff_doc = doc if doc is not None else anno_doc
     exact_names, stem_map = _get_video_name_lookup(project)
 
