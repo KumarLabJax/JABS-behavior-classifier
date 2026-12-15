@@ -2758,7 +2758,7 @@ class CentralWidget(QtWidgets.QWidget):
             existing = self._labels.timeline_annotations.find_by_id(annotation_id)
         else:
             existing = self._labels.timeline_annotations.find_matching_intervals(
-                start=start, end=end, tag=tag, identity_index=old_identity
+                start=start, end=end, tag=tag, identity_index=old_identity, legacy_only=True
             )
 
         existing_data = (existing[0].data or {}) if existing else {}
@@ -2785,15 +2785,27 @@ class CentralWidget(QtWidgets.QWidget):
             extras=preserved_extras,
         )
 
-        # For legacy (no-ID) entries, block edits that collide with another interval's key.
-        # Identified entries may share (start, end, tag, identity) across distinct IDs.
-        if (
-            preserved_id is None
-            and not (new_tag == tag and new_identity == old_identity)
-            and self._labels.timeline_annotations.annotation_exists(
-                start=start, end=end, tag=new_tag, identity_index=new_identity
-            )
-        ):
+        # Block edits that collide with legacy (no-ID) entries (or any key when editing a
+        # legacy entry), while allowing distinct identified entries to share a key.
+        tag_same = new_tag.lower() == tag.lower() if isinstance(tag, str) else new_tag == tag
+        key_changed = not (tag_same and new_identity == old_identity)
+        has_collision = False
+        if key_changed:
+            if preserved_id is None:
+                has_collision = self._labels.timeline_annotations.annotation_exists(
+                    start=start, end=end, tag=new_tag, identity_index=new_identity
+                )
+            else:
+                has_collision = bool(
+                    self._labels.timeline_annotations.find_matching_intervals(
+                        start=start,
+                        end=end,
+                        tag=new_tag,
+                        identity_index=new_identity,
+                        legacy_only=True,
+                    )
+                )
+        if has_collision:
             message = f"An annotation with tag '{new_tag}' for this identity already exists at frames {start}-{end}."
             MessageDialog.warning(self, title="Duplicate annotation", message=message)
             return
@@ -2802,7 +2814,11 @@ class CentralWidget(QtWidgets.QWidget):
             self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
         else:
             self._labels.timeline_annotations.remove_annotation_by_key(
-                start=start, end=end, tag=tag, identity_index=old_identity
+                start=start,
+                end=end,
+                tag=tag,
+                identity_index=old_identity,
+                legacy_only=True,
             )
         self._labels.timeline_annotations.add_annotation(new_data)
 
@@ -2836,7 +2852,7 @@ class CentralWidget(QtWidgets.QWidget):
                 raise RuntimeWarning("Invalid annotation delete payload")
 
             self._labels.timeline_annotations.remove_annotation_by_key(
-                start=start, end=end, tag=tag, identity_index=identity
+                start=start, end=end, tag=tag, identity_index=identity, legacy_only=True
             )
 
         # make sure the changes are saved

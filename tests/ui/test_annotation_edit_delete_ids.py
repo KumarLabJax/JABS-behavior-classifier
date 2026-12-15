@@ -1,5 +1,7 @@
 """UI tests verifying GUI annotation edits/deletes preserve IDs and extras."""
 
+from __future__ import annotations
+
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -239,6 +241,7 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
 
     class _FakeEditDialog:
         last_kwargs: dict | None = None
+        next_action: str = "accept"
 
         def __init__(self, *args: object, **kwargs: object) -> None:
             _FakeEditDialog.last_kwargs = {"args": args, **kwargs}
@@ -246,16 +249,18 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
             self.annotation_deleted = SimpleNamespace(connect=self._handlers.append)
 
         def exec(self) -> int:
-            for h in self._handlers:
-                h(
-                    {
-                        "id": _FakeEditDialog.last_kwargs["annotation_id"],
-                        "start": 4,
-                        "end": 7,
-                        "tag": "shake",
-                        "identity_index": 1,
-                    }
-                )
+            if _FakeEditDialog.next_action == "delete":
+                for h in self._handlers:
+                    h(
+                        {
+                            "id": _FakeEditDialog.last_kwargs["annotation_id"],
+                            "start": 4,
+                            "end": 7,
+                            "tag": "shake",
+                            "identity_index": 1,
+                        }
+                    )
+                return QDialog.DialogCode.Rejected
             return QDialog.DialogCode.Accepted
 
         def get_annotation(self) -> dict:
@@ -266,28 +271,137 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
                 "identity_scoped": True,
             }
 
+    payload = {
+        "id": "uuid-info-9",
+        "start": 4,
+        "end": 7,
+        "tag": "shake",
+        "color": "#abcdef",
+        "description": "#shake test",
+        "identity": 1,
+        "display_identity": "ID-1",
+    }
     monkeypatch.setattr(annotation_info_dialog, "AnnotationEditDialog", _FakeEditDialog)
-    info._open_editor(
-        {
-            "id": "uuid-info-9",
-            "start": 4,
-            "end": 7,
-            "tag": "shake",
-            "color": "#abcdef",
-            "description": "#shake test",
-            "identity": 1,
-            "display_identity": "ID-1",
-        }
-    )
-    assert len(scheduled) == 1
-    scheduled[0]()
 
+    # First verify Accepted edit path forwards id without triggering delete.
+    _FakeEditDialog.next_action = "accept"
+    info._open_editor(payload)
+    assert len(scheduled) == 1
+    scheduled.pop(0)()
     assert _FakeEditDialog.last_kwargs["annotation_id"] == "uuid-info-9"
-    central_mock.on_annotation_deleted.assert_called_once_with(
-        {"id": "uuid-info-9", "start": 4, "end": 7, "tag": "shake", "identity_index": 1}
-    )
+    central_mock.on_annotation_deleted.assert_not_called()
     central_mock.on_annotation_edited.assert_called_once_with(
         {"id": "uuid-info-9", "start": 4, "end": 7, "tag": "shake", "identity": 1},
         {"tag": "shake", "color": "#00ff00", "description": "new", "identity_scoped": True},
     )
+
+    # Next verify Delete -> Rejected path forwards id without calling on_annotation_edited.
+    _FakeEditDialog.next_action = "delete"
+    info._open_editor(payload)
+    assert len(scheduled) == 1
+    scheduled.pop(0)()
+    central_mock.on_annotation_deleted.assert_called_once_with(
+        {"id": "uuid-info-9", "start": 4, "end": 7, "tag": "shake", "identity_index": 1}
+    )
+    assert central_mock.on_annotation_edited.call_count == 1
     info.deleteLater()
+
+
+def test_legacy_edit_delete_and_id_to_legacy_collision_with_mixed_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy edit/delete never hits ID'd siblings, and ID edits cannot collide with legacy keys."""
+    annotations = TimelineAnnotations.load(
+        [
+            {
+                "id": "uuid-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#111111",
+                "description": "id-entry",
+                "identity": 0,
+                "author": "alice",
+            },
+            {
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222222",
+                "description": "legacy-entry",
+                "identity": 0,
+                "author": "legacy_user",
+            },
+            {
+                "id": "uuid-2",
+                "start": 10,
+                "end": 12,
+                "tag": "other",
+                "color": "#333333",
+                "description": "second-id-entry",
+                "identity": 0,
+            },
+        ]
+    )
+    stub = _make_central_widget_stub(annotations)
+    warn_calls: list[str] = []
+    monkeypatch.setattr(
+        MessageDialog,
+        "warning",
+        staticmethod(lambda _parent, *, title, message: warn_calls.append(f"{title}: {message}")),
+    )
+
+    # 1. Legacy edit without ID targets ONLY the legacy entry and keeps uuid-1 untouched.
+    CentralWidget.on_annotation_edited(
+        stub,
+        {"start": 10, "end": 12, "tag": "shake", "identity": 0},
+        {
+            "tag": "shake",
+            "color": "#ABCDEF",
+            "description": "legacy-updated",
+            "identity_scoped": True,
+        },
+    )
+    serialized = annotations.serialize()
+    id1 = next(e for e in serialized if e.get("id") == "uuid-1")
+    legacy = next(e for e in serialized if e.get("id") is None and e["tag"] == "shake")
+    assert id1["description"] == "id-entry"
+    assert id1["author"] == "alice"
+    assert legacy["description"] == "legacy-updated"
+    assert legacy["color"] == "#ABCDEF"
+    assert legacy["author"] == "legacy_user"
+
+    # 2. Editing uuid-2's tag onto legacy entry's key ("shake") is blocked with warning.
+    stub._project.save_annotations.reset_mock()
+    CentralWidget.on_annotation_edited(
+        stub,
+        {"id": "uuid-2", "start": 10, "end": 12, "tag": "other", "identity": 0},
+        {
+            "tag": "shake",
+            "color": "#444444",
+            "description": "collide-legacy",
+            "identity_scoped": True,
+        },
+    )
+    assert len(warn_calls) == 1
+    stub._project.save_annotations.assert_not_called()
+
+    # 3. Deleting the legacy entry removes ONLY the legacy entry and leaves uuid-1 intact.
+    CentralWidget.on_annotation_deleted(
+        stub,
+        {"start": 10, "end": 12, "tag": "shake", "identity_index": 0},
+    )
+    remaining_ids = [e.get("id") for e in annotations.serialize()]
+    assert sorted(i for i in remaining_ids if i is not None) == ["uuid-1", "uuid-2"]
+    assert None not in remaining_ids
+
+    # 4. Now that no legacy entry shares "shake", editing uuid-2 onto "shake" (with uuid-1) succeeds.
+    CentralWidget.on_annotation_edited(
+        stub,
+        {"id": "uuid-2", "start": 10, "end": 12, "tag": "other", "identity": 0},
+        {"tag": "shake", "color": "#444444", "description": "coexist-ok", "identity_scoped": True},
+    )
+    by_id = {e["id"]: e for e in annotations.serialize()}
+    assert set(by_id) == {"uuid-1", "uuid-2"}
+    assert by_id["uuid-2"]["tag"] == "shake"
+    assert by_id["uuid-2"]["description"] == "coexist-ok"

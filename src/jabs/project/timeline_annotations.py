@@ -163,6 +163,10 @@ class TimelineAnnotations:
     def add_annotation(self, annotation: Annotation) -> None:
         """Add a new timeline annotation to the interval tree.
 
+        If ``annotation.id`` duplicates an ID already stored in this tree, a fresh
+        UUIDv4 identifier is assigned with a warning so entries remain uniquely
+        addressable.
+
         Args:
             annotation (Annotation): The annotation to add. Its ``start`` and ``end``
                 frames are inclusive, so the stored interval ends at ``end + 1``.
@@ -176,6 +180,16 @@ class TimelineAnnotations:
         }
         annotation_id = _normalize_annotation_id(annotation.id)
         if annotation_id is not None:
+            if self.find_by_id(annotation_id):
+                reminted = new_annotation_id()
+                while self.find_by_id(reminted):
+                    reminted = new_annotation_id()
+                logger.warning(
+                    "Duplicate annotation id %r already exists; assigning new id %r.",
+                    annotation_id,
+                    reminted,
+                )
+                annotation_id = reminted
             payload["id"] = annotation_id
         extras = _clean_extras(annotation.extras)
         if extras is not None:
@@ -200,8 +214,10 @@ class TimelineAnnotations:
         Note: loading currently skips invalid entries with a logged warning. Consider
         raising an exception for stricter handling in the future. An entry is invalid
         when it is not a dict, is missing a required field, when its frame range fails
-        :func:`_frame_range_valid`, or when its tag fails :func:`is_valid_tag`. Unknown
-        keys are preserved in ``extras`` and round-tripped by :meth:`serialize`.
+        :func:`_frame_range_valid`, or when its tag fails :func:`is_valid_tag`. Entries
+        with an invalid ``identity`` value are preserved as video-level annotations with
+        ``raw_identity`` stored in ``extras``. Unknown keys are preserved in ``extras``
+        and round-tripped by :meth:`serialize`, and duplicate IDs are re-minted on add.
         """
         annotations = cls()
 
@@ -249,6 +265,8 @@ class TimelineAnnotations:
                 )
                 continue
 
+            extras = _clean_extras(entry)
+
             # Note: description and identity are optional fields
             raw_identity = entry.get("identity")
             if raw_identity is not None:
@@ -256,15 +274,21 @@ class TimelineAnnotations:
                     identity_index: int | None = parse_nonneg_identity(raw_identity)
                 except (TypeError, ValueError):
                     logger.warning(
-                        "Annotation identity must be a non-negative integer, skipping annotation: "
-                        "\n\t%s",
+                        "Invalid annotation identity %r; preserving as video-level annotation "
+                        "with raw_identity in extras: \n\t%s",
+                        raw_identity,
                         entry,
                     )
-                    continue
-                if id_index_to_display:
-                    display_identity = id_index_to_display(identity_index)
+                    identity_index = None
+                    display_identity = None
+                    if extras is None:
+                        extras = {}
+                    extras.setdefault("raw_identity", copy.deepcopy(raw_identity))
                 else:
-                    display_identity = str(identity_index)
+                    if id_index_to_display:
+                        display_identity = id_index_to_display(identity_index)
+                    else:
+                        display_identity = str(identity_index)
             else:
                 identity_index = None
                 display_identity = None
@@ -273,8 +297,6 @@ class TimelineAnnotations:
             annotation_id = _normalize_annotation_id(raw_id)
             if raw_id is not None and annotation_id is None:
                 logger.warning("Ignoring invalid annotation id %r: %s", raw_id, entry)
-
-            extras = _clean_extras(entry)
 
             annotations.add_annotation(
                 cls.Annotation(
@@ -363,7 +385,13 @@ class TimelineAnnotations:
 
     @staticmethod
     def _interval_matches(
-        interval: Interval, *, start: int, end: int, tag: str, identity_index: int | None
+        interval: Interval,
+        *,
+        start: int,
+        end: int,
+        tag: str,
+        identity_index: int | None,
+        legacy_only: bool = False,
     ) -> bool:
         """Determine if an interval matches the given annotation parameters.
 
@@ -373,6 +401,7 @@ class TimelineAnnotations:
             end (int): The expected end frame (inclusive).
             tag (str): The annotation tag to match (case-insensitive).
             identity_index (int | None): The identity index to match, or None.
+            legacy_only (bool): When True, ignore intervals that carry a non-empty ``id``.
 
         Returns:
             bool: True if the interval matches all parameters, False otherwise.
@@ -380,10 +409,18 @@ class TimelineAnnotations:
         if interval.begin != start or (interval.end - 1) != end:
             return False
         data = interval.data or {}
+        if legacy_only and _normalize_annotation_id(data.get("id")) is not None:
+            return False
         return data["tag"].lower() == tag.lower() and data.get("identity") == identity_index
 
     def find_matching_intervals(
-        self, *, start: int, end: int, tag: str, identity_index: int | None
+        self,
+        *,
+        start: int,
+        end: int,
+        tag: str,
+        identity_index: int | None,
+        legacy_only: bool = False,
     ) -> list[Interval]:
         """Find all intervals matching the specified annotation parameters.
 
@@ -392,6 +429,7 @@ class TimelineAnnotations:
             end (int): The end frame of the annotation (inclusive).
             tag (str): The annotation tag to match (case-insensitive).
             identity_index (int | None): The identity index to match, or None.
+            legacy_only (bool): When True, match only legacy (no-ID) intervals.
 
         Returns:
             list[Interval]: A list of matching Interval objects.
@@ -401,7 +439,12 @@ class TimelineAnnotations:
             interval
             for interval in candidates
             if self._interval_matches(
-                interval, start=start, end=end, tag=tag, identity_index=identity_index
+                interval,
+                start=start,
+                end=end,
+                tag=tag,
+                identity_index=identity_index,
+                legacy_only=legacy_only,
             )
         ]
 
@@ -457,16 +500,23 @@ class TimelineAnnotations:
             bool: True if a matching annotation exists, False otherwise.
         """
         normalized_id = _normalize_annotation_id(annotation_id)
-        matching_key = self.find_matching_intervals(
-            start=start, end=end, tag=tag, identity_index=identity_index
-        )
         if normalized_id is not None:
             if self.find_by_id(normalized_id):
                 return True
-            return any(
-                _normalize_annotation_id((iv.data or {}).get("id")) is None for iv in matching_key
+            return bool(
+                self.find_matching_intervals(
+                    start=start,
+                    end=end,
+                    tag=tag,
+                    identity_index=identity_index,
+                    legacy_only=True,
+                )
             )
-        return bool(matching_key)
+        return bool(
+            self.find_matching_intervals(
+                start=start, end=end, tag=tag, identity_index=identity_index
+            )
+        )
 
     def merge(self, other: TimelineAnnotations) -> None:
         """Merge annotations from ``other`` into this instance, destination wins.
@@ -497,7 +547,13 @@ class TimelineAnnotations:
             self.add_annotation(ann)
 
     def remove_annotation_by_key(
-        self, *, start: int, end: int, tag: str, identity_index: int | None
+        self,
+        *,
+        start: int,
+        end: int,
+        tag: str,
+        identity_index: int | None,
+        legacy_only: bool = False,
     ) -> int:
         """Remove all annotations matching the specified parameters from the interval tree.
 
@@ -506,6 +562,8 @@ class TimelineAnnotations:
             end (int): The end frame of the annotation (inclusive).
             tag (str): The annotation tag to match (case-insensitive).
             identity_index (int | None): The identity index to match, or None.
+            legacy_only (bool): When True, remove only legacy (no-ID) matching intervals
+                and leave identified intervals intact.
 
         Returns:
             int: The number of annotations removed.
@@ -514,7 +572,11 @@ class TimelineAnnotations:
         it should match 0 or 1 since we check for key collision at insertion time.
         """
         intervals = self.find_matching_intervals(
-            start=start, end=end, tag=tag, identity_index=identity_index
+            start=start,
+            end=end,
+            tag=tag,
+            identity_index=identity_index,
+            legacy_only=legacy_only,
         )
         for interval in intervals:
             self._tree.remove(interval)

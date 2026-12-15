@@ -548,14 +548,14 @@ def test_merge_id_and_legacy_dedup_semantics() -> None:
 
 
 def test_load_normalizes_string_identity_and_strips_reserved_display_fields(caplog) -> None:
-    """load() accepts numeric string identity, rejects invalid values, and strips reserved keys."""
+    """load() normalizes string identities, keeps invalid ones as video-level, and strips reserved keys."""
     with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
         ta = TimelineAnnotations.load(
             [
-                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": True},
-                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": -1},
-                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": 1.5},
-                {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": "abc"},
+                {"start": 1, "end": 2, "tag": "t_bool", "color": "#000", "identity": True},
+                {"start": 1, "end": 2, "tag": "t_neg", "color": "#000", "identity": -1},
+                {"start": 1, "end": 2, "tag": "t_float", "color": "#000", "identity": 1.5},
+                {"start": 1, "end": 2, "tag": "t_badstr", "color": "#000", "identity": "abc"},
                 {"start": 1, "end": 2, "tag": "str_id", "color": "#222", "identity": "2"},
                 {
                     "start": 3,
@@ -569,28 +569,31 @@ def test_load_normalizes_string_identity_and_strips_reserved_display_fields(capl
                 },
             ]
         )
-    assert len(ta) == 2
-    assert sum("non-negative integer" in r.getMessage() for r in caplog.records) == 4
+    assert len(ta) == 6
+    assert sum("Invalid annotation identity" in r.getMessage() for r in caplog.records) == 4
     anns_by_tag = {ann.tag: ann for ann in ta.iter_annotations()}
     assert anns_by_tag["str_id"].identity_index == 2
     assert anns_by_tag["str_id"].display_identity == "2"
-    assert sorted(ta.serialize(), key=lambda d: d["start"]) == [
-        {
-            "start": 1,
-            "end": 2,
-            "tag": "str_id",
-            "color": "#222",
-            "identity": 2,
-        },
-        {
-            "start": 3,
-            "end": 4,
-            "tag": "ok",
-            "color": "#111",
-            "identity": 0,
-            "author": "vkumar",
-        },
-    ]
+
+    for tag_name, raw_val in [
+        ("t_bool", True),
+        ("t_neg", -1),
+        ("t_float", 1.5),
+        ("t_badstr", "abc"),
+    ]:
+        assert anns_by_tag[tag_name].identity_index is None
+        assert anns_by_tag[tag_name].display_identity is None
+        assert anns_by_tag[tag_name].extras == {"raw_identity": raw_val}
+
+    ok_entry = next(e for e in ta.serialize() if e["tag"] == "ok")
+    assert ok_entry == {
+        "start": 3,
+        "end": 4,
+        "tag": "ok",
+        "color": "#111",
+        "identity": 0,
+        "author": "vkumar",
+    }
 
 
 def test_add_annotation_keeps_five_key_payload_when_id_blank_or_extras_empty() -> None:
@@ -696,3 +699,88 @@ def test_merge_dedupes_legacy_and_identified_entries_symmetrically() -> None:
     id_dest.merge(other_id_src)
     by_id = {e["id"]: e for e in id_dest.serialize()}
     assert set(by_id) == {"u-1", "u-2"}
+
+
+def test_duplicate_ids_reminted_on_load_and_add_annotation(caplog) -> None:
+    """Duplicate annotation IDs are re-minted so every interval has a unique ID."""
+    with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
+        ta = TimelineAnnotations.load(
+            [
+                {
+                    "id": "dup-id",
+                    "start": 1,
+                    "end": 3,
+                    "tag": "shake",
+                    "color": "#111",
+                    "description": "first",
+                },
+                {
+                    "id": "dup-id",
+                    "start": 5,
+                    "end": 7,
+                    "tag": "shake",
+                    "color": "#222",
+                    "description": "second",
+                },
+            ]
+        )
+        ta.add_annotation(
+            TimelineAnnotations.Annotation(
+                start=10,
+                end=12,
+                tag="shake",
+                color="#333",
+                description="third",
+                id="dup-id",
+            )
+        )
+
+    assert len(ta) == 3
+    entries = {e["description"]: e for e in ta.serialize()}
+    assert entries["first"]["id"] == "dup-id"
+    assert entries["second"]["id"] != "dup-id"
+    assert entries["third"]["id"] != "dup-id"
+    assert entries["second"]["id"] != entries["third"]["id"]
+    assert UUID(entries["second"]["id"]).version == 4
+    assert UUID(entries["third"]["id"]).version == 4
+    assert sum("Duplicate annotation id" in r.getMessage() for r in caplog.records) == 2
+
+    # Deleting the original ID leaves both re-minted entries untouched.
+    assert ta.remove_annotation_by_id("dup-id") == 1
+    assert len(ta) == 2
+
+
+def test_legacy_only_matching_and_removal_leaves_identified_sibling() -> None:
+    """legacy_only=True ignores intervals that carry an id."""
+    ta = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#111",
+                "description": "identified",
+            },
+            {
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222",
+                "description": "legacy",
+            },
+        ]
+    )
+    all_matches = ta.find_matching_intervals(start=10, end=12, tag="shake", identity_index=None)
+    legacy_matches = ta.find_matching_intervals(
+        start=10, end=12, tag="shake", identity_index=None, legacy_only=True
+    )
+    assert len(all_matches) == 2
+    assert len(legacy_matches) == 1
+    assert (legacy_matches[0].data or {}).get("id") is None
+
+    removed = ta.remove_annotation_by_key(
+        start=10, end=12, tag="shake", identity_index=None, legacy_only=True
+    )
+    assert removed == 1
+    assert [e.get("id") for e in ta.serialize()] == ["u-1"]
