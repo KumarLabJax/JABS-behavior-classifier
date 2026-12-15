@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The Audit Labels and Sub-Types issue badges (jabs.ui.bale.bout_diagnosis) use these too.
+# recommended_action, used by the bout export, uses these too.
 # A labeled bout needs review in Audit Labels mode at or above this confusion score.
 AUDIT_CONFUSION_THRESHOLD = 0.55
 # A suggested trim or split counts only at or above this transition score.
@@ -247,3 +248,58 @@ def bout_state_key(
     ):
         return "flagged"
     return "unreviewed"
+
+
+def recommended_action(rec: BoutRecord, b_idx: int, diag: ConfusionAndOutlierResult) -> str:
+    """Return the action the bout export recommends for a bout.
+
+    Uses the same thresholds as the review queue and issue badges: for a
+    prediction, a Label Edge, a likely false positive, a stitched gap, a novel
+    bout or a confirmation; for a label, the Audit Labels checks in the badge's
+    order (likely mislabel, trim, split, borderline, outlier) or Keep.
+
+    Args:
+        rec: The bout.
+        b_idx: The bout's index into the diagnostics arrays.
+        diag: The report's diagnostics.
+
+    Returns:
+        The recommended action.
+    """
+    trim = diag.suggested_trim_bounds[b_idx]
+    split_f = diag.suggested_split_frame[b_idx]
+    if rec.source == "predicted":
+        if rec.is_label_halo:
+            side_lbl = (
+                "onset"
+                if rec.halo_side == "before"
+                else ("offset" if rec.halo_side == "after" else "bridge")
+            )
+            action = f"Label Edge ({side_lbl} halo, {rec.start_frame}-{rec.end_frame})"
+        elif (
+            diag.confusion_scores[b_idx] >= FLAGGED_CONFUSION_THRESHOLD
+            and diag.knn_disagreement[b_idx] >= 0.50
+        ):
+            action = f"Mark False Pos -> Add Neg ({rec.start_frame}-{rec.end_frame})"
+        elif rec.postproc_fragility >= 0.35:
+            action = "Split Stitched Gap"
+        elif diag.ood_scores[b_idx] >= 0.85:
+            action = "Inspect OOD Novelty"
+        else:
+            action = f"Confirm -> Add Pos ({rec.start_frame}-{rec.end_frame})"
+    else:
+        # Same rules, in the same order, as the table's Audit Labels issue badge
+        target = "Neg" if rec.is_positive else "Pos"
+        if diag.confusion_scores[b_idx] >= FLAGGED_CONFUSION_THRESHOLD:
+            action = f"Flip -> {target} (Inspect)"
+        elif trim is not None and diag.transition_scores[b_idx] >= AUDIT_TRANSITION_THRESHOLD:
+            action = f"Trim Ends -> {trim[0]}-{trim[1]}"
+        elif split_f is not None and diag.transition_scores[b_idx] >= AUDIT_TRANSITION_THRESHOLD:
+            action = f"Split @ {split_f}"
+        elif diag.confusion_scores[b_idx] >= AUDIT_CONFUSION_THRESHOLD:
+            action = f"Borderline -> Keep or Flip to {target} (Inspect)"
+        elif int(diag.outlier_votes[b_idx]) >= AUDIT_OUTLIER_VOTES:
+            action = f"Inspect Outlier ({int(diag.outlier_votes[b_idx])}/5 votes)"
+        else:
+            action = "Keep (Clean)"
+    return action
