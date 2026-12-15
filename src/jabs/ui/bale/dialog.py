@@ -161,18 +161,31 @@ from .display_labels import plural as _plural
 from .display_labels import short_feature_label as _short_feature_label
 from .display_labels import short_video_name as _short_video_name
 from .map_view import (
+    bout_hover_tip,
     clamp_zoom_limits,
+    empty_map_message,
     finite_point_indices,
     indices_in_box,
     indices_in_polygon,
     lasso_polygon,
+    map_title,
     names_in_box,
     names_in_polygon,
+    padded_bounds,
+    top_cage_groups,
+    video_scatter_limits,
     video_selection_note,
     zoom_about,
     zoom_step_anchor,
 )
 from .menu_help import MenuHoverHelpController
+from .plot_layout import (
+    MAP_LEGEND_COLUMNS,
+    TIMELINE_LEGEND_COLUMNS,
+    legend_grid,
+    video_timeline_xlabel,
+)
+from .plot_layout import video_ethogram_target_height as _video_ethogram_target_height
 from .theme import (
     AMBER_ACCENT,
     AMBER_TEXT,
@@ -886,12 +899,7 @@ def _place_outside_top_legend(
             pad=8.0,
         )
         return
-    n_items = len(labels)
-    max_len = max((len(lbl) for lbl in labels), default=12)
-    col_w_in = max(1.15, 0.42 + 0.062 * max_len)
-    avail_w_in = max(2.2, float(fig_w_in) - 0.35)
-    leg_ncol = max(1, min(n_items, int(avail_w_in // col_w_in)))
-    leg_rows = (n_items + leg_ncol - 1) // leg_ncol
+    leg_ncol, leg_rows = legend_grid(labels, fig_w_in, MAP_LEGEND_COLUMNS)
     title_pad = 8.0 + 13.5 * leg_rows
     ax.set_title(
         title_text,
@@ -917,19 +925,6 @@ def _place_outside_top_legend(
     )
 
 
-def _video_ethogram_target_height(n_animals: int, leg_rows: int) -> int:
-    """Compute a landscape-proportioned maximum pixel height for the Videos-mode ethogram.
-
-    Args:
-        n_animals: Number of animal lanes displayed on the ethogram.
-        leg_rows: Number of wrapped legend rows above the tracks.
-
-    Returns:
-        Clamped canvas height in logical pixels (`168..320`).
-    """
-    return max(168, min(320, 68 + max(1, int(n_animals)) * 36 + 17 * max(0, int(leg_rows))))
-
-
 def _place_video_timeline_legend(ax: Any, fig_w_in: float) -> tuple[float, int]:
     """Wrap the Videos-mode ethogram legend cleanly above `ax` without shrinking axes width.
 
@@ -946,12 +941,7 @@ def _place_video_timeline_legend(ax: Any, fig_w_in: float) -> tuple[float, int]:
     handles, labels = ax.get_legend_handles_labels()
     if not labels:
         return 0.0, 0
-    n_items = len(labels)
-    max_len = max((len(lbl) for lbl in labels), default=12)
-    col_w_in = max(0.90, 0.40 + 0.056 * max_len)
-    avail_w_in = max(1.4, float(fig_w_in) - 0.24)
-    leg_ncol = max(1, min(n_items, int(avail_w_in // col_w_in)))
-    leg_rows = (n_items + leg_ncol - 1) // leg_ncol
+    leg_ncol, leg_rows = legend_grid(labels, fig_w_in, TIMELINE_LEGEND_COLUMNS)
     leg = ax.legend(
         handles,
         labels,
@@ -987,13 +977,7 @@ def _apply_video_timeline_xlabel(
         fig_w_in: Available logical figure width in inches.
         fps: Video frame rate used to convert frame indices into seconds.
     """
-    dur_s = frames_to_seconds(max_f, fps)
-    if float(fig_w_in) < 3.4:
-        lbl = f"Frame (0\u2013{max_f}, {dur_s:.0f}s \u2022 scrub)"
-        fs = 8.5
-    else:
-        lbl = f"Frame (0\u2013{max_f} = {dur_s:.0f}s \u2022 click to scrub)"
-        fs = 8.8
+    lbl, fs = video_timeline_xlabel(max_f, fig_w_in, fps=fps)
     ax.set_xlabel(lbl, fontsize=fs, fontweight="regular", color=INK_SECONDARY)
 
 
@@ -6774,45 +6758,24 @@ class BaleDialog(QtWidgets.QDialog):
                 if self._scatter_view_limits is not None:
                     ax.set_xlim(self._scatter_view_limits[0])
                     ax.set_ylim(self._scatter_view_limits[1])
-                if base_eligible:
-                    empty_msg = "No bouts match the active filter."
-                else:
-                    cache_notice = self._skipped_cache_notice(self._report)
-                    if cache_notice:
-                        scope_lbl = self._active_scope_label() or "this view"
-                        empty_msg = f"No bouts loaded for {scope_lbl}.\n{cache_notice}."
-                    else:
-                        empty_msg = "No mappable arena pose coordinates for this view."
             else:
                 if base_eligible:
-                    bc = all_coords[np.asarray(base_eligible, dtype=np.int32)]
-                    x_min, x_max = float(np.nanmin(bc[:, 0])), float(np.nanmax(bc[:, 0]))
-                    y_min, y_max = float(np.nanmin(bc[:, 1])), float(np.nanmax(bc[:, 1]))
-                    px = 0.05 * (x_max - x_min) if (x_max - x_min) > 1e-6 else 1.0
-                    py = 0.05 * (y_max - y_min) if (y_max - y_min) > 1e-6 else 1.0
-                    def_xlim = (x_min - px, x_max + px)
-                    def_ylim = (y_min - py, y_max + py)
+                    def_xlim, def_ylim = padded_bounds(
+                        all_coords[np.asarray(base_eligible, dtype=np.int32)]
+                    )
                     ax.set_xlim(def_xlim)
                     ax.set_ylim(def_ylim)
                     self._scatter_default_limits = (def_xlim, def_ylim)
                     if self._scatter_view_limits is not None:
                         ax.set_xlim(self._scatter_view_limits[0])
                         ax.set_ylim(self._scatter_view_limits[1])
-                if self._mode == "predict" and not base_eligible:
-                    scope_lbl = self._active_scope_label()
-                    empty_msg = (
-                        f"No predicted {scope_lbl} bouts to review.\n"
-                        f"0 unannotated predicted bouts found for {scope_lbl} in jabs/predictions/*.h5."
-                    )
-                elif base_eligible:
-                    empty_msg = "No bouts match the active filter."
-                else:
-                    cache_notice = self._skipped_cache_notice(self._report)
-                    if cache_notice:
-                        scope_lbl = self._active_scope_label() or "this view"
-                        empty_msg = f"No bouts loaded for {scope_lbl}.\n{cache_notice}."
-                    else:
-                        empty_msg = "No bouts to display for this view."
+            empty_msg = empty_map_message(
+                is_spatial=is_spatial,
+                mode=self._mode,
+                has_eligible=bool(base_eligible),
+                scope_label=self._active_scope_label(),
+                cache_notice=self._skipped_cache_notice(self._report),
+            )
             self._sync_zoom_reset_button()
             if is_spatial:
                 ax.set_xlabel("")
@@ -7025,13 +6988,7 @@ class BaleDialog(QtWidgets.QDialog):
             cage_for_loc = [
                 _short_video_name(records[gi].video).split(" • ")[0] for gi in vis_indices
             ]
-            cage_counts: dict[str, int] = {}
-            for cg in cage_for_loc:
-                cage_counts[cg] = cage_counts.get(cg, 0) + 1
-            ranked_cages = [
-                cg for cg, _ in sorted(cage_counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            ]
-            top_cages = ranked_cages[:7] if len(ranked_cages) > 8 else ranked_cages
+            top_cages = top_cage_groups(cage_for_loc)
             top_set = set(top_cages)
             for v_idx, cage_lbl in enumerate(top_cages):
                 loc = [k for k, cg in enumerate(cage_for_loc) if cg == cage_lbl]
@@ -7151,14 +7108,11 @@ class BaleDialog(QtWidgets.QDialog):
             ax.set_ylim(h_bound, 0.0)
             ax.set_aspect("equal", adjustable="box")
         elif base_eligible:
-            base_arr = np.asarray(base_eligible, dtype=np.int32)
-            base_c = all_coords[base_arr]
-            x_min, x_max = float(np.nanmin(base_c[:, 0])), float(np.nanmax(base_c[:, 0]))
-            y_min, y_max = float(np.nanmin(base_c[:, 1])), float(np.nanmax(base_c[:, 1]))
-            px = 0.05 * (x_max - x_min) if (x_max - x_min) > 1e-6 else 1.0
-            py = 0.05 * (y_max - y_min) if (y_max - y_min) > 1e-6 else 1.0
-            ax.set_xlim(x_min - px, x_max + px)
-            ax.set_ylim(y_min - py, y_max + py)
+            full_xlim, full_ylim = padded_bounds(
+                all_coords[np.asarray(base_eligible, dtype=np.int32)]
+            )
+            ax.set_xlim(*full_xlim)
+            ax.set_ylim(*full_ylim)
 
         # Capture full-view bounds, then re-apply persistent user zoom if active
         def_xlim = tuple(float(v) for v in ax.get_xlim())
@@ -7169,33 +7123,24 @@ class BaleDialog(QtWidgets.QDialog):
             ax.set_ylim(self._scatter_view_limits[1])
         self._sync_zoom_reset_button()
 
-        zoom_tag = " [Zoomed]" if self._scatter_view_limits else ""
         has_active_filter = bool(
             self._has_active_category_filter()
             or self._lasso_selected_indices
             or self.search_input.text().strip()
             or self.sync_plot_to_queue_tab_action.isChecked()
         )
-        filt_cnt_tag = (
-            f" [{len(vis_indices)}/{len(base_eligible)}]"
-            if (has_active_filter and len(vis_indices) != len(base_eligible))
-            else ""
+        title_txt = map_title(
+            is_spatial=is_spatial,
+            mode=self._mode,
+            n_visible=len(vis_indices),
+            n_eligible=len(base_eligible),
+            n_tab_total=len(self._mode_eligible_indices()) if is_spatial else 0,
+            has_active_filter=has_active_filter,
+            zoomed=bool(self._scatter_view_limits),
+            has_backdrop=bool(backdrop_indices),
+            optimal_k=emb.optimal_k,
+            lens_label=self.subtypes_lens_combo.currentText(),
         )
-        pred_subtitle = "Predicted + Labeled" if backdrop_indices else "Predicted only"
-        lens_lbl = self.subtypes_lens_combo.currentText()
-        if is_spatial:
-            tab_total = len(self._mode_eligible_indices())
-            if has_active_filter and len(vis_indices) != len(base_eligible):
-                title_txt = f"Cage Map ({len(vis_indices)}/{len(base_eligible)}){zoom_tag}"
-            else:
-                title_txt = f"Cage Map ({len(base_eligible)}/{tab_total} mapped){zoom_tag}"
-        else:
-            mode_titles = {
-                "audit": f"Similarity Map{filt_cnt_tag}{zoom_tag}",
-                "predict": f"Predictions Map ({pred_subtitle}){filt_cnt_tag}{zoom_tag}",
-                "subtypes": f"Movement Groups ({emb.optimal_k} - {lens_lbl}){filt_cnt_tag}{zoom_tag}",
-            }
-            title_txt = mode_titles[self._mode]
         if is_spatial:
             ax.set_xlabel("")
             ax.set_ylabel("")
@@ -7227,29 +7172,20 @@ class BaleDialog(QtWidgets.QDialog):
             visible=show_legend,
         )
 
-        if is_spatial:
-            sp = self._report.spatial
-            assert sp is not None
-            hover_tips = [
-                f"#{records[gi].bout_id} • {records[gi].class_name} ({records[gi].source})\n"
-                f"{_short_video_name(records[gi].video)} • {self._animal_display_text(records[gi].video, records[gi].identity)} • "
-                f"{records[gi].start_frame}\u2013{records[gi].end_frame}\n"
-                f"Arena: ({all_coords[gi, 0]:.2f}, {all_coords[gi, 1]:.2f})"
-                if sp.normalized
-                else f"#{records[gi].bout_id} • {records[gi].class_name} ({records[gi].source})\n"
-                f"{_short_video_name(records[gi].video)} • {self._animal_display_text(records[gi].video, records[gi].identity)} • "
-                f"{records[gi].start_frame}\u2013{records[gi].end_frame}\n"
-                f"Arena: ({all_coords[gi, 0]:.0f}, {all_coords[gi, 1]:.0f}) px • {self._describe_bout_issue(gi)[0]}"
-                for gi in vis_indices
-            ]
-        else:
-            hover_tips = [
-                f"#{records[gi].bout_id} • {records[gi].class_name} ({records[gi].source})\n"
-                f"{_short_video_name(records[gi].video)} • {self._animal_display_text(records[gi].video, records[gi].identity)} • "
-                f"{records[gi].start_frame}\u2013{records[gi].end_frame}\n"
-                f"{self._describe_bout_issue(gi)[0]}"
-                for gi in vis_indices
-            ]
+        normalized_arena = bool(
+            is_spatial and self._report.spatial is not None and self._report.spatial.normalized
+        )
+        hover_tips = [
+            bout_hover_tip(
+                records[gi],
+                short_name=_short_video_name(records[gi].video),
+                animal_text=self._animal_display_text(records[gi].video, records[gi].identity),
+                arena_xy=(all_coords[gi, 0], all_coords[gi, 1]) if is_spatial else None,
+                normalized_arena=normalized_arena,
+                issue_badge=None if normalized_arena else self._describe_bout_issue(gi)[0],
+            )
+            for gi in vis_indices
+        ]
         self.scatter_canvas.set_pick_points(coords, vis_arr, hover_tips)
         self.scatter_canvas.mark_layout_dirty()
         self.scatter_canvas.draw_idle()
@@ -12114,12 +12050,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._video_scatter_coords = coords
         self._video_scatter_names = names
 
-        max_x = float(np.max(coords[:, 0])) if len(coords) else 1.0
-        max_y = float(np.max(coords[:, 1])) if len(coords) else 1.0
-        xlim_lo = -max(0.6, 0.05 * max(max_x, 4.0))
-        xlim_hi = max(3.0, max_x * 1.12)
-        ylim_lo = -max(0.5, 0.06 * max(max_y, 5.0))
-        ylim_hi = max(4.0, max_y * 1.14)
+        (xlim_lo, xlim_hi), (ylim_lo, ylim_hi) = video_scatter_limits(coords)
 
         # Cohort E1 P90 reference lines with subtle direct "P90" labels
         thr = self._video_report.thresholds or {}

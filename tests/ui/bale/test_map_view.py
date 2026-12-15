@@ -3,14 +3,21 @@
 import numpy as np
 import pytest
 
+from jabs.bale.models import BoutRecord
 from jabs.ui.bale.map_view import (
+    bout_hover_tip,
     clamp_zoom_limits,
+    empty_map_message,
     finite_point_indices,
     indices_in_box,
     indices_in_polygon,
     lasso_polygon,
+    map_title,
     names_in_box,
     names_in_polygon,
+    padded_bounds,
+    top_cage_groups,
+    video_scatter_limits,
     video_selection_note,
     zoom_about,
     zoom_step_anchor,
@@ -117,3 +124,125 @@ def test_names_in_box_and_polygon() -> None:
 def test_video_selection_note(relaxed: str, expected: str) -> None:
     """The note says which filters a map selection loosened."""
     assert video_selection_note(relaxed) == expected
+
+
+def test_padded_bounds() -> None:
+    """The full view pads the points by 5%, or by 1 when a range is flat; NaN is ignored."""
+    coords = np.array([[0.0, 2.0], [10.0, 2.0], [np.nan, 2.0]])
+    assert padded_bounds(coords) == ((-0.5, 10.5), (1.0, 3.0))
+
+
+def test_video_scatter_limits() -> None:
+    """The Videos map leaves headroom, with minimum sizes for small values."""
+    assert video_scatter_limits(np.array([[0.0, 0.0]])) == ((-0.6, 3.0), (-0.5, 4.0))
+    (x0, x1), (y0, y1) = video_scatter_limits(np.array([[100.0, 50.0], [3.0, 1.0]]))
+    assert (x0, x1) == pytest.approx((-5.0, 112.0))
+    assert (y0, y1) == pytest.approx((-3.0, 57.0))
+
+
+def test_top_cage_groups() -> None:
+    """Up to 8 cages all get colors; beyond that the 7 largest do, ties by name."""
+    assert top_cage_groups(["b", "a", "b"]) == ["b", "a"]
+    cages = [f"c{i}" for i in range(9) for _ in range(9 - i)] + ["c8x"]
+    assert top_cage_groups(cages) == ["c0", "c1", "c2", "c3", "c4", "c5", "c6"]
+    eight = [f"c{i}" for i in range(8)]
+    assert top_cage_groups(eight) == eight
+
+
+@pytest.mark.parametrize(
+    ("kw", "expected"),
+    [
+        ({"has_eligible": True}, "No bouts match the active filter."),
+        ({"mode": "predict", "scope_label": "Grooming"}, "No predicted Grooming bouts to review."),
+        ({"cache_notice": "2 tracks have out-of-date features"}, "No bouts loaded for this view."),
+        ({}, "No bouts to display for this view."),
+        ({"is_spatial": True}, "No mappable arena pose coordinates for this view."),
+        (
+            {"is_spatial": True, "mode": "predict"},
+            "No mappable arena pose coordinates for this view.",
+        ),
+    ],
+    ids=[
+        "filtered",
+        "no-predictions",
+        "skipped-tracks",
+        "nothing",
+        "cage-map",
+        "cage-map-predict",
+    ],
+)
+def test_empty_map_message(kw: dict, expected: str) -> None:
+    """The empty map explains why it is empty."""
+    args: dict = {
+        "is_spatial": False,
+        "mode": "audit",
+        "has_eligible": False,
+        "scope_label": "",
+        "cache_notice": None,
+    }
+    args.update(kw)
+    assert empty_map_message(**args).split("\n")[0] == expected
+
+
+def _title(**kw: object) -> str:
+    """Call ``map_title`` with an unfiltered, unzoomed Similarity Map of 10 bouts."""
+    args: dict = {
+        "is_spatial": False,
+        "mode": "audit",
+        "n_visible": 10,
+        "n_eligible": 10,
+        "n_tab_total": 12,
+        "has_active_filter": False,
+        "zoomed": False,
+        "has_backdrop": False,
+        "optimal_k": 4,
+        "lens_label": "Intrinsic",
+    }
+    args.update(kw)
+    return map_title(**args)
+
+
+def test_map_title() -> None:
+    """Titles name the map, count filtered bouts and mark zoom."""
+    assert _title() == "Similarity Map"
+    assert _title(n_visible=4, has_active_filter=True, zoomed=True) == (
+        "Similarity Map [4/10] [Zoomed]"
+    )
+    assert _title(n_visible=4) == "Similarity Map"
+    assert _title(mode="predict", has_backdrop=True) == "Predictions Map (Predicted + Labeled)"
+    assert _title(mode="predict") == "Predictions Map (Predicted only)"
+    assert _title(mode="subtypes") == "Movement Groups (4 - Intrinsic)"
+    assert _title(is_spatial=True) == "Cage Map (10/12 mapped)"
+    assert _title(is_spatial=True, n_visible=4, has_active_filter=True) == "Cage Map (4/10)"
+
+
+def test_bout_hover_tip() -> None:
+    """A tip names the bout, then its arena position and/or issue."""
+    rec = BoutRecord(
+        bout_id=7,
+        source="labeled",
+        video="v.mp4",
+        identity=0,
+        behavior="Grooming",
+        class_name="Grooming",
+        is_positive=True,
+        start_frame=10,
+        end_frame=20,
+        duration_frames=11,
+    )
+    kw: dict = {"short_name": "v", "animal_text": "Mouse A"}
+    head = "#7 • Grooming (labeled)\nv • Mouse A • 10\u201320\n"
+    assert (
+        bout_hover_tip(rec, **kw, arena_xy=None, normalized_arena=False, issue_badge="Clean")
+        == head + "Clean"
+    )
+    assert (
+        bout_hover_tip(rec, **kw, arena_xy=(0.125, 0.5), normalized_arena=True, issue_badge=None)
+        == head + "Arena: (0.12, 0.50)"
+    )
+    assert (
+        bout_hover_tip(
+            rec, **kw, arena_xy=(10.4, 20.6), normalized_arena=False, issue_badge="Clean"
+        )
+        == head + "Arena: (10, 21) px • Clean"
+    )
