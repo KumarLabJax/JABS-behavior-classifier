@@ -10,13 +10,14 @@ import numpy as np
 import numpy.typing as npt
 import shapely
 
+from jabs.core.constants import DEFAULT_FPS as CORE_DEFAULT_FPS
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import contiguous_true_runs
 
 logger = logging.getLogger(__name__)
 
 # Nominal frame rate (frames per second) used when pose metadata omits a valid fps.
-DEFAULT_FPS: float = 30.0
+DEFAULT_FPS: float = float(CORE_DEFAULT_FPS)
 # Maximum missing-pose gap (seconds) bridged by linear interpolation.
 MAX_INTERPOLATE_GAP_SECONDS: float = 0.5
 # Centered median filter duration (seconds) for rejecting 1-2 frame pose spikes.

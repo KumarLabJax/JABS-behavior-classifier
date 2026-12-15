@@ -24,5 +24,8 @@ POSTPROCESSING_KEY = "postprocessing"
 # when true, cross-validation also reports metrics with the postprocessing pipeline applied
 EVALUATE_POSTPROCESSING_IN_CV_KEY = "evaluate_postprocessing_in_cv"
 
+# frame rate assumed for a video or pose file that does not record one
+DEFAULT_FPS = 30
+
 # reserved behavior name used in multi-class mode to store explicit negative labels
 MULTICLASS_NONE_BEHAVIOR = "None"

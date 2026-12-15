@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import DEFAULT_FPS, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.pose_estimation.discovery import is_unified_pose_file
@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VIDEO_FPS: float = 30.0
+DEFAULT_VIDEO_FPS: float = float(DEFAULT_FPS)
 
 
 @dataclass(frozen=True)
