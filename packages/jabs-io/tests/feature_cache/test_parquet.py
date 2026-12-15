@@ -6,6 +6,7 @@ import json
 
 import numpy as np
 import numpy.typing as npt
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -469,3 +470,93 @@ def test_parquet_converter_revision_must_match(
     else:
         with pytest.raises(PoseHashException):
             reader.read_per_frame(identity_dir)
+
+
+# ---------------------------------------------------------------------------
+# Partial column reads
+# ---------------------------------------------------------------------------
+
+
+def test_parquet_read_per_frame_columns(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """Only the selected columns are read, in order, with the frame-valid mask."""
+    rng = np.random.default_rng(5)
+    identity_dir = tmp_path / "identity_0"
+    data = _per_frame_data(rng, with_aux=True)
+    writer.write_per_frame(identity_dir, _metadata(avg_wall_length=10.0), data)
+
+    seen: list[str] = []
+
+    def select(all_cols: list[str]) -> list[str]:
+        seen.extend(all_cols)
+        return ["mod feat_3", "mod feat_1"]
+
+    features, frame_valid, columns = reader.read_per_frame_columns(identity_dir, select)
+
+    assert "_jabs_frame_valid" in seen and "mod feat_0" in seen
+    assert columns == ["mod feat_3", "mod feat_1"]
+    assert features.dtype == np.float32
+    assert features.shape == (_N_FRAMES, 2)
+    np.testing.assert_array_almost_equal(features[:, 0], data.features["mod feat_3"], decimal=5)
+    np.testing.assert_array_almost_equal(features[:, 1], data.features["mod feat_1"], decimal=5)
+    np.testing.assert_array_equal(frame_valid, data.frame_valid > 0)
+    assert frame_valid.dtype == np.bool_
+
+
+def test_parquet_read_per_frame_columns_keeps_nan(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """NaN feature values are returned as is; the caller decides how to treat them."""
+    rng = np.random.default_rng(6)
+    identity_dir = tmp_path / "identity_0"
+    data = _per_frame_data(rng)
+    data.features["mod feat_0"][3] = np.nan
+    writer.write_per_frame(identity_dir, _metadata(), data)
+
+    features, _, _ = reader.read_per_frame_columns(identity_dir, lambda cols: ["mod feat_0"])
+
+    assert np.isnan(features[3, 0])
+
+
+def test_parquet_read_per_frame_columns_none_selected(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """Selecting no columns returns an empty feature array with one row per frame."""
+    rng = np.random.default_rng(7)
+    identity_dir = tmp_path / "identity_0"
+    writer.write_per_frame(identity_dir, _metadata(), _per_frame_data(rng))
+
+    features, frame_valid, columns = reader.read_per_frame_columns(identity_dir, lambda cols: [])
+
+    assert features.shape == (_N_FRAMES, 0)
+    assert frame_valid.shape == (_N_FRAMES,)
+    assert columns == []
+
+
+def test_parquet_read_per_frame_columns_without_frame_valid(
+    tmp_path, reader: ParquetFeatureCacheReader
+) -> None:
+    """A per-frame file without the frame-valid column treats every frame as valid."""
+    identity_dir = tmp_path / "identity_0"
+    identity_dir.mkdir()
+    pq.write_table(pa.table({"mod feat_0": [1.0, 2.0, 3.0]}), identity_dir / "per_frame.parquet")
+
+    features, frame_valid, _ = reader.read_per_frame_columns(identity_dir, lambda cols: cols)
+
+    np.testing.assert_array_equal(features[:, 0], [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(frame_valid, [True, True, True])
+
+
+def test_parquet_read_per_frame_columns_does_not_delete_on_error(
+    tmp_path, reader: ParquetFeatureCacheReader
+) -> None:
+    """An unreadable file raises and is left in place, unlike read_per_frame."""
+    identity_dir = tmp_path / "identity_0"
+    identity_dir.mkdir()
+    bad = identity_dir / "per_frame.parquet"
+    bad.write_bytes(b"not parquet")
+
+    with pytest.raises(pa.ArrowException):
+        reader.read_per_frame_columns(identity_dir, lambda cols: cols)
+    assert bad.exists()
