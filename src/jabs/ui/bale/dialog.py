@@ -123,6 +123,7 @@ from jabs.bale.triage import (
     bout_state_key,
 )
 from jabs.bale.triage_keys import TriageKey, triage_key_edit
+from jabs.bale.video_seen import pinned_videos_to_drop, update_videos_seen
 from jabs.behavior_search import SearchHit
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
@@ -226,6 +227,16 @@ from .video_filters import (
     video_filter_relaxation,
     video_filter_summary,
 )
+from .video_inspector import (
+    NO_MATCH_DETAIL,
+    NO_MATCH_META,
+    NO_MATCH_SUMMARY,
+    NO_MATCH_TITLE,
+    inspect_predictions_tooltip,
+    video_card_meta,
+    video_diagnosis_text,
+)
+from .video_navigation import focal_clip_end, timeline_click_target, video_seek_target
 from .video_table import video_row_cells
 from .widgets import (
     ActiveFilterChipsBar,
@@ -11544,9 +11555,9 @@ class BaleDialog(QtWidgets.QDialog):
         """Drop previously opened Seen videos from ``To Do`` once selection moves away."""
         if self._is_closing or not self._video_unseen_only or not self._pinned_todo_video_names:
             return
-        keep_base = Path(self._selected_video_name).name if self._selected_video_name else ""
-        seen_set = self._seen_videos_set()
-        to_remove = {b for b in self._pinned_todo_video_names if b != keep_base and b in seen_set}
+        to_remove = pinned_videos_to_drop(
+            self._pinned_todo_video_names, self._selected_video_name, self._seen_videos_set()
+        )
         if not to_remove:
             return
         self._pinned_todo_video_names -= to_remove
@@ -11574,37 +11585,19 @@ class BaleDialog(QtWidgets.QDialog):
             return
 
         seen_set = self._seen_videos_set()
-        targets: list[str] = []
-        bases: set[str] = set()
-        store_changed = False
-        pin_added = False
-
-        for vname in sorted(set(video_names)):
-            base = Path(str(vname)).name
-            if not base:
-                continue
-            rec = self._get_video_record(vname)
-            canonical_name = rec.video if rec is not None else str(vname)
-            targets.append(canonical_name)
-            bases.add(base)
-            already_seen = base in seen_set
-            if seen:
-                if not already_seen:
-                    self._examined_store.mark_video(base, beh, persist=False)
-                    seen_set.add(base)
-                    store_changed = True
-                if self._video_unseen_only and pin_if_todo:
-                    if base not in self._pinned_todo_video_names:
-                        self._pinned_todo_video_names.add(base)
-                        pin_added = True
-                else:
-                    self._pinned_todo_video_names.discard(base)
-            else:
-                if already_seen:
-                    self._examined_store.unmark_video(base, beh, persist=False)
-                    seen_set.discard(base)
-                    store_changed = True
-                self._pinned_todo_video_names.discard(base)
+        update = update_videos_seen(
+            video_names,
+            seen=seen,
+            pin_if_todo=pin_if_todo,
+            unseen_only=self._video_unseen_only,
+            behavior=beh,
+            store=self._examined_store,
+            seen_set=seen_set,
+            pinned=self._pinned_todo_video_names,
+            canonical_name=self._canonical_video_name,
+        )
+        targets, bases = update.targets, update.bases
+        store_changed, pin_added = update.store_changed, update.pin_added
 
         if not targets:
             return
@@ -11644,6 +11637,11 @@ class BaleDialog(QtWidgets.QDialog):
             self.status_summary_label.setText(
                 status_template.format(count=len(targets), video=first_short)
             )
+
+    def _canonical_video_name(self, video_name: str) -> str:
+        """Return ``video_name`` as the video report lists it, or unchanged if it is not listed."""
+        rec = self._get_video_record(video_name)
+        return rec.video if rec is not None else str(video_name)
 
     def _mark_video_seen(self, video_name: str, *, pin_if_todo: bool = True) -> None:
         """Persist ``video_name`` as Seen if not already marked and refresh UI in-place."""
@@ -12338,17 +12336,13 @@ class BaleDialog(QtWidgets.QDialog):
     def _update_video_inspector_card(self) -> None:
         rec = self._get_video_record(self._selected_video_name)
         if rec is None or self._video_report is None:
-            self.card_title_lbl.setText("No videos match current filter")
-            self.card_meta_lbl.setText("Choose 'All Videos', uncheck 'To Do', or clear search")
+            self.card_title_lbl.setText(NO_MATCH_TITLE)
+            self.card_meta_lbl.setText(NO_MATCH_META)
             self.card_tags_lbl.setVisible(False)
             self.card_tags_lbl.setText("")
             self.card_tags_lbl.setToolTip("")
-            self.diagnosis_summary_lbl.setText("No videos match filter")
-            detail_txt = (
-                "Zero videos match the active filter. Switch to 'All Videos' above, "
-                "uncheck 'To Do', or uncheck 'Unlabeled Only' to inspect the full project."
-            )
-            self.diagnosis_lbl.setText(detail_txt)
+            self.diagnosis_summary_lbl.setText(NO_MATCH_SUMMARY)
+            self.diagnosis_lbl.setText(NO_MATCH_DETAIL)
             self.diagnosis_details_btn.setVisible(True)
             self.diagnosis_details_btn.blockSignals(True)
             self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
@@ -12375,10 +12369,6 @@ class BaleDialog(QtWidgets.QDialog):
             return
 
         src = self._video_source
-        f_cnt = rec.active_frames(src)
-        pct = rec.active_pct(src)
-        b_cnt = rec.active_bouts(src)
-        max_b = rec.active_max_bout(src)
         focal = rec.focal_event_for(
             self._video_preset, src, active_tags=self._selected_video_tag_filters
         )
@@ -12386,10 +12376,7 @@ class BaleDialog(QtWidgets.QDialog):
         vid_fps = self._video_fps(rec.video)
         self.card_title_lbl.setText(_short_video_name(rec.video))
         self.card_title_lbl.setToolTip(rec.video)
-        self.card_meta_lbl.setText(
-            f"{f_cnt:,}f ({pct:.1f}% • {frames_to_seconds(f_cnt, vid_fps):.1f}s)  •  {_plural(b_cnt, 'bout')}  •  "
-            f"Max {max_b}f ({frames_to_seconds(max_b, vid_fps):.1f}s)  •  {_plural(rec.n_animals, 'animal')}"
-        )
+        self.card_meta_lbl.setText(video_card_meta(rec, source=src, fps=vid_fps))
         self.card_meta_lbl.setToolTip(rec.video)
         if rec.comment_annotations:
             compact_tags, multi_tags = format_comment_summary(rec.comment_annotations)
@@ -12402,58 +12389,6 @@ class BaleDialog(QtWidgets.QDialog):
             self.card_tags_lbl.setText("")
             self.card_tags_lbl.setToolTip("")
 
-        # Build crisp 2-line plain-English summary (Line 1: signals; Line 2: labels & focal jump)
-        line1_parts: list[str] = []
-        if f_cnt == 0 and b_cnt == 0:
-            if rec.pred_low_conf_none_spans > 0:
-                line1_parts.append(
-                    f"Zero behavior • {_plural(rec.pred_low_conf_none_spans, 'near-miss span')} "
-                    f"({frames_to_seconds(rec.pred_low_conf_none_frames, vid_fps):.1f}s) may hide missed bouts"
-                )
-            elif rec.has_predictions and math.isfinite(rec.pred_mean_none_prob):
-                line1_parts.append(
-                    f"Zero behavior • {rec.pred_mean_none_prob * 100:.1f}% Not-Behavior conf "
-                    f"({rec.valid_frames:,} valid frames)"
-                )
-            else:
-                line1_parts.append("Zero behavior frames and 0 bouts recorded")
-        else:
-            if rec.has_predictions and math.isfinite(rec.pred_mean_prob):
-                line1_parts.append(
-                    f"Pred conf {rec.pred_mean_prob * 100:.0f}% ({rec.pred_bouts_per_min:.1f} bouts/min)"
-                )
-            if rec.pred_low_conf_pos_bouts > 0:
-                line1_parts.append(
-                    f"Uncertain: {rec.pred_low_conf_pos_bouts} bouts (min {rec.pred_min_bout_prob:.2f})"
-                )
-            if rec.pred_low_conf_none_spans > 0:
-                line1_parts.append(
-                    f"Possible misses: {rec.pred_low_conf_none_spans} spans "
-                    f"({frames_to_seconds(rec.pred_low_conf_none_frames, vid_fps):.1f}s)"
-                )
-            if rec.pred_postproc_fragility >= 0.35:
-                line1_parts.append(
-                    f"Filter shift: {rec.pred_postproc_fragility * 100:.0f}% raw vs smoothed"
-                )
-            if math.isfinite(rec.pred_chiral_asymmetry) and rec.pred_chiral_asymmetry >= 0.70:
-                line1_parts.append(f"Left/right skew {rec.pred_chiral_asymmetry * 100:.0f}%")
-
-        if rec.has_labels:
-            cv_part = (
-                f" ({_plural(rec.label_dual_class_tracks, 'CV track')})"
-                if rec.label_dual_class_tracks > 0
-                else ""
-            )
-            lbl_summary = f"Labels: {rec.label_pos_bouts}+ / {rec.label_neg_bouts}\u2212{cv_part}"
-        else:
-            lbl_summary = "Unlabeled"
-        focal_summary = (
-            f"Focal: {self._animal_display_text(rec.video, focal.identity)} "
-            f"@ frame {focal.start_frame} ({focal.reason})"
-        )
-        line1 = " • ".join(line1_parts) if line1_parts else "Whole-video summary ready"
-        line2 = f"{lbl_summary}  •  {focal_summary}"
-
         bkt_sev = _VIDEO_BUCKET_SEVERITY.get(rec.primary_bucket, "info")
         sev_style = ISSUE_SEVERITY_STYLES[bkt_sev]
         self._inspector_card.set_diagnosis_severity(bkt_sev)
@@ -12462,10 +12397,16 @@ class BaleDialog(QtWidgets.QDialog):
             "border: none; background: transparent;"
         )
         self.diagnosis_summary_lbl.setText(_display_video_bucket(rec.primary_bucket))
-        diag_text = f"{line1}\n{line2}"
-        if multi_tags:
-            diag_text = f"{diag_text}\nComments / #Tags:\n{multi_tags}"
-        self.diagnosis_lbl.setText(diag_text)
+        self.diagnosis_lbl.setText(
+            video_diagnosis_text(
+                rec,
+                source=src,
+                fps=vid_fps,
+                focal=focal,
+                focal_animal=self._animal_display_text(rec.video, focal.identity),
+                comment_tags=multi_tags,
+            )
+        )
         self.diagnosis_details_btn.setVisible(True)
         self.diagnosis_details_btn.blockSignals(True)
         self.diagnosis_details_btn.setChecked(self._diagnosis_details_expanded)
@@ -12485,14 +12426,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_open_btn.setEnabled(has_cw)
         self.video_open_start_btn.setEnabled(has_cw)
         self.video_inspect_preds_btn.setEnabled(rec.unlabeled_pred_bouts > 0)
-        if rec.pred_bout_count > 0 and rec.unlabeled_pred_bouts == 0:
-            self.video_inspect_preds_btn.setToolTip(
-                "All predicted bouts in this video are already labeled (inspect on the Labels tab)"
-            )
-        else:
-            self.video_inspect_preds_btn.setToolTip(
-                "Filter the Predictions tab to inspect predicted bouts in this video"
-            )
+        self.video_inspect_preds_btn.setToolTip(inspect_predictions_tooltip(rec))
         self.video_inspect_labels_btn.setEnabled(rec.has_labels)
         self._sync_video_seen_button()
 
@@ -12713,14 +12647,10 @@ class BaleDialog(QtWidgets.QDialog):
         rec = self._get_video_record(self._selected_video_name)
         if rec is None:
             return
-        max_f = max(1, (rec.max_track_frames or 1800) - 1)
-        target_f = max(0, min(round(x_frame), max_f))
+        target_f, clicked_ident = timeline_click_target(
+            rec, x_frame, y_val, self._insp_video_idents
+        )
         self._video_scrubbed_frame = target_f
-
-        clicked_ident: int | None = None
-        if y_val is not None and math.isfinite(y_val) and self._insp_video_idents:
-            lane_i = max(0, min(round(y_val), len(self._insp_video_idents) - 1))
-            clicked_ident = int(self._insp_video_idents[lane_i])
         self._video_scrubbed_identity = clicked_ident
 
         if self._central_widget is not None:
@@ -12797,30 +12727,17 @@ class BaleDialog(QtWidgets.QDialog):
         beh_target = self._selected_single_behavior() or (
             self._video_report.behavior if self._video_report is not None else ""
         )
-        ident = (
-            int(target_identity)
-            if target_identity is not None
-            else (0 if frame_zero else int(focal.identity))
-        )
-        start_f = (
-            int(target_frame)
-            if target_frame is not None
-            else (0 if frame_zero else int(focal.start_frame))
-        )
-        end_f = (
-            None
-            if (frame_zero or target_frame is not None or focal.end_frame <= focal.start_frame)
-            else int(focal.end_frame)
+        ident, start_f, end_f = video_seek_target(
+            focal,
+            frame_zero=frame_zero,
+            target_identity=target_identity,
+            target_frame=target_frame,
         )
 
         self._ignoring_self_seek_signal = True
         try:
             if play_focal and hasattr(self._central_widget, "play_bout_clip"):
-                play_end = (
-                    int(focal.end_frame)
-                    if focal.end_frame > focal.start_frame
-                    else min(max(30, (rec.max_track_frames or 1800) - 1), start_f + 90)
-                )
+                play_end = focal_clip_end(rec, focal, start_f)
                 self._central_widget.play_bout_clip(
                     rec.video,
                     ident,
