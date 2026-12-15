@@ -170,3 +170,30 @@ def test_delete_document_leaves_other_videos_alone(store: AnnotationStore) -> No
 
     assert store.has_document("video1.avi") is False
     assert store.has_document("video2.mp4") is True
+
+
+def test_document_filenames_empty_store(store: AnnotationStore) -> None:
+    """An empty store lists no documents."""
+    assert store.document_filenames() == []
+
+
+def test_document_filenames_lists_saved_documents_sorted(store: AnnotationStore) -> None:
+    """Saved documents are listed by document filename, in sorted order."""
+    store.save_document("video_b.mp4", _document())
+    store.save_document("video_a.avi", _document())
+
+    names = store.document_filenames()
+
+    assert names == ["video_a.json", "video_b.json"]
+    loaded = store.load_document(names[0])
+    assert loaded is not None
+    assert loaded.content == _document()
+
+
+def test_document_filenames_drops_deleted_documents(store: AnnotationStore) -> None:
+    """A deleted document is no longer listed."""
+    store.save_document("video_a.avi", _document())
+    store.save_document("video_b.avi", _document())
+    store.delete_document("video_a.avi")
+
+    assert store.document_filenames() == ["video_b.json"]

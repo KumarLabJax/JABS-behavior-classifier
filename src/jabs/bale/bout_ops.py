@@ -11,14 +11,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import h5py
 import numpy as np
 
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import DEFAULT_FPS, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
-from jabs.io.internal.pose_file import ComponentReader, NotAPoseFileError, PoseFileError
+from jabs.io.internal.pose_file import ComponentReader, PoseFileError
+from jabs.io.internal.pose_file.convert import LegacyConversionError
 from jabs.pose_estimation.discovery import is_unified_pose_file
 from jabs.pose_estimation.errors import PoseOpenError
+from jabs.pose_estimation.metadata import read_external_identities
 from jabs.video_reader.utilities import get_fps_and_nframes
 
 from .models import BoutRecord
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_VIDEO_FPS: float = 30.0
+DEFAULT_VIDEO_FPS: float = float(DEFAULT_FPS)
 
 
 @dataclass(frozen=True)
@@ -342,14 +343,6 @@ def frames_to_seconds(frames: int | float, fps: float) -> float:
     return float(frames) / eff_fps
 
 
-def _decode_identity_array(raw_ids: object) -> list[str]:
-    """Decode raw HDF5 or unified identity arrays into normalized strings."""
-    arr = np.asarray(raw_ids)
-    if np.issubdtype(arr.dtype, np.integer):
-        return [str(x) for x in arr.tolist()]
-    return [x.decode("utf-8") if isinstance(x, bytes) else str(x) for x in arr.tolist()]
-
-
 def _read_video_external_identities(
     project: Project | None,
     video: str,
@@ -371,22 +364,11 @@ def _read_video_external_identities(
             logger.debug("Could not resolve pose path for %s", video, exc_info=True)
             pose_path = None
     if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
-        pose_file = Path(pose_path)
         try:
-            read_legacy = not is_unified_pose_file(pose_file)
-            if not read_legacy:
-                try:
-                    with ComponentReader(pose_file) as reader:
-                        ext_ids = _decode_identity_array(reader.read("jabs.identity.external_ids"))
-                except NotAPoseFileError:
-                    read_legacy = True
-            if read_legacy:
-                with h5py.File(pose_file, "r") as pose_h5:
-                    if "poseest/external_identity_mapping" in pose_h5:
-                        ext_ids = _decode_identity_array(
-                            pose_h5["poseest/external_identity_mapping"][:]
-                        )
+            # unified or legacy, with the legacy converter's rules (one name per identity)
+            ext_ids = read_external_identities(Path(pose_path))
         except (
+            LegacyConversionError,
             PoseOpenError,
             PoseFileError,
             OSError,

@@ -23,7 +23,7 @@ from jabs.core.enums import (
     ClassifierMode,
     CrossValidationGroupingStrategy,
 )
-from jabs.core.utils import contiguous_true_runs
+from jabs.core.utils import contiguous_true_runs, merge_runs
 from jabs.feature_extraction import DEFAULT_WINDOW_SIZE
 from jabs.project import Project, TrackLabels, VideoLabels
 
@@ -1328,29 +1328,6 @@ def evaluate_cv_group_impact(
     )
 
 
-def merge_frame_intervals(spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Merge overlapping or adjacent inclusive ``[start, end]`` frame intervals.
-
-    Args:
-        spans: Sequence of inclusive ``(start, end)`` frame intervals. Inverted intervals
-            with ``start > end`` are ignored.
-
-    Returns:
-        Sorted list of disjoint non-adjacent inclusive ``(start, end)`` intervals.
-    """
-    ordered = sorted((int(s), int(e)) for s, e in spans if int(s) <= int(e))
-    if not ordered:
-        return []
-    merged: list[tuple[int, int]] = [ordered[0]]
-    for s, e in ordered[1:]:
-        prev_s, prev_e = merged[-1]
-        if s <= prev_e + 1:
-            merged[-1] = (prev_s, max(prev_e, e))
-        else:
-            merged.append((s, e))
-    return merged
-
-
 def _map_batch_item_to_edit_action(
     item: BatchBoutEditItem,
     batch_action: BatchEditAction,
@@ -1431,7 +1408,7 @@ def evaluate_batch_cv_group_impact(
             grouped_mc.setdefault(g_key, []).append((int(item.start_frame), int(item.end_frame)))
 
         for (vid, ident_int, edit_act, src_beh, dest_beh), spans in grouped_mc.items():
-            for sp_s, sp_e in merge_frame_intervals(spans):
+            for sp_s, sp_e in merge_runs(spans):
                 dur = max(0, sp_e - sp_s + 1)
                 if edit_act == "delete":
                     _apply_mc_count_delta(sim_counts_by_beh, sm, vid, ident_int, src_beh, -dur)
@@ -1481,7 +1458,7 @@ def evaluate_batch_cv_group_impact(
             target_pos,
         ), spans in grouped_bin.items():
             key = (vid, ident_int)
-            for sp_s, sp_e in merge_frame_intervals(spans):
+            for sp_s, sp_e in merge_runs(spans):
                 pos_before, neg_before = sim_counts.get(key, (0, 0))
                 sim_counts[key] = simulate_track_count_delta(
                     pos_before,

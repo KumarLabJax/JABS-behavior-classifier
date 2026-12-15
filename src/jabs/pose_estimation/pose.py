@@ -22,6 +22,7 @@ import numpy.typing as npt
 from shapely.geometry import MultiPoint
 from shapely.geometry.base import BaseGeometry
 
+from jabs.core.constants import DEFAULT_FPS
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import (
     NATIVE_SOURCE_FORMAT,
@@ -48,7 +49,8 @@ _SLOT_OCCUPIED = "jabs.pose.slot_occupied"
 _SLOT_USABLE = "jabs.pose.slot_usable"
 _TRACKLET_ID = "jabs.pose.tracklet_id"
 BBOX_COMPONENT = "jabs.pose.bbox"
-_EXTERNAL_IDS = "jabs.identity.external_ids"
+# Each identity's external name, e.g. an RFID or ear tag.
+EXTERNAL_IDS_COMPONENT = "jabs.identity.external_ids"
 STATIC_OBJECT_PREFIX = "jabs.static_objects."
 _DYNAMIC_PREFIX = "jabs.dynamic_objects."
 _DYNAMIC_PARTS = ("frame_index", "points", "counts")
@@ -66,8 +68,6 @@ _SEGMENTATION_REQUIRED = (_CONTOURS, _CONTOUR_COUNT, _CONTOUR_LENGTH)
 # the frames identity by identity does not re-read a window per identity.
 _SEGMENTATION_BLOCK = 300
 _SEGMENTATION_CACHE_SIZE = 8
-
-_DEFAULT_FPS = 30
 
 # The minimum number of valid non-tail keypoints for an identity to be present,
 # and for a convex hull.
@@ -382,9 +382,9 @@ class Pose:
         )
 
         video = manifest["video"]
-        self._fps: int | float = _DEFAULT_FPS
+        self._fps: int | float = DEFAULT_FPS
         if video.get("fps") is None:
-            logger.info("%s records no fps; using %d", self._path.name, _DEFAULT_FPS)
+            logger.info("%s records no fps; using %d", self._path.name, DEFAULT_FPS)
         else:
             fps = float(video["fps"])
             self._fps = int(fps) if fps.is_integer() else fps
@@ -394,8 +394,8 @@ class Pose:
         self._load_pose(num_identities, body_parts, extra)
         self._load_objects(manifest)
         self._external_identities: list[str] | None = None
-        if _EXTERNAL_IDS in self._component_ids:
-            names = self._reader.read(_EXTERNAL_IDS)
+        if EXTERNAL_IDS_COMPONENT in self._component_ids:
+            names = self._reader.read(EXTERNAL_IDS_COMPONENT)
             self._external_identities = [str(name) for name in names.tolist()]
 
         self._has_segmentation = has_segmentation_components(self._component_ids)

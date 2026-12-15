@@ -1883,6 +1883,10 @@ class BaleDialog(QtWidgets.QDialog):
         self._suppress_external_bout_signal: bool = False
         self._pending_click_already_sought_row: int | None = None
         self._pending_bring_main_window_to_front: bool = False
+        self._table_left_press_pending_seek: bool = False
+        self._table_left_release_queued: bool = False
+        self._video_table_left_press_pending_seek: bool = False
+        self._video_table_left_release_queued: bool = False
         self._standalone_help_dialog: UserGuideDialog | None = None
         self._initial_splitters_applied: bool = False
 
@@ -2623,6 +2627,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAutoScroll(False)
         self.table.setAlternatingRowColors(False)
         self.table.setShowGrid(False)
         self.table.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -2649,6 +2654,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.installEventFilter(self)
         self.table.viewport().installEventFilter(self)
         self.table.itemSelectionChanged.connect(self._on_table_selection_changed)
+        self.table.currentCellChanged.connect(self._on_table_current_cell_changed)
         self.table.cellClicked.connect(self._on_table_cell_clicked)
         self.bottom_table_stack.addWidget(self.table)
 
@@ -2675,6 +2681,7 @@ class BaleDialog(QtWidgets.QDialog):
             QtWidgets.QAbstractItemView.SelectionMode.SingleSelection
         )
         self.video_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.video_table.setAutoScroll(False)
         self.video_table.setAlternatingRowColors(False)
         self.video_table.setShowGrid(False)
         self.video_table.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -2697,6 +2704,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.video_table.installEventFilter(self)
         self.video_table.viewport().installEventFilter(self)
         self.video_table.itemSelectionChanged.connect(self._on_video_table_selection_changed)
+        self.video_table.currentCellChanged.connect(self._on_video_table_current_cell_changed)
         self.video_table.cellClicked.connect(self._on_video_table_cell_clicked)
         self.video_table.cellDoubleClicked.connect(
             lambda _r, c: None if c == 9 else self._on_video_open_clicked()
@@ -5823,14 +5831,23 @@ class BaleDialog(QtWidgets.QDialog):
             self._mark_bout_auto_examined(best_idx)
 
     @staticmethod
+    def _ensure_table_row_visible(tbl: QtWidgets.QTableWidget, row: int, col: int = 0) -> None:
+        """Scroll ``tbl`` so ``(row, col)`` (or column 0) is visible."""
+        if row < 0 or row >= tbl.rowCount():
+            return
+        it = tbl.item(row, col) if col >= 0 else None
+        if it is None:
+            it = tbl.item(row, 0)
+        if it is not None:
+            tbl.scrollToItem(it, QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible)
+
+    @staticmethod
     def _select_and_scroll_row(tbl: QtWidgets.QTableWidget, row: int) -> None:
         """Select `row` in `tbl` and ensure its first cell is scrolled into view."""
         if row < 0 or row >= tbl.rowCount():
             return
         tbl.selectRow(row)
-        it = tbl.item(row, 0)
-        if it is not None:
-            tbl.scrollToItem(it, QtWidgets.QAbstractItemView.ScrollHint.EnsureVisible)
+        BaleDialog._ensure_table_row_visible(tbl, row)
 
     def _emit_external_bout_focus(self, b_idx: int) -> None:
         """Emit ``bout_focus_changed`` for companion windows unless suppressed."""
@@ -6132,6 +6149,14 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._prompt_and_apply_batch_label(targets, action, source_label=source_lbl)
 
+    def _on_table_current_cell_changed(
+        self, row: int, col: int, _prev_row: int, _prev_col: int
+    ) -> None:
+        """Keep keyboard or programmatic current row visible with drag-autoscroll off."""
+        if row < 0 or self._table_mouse_press_btn is not None:
+            return
+        self._ensure_table_row_visible(self.table, row, col)
+
     def _on_table_selection_changed(self) -> None:
         if self._report is None:
             return
@@ -6164,7 +6189,8 @@ class BaleDialog(QtWidgets.QDialog):
         self._emit_external_bout_focus(b_idx)
         skip_seek_for_click = (
             self._table_mouse_press_col == 4
-            or self._table_mouse_press_btn == Qt.MouseButton.RightButton
+            or self._table_mouse_press_btn
+            in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton)
             or len(sel_rows) >= 2
         )
         if (
@@ -6172,21 +6198,59 @@ class BaleDialog(QtWidgets.QDialog):
             and not self._suppress_auto_seek
             and not skip_seek_for_click
         ):
-            from_left_click = self._table_mouse_press_btn == Qt.MouseButton.LeftButton
             self._pending_click_already_sought_row = row
             QtCore.QTimer.singleShot(0, self, self._clear_pending_click_if_released)
             rec = self._report.feature_matrix.records[b_idx]
             self._seek_bout_in_main_window(
-                rec, b_idx=b_idx, mark_viewed=False, bring_to_front=from_left_click
+                rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False
             )
         else:
             self._pending_click_already_sought_row = None
 
+    def _finish_table_left_click_release(self) -> None:
+        """Complete single-row left-click seek on release when column jitter skips `cellClicked`."""
+        self._table_left_release_queued = False
+        if self._is_closing or not self._table_left_press_pending_seek:
+            return
+        self._table_left_press_pending_seek = False
+        self._cancel_pending_auto_advance()
+        if (
+            self._report is None
+            or self._mode == "videos"
+            or not self.auto_seek_action.isChecked()
+            or self._suppress_auto_seek
+        ):
+            return
+        sel_rows = sorted({it.row() for it in self.table.selectedItems()})
+        if len(sel_rows) != 1:
+            return
+        id_item = self.table.item(sel_rows[0], 0)
+        if id_item is None:
+            return
+        raw_idx = id_item.data(Qt.ItemDataRole.UserRole)
+        if raw_idx is None:
+            return
+        b_idx = int(raw_idx)
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)) or records[b_idx].bout_id in self._deleted_bout_ids:
+            return
+        self._selected_bout_idx = b_idx
+        self._scrubbed_frame = None
+        self._update_bout_scatter_selection_ring()
+        self._update_inspector_card()
+        self._seek_bout_in_main_window(
+            records[b_idx], b_idx=b_idx, mark_viewed=False, bring_to_front=True
+        )
+
     def _on_table_cell_clicked(self, row: int, col: int) -> None:
         """Sync JABS Player on row click, or toggle Seen directly when clicking Col 4 (`Seen`)."""
+        btn = self._table_mouse_press_btn
+        self._table_left_press_pending_seek = False
+        self._table_left_release_queued = False
         self._clear_table_mouse_press_state()
-        if self._report is None:
+        if self._report is None or btn == Qt.MouseButton.RightButton:
             return
+        self._cancel_pending_auto_advance()
         id_item = self.table.item(row, 0)
         if id_item is None:
             return
@@ -7901,6 +7965,7 @@ class BaleDialog(QtWidgets.QDialog):
                             finally:
                                 self.table.blockSignals(False)
                         self._on_table_selection_changed()
+                        self._ensure_table_row_visible(self.table, r)
                     else:
                         self._select_and_scroll_row(self.table, r)
                 finally:
@@ -10221,10 +10286,25 @@ class BaleDialog(QtWidgets.QDialog):
                 if event.type() == QtCore.QEvent.Type.MouseButtonPress and isinstance(
                     event, QtGui.QMouseEvent
                 ):
-                    self._table_mouse_press_col = tbl.columnAt(int(event.position().x()))
+                    press_index = tbl.indexAt(event.position().toPoint())
+                    self._table_mouse_press_col = (
+                        press_index.column() if press_index.isValid() else -1
+                    )
                     self._table_mouse_press_btn = event.button()
-                elif event.type() == QtCore.QEvent.Type.MouseButtonRelease:
-                    QtCore.QTimer.singleShot(0, self, self._clear_table_mouse_press_state)
+                    self._table_left_release_queued = False
+                    self._table_left_press_pending_seek = (
+                        event.button() == Qt.MouseButton.LeftButton
+                        and press_index.isValid()
+                        and self._table_mouse_press_col != 4
+                    )
+                elif event.type() == QtCore.QEvent.Type.MouseButtonRelease and isinstance(
+                    event, QtGui.QMouseEvent
+                ):
+                    if event.button() == self._table_mouse_press_btn:
+                        QtCore.QTimer.singleShot(0, self, self._clear_table_mouse_press_state)
+                    if event.button() == Qt.MouseButton.LeftButton:
+                        self._table_left_release_queued = True
+                        QtCore.QTimer.singleShot(0, self, self._finish_table_left_click_release)
                     if self._pending_bring_main_window_to_front:
                         QtCore.QTimer.singleShot(0, self, self._flush_bring_main_window_to_front)
                 elif event.type() in (
@@ -10234,6 +10314,8 @@ class BaleDialog(QtWidgets.QDialog):
                     QtWidgets.QApplication.mouseButtons()
                     & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton)
                 ):
+                    if not self._table_left_release_queued:
+                        self._table_left_press_pending_seek = False
                     self._clear_table_mouse_press_state()
                 return False
         if vtbl is not None:
@@ -10245,10 +10327,29 @@ class BaleDialog(QtWidgets.QDialog):
                 if event.type() == QtCore.QEvent.Type.MouseButtonPress and isinstance(
                     event, QtGui.QMouseEvent
                 ):
-                    self._video_table_mouse_press_col = vtbl.columnAt(int(event.position().x()))
+                    vpress_index = vtbl.indexAt(event.position().toPoint())
+                    self._video_table_mouse_press_col = (
+                        vpress_index.column() if vpress_index.isValid() else -1
+                    )
                     self._video_table_mouse_press_btn = event.button()
-                elif event.type() == QtCore.QEvent.Type.MouseButtonRelease:
-                    QtCore.QTimer.singleShot(0, self, self._clear_video_table_mouse_press_state)
+                    self._video_table_left_release_queued = False
+                    self._video_table_left_press_pending_seek = (
+                        event.button() == Qt.MouseButton.LeftButton
+                        and vpress_index.isValid()
+                        and self._video_table_mouse_press_col != 9
+                    )
+                elif event.type() == QtCore.QEvent.Type.MouseButtonRelease and isinstance(
+                    event, QtGui.QMouseEvent
+                ):
+                    if event.button() == self._video_table_mouse_press_btn:
+                        QtCore.QTimer.singleShot(
+                            0, self, self._clear_video_table_mouse_press_state
+                        )
+                    if event.button() == Qt.MouseButton.LeftButton:
+                        self._video_table_left_release_queued = True
+                        QtCore.QTimer.singleShot(
+                            0, self, self._finish_video_table_left_click_release
+                        )
                     QtCore.QTimer.singleShot(0, self, self._prune_unselected_pinned_todo_videos)
                     if self._pending_bring_main_window_to_front:
                         QtCore.QTimer.singleShot(0, self, self._flush_bring_main_window_to_front)
@@ -10259,6 +10360,8 @@ class BaleDialog(QtWidgets.QDialog):
                     QtWidgets.QApplication.mouseButtons()
                     & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton)
                 ):
+                    if not self._video_table_left_release_queued:
+                        self._video_table_left_press_pending_seek = False
                     self._clear_video_table_mouse_press_state()
                 return False
         if (
@@ -11595,6 +11698,14 @@ class BaleDialog(QtWidgets.QDialog):
             self._video_scatter_sel_artist.set_visible(False)
         self.scatter_canvas.draw_idle()
 
+    def _on_video_table_current_cell_changed(
+        self, row: int, col: int, _prev_row: int, _prev_col: int
+    ) -> None:
+        """Keep keyboard or programmatic video row visible with drag-autoscroll off."""
+        if row < 0 or self._video_table_mouse_press_btn is not None:
+            return
+        self._ensure_table_row_visible(self.video_table, row, col)
+
     def _on_video_table_selection_changed(self) -> None:
         if self._video_report is None:
             return
@@ -11609,8 +11720,10 @@ class BaleDialog(QtWidgets.QDialog):
         if not vname:
             return
         press_btn = self._video_table_mouse_press_btn
-        is_right_click = press_btn == Qt.MouseButton.RightButton
-        skip_seek_for_click = self._video_table_mouse_press_col == 9 or is_right_click
+        skip_seek_for_click = self._video_table_mouse_press_col == 9 or press_btn in (
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.RightButton,
+        )
         self._selected_video_name = vname
         self._video_scrubbed_frame = None
         self._video_scrubbed_identity = None
@@ -11623,22 +11736,53 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             rec = self._get_video_record(vname)
             if rec is not None:
-                from_left_click = press_btn == Qt.MouseButton.LeftButton
-                self._pending_video_click_already_sought_name = vname if from_left_click else None
+                self._pending_video_click_already_sought_name = None
                 self._seek_video_in_main_window(
                     rec,
                     frame_zero=False,
-                    bring_to_front=from_left_click,
-                    mark_viewed=from_left_click,
+                    bring_to_front=False,
+                    mark_viewed=False,
                 )
         else:
             self._pending_video_click_already_sought_name = None
         if press_btn is None:
             self._prune_unselected_pinned_todo_videos()
 
+    def _finish_video_table_left_click_release(self) -> None:
+        """Complete video-row left-click seek on release when column jitter skips `cellClicked`."""
+        self._video_table_left_release_queued = False
+        if self._is_closing or not self._video_table_left_press_pending_seek:
+            return
+        self._video_table_left_press_pending_seek = False
+        if self._video_report is None or self._mode != "videos" or self._suppress_auto_seek:
+            return
+        sel_rows = sorted({it.row() for it in self.video_table.selectedItems()})
+        if len(sel_rows) != 1:
+            return
+        it = self.video_table.item(sel_rows[0], 0)
+        if it is None:
+            return
+        vname = str(it.data(Qt.ItemDataRole.UserRole) or "")
+        if not vname:
+            return
+        self._selected_video_name = vname
+        self._video_scrubbed_frame = None
+        self._video_scrubbed_identity = None
+        self._update_video_scatter_selection_ring()
+        self._update_video_inspector_card()
+        if self.auto_seek_action.isChecked():
+            rec = self._get_video_record(vname)
+            if rec is not None:
+                self._seek_video_in_main_window(
+                    rec, frame_zero=False, bring_to_front=True, mark_viewed=True
+                )
+        self._prune_unselected_pinned_todo_videos()
+
     def _on_video_table_cell_clicked(self, row: int, col: int) -> None:
         """Seek JABS on row click, or toggle Seen directly when clicking Col 9 (`Seen`)."""
         btn = self._video_table_mouse_press_btn
+        self._video_table_left_press_pending_seek = False
+        self._video_table_left_release_queued = False
         self._clear_video_table_mouse_press_state()
         if self._video_report is None or btn == Qt.MouseButton.RightButton:
             return
@@ -11697,6 +11841,7 @@ class BaleDialog(QtWidgets.QDialog):
                         finally:
                             self.video_table.blockSignals(False)
                     self._on_video_table_selection_changed()
+                    self._ensure_table_row_visible(self.video_table, row)
                 else:
                     self._select_and_scroll_row(self.video_table, row)
             finally:

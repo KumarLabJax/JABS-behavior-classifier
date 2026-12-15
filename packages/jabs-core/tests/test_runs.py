@@ -5,7 +5,7 @@ import itertools
 import numpy as np
 import pytest
 
-from jabs.core.utils import contiguous_true_runs
+from jabs.core.utils import contiguous_true_runs, dilate_mask, merge_runs, runs_to_mask
 
 
 @pytest.mark.parametrize(
@@ -69,3 +69,74 @@ def test_rejects_multidimensional_mask() -> None:
     """A mask that is not per-frame is a caller error, not something to flatten."""
     with pytest.raises(ValueError, match="1-D mask"):
         contiguous_true_runs(np.ones((2, 3), dtype=bool))
+
+
+@pytest.mark.parametrize(
+    ("runs", "expected"),
+    [
+        ([], []),
+        ([(5, 9), (0, 2)], [(0, 2), (5, 9)]),
+        ([(0, 2), (3, 5)], [(0, 5)]),
+        ([(0, 5), (2, 3)], [(0, 5)]),
+        ([(0, 4), (3, 8), (10, 12)], [(0, 8), (10, 12)]),
+        ([(7, 3), (1, 1)], [(1, 1)]),
+    ],
+    ids=["empty", "sorted", "adjacent", "contained", "overlapping", "inverted-ignored"],
+)
+def test_merge_runs(runs: list[tuple[int, int]], expected: list[tuple[int, int]]) -> None:
+    """Overlapping and adjacent ranges merge; inverted ones are dropped."""
+    assert merge_runs(runs) == expected
+
+
+def test_runs_to_mask_round_trips_with_contiguous_true_runs() -> None:
+    """runs_to_mask is the inverse of contiguous_true_runs."""
+    mask = np.array([0, 1, 1, 0, 0, 1, 0, 1, 1, 1], dtype=bool)
+    np.testing.assert_array_equal(runs_to_mask(contiguous_true_runs(mask), mask.size), mask)
+
+
+def test_runs_to_mask_clips_to_the_mask() -> None:
+    """Ranges past either end are clipped; a negative length gives an empty mask."""
+    np.testing.assert_array_equal(
+        runs_to_mask([(-3, 1), (4, 99), (8, 6)], 6), [True, True, False, False, True, True]
+    )
+    assert runs_to_mask([(0, 3)], -1).size == 0
+
+
+def test_dilate_mask() -> None:
+    """Each run grows by pad frames on each side, within the mask."""
+    mask = np.array([0, 0, 0, 1, 0, 0, 0, 0, 1], dtype=bool)
+    np.testing.assert_array_equal(
+        dilate_mask(mask, 2), [False, True, True, True, True, True, True, True, True]
+    )
+
+
+@pytest.mark.parametrize(
+    ("mask", "pad", "expected"),
+    [
+        ([0, 1, 0], 2, [True, True, True]),
+        ([1, 0, 0], 6, [True, True, True]),
+        ([1], 6, [True]),
+        ([0, 0, 0, 0, 1], 2, [False, False, True, True, True]),
+    ],
+    ids=["kernel-longer-than-mask", "run-at-start", "one-frame", "kernel-equals-mask"],
+)
+def test_dilate_mask_keeps_the_length_of_a_short_mask(
+    mask: list[int], pad: int, expected: list[bool]
+) -> None:
+    """A mask shorter than the 2 * pad + 1 kernel keeps its length."""
+    result = dilate_mask(np.array(mask, dtype=bool), pad)
+    np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("mask", "pad"),
+    [
+        (np.array([0, 1, 0], dtype=bool), 0),
+        (np.zeros(0, dtype=bool), 2),
+        (np.zeros(4, dtype=bool), 2),
+    ],
+    ids=["no-pad", "empty", "no-runs"],
+)
+def test_dilate_mask_returns_the_mask_when_nothing_to_do(mask: np.ndarray, pad: int) -> None:
+    """With nothing to dilate, the same array is returned."""
+    assert dilate_mask(mask, pad) is mask

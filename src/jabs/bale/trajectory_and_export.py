@@ -15,6 +15,8 @@ import numpy.typing as npt
 
 from jabs.bale.models import BaleReport
 from jabs.bale.plot_style import BALE_MPL_RC
+from jabs.bale.triage import FLAGGED_CONFUSION_THRESHOLD
+from jabs.core.pose_skeleton import KeypointIndex
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -141,10 +143,8 @@ def load_annotation_pose_proxy(project: Project, video: str) -> Any:
     return proxy
 
 
-KEYPOINT_NOSE = 0
-KEYPOINT_BASE_NECK = 3
-KEYPOINT_CENTER_SPINE = 6
-KEYPOINT_BASE_TAIL = 9
+# The body keypoints, nose through the base of the tail, come before the tail keypoints.
+_BODY_KEYPOINT_COUNT = int(KeypointIndex.MID_TAIL)
 
 
 @dataclass
@@ -185,12 +185,12 @@ def load_bout_pose_trajectory(
     pts[~mask] = np.nan
 
     frames = np.arange(s, e + 1, dtype=np.int32)
-    nose_xy = pts[:, KEYPOINT_NOSE, :]
-    neck_xy = pts[:, KEYPOINT_BASE_NECK, :]
-    spine_xy = pts[:, KEYPOINT_CENTER_SPINE, :]
-    tail_xy = pts[:, KEYPOINT_BASE_TAIL, :]
+    nose_xy = pts[:, KeypointIndex.NOSE, :]
+    neck_xy = pts[:, KeypointIndex.BASE_NECK, :]
+    spine_xy = pts[:, KeypointIndex.CENTER_SPINE, :]
+    tail_xy = pts[:, KeypointIndex.BASE_TAIL, :]
 
-    body_pts = pts[:, :10, :]
+    body_pts = pts[:, :_BODY_KEYPOINT_COUNT, :]
     with warnings.catch_warnings(), np.errstate(invalid="ignore"):
         warnings.simplefilter("ignore", RuntimeWarning)
         centroid_xy = np.nanmean(body_pts, axis=1)
@@ -201,8 +201,10 @@ def load_bout_pose_trajectory(
             continue
         try:
             o_pts_all, o_mask_all = pose.get_identity_poses(int(other_id))
-            o_pts = np.asarray(o_pts_all[s : e + 1, :10, :], dtype=np.float64).copy()
-            o_mask = np.asarray(o_mask_all[s : e + 1, :10], dtype=bool)
+            o_pts = np.asarray(
+                o_pts_all[s : e + 1, :_BODY_KEYPOINT_COUNT, :], dtype=np.float64
+            ).copy()
+            o_mask = np.asarray(o_mask_all[s : e + 1, :_BODY_KEYPOINT_COUNT], dtype=bool)
             o_pts[~o_mask] = np.nan
             with warnings.catch_warnings(), np.errstate(invalid="ignore"):
                 warnings.simplefilter("ignore", RuntimeWarning)
@@ -476,7 +478,7 @@ def export_bale_summary_figure(
         )
         is_pos = np.array([r.is_positive for r in records], dtype=bool)
         is_pred = np.array([r.source == "predicted" for r in records], dtype=bool)
-        is_suspect = conf_scores >= 0.70
+        is_suspect = conf_scores >= FLAGGED_CONFUSION_THRESHOLD
 
         lbl_pos = finite_xy & (~is_pred) & is_pos
         lbl_neg = finite_xy & (~is_pred) & (~is_pos)
@@ -563,8 +565,8 @@ def export_bale_summary_figure(
 
         # Panel B: Confusion / Doubt vs Kinematic Outlier Score
         ax_b = axes[0, 1]
-        ax_b.axvspan(0.70, 1.03, color="#F1F5F9", zorder=0)
-        ax_b.axvline(0.70, color="#B91C1C", linestyle="--", linewidth=1.2)
+        ax_b.axvspan(FLAGGED_CONFUSION_THRESHOLD, 1.03, color="#F1F5F9", zorder=0)
+        ax_b.axvline(FLAGGED_CONFUSION_THRESHOLD, color="#B91C1C", linestyle="--", linewidth=1.2)
         ax_b.axhline(0.70, color="#475569", linestyle=":", linewidth=1.1)
 
         if np.any(~is_pred):
@@ -591,9 +593,10 @@ def export_bale_summary_figure(
                 label=f"Predicted Bouts (n={int(np.sum(is_pred))})",
             )
         ax_b.text(
-            0.715,
+            FLAGGED_CONFUSION_THRESHOLD + 0.015,
             0.98,
-            f"Suspect / Doubt >= 0.70\n(n = {int(np.sum(is_suspect))} bouts)",
+            f"Suspect / Doubt >= {FLAGGED_CONFUSION_THRESHOLD:.2f}\n"
+            f"(n = {int(np.sum(is_suspect))} bouts)",
             fontsize=10.5,
             fontweight="bold",
             color="#B91C1C",
