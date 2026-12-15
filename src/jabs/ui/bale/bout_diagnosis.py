@@ -7,6 +7,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 from jabs.bale import frames_to_seconds
+from jabs.bale.triage import (
+    AUDIT_CONFUSION_THRESHOLD,
+    AUDIT_OUTLIER_VOTES,
+    AUDIT_TRANSITION_THRESHOLD,
+    FLAGGED_CONFUSION_THRESHOLD,
+    SUBTYPE_OUTLIER_SCORE,
+    SUBTYPE_OUTLIER_VOTES,
+)
 
 from .display_labels import plain_feature_label
 
@@ -191,7 +199,10 @@ def describe_bout_issue(
             if c_feats
             else feat_snippet
         )
-        if votes >= 3 or float(diag.outlier_scores[b_idx]) >= 0.78:
+        if (
+            votes >= SUBTYPE_OUTLIER_VOTES
+            or float(diag.outlier_scores[b_idx]) >= SUBTYPE_OUTLIER_SCORE
+        ):
             return BoutIssue(
                 f"Outlier ({votes}/5) • G{cid}",
                 "Play Clip to Inspect",
@@ -209,7 +220,7 @@ def describe_bout_issue(
 
     # Labeled bout in Audit mode
     mc_alt = oof_alt or knn_alt
-    if conf >= 0.65:
+    if conf >= FLAGGED_CONFUSION_THRESHOLD:
         target_lbl = mc_alt if mc_alt else (opp_name if rec.is_positive else beh)
         target_key = "C" if target_lbl == opp_name else "Z"
         fix_hint = (
@@ -225,7 +236,7 @@ def describe_bout_issue(
             f"{fix_hint}, clear [X], or keep {rec.class_name}.",
             "error",
         )
-    if trim is not None and trans >= 0.50:
+    if trim is not None and trans >= AUDIT_TRANSITION_THRESHOLD:
         keep_key = "Z" if rec.is_positive else "C"
         return BoutIssue(
             "Trim Boundary",
@@ -234,7 +245,7 @@ def describe_bout_issue(
             f"Press [T] to trim cleanly to {trim[0]}\u2013{trim[1]}, or [{keep_key}] to keep as-is.",
             "warn",
         )
-    if split_f is not None and trans >= 0.50:
+    if split_f is not None and trans >= AUDIT_TRANSITION_THRESHOLD:
         keep_key = "Z" if rec.is_positive else "C"
         return BoutIssue(
             "Chimeric Bout",
@@ -243,7 +254,7 @@ def describe_bout_issue(
             f"Click Split to separate at frame {split_f}, or [{keep_key}] to keep as-is.",
             "warn",
         )
-    if conf >= 0.55:
+    if conf >= AUDIT_CONFUSION_THRESHOLD:
         target_lbl = mc_alt if mc_alt else (opp_name if rec.is_positive else beh)
         return BoutIssue(
             f"Borderline ({round(conf * 100)}%)",
@@ -252,7 +263,7 @@ def describe_bout_issue(
             f"Play clip [Space] to keep {rec.class_name} or switch to {target_lbl}.",
             "warn",
         )
-    if votes >= 4:
+    if votes >= AUDIT_OUTLIER_VOTES:
         keep_key = "Z" if rec.is_positive else "C"
         return BoutIssue(
             f"Outlier ({votes}/5)",

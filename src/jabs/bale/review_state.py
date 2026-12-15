@@ -13,11 +13,12 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .bout_ops import relabel_record
+from .relabel_guard import split_gap_frames
 
 if TYPE_CHECKING:
     from .examined_store import ExaminedBoutStore
     from .models import BoutRecord, ConfusionAndOutlierResult
-    from .relabel_guard import EditAction
+    from .relabel_guard import BatchEditAction, EditAction
 
 logger = logging.getLogger(__name__)
 
@@ -346,8 +347,8 @@ def apply_edit_to_review(
         state.reviewed_ids.add(rec.bout_id)
         note = f"✓ Trimmed to {rec.start_frame}\u2013{rec.end_frame}"
     elif action == "split" and split_frame is not None:
-        gap_s = max(old_start + 1, min(int(split_frame) - 1, old_end - 1))
-        gap_e = min(old_end - 1, gap_s + 2)
+        # Same gap as the saved labels (apply_bout_edit), so the note shows what was written
+        gap_s, gap_e = split_gap_frames(old_start, old_end, int(split_frame))
         if source_is_predicted:
             new_pos = True if target_is_positive is None else bool(target_is_positive)
             relabel_record(
@@ -384,3 +385,64 @@ def apply_edit_to_review(
 
     state.notes[rec.bout_id] = note
     return note
+
+
+def apply_batch_edit_to_review(
+    rec: BoutRecord,
+    state: ReviewState,
+    store: ExaminedBoutStore,
+    *,
+    action: BatchEditAction,
+    target_behavior: str,
+    is_multiclass: bool,
+    default_behavior: str,
+) -> None:
+    """Update one bout and its review state in memory after a batch label edit was saved.
+
+    Clearing a former prediction restores it, left unlabeled; clearing a manual label
+    deletes it; any other action relabels the bout. The store is changed in memory
+    only; the caller saves it once for the whole batch.
+
+    Args:
+        rec: The bout, changed in place.
+        state: The review state, changed in place.
+        store: The examined store, changed in memory.
+        action: The batch action.
+        target_behavior: The behavior written.
+        is_multiclass: Whether the project is multi-class.
+        default_behavior: The behavior to fall back on when relabeling.
+    """
+    if action == "clear_label":
+        if rec.origin_source == "predicted":
+            rec.source = "predicted"
+            rec.behavior = rec.origin_behavior
+            rec.class_name = rec.origin_class_name
+            rec.is_positive = rec.origin_is_positive
+            state.unlabeled_ids.add(rec.bout_id)
+            state.examined_only_ids.discard(rec.bout_id)
+            state.reviewed_ids.add(rec.bout_id)
+            state.pinned_ids.add(rec.bout_id)
+            note = "○ Batch cleared label"
+            state.notes[rec.bout_id] = note
+            store.mark(rec, action="no_label", note=note, persist=False)
+        else:
+            state.deleted_ids.add(rec.bout_id)
+            state.unlabeled_ids.discard(rec.bout_id)
+            state.examined_only_ids.discard(rec.bout_id)
+            state.notes[rec.bout_id] = "Batch removed label"
+            store.unmark(rec, persist=False)
+    else:
+        new_cls = relabel_record(
+            rec,
+            target_behavior=target_behavior,
+            is_positive=(action == "set_behavior"),
+            is_multiclass=is_multiclass,
+            default_behavior=default_behavior,
+        )
+        state.unlabeled_ids.discard(rec.bout_id)
+        state.examined_only_ids.discard(rec.bout_id)
+        state.reviewed_ids.add(rec.bout_id)
+        state.pinned_ids.add(rec.bout_id)
+        note = f"✓ Batch marked {new_cls}"
+        state.notes[rec.bout_id] = note
+        store.mark(rec, action="batch", note=note, persist=False)
