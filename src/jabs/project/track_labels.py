@@ -203,37 +203,41 @@ class TrackLabels:
     def merge(self, other: "TrackLabels", strategy: MergeStrategy) -> None:
         """Merge another TrackLabels object into this one.
 
+        A frame this object leaves unlabeled takes ``other``'s label; a frame both
+        objects label is resolved by ``strategy``.
+
+        The stored array is updated in place so it keeps its ``np.byte`` dtype.
+        Selecting a :class:`Label` member with ``np.where`` instead replaces the
+        array with one of the platform integer type, because the enum member is not
+        a weakly typed Python scalar to numpy. That silently widened a merged
+        project's labels to ``int64`` and broke the ``int8`` return type
+        :meth:`labels_masked_to_identity` documents.
+
         Args:
-            other (TrackLabels): Another TrackLabels object to merge.
-            strategy (MergeStrategy): Strategy to resolve conflicts between labels.
+            other: Another TrackLabels object to merge.
+            strategy: Strategy to resolve conflicts between labels.
+
+        Raises:
+            ValueError: If the two objects cover a different number of frames.
         """
         if self._labels.size != other._labels.size:
             raise ValueError("Cannot merge TrackLabels with different sizes")
 
         # copy labels from other where self is not labeled
-        self._labels = np.where(
-            self._labels == self.Label.NONE,
-            other._labels,
-            self._labels,
-        )
+        unlabeled = self._labels == self.Label.NONE
+        self._labels[unlabeled] = other._labels[unlabeled]
 
-        # now deal with locations that have labels in both TrackLabels objects
-        # combine labels based on the merge strategy
+        # now deal with locations that have labels in both TrackLabels objects:
+        # combine labels based on the merge strategy. Only ``other`` has to be
+        # tested, since a frame already holding the winning label in ``self``
+        # keeps that label either way.
         if strategy == MergeStrategy.BEHAVIOR_WINS:
             # if either label is BEHAVIOR, set label on self to BEHAVIOR
-            self._labels = np.where(
-                (self._labels == self.Label.BEHAVIOR) | (other._labels == self.Label.BEHAVIOR),
-                self.Label.BEHAVIOR,
-                self._labels,
-            )
+            self._labels[other._labels == self.Label.BEHAVIOR] = self.Label.BEHAVIOR
         elif strategy == MergeStrategy.NOT_BEHAVIOR_WINS:
             # if either label is NOT_BEHAVIOR, set to NOT_BEHAVIOR
-            self._labels = np.where(
-                (self._labels == self.Label.NOT_BEHAVIOR)
-                | (other._labels == self.Label.NOT_BEHAVIOR),
-                self.Label.NOT_BEHAVIOR,
-                self._labels,
-            )
+            self._labels[other._labels == self.Label.NOT_BEHAVIOR] = self.Label.NOT_BEHAVIOR
         elif strategy == MergeStrategy.DESTINATION_WINS:
-            # keep self labels, ignore other. Condition included for completeness.
+            # self's label wins wherever both objects labeled the frame; the frames
+            # only other labeled were already copied in above.
             pass

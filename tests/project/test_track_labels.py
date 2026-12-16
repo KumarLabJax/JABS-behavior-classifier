@@ -1,7 +1,9 @@
 import unittest
 
 import numpy as np
+import pytest
 
+from jabs.project.project_merge import MergeStrategy
 from jabs.project.track_labels import TrackLabels
 
 
@@ -221,6 +223,99 @@ def test_get_blocks_does_not_mutate_the_stored_labels() -> None:
     track.get_blocks(mask=np.zeros(6, dtype=bool))
 
     assert track.get_labels().tolist() == before.tolist()
+
+
+def _merged(destination_label: int, source_label: int, strategy: MergeStrategy) -> int:
+    """Merge one single-frame track into another and return the resulting label."""
+    destination = TrackLabels(1)
+    source = TrackLabels(1)
+    for track, label in ((destination, destination_label), (source, source_label)):
+        if label == TrackLabels.Label.BEHAVIOR:
+            track.label_behavior(0, 0)
+        elif label == TrackLabels.Label.NOT_BEHAVIOR:
+            track.label_not_behavior(0, 0)
+
+    destination.merge(source, strategy)
+    return int(destination.get_labels()[0])
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        MergeStrategy.BEHAVIOR_WINS,
+        MergeStrategy.NOT_BEHAVIOR_WINS,
+        MergeStrategy.DESTINATION_WINS,
+    ],
+    ids=["behavior_wins", "not_behavior_wins", "destination_wins"],
+)
+@pytest.mark.parametrize(
+    "source_label",
+    [TrackLabels.Label.BEHAVIOR, TrackLabels.Label.NOT_BEHAVIOR],
+    ids=["source_behavior", "source_not_behavior"],
+)
+def test_merge_fills_unlabeled_frames_whatever_the_strategy(
+    strategy: MergeStrategy, source_label: int
+) -> None:
+    """A frame the destination left unlabeled takes the source's label under every strategy."""
+    assert _merged(TrackLabels.Label.NONE, source_label, strategy) == source_label
+
+
+@pytest.mark.parametrize(
+    ("strategy", "expected"),
+    [
+        (MergeStrategy.BEHAVIOR_WINS, TrackLabels.Label.BEHAVIOR),
+        (MergeStrategy.NOT_BEHAVIOR_WINS, TrackLabels.Label.NOT_BEHAVIOR),
+        (MergeStrategy.DESTINATION_WINS, TrackLabels.Label.BEHAVIOR),
+    ],
+    ids=["behavior_wins", "not_behavior_wins", "destination_wins"],
+)
+def test_merge_resolves_a_conflicting_frame_by_strategy(
+    strategy: MergeStrategy, expected: int
+) -> None:
+    """A frame both tracks label is resolved by the strategy, not by merge order."""
+    destination_wins_label = _merged(
+        TrackLabels.Label.BEHAVIOR, TrackLabels.Label.NOT_BEHAVIOR, strategy
+    )
+    source_wins_label = _merged(
+        TrackLabels.Label.NOT_BEHAVIOR, TrackLabels.Label.BEHAVIOR, strategy
+    )
+
+    assert destination_wins_label == expected
+    if strategy is MergeStrategy.DESTINATION_WINS:
+        assert source_wins_label == TrackLabels.Label.NOT_BEHAVIOR
+    else:
+        assert source_wins_label == expected
+
+
+@pytest.mark.parametrize(
+    "strategy",
+    [
+        MergeStrategy.BEHAVIOR_WINS,
+        MergeStrategy.NOT_BEHAVIOR_WINS,
+        MergeStrategy.DESTINATION_WINS,
+    ],
+    ids=["behavior_wins", "not_behavior_wins", "destination_wins"],
+)
+def test_merge_preserves_the_stored_label_dtype(strategy: MergeStrategy) -> None:
+    """Merging must not widen the label array.
+
+    ``labels_masked_to_identity`` is documented to return ``int8``, and the labels are
+    stored as ``np.byte``. Selecting a ``Label`` member with ``np.where`` promoted the
+    whole array to the platform integer type.
+    """
+    destination = _labelled_track(6)
+    source = _labelled_track(6)
+
+    destination.merge(source, strategy)
+
+    assert destination.get_labels().dtype == np.dtype(np.int8)
+    assert destination.labels_masked_to_identity(np.ones(6, dtype=bool)).dtype == np.dtype(np.int8)
+
+
+def test_merge_rejects_tracks_of_different_lengths() -> None:
+    """Two tracks of different videos cannot be merged frame by frame."""
+    with pytest.raises(ValueError, match="different sizes"):
+        TrackLabels(6).merge(TrackLabels(7), MergeStrategy.BEHAVIOR_WINS)
 
 
 if __name__ == "__main__":
