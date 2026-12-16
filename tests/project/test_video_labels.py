@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
-from jabs.project import VideoLabels
+from jabs.project import TimelineAnnotations, VideoLabels
+from jabs.project.project_merge import MergeStrategy
 from jabs.project.video_labels import SERIALIZED_VERSION
 
 mock_pose_est = MagicMock()
@@ -297,3 +298,69 @@ def test_multiclass_duplicate_names_raises(empty_video_labels):
     """Duplicate entries in behavior_names raises ValueError."""
     with pytest.raises(ValueError, match="duplicate"):
         empty_video_labels.build_multiclass_label_array("0", ["walk", "walk"])
+
+
+def test_video_labels_merge_merges_timeline_annotations_and_keeps_extras() -> None:
+    """VideoLabels.merge() combines behavior tracks and timeline annotations."""
+    dest = VideoLabels("v.avi", 100)
+    dest.get_track_labels("0", "walk").label_behavior(10, 15)
+    dest.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=5,
+            end=6,
+            tag="note",
+            color="#111111",
+            description="dest note",
+            id="id-1",
+            extras={"author": "dest"},
+        )
+    )
+
+    src = VideoLabels("v.avi", 100)
+    src.get_track_labels("0", "walk").label_behavior(30, 35)
+    src.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=5,
+            end=6,
+            tag="note",
+            color="#222222",
+            description="src conflict",
+            id="id-1",
+        )
+    )
+    src.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=5,
+            end=6,
+            tag="note",
+            color="#333333",
+            description="src distinct id",
+            id="id-2",
+            extras={"author": "src"},
+        )
+    )
+
+    dest.merge(src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert dest.get_track_labels("0", "walk").get_frame_label(12) == 1
+    assert dest.get_track_labels("0", "walk").get_frame_label(32) == 1
+    by_id = {entry["id"]: entry for entry in dest.timeline_annotations.serialize()}
+    assert set(by_id) == {"id-1", "id-2"}
+    assert by_id["id-1"]["description"] == "dest note"
+    assert by_id["id-2"]["author"] == "src"
+
+
+def test_video_labels_merge_failure_leaves_timeline_annotations_unchanged() -> None:
+    """A track-merge ValueError aborts before mutating destination timeline annotations."""
+    dest = VideoLabels("v.avi", 100)
+    dest.get_track_labels("0", "walk").label_behavior(0, 5)
+    dest.add_annotation(TimelineAnnotations.Annotation(start=1, end=2, tag="dest", color="#000"))
+
+    src = VideoLabels("v.avi", 50)
+    src.get_track_labels("0", "walk").label_behavior(0, 5)
+    src.add_annotation(TimelineAnnotations.Annotation(start=10, end=12, tag="src", color="#fff"))
+
+    with pytest.raises(ValueError, match="different sizes"):
+        dest.merge(src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert [entry["tag"] for entry in dest.timeline_annotations.serialize()] == ["dest"]

@@ -115,8 +115,10 @@ class AnnotationInfoDialog(QDialog):
         if central_widget is None:
             raise RuntimeError("Error: Could not find central widget to handle annotation edit.")
 
-        # capture the original key so central widget can find/remove the old interval
+        # capture the original key (plus stable ID when present) so central widget can
+        # find/remove the exact interval and preserve ID/extras on edit
         original_key = {
+            "id": data.get("id"),
             "start": int(data.get("start", 0)),
             "end": int(data.get("end", 0)),
             "tag": data.get("tag"),
@@ -137,6 +139,7 @@ class AnnotationInfoDialog(QDialog):
                 identity_scoped=identity_scoped,
                 identity_index=data.get("identity"),  # your existing param
                 display_identity=data.get("display_identity"),
+                annotation_id=original_key["id"],
                 edit_mode=True,
                 parent=parent,
             )

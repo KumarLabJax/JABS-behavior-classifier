@@ -2734,19 +2734,36 @@ class CentralWidget(QtWidgets.QWidget):
         """Handle the event when an existing annotation is edited.
 
         Args:
-            key (dict): Original annotation key with start, end, tag, identity (uniquely identifies annotation).
+            key (dict): Original annotation key with start, end, tag, identity, and
+                optional ``id``.
             updated (dict): Updated annotation details from the dialog.
 
         This is an external API called by the AnnotationEditDialog when an annotation is edited and not a signal
         handler only used internally in CentralWidget.
 
-        Note: start, end, tag value, and identity uniquely identify an annotation. If the updated annotation
-        would create a duplicate with the same values, do not apply the update and show a warning message instead.
+        Preserves any existing ``id`` and ``extras`` metadata on the interval.
+        When editing a legacy (no-ID) annotation, start, end, tag, and identity uniquely
+        identify the annotation and duplicate keys are rejected with a warning.
         """
         start = key["start"]
         end = key["end"]
         tag = key["tag"]
         old_identity = key["identity"]
+        raw_key_id = key.get("id")
+        annotation_id = (
+            raw_key_id.strip() if isinstance(raw_key_id, str) and raw_key_id.strip() else None
+        )
+
+        if annotation_id is not None:
+            existing = self._labels.timeline_annotations.find_by_id(annotation_id)
+        else:
+            existing = self._labels.timeline_annotations.find_matching_intervals(
+                start=start, end=end, tag=tag, identity_index=old_identity, legacy_only=True
+            )
+
+        existing_data = (existing[0].data or {}) if existing else {}
+        preserved_id = existing_data.get("id") or annotation_id
+        preserved_extras = existing_data.get("extras")
 
         # Determine the new identity based on scope toggle
         new_tag = updated["tag"]
@@ -2764,23 +2781,45 @@ class CentralWidget(QtWidgets.QWidget):
             description=updated["description"],
             identity_index=new_identity,
             display_identity=display_identity,
+            id=preserved_id,
+            extras=preserved_extras,
         )
 
-        # Only treat as duplicate if the new key (start,end,tag,identity) collides with a *different* annotation
-        # i.e., if the tag/identity are unchanged, it's the same annotation and should be allowed.
-        if not (
-            new_tag == tag and new_identity == old_identity
-        ) and self._labels.timeline_annotations.annotation_exists(
-            start=start, end=end, tag=new_tag, identity_index=new_identity
-        ):
+        # Block edits that collide with legacy (no-ID) entries (or any key when editing a
+        # legacy entry), while allowing distinct identified entries to share a key.
+        tag_same = new_tag.lower() == tag.lower() if isinstance(tag, str) else new_tag == tag
+        key_changed = not (tag_same and new_identity == old_identity)
+        has_collision = False
+        if key_changed:
+            if preserved_id is None:
+                has_collision = self._labels.timeline_annotations.annotation_exists(
+                    start=start, end=end, tag=new_tag, identity_index=new_identity
+                )
+            else:
+                has_collision = bool(
+                    self._labels.timeline_annotations.find_matching_intervals(
+                        start=start,
+                        end=end,
+                        tag=new_tag,
+                        identity_index=new_identity,
+                        legacy_only=True,
+                    )
+                )
+        if has_collision:
             message = f"An annotation with tag '{new_tag}' for this identity already exists at frames {start}-{end}."
             MessageDialog.warning(self, title="Duplicate annotation", message=message)
             return
 
-        # modification is handled by removing the old annotation and inserting a new one with the updated properties
-        self._labels.timeline_annotations.remove_annotation_by_key(
-            start=start, end=end, tag=tag, identity_index=old_identity
-        )
+        if preserved_id is not None:
+            self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
+        else:
+            self._labels.timeline_annotations.remove_annotation_by_key(
+                start=start,
+                end=end,
+                tag=tag,
+                identity_index=old_identity,
+                legacy_only=True,
+            )
         self._labels.timeline_annotations.add_annotation(new_data)
 
         # make sure the changes are saved
@@ -2793,22 +2832,28 @@ class CentralWidget(QtWidgets.QWidget):
         """Handle the event when an existing annotation is deleted.
 
         Args:
-            payload (dict): Payload from the deleted annotation.
+            payload (dict): Payload from the deleted annotation, containing
+                ``id`` (when present) or ``(start, end, tag, identity_index)``.
 
         This is an external API called by the AnnotationEditDialog when an annotation is deleted and not a signal
         handler only used internally in CentralWidget.
         """
-        start = payload.get("start")
-        end = payload.get("end")
-        tag = payload.get("tag")
-        identity = payload.get("identity_index")
+        raw_id = payload.get("id")
+        annotation_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+        if annotation_id is not None:
+            self._labels.timeline_annotations.remove_annotation_by_id(annotation_id)
+        else:
+            start = payload.get("start")
+            end = payload.get("end")
+            tag = payload.get("tag")
+            identity = payload.get("identity_index")
 
-        if None in (start, end, tag):
-            raise RuntimeWarning("Invalid annotation delete payload")
+            if None in (start, end, tag):
+                raise RuntimeWarning("Invalid annotation delete payload")
 
-        self._labels.timeline_annotations.remove_annotation_by_key(
-            start=start, end=end, tag=tag, identity_index=identity
-        )
+            self._labels.timeline_annotations.remove_annotation_by_key(
+                start=start, end=end, tag=tag, identity_index=identity, legacy_only=True
+            )
 
         # make sure the changes are saved
         self._project.save_annotations(self._labels, self._pose_est)

@@ -1,3 +1,5 @@
+from uuid import UUID
+
 import pytest
 from intervaltree import Interval
 
@@ -6,6 +8,7 @@ from jabs.project.timeline_annotations import (
     TimelineAnnotations,
     _frame_range_valid,
     is_valid_tag,
+    new_annotation_id,
 )
 
 
@@ -302,3 +305,508 @@ def test_load_skips_tags_is_valid_tag_rejects(tag: str) -> None:
     assert (
         len(TimelineAnnotations.load([{"start": 0, "end": 0, "tag": tag, "color": "#000"}])) == 0
     )
+
+
+def test_new_annotation_id_returns_distinct_uuid4s() -> None:
+    """new_annotation_id() generates valid, distinct UUIDv4 strings."""
+    first = new_annotation_id()
+    second = new_annotation_id()
+    assert first != second
+    assert UUID(first).version == 4
+    assert UUID(second).version == 4
+
+
+def test_id_roundtrip_lookup_and_remove_distinct_same_span() -> None:
+    """Distinct IDs on the exact same span coexist and remove independently."""
+    data = [
+        {
+            "id": "ann-1",
+            "start": 10,
+            "end": 20,
+            "tag": "shake",
+            "color": "#112233",
+            "description": "first note",
+            "identity": 1,
+        },
+        {
+            "id": "ann-2",
+            "start": 10,
+            "end": 20,
+            "tag": "shake",
+            "color": "#112233",
+            "description": "second note",
+            "identity": 1,
+        },
+    ]
+    ta = TimelineAnnotations.load(data)
+    assert len(ta) == 2
+    assert ta.annotation_exists(
+        start=10, end=20, tag="shake", identity_index=1, annotation_id="ann-1"
+    )
+    assert ta.annotation_exists(
+        start=10, end=20, tag="shake", identity_index=1, annotation_id="ann-2"
+    )
+    assert not ta.annotation_exists(
+        start=10, end=20, tag="shake", identity_index=1, annotation_id="ann-3"
+    )
+    assert len(ta.find_by_id("ann-1")) == 1
+    assert ta.remove_annotation_by_id("ann-1") == 1
+    assert len(ta) == 1
+    assert len(ta.find_by_id("ann-1")) == 0
+    assert len(ta.find_by_id("ann-2")) == 1
+
+    serialized = ta.serialize()
+    assert len(serialized) == 1
+    assert serialized[0]["id"] == "ann-2"
+    assert serialized[0]["description"] == "second note"
+
+
+def test_load_ignores_malformed_id_with_warning(caplog) -> None:
+    """Malformed or empty annotation IDs are ignored with a warning rather than crashing."""
+    with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
+        ta = TimelineAnnotations.load(
+            [
+                {"start": 1, "end": 2, "tag": "note", "color": "#fff", "id": 123},
+                {"start": 3, "end": 4, "tag": "note", "color": "#fff", "id": "   "},
+                {"start": 5, "end": 6, "tag": "note", "color": "#fff"},
+            ]
+        )
+    assert len(ta) == 3
+    serialized = sorted(ta.serialize(), key=lambda d: d["start"])
+    assert all("id" not in entry for entry in serialized)
+    assert sum("Ignoring invalid annotation id" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_load_skips_non_dict_entries(caplog) -> None:
+    """Non-dict entries in annotation JSON arrays are skipped with a warning."""
+    with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
+        ta = TimelineAnnotations.load(
+            ["bad", {"start": 0, "end": 1, "tag": "ok", "color": "#000"}]
+        )
+    assert len(ta) == 1
+    assert any("must be a dict" in r.getMessage() for r in caplog.records)
+
+
+def test_unknown_fields_roundtrip_and_isolation() -> None:
+    """Unknown serialized fields survive load/serialize without clobbering core keys."""
+    source_meta = {"nested": [1, 2], "reviewer": "alice"}
+    entry = {
+        "id": "uuid-1",
+        "start": 5,
+        "end": 8,
+        "tag": "qc",
+        "color": "#445566",
+        "author": "vkumar",
+        "created_at": "2026-12-14T12:00:00Z",
+        "custom_meta": source_meta,
+    }
+    ta = TimelineAnnotations.load([entry])
+    source_meta["nested"].append(999)
+
+    out = ta.serialize()
+    assert out == [
+        {
+            "id": "uuid-1",
+            "start": 5,
+            "end": 8,
+            "tag": "qc",
+            "color": "#445566",
+            "author": "vkumar",
+            "created_at": "2026-12-14T12:00:00Z",
+            "custom_meta": {"nested": [1, 2], "reviewer": "alice"},
+        }
+    ]
+    out[0]["custom_meta"]["nested"].append(888)
+    assert ta.serialize()[0]["custom_meta"] == {"nested": [1, 2], "reviewer": "alice"}
+
+    # Core keys inside extras cannot overwrite canonical Annotation fields.
+    ta2 = TimelineAnnotations()
+    ta2.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=2,
+            tag="real_tag",
+            color="#111111",
+            id="real-id",
+            extras={"start": 999, "tag": "spoof", "extra_flag": True},
+        )
+    )
+    assert ta2.serialize() == [
+        {
+            "start": 1,
+            "end": 2,
+            "tag": "real_tag",
+            "color": "#111111",
+            "id": "real-id",
+            "extra_flag": True,
+        }
+    ]
+
+
+def test_iter_annotations_matches_serialized_records() -> None:
+    """iter_annotations() yields typed copies matching loaded fields and extras."""
+    ta = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 4,
+                "end": 9,
+                "tag": "shake",
+                "color": "#abcdef",
+                "description": "#shake wobble",
+                "identity": 2,
+                "author": "vkumar",
+            }
+        ],
+        id_index_to_display=identity_index_to_display,
+    )
+    anns = list(ta.iter_annotations())
+    assert len(anns) == 1
+    ann = anns[0]
+    assert ann.id == "u-1"
+    assert ann.start == 4
+    assert ann.end == 9
+    assert ann.tag == "shake"
+    assert ann.display_identity == "ID-2"
+    assert ann.extras == {"author": "vkumar"}
+
+
+def test_merge_id_and_legacy_dedup_semantics() -> None:
+    """merge() deduplicates by ID or legacy key and keeps destination on conflicts."""
+    dest = TimelineAnnotations.load(
+        [
+            {
+                "id": "id-shared",
+                "start": 10,
+                "end": 12,
+                "tag": "tag1",
+                "color": "#111111",
+                "description": "dest version",
+                "author": "dest_user",
+            },
+            {
+                "start": 20,
+                "end": 25,
+                "tag": "LegacyTag",
+                "color": "#222222",
+                "description": "dest legacy",
+                "identity": 0,
+            },
+        ]
+    )
+    src = TimelineAnnotations.load(
+        [
+            {
+                "id": "id-shared",
+                "start": 10,
+                "end": 15,
+                "tag": "tag1",
+                "color": "#999999",
+                "description": "src conflict should lose",
+            },
+            {
+                "id": "id-new-same-span",
+                "start": 10,
+                "end": 12,
+                "tag": "tag1",
+                "color": "#333333",
+                "description": "distinct ID on same span survives",
+                "custom": {"score": 0.9},
+            },
+            {
+                "start": 20,
+                "end": 25,
+                "tag": "legacytag",
+                "color": "#444444",
+                "description": "legacy case-insensitive duplicate loses",
+                "identity": 0,
+            },
+            {
+                "start": 30,
+                "end": 32,
+                "tag": "legacytag",
+                "color": "#555555",
+                "description": "distinct span legacy survives",
+                "identity": 0,
+            },
+        ]
+    )
+
+    dest.merge(src)
+    # Merging into self is a safe no-op.
+    dest.merge(dest)
+
+    by_desc = {entry["description"]: entry for entry in dest.serialize()}
+    assert set(by_desc) == {
+        "dest version",
+        "dest legacy",
+        "distinct ID on same span survives",
+        "distinct span legacy survives",
+    }
+    assert by_desc["dest version"]["author"] == "dest_user"
+    assert by_desc["distinct ID on same span survives"]["custom"] == {"score": 0.9}
+
+
+@pytest.mark.parametrize("raw_val", [True, -1, 1.5, "abc"], ids=["bool", "neg", "float", "text"])
+def test_invalid_identity_round_trips_unchanged(raw_val: object) -> None:
+    """An identity load() can't parse is saved back as it was read, not as raw_identity."""
+    entry = {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": raw_val}
+    assert TimelineAnnotations.load([dict(entry)]).serialize() == [entry]
+
+
+def test_valid_identity_replaces_a_kept_raw_identity() -> None:
+    """Once an annotation has a valid identity, the raw value it was loaded with is not saved."""
+    ta = TimelineAnnotations()
+    ta.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=2,
+            tag="t",
+            color="#000",
+            identity_index=3,
+            display_identity="3",
+            extras={"raw_identity": "abc", "author": "x"},
+        )
+    )
+    assert ta.serialize() == [
+        {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": 3, "author": "x"}
+    ]
+
+
+def test_load_normalizes_string_identity_and_strips_reserved_display_fields(caplog) -> None:
+    """load() normalizes string identities, keeps invalid ones as video-level, and strips reserved keys."""
+    with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
+        ta = TimelineAnnotations.load(
+            [
+                {"start": 1, "end": 2, "tag": "t_bool", "color": "#000", "identity": True},
+                {"start": 1, "end": 2, "tag": "t_neg", "color": "#000", "identity": -1},
+                {"start": 1, "end": 2, "tag": "t_float", "color": "#000", "identity": 1.5},
+                {"start": 1, "end": 2, "tag": "t_badstr", "color": "#000", "identity": "abc"},
+                {"start": 1, "end": 2, "tag": "str_id", "color": "#222", "identity": "2"},
+                {
+                    "start": 3,
+                    "end": 4,
+                    "tag": "ok",
+                    "color": "#111",
+                    "identity": 0,
+                    "display_identity": "STALE",
+                    "extras": {"nested": True},
+                    "author": "vkumar",
+                },
+            ]
+        )
+    assert len(ta) == 6
+    assert sum("Invalid annotation identity" in r.getMessage() for r in caplog.records) == 4
+    anns_by_tag = {ann.tag: ann for ann in ta.iter_annotations()}
+    assert anns_by_tag["str_id"].identity_index == 2
+    assert anns_by_tag["str_id"].display_identity == "2"
+
+    for tag_name, raw_val in [
+        ("t_bool", True),
+        ("t_neg", -1),
+        ("t_float", 1.5),
+        ("t_badstr", "abc"),
+    ]:
+        assert anns_by_tag[tag_name].identity_index is None
+        assert anns_by_tag[tag_name].display_identity is None
+        assert anns_by_tag[tag_name].extras == {"raw_identity": raw_val}
+
+    ok_entry = next(e for e in ta.serialize() if e["tag"] == "ok")
+    assert ok_entry == {
+        "start": 3,
+        "end": 4,
+        "tag": "ok",
+        "color": "#111",
+        "identity": 0,
+        "author": "vkumar",
+    }
+
+
+def test_add_annotation_keeps_five_key_payload_when_id_blank_or_extras_empty() -> None:
+    """Blank IDs and core-only extras produce the exact canonical 5-key payload."""
+    ta = TimelineAnnotations()
+    ta.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=2,
+            tag="note",
+            color="#000",
+            id="   ",
+            extras={"start": 99, "id": "spoof", "display_identity": "bad"},
+        )
+    )
+    (iv,) = list(ta._tree)
+    assert iv.data == {
+        "tag": "note",
+        "color": "#000",
+        "description": None,
+        "identity": None,
+        "display_identity": None,
+    }
+    assert ta.annotation_exists(
+        start=1, end=2, tag="note", identity_index=None, annotation_id="   "
+    )
+
+
+def test_merge_deterministic_with_mixed_id_and_legacy_same_span() -> None:
+    """merge() stays deterministic when source has both ID'd and legacy entries on one span."""
+    src_a = TimelineAnnotations()
+    src_a.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=5, end=8, tag="shake", color="#111", description="legacy"
+        )
+    )
+    src_a.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=5, end=8, tag="shake", color="#111", description="with-id", id="u-1"
+        )
+    )
+
+    dest = TimelineAnnotations()
+    dest.merge(src_a)
+    # ID'd entry is processed first, then legacy finds existing match on (5, 8, shake, None),
+    # yielding a single deterministic result regardless of tree insertion order.
+    assert [entry["description"] for entry in dest.serialize()] == ["with-id"]
+
+
+def test_merge_dedupes_legacy_and_identified_entries_symmetrically() -> None:
+    """Legacy and ID'd matches dedup symmetrically, while distinct IDs coexist."""
+    # Direction 1: legacy destination + ID'd source -> deduped to 1 (destination wins).
+    legacy_dest = TimelineAnnotations.load(
+        [{"start": 10, "end": 12, "tag": "shake", "color": "#111", "description": "dest legacy"}]
+    )
+    id_src = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222",
+                "description": "src with id",
+            }
+        ]
+    )
+    legacy_dest.merge(id_src)
+    assert [e["description"] for e in legacy_dest.serialize()] == ["dest legacy"]
+
+    # Direction 2: ID'd destination + legacy source -> deduped to 1 (destination wins).
+    id_dest = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222",
+                "description": "dest with id",
+            }
+        ]
+    )
+    legacy_src = TimelineAnnotations.load(
+        [{"start": 10, "end": 12, "tag": "shake", "color": "#111", "description": "src legacy"}]
+    )
+    id_dest.merge(legacy_src)
+    assert [e["description"] for e in id_dest.serialize()] == ["dest with id"]
+
+    # Distinct IDs on the same span coexist.
+    other_id_src = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-2",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#333",
+                "description": "src distinct id",
+            }
+        ]
+    )
+    id_dest.merge(other_id_src)
+    by_id = {e["id"]: e for e in id_dest.serialize()}
+    assert set(by_id) == {"u-1", "u-2"}
+
+
+def test_duplicate_ids_reminted_on_load_and_add_annotation(caplog) -> None:
+    """Duplicate annotation IDs are re-minted so every interval has a unique ID."""
+    with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):
+        ta = TimelineAnnotations.load(
+            [
+                {
+                    "id": "dup-id",
+                    "start": 1,
+                    "end": 3,
+                    "tag": "shake",
+                    "color": "#111",
+                    "description": "first",
+                },
+                {
+                    "id": "dup-id",
+                    "start": 5,
+                    "end": 7,
+                    "tag": "shake",
+                    "color": "#222",
+                    "description": "second",
+                },
+            ]
+        )
+        ta.add_annotation(
+            TimelineAnnotations.Annotation(
+                start=10,
+                end=12,
+                tag="shake",
+                color="#333",
+                description="third",
+                id="dup-id",
+            )
+        )
+
+    assert len(ta) == 3
+    entries = {e["description"]: e for e in ta.serialize()}
+    assert entries["first"]["id"] == "dup-id"
+    assert entries["second"]["id"] != "dup-id"
+    assert entries["third"]["id"] != "dup-id"
+    assert entries["second"]["id"] != entries["third"]["id"]
+    assert UUID(entries["second"]["id"]).version == 4
+    assert UUID(entries["third"]["id"]).version == 4
+    assert sum("Duplicate annotation id" in r.getMessage() for r in caplog.records) == 2
+
+    # Deleting the original ID leaves both re-minted entries untouched.
+    assert ta.remove_annotation_by_id("dup-id") == 1
+    assert len(ta) == 2
+
+
+def test_legacy_only_matching_and_removal_leaves_identified_sibling() -> None:
+    """legacy_only=True ignores intervals that carry an id."""
+    ta = TimelineAnnotations.load(
+        [
+            {
+                "id": "u-1",
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#111",
+                "description": "identified",
+            },
+            {
+                "start": 10,
+                "end": 12,
+                "tag": "shake",
+                "color": "#222",
+                "description": "legacy",
+            },
+        ]
+    )
+    all_matches = ta.find_matching_intervals(start=10, end=12, tag="shake", identity_index=None)
+    legacy_matches = ta.find_matching_intervals(
+        start=10, end=12, tag="shake", identity_index=None, legacy_only=True
+    )
+    assert len(all_matches) == 2
+    assert len(legacy_matches) == 1
+    assert (legacy_matches[0].data or {}).get("id") is None
+
+    removed = ta.remove_annotation_by_key(
+        start=10, end=12, tag="shake", identity_index=None, legacy_only=True
+    )
+    assert removed == 1
+    assert [e.get("id") for e in ta.serialize()] == ["u-1"]
