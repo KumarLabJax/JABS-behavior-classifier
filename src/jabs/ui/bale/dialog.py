@@ -48,6 +48,7 @@ from jabs.bale import (
     ProjectionMethod,
     RepresentationSpace,
     SubtypeScope,
+    UndoConflictError,
     VideoMetricSource,
     VideoScreenerReport,
     VideoScreeningPreset,
@@ -1820,7 +1821,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Fast in-place triage state (< 25 ms per edit without cold 5-fold CV reload)
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
-        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH)
+        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True)
         self._ui_undo_history: list[dict[str, Any]] = []
         self._last_table_multi_sel_count: int = 0
         self._last_table_multi_sel_rows: tuple[int, ...] = ()
@@ -4818,7 +4819,7 @@ class BaleDialog(QtWidgets.QDialog):
                     overlap_idx = i
             self._selected_bout_idx = matched_idx if matched_idx is not None else overlap_idx
         self._ui_undo_history.clear()
-        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH)
+        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True)
         self._update_undo_button()
         self._pending_recalc_count = 0
         self._external_labels_dirty = False
@@ -10097,6 +10098,22 @@ class BaleDialog(QtWidgets.QDialog):
                 snap = self._undo_stack.undo(
                     self._project, on_video_labels_saved=_track_saved_undo
                 )
+            except UndoConflictError as exc:
+                logger.warning("BALE undo blocked by external label edit: %s", exc)
+                self._ui_undo_history.clear()
+                self._undo_stack = BaleUndoStack(
+                    max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True
+                )
+                self._update_undo_button()
+                MessageDialog.warning(
+                    self,
+                    title="Undo Blocked",
+                    message=(
+                        f"{exc} BALE's undo history was cleared so newer edits are not "
+                        "overwritten. Click ↻ (R) to reload labels."
+                    ),
+                )
+                return
             except Exception as exc:
                 logger.exception("BALE undo failed")
                 if ui_snap.get("is_batch") and saved_videos:

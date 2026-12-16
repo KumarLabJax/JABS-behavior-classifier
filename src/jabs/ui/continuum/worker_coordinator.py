@@ -89,10 +89,16 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
         self._cancel_event = threading.Event()
         return self._request_id
 
-    def invalidate_cohort_cache(self) -> None:
-        """Clear cached scope bundles and derived representation views."""
+    def invalidate_cohort_cache(self, *, cancel_inflight: bool = True) -> None:
+        """Clear cached scope bundles/views and supersede any active cohort load."""
         self._bundle_cache.clear()
         self._cohort_view_cache.clear()
+        if cancel_inflight and isinstance(
+            self._active_workers.get(self._request_id), ContinuumCohortWorker
+        ):
+            self.next_request_id()
+            if not self._is_closing:
+                self.worker_cancelled.emit()
 
     def _track_worker(
         self, req_id: int, worker: ContinuumCohortWorker | ContinuumClipWorker
@@ -128,7 +134,7 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
         if self._is_closing:
             return False
         if force_reload:
-            self.invalidate_cohort_cache()
+            self.invalidate_cohort_cache(cancel_inflight=False)
         req_id = self.next_request_id()
         cached = None if force_reload else self._bundle_cache.get(scope)
         if cached is not None:
@@ -257,7 +263,7 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
                 if getattr(worker, "has_started", True):
                     _DRAINING_WORKERS.add(worker)
             self._active_workers.clear()
-        self.invalidate_cohort_cache()
+        self.invalidate_cohort_cache(cancel_inflight=False)
         return finished
 
     def _on_cohort_worker_finished(self, request_id: int, bundle_obj: object) -> None:

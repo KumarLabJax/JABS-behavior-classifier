@@ -17,7 +17,6 @@ import numpy.typing as npt
 
 from jabs.bale.bout_ops import probe_video_fps
 from jabs.pose_estimation.errors import PoseOpenError
-from jabs.pose_estimation.pose import Pose
 from jabs.video_reader.video_reader import VideoReader
 
 from .clip_cache import ClipBufferCache
@@ -44,7 +43,6 @@ from .models import (
 )
 
 if TYPE_CHECKING:
-    from jabs.core.pose_protocol import PoseLike
     from jabs.project import Project
 
 logger = logging.getLogger(__name__)
@@ -298,17 +296,13 @@ def _probe_clip_fps(
     project: Project,
     video_name: str,
     *,
-    pose: PoseLike | None = None,
     fps_cache: dict[str, float | None] | None = None,
 ) -> float | None:
-    """Resolve true FPS from manifest/video headers, ignoring real ``Pose`` 30-fps defaults."""
+    """Resolve true FPS from unified pose manifest or video header with per-call caching."""
     if fps_cache is not None and video_name in fps_cache:
         return fps_cache[video_name]
 
     probed = probe_video_fps(project, video_name)
-    if probed is None and pose is not None and not isinstance(pose, Pose):
-        # Test stubs supply synthetic fps on pose objects without backing manifests/videos.
-        probed = positive_finite(getattr(pose, "fps", None))
     if fps_cache is not None:
         fps_cache[video_name] = probed
     return probed
@@ -341,7 +335,6 @@ def _plan_uncached_windows(
                 pose_fps = _probe_clip_fps(
                     project,
                     video_name,
-                    pose=pose,
                     fps_cache=fps_cache,
                 )
                 eff_fps = pose_fps if pose_fps is not None else DEFAULT_FPS
@@ -595,17 +588,7 @@ def _resolve_samples_with_true_fps(
         if cancel_check is not None and cancel_check():
             return list(samples)
         probed = _probe_clip_fps(project, vid, fps_cache=fps_cache)
-        if probed is None:
-            try:
-                vid_path = project.video_manager.video_path(vid)
-                with project.load_pose_est(vid_path) as pose:
-                    if not isinstance(pose, Pose):
-                        probed = positive_finite(getattr(pose, "fps", None))
-            except (PoseOpenError, OSError, ValueError, RuntimeError, KeyError):
-                logger.debug("Could not read fallback pose fps for %s", vid, exc_info=True)
         if probed is not None:
-            if fps_cache is not None:
-                fps_cache[vid] = probed
             fps_by_video[vid] = probed
         else:
             fps_by_video[vid] = positive_finite(sample.fps) or DEFAULT_FPS

@@ -9,6 +9,7 @@ from typing import cast
 import cv2
 import numpy as np
 import numpy.typing as npt
+import pytest
 
 from jabs.bale.models import BoutRecord
 from jabs.continuum.clip_cache import ClipBufferCache
@@ -737,19 +738,37 @@ def test_budget_decimation_keeps_anchor_and_skips_cache(tmp_path: Path) -> None:
     assert cache.entry_count == 0
 
 
-def test_resolve_fps_handles_pose_open_error_gracefully(tmp_path: Path) -> None:
-    """PoseOpenError during FPS lookup falls back cleanly to sample FPS instead of crashing."""
+def test_resolve_fps_handles_pose_open_error_gracefully(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """PoseOpenError in pose manifest probe falls back to sample FPS without loading Pose."""
     from jabs.continuum.clip_extractor import _resolve_samples_with_true_fps
+
+    pose_file = tmp_path / "bad_pose.h5"
+    pose_file.write_bytes(b"stub")
 
     class _BadVm:
         def video_path(self, vid: str) -> Path:
             return tmp_path / vid
 
+        def get_cached_pose_path(self, _vid: str) -> Path:
+            return pose_file
+
+    load_pose_calls: list[Path] = []
+
     class _BadProj:
         video_manager = _BadVm()
 
         def load_pose_est(self, p: Path) -> object:
-            raise PoseOpenError(p, "corrupt pose file")
+            load_pose_calls.append(p)
+            raise AssertionError("load_pose_est must not be called for FPS resolution")
+
+    def _raise_reader(p: Path) -> None:
+        raise PoseOpenError(p, "corrupt pose file")
+
+    monkeypatch.setattr("jabs.bale.bout_ops.is_unified_pose_file", lambda _p: True)
+    monkeypatch.setattr("jabs.bale.bout_ops.ComponentReader", _raise_reader)
 
     sample = ContinuumSample(
         bout_index=0,
@@ -765,6 +784,7 @@ def test_resolve_fps_handles_pose_open_error_gracefully(tmp_path: Path) -> None:
     resolved = _resolve_samples_with_true_fps(cast(Project, _BadProj()), [sample], None, None)
     assert len(resolved) == 1
     assert resolved[0].fps == 42.0
+    assert load_pose_calls == []
 
 
 def test_extract_tile_buffers_skips_bad_video_and_returns_good_tiles(tmp_path: Path) -> None:

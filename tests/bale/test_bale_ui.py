@@ -8218,8 +8218,10 @@ def test_bale_undo_clicked_keeps_ui_and_disk_stacks_in_sync_on_error(
             snapshots: object,
             *,
             use_before: bool = True,
+            verify_expected: bool = False,
             on_video_labels_saved: object = None,
         ) -> None:
+            _ = (use_before, verify_expected)
             for snap_item in snapshots:  # type: ignore[attr-defined]
                 if snap_item.video == "v1.mp4":
                     raise RuntimeError("disk write error")
@@ -8245,5 +8247,42 @@ def test_bale_undo_clicked_keeps_ui_and_disk_stacks_in_sync_on_error(
         assert remaining_items[0]["rec_before"].video == "v1.mp4"
         assert dlg._report.feature_matrix.records[0].class_name == rec0_orig.class_name
         assert dlg._report.feature_matrix.records[1].class_name == "Turn_Right"
+    finally:
+        dlg.close()
+
+
+def test_bale_undo_blocked_on_external_conflict_clears_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """UndoConflictError in BALE clears stale history, disables Undo, and warns the user."""
+    from jabs.bale.relabel_guard import UndoConflictError
+    from jabs.ui.dialogs.message_dialog import MessageDialog
+
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "undo_conflict")
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        dlg._ui_undo_history.append({"b_idx": 0, "disk_mutated": True})
+        dlg._update_undo_button()
+        assert dlg.undo_btn.isEnabled() is True
+
+        def _raise_conflict(*_a: object, **_kw: object) -> None:
+            raise UndoConflictError("Labels changed in another window.")
+
+        warn_titles: list[str] = []
+        monkeypatch.setattr(dlg._undo_stack, "undo", _raise_conflict)
+        monkeypatch.setattr(
+            MessageDialog,
+            "warning",
+            staticmethod(lambda _parent, title="", message="": warn_titles.append(str(title))),
+        )
+
+        dlg._on_undo_clicked()
+        assert warn_titles == ["Undo Blocked"]
+        assert dlg._ui_undo_history == []
+        assert dlg.undo_btn.isEnabled() is False
     finally:
         dlg.close()

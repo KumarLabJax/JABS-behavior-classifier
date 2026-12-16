@@ -1182,11 +1182,9 @@ class BoutContinuumDialog(QtWidgets.QDialog):
                 )
 
     def _on_external_labels_modified(self) -> None:
-        """Invalidate cache and clear stale undo history when labels change externally."""
+        """Invalidate cache and show Refresh banner when annotations change externally."""
         if not self._is_closing and not self._state.ignoring_self_label_signal:
             self._coordinator.invalidate_cohort_cache()
-            self._relabel_ctrl.clear_history()
-            self._sync_undo_redo_ui()
             self._controls_bar.set_refresh_visible(True)
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:

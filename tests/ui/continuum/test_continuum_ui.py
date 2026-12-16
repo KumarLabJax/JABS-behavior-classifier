@@ -1837,13 +1837,15 @@ def test_bv_undo_preserved_across_scope_reload_and_external_edit_guard(
         assert pred_rec.class_name == "HTR"
         assert "not in current view" in dlg._controls_bar._status_label.text()
 
-        # Re-apply onto mixed_cohort, then verify external signal clears Undo cleanly
+        # Re-apply onto mixed_cohort, then verify external signal keeps valid Undo & shows Refresh
         dlg._on_cohort_loaded(mixed_cohort)
         dlg._on_history_step(redo=True)
         assert dlg._relabel_ctrl.can_undo is True
+        dlg._controls_bar.set_refresh_visible(False)
         dlg._on_external_labels_modified()
-        assert dlg._relabel_ctrl.can_undo is False
-        assert dlg._playback_bar._undo_btn.isEnabled() is False
+        assert dlg._relabel_ctrl.can_undo is True
+        assert dlg._playback_bar._undo_btn.isEnabled() is True
+        assert not dlg._controls_bar._refresh_banner_btn.isHidden()
 
         # Verify UndoConflictError from BaleUndoStack clears stale history and notifies user
         dlg._on_cohort_loaded(lab_bundle)
@@ -1855,3 +1857,71 @@ def test_bv_undo_preserved_across_scope_reload_and_external_edit_guard(
         assert "Undo Blocked" in warnings
     finally:
         dlg.close()
+
+
+def test_invalidate_cohort_cache_supersedes_inflight_cohort_worker_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cache invalidation cancels/drops an active cohort load without killing clip extraction."""
+    from jabs.continuum.clip_cache import ClipBufferCache
+    from jabs.ui.continuum.worker_coordinator import ContinuumWorkerCoordinator
+    from jabs.ui.continuum.workers import ContinuumClipWorker, ContinuumCohortWorker
+
+    ensure_qapp()
+    started: list[object] = []
+
+    class _NoopPool:
+        def __init__(self, _parent: object = None) -> None:
+            self.max_threads = 1
+
+        def setMaxThreadCount(self, count: int) -> None:
+            self.max_threads = count
+
+        def start(self, worker: object) -> None:
+            started.append(worker)
+
+        def clear(self) -> None:
+            pass
+
+        def waitForDone(self, _ms: int) -> bool:
+            return True
+
+    monkeypatch.setattr("jabs.ui.continuum.worker_coordinator.QtCore.QThreadPool", _NoopPool)
+    coord = ContinuumWorkerCoordinator(cast(Project, StubProject()), ClipBufferCache())
+    cancelled_events: list[bool] = []
+    ready_bundles: list[object] = []
+    coord.worker_cancelled.connect(lambda: cancelled_events.append(True))
+    coord.cohort_ready.connect(lambda b: ready_bundles.append(b))
+
+    assert coord.start_cohort_load("labeled_only") is False
+    inflight_req = coord.request_id
+    inflight_worker = coord._active_workers[inflight_req]
+    assert isinstance(inflight_worker, ContinuumCohortWorker)
+    old_cancel = coord._cancel_event
+    assert old_cancel is not None and not old_cancel.is_set()
+
+    # Invalidate while cohort worker is in flight -> cancels, advances req_id, emits cancelled
+    coord.invalidate_cohort_cache()
+    assert old_cancel.is_set()
+    assert coord.request_id == inflight_req + 1
+    assert cancelled_events == [True]
+
+    # Late delivery of pre-edit bundle is dropped (not cached, not emitted)
+    stale_bundle = make_ui_bundle(scope="labeled_only")
+    coord._on_cohort_worker_finished(inflight_req, stale_bundle)
+    assert ready_bundles == []
+    assert "labeled_only" not in coord._bundle_cache
+
+    # An in-flight clip worker is NOT cancelled by invalidate_cohort_cache()
+    clip_req = coord.start_clip_extraction(
+        [],
+        alignment_mode="onset_12h",
+        sync_mode="onset",
+        window_cfg=SimpleNamespace(pre_seconds=0.2, post_seconds=0.2),  # type: ignore[arg-type]
+    )
+    clip_worker = coord._active_workers[clip_req]
+    assert isinstance(clip_worker, ContinuumClipWorker)
+    clip_cancel = coord._cancel_event
+    coord.invalidate_cohort_cache()
+    assert coord.request_id == clip_req
+    assert clip_cancel is not None and not clip_cancel.is_set()

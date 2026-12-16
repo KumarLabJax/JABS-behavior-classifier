@@ -4656,3 +4656,33 @@ def test_bale_undo_stack_verify_expected_spans_blocks_external_overwrites(tmp_pa
         b for b in doc_v1_after["unfragmented_labels"]["0"]["Grooming"] if b["start"] == 320
     )
     assert still_neg["present"] is False
+
+    # 3. Fallback-blocks snapshot (touched_spans=[]) must also block external overwrites
+    from jabs.bale.relabel_guard import BoutEditSnapshot
+
+    stack3 = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+    pose_v1_cur = proj.load_pose_est(proj.video_manager.video_path(v1))
+    vl_before = proj.video_manager.load_video_labels(v1, pose_v1_cur)
+    assert vl_before is not None
+    blocks_before = {
+        "Grooming": [dict(blk) for blk in vl_before.get_track_labels("0", "Grooming").get_blocks()]
+    }
+    vl_before.get_track_labels("0", "Grooming").label_behavior(320, 360)
+    blocks_after = {
+        "Grooming": [dict(blk) for blk in vl_before.get_track_labels("0", "Grooming").get_blocks()]
+    }
+    stack3.push(
+        BoutEditSnapshot(
+            description="legacy fallback snapshot",
+            video=v1,
+            identity=0,
+            blocks_by_behavior_before=blocks_before,
+            blocks_by_behavior_after=blocks_after,
+            touched_spans=[],
+            span_slices_before={},
+            span_slices_after={},
+        )
+    )
+    # Disk still holds blocks_before (present=False on 320..360), not blocks_after -> conflict!
+    with pytest.raises(UndoConflictError, match="changed in another window"):
+        stack3.undo(proj)
