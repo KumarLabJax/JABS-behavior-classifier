@@ -547,6 +547,32 @@ def test_merge_id_and_legacy_dedup_semantics() -> None:
     assert by_desc["distinct ID on same span survives"]["custom"] == {"score": 0.9}
 
 
+@pytest.mark.parametrize("raw_val", [True, -1, 1.5, "abc"], ids=["bool", "neg", "float", "text"])
+def test_invalid_identity_round_trips_unchanged(raw_val: object) -> None:
+    """An identity load() can't parse is saved back as it was read, not as raw_identity."""
+    entry = {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": raw_val}
+    assert TimelineAnnotations.load([dict(entry)]).serialize() == [entry]
+
+
+def test_valid_identity_replaces_a_kept_raw_identity() -> None:
+    """Once an annotation has a valid identity, the raw value it was loaded with is not saved."""
+    ta = TimelineAnnotations()
+    ta.add_annotation(
+        TimelineAnnotations.Annotation(
+            start=1,
+            end=2,
+            tag="t",
+            color="#000",
+            identity_index=3,
+            display_identity="3",
+            extras={"raw_identity": "abc", "author": "x"},
+        )
+    )
+    assert ta.serialize() == [
+        {"start": 1, "end": 2, "tag": "t", "color": "#000", "identity": 3, "author": "x"}
+    ]
+
+
 def test_load_normalizes_string_identity_and_strips_reserved_display_fields(caplog) -> None:
     """load() normalizes string identities, keeps invalid ones as video-level, and strips reserved keys."""
     with caplog.at_level("WARNING", logger="jabs.project.timeline_annotations"):

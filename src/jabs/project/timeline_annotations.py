@@ -354,7 +354,9 @@ class TimelineAnnotations:
         - ``identity``: optional internal JABS identity index the annotation
           applies to, omitted when the annotation is not tied to an identity.
           The derived ``display_identity`` is not serialized: :meth:`load`
-          recomputes it from this index.
+          recomputes it from this index. An identity :meth:`load` could not
+          parse, kept in ``extras["raw_identity"]``, is written back here as it
+          was read, so the file round-trips unchanged.
         - ``id``: optional stable annotation identifier, omitted when unset.
         - Any unknown extra fields preserved in ``extras``.
 
@@ -366,6 +368,8 @@ class TimelineAnnotations:
             annotation_data: dict[str, Any] = {}
             if ann.extras is not None:
                 annotation_data.update(ann.extras)
+            # reserved by load() for an identity it could not parse, not a field of its own
+            raw_identity = annotation_data.pop("raw_identity", None)
             annotation_data.update(
                 {
                     "start": ann.start,
@@ -378,6 +382,8 @@ class TimelineAnnotations:
                 annotation_data["description"] = ann.description
             if ann.identity_index is not None:
                 annotation_data["identity"] = ann.identity_index
+            elif raw_identity is not None:
+                annotation_data["identity"] = raw_identity
             if ann.id is not None:
                 annotation_data["id"] = ann.id
             annotations.append(annotation_data)
