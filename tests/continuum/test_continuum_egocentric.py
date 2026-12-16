@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -12,6 +13,7 @@ import numpy.typing as npt
 import pytest
 
 from jabs.bale.models import BoutRecord
+from jabs.continuum import clip_extractor
 from jabs.continuum.clip_cache import ClipBufferCache
 from jabs.continuum.clip_extractor import extract_tile_buffers, resolve_adaptive_tile_sizes
 from jabs.continuum.egocentric import (
@@ -945,3 +947,82 @@ def test_real_pose_without_manifest_fps_falls_back_to_video_header_60fps(tmp_pat
     assert len(bufs[0].egocentric_rgb) == 25
     assert bufs[0].sample.context_start_frame == 38
     assert bufs[0].sample.context_end_frame == 62
+
+
+class _MisseekingReader:
+    """A stand-in VideoReader whose frame ``n`` is all pixel value ``n``.
+
+    ``seek(target)`` lands on ``seek_to.get(target, target)`` and reports
+    ``target in good_seeks or target not in seek_to``, so a test can make a seek
+    fail, or report success while landing on the wrong frame.
+    """
+
+    def __init__(self, num_frames: int, seek_to: dict[int, int], good_seeks: set[int]) -> None:
+        self.num_frames, self.fps, self.stream = num_frames, 30.0, None
+        self._seek_to, self._good_seeks, self._next = seek_to, good_seeks, 0
+
+    def __enter__(self) -> _MisseekingReader:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def seek(self, target: int) -> bool:
+        self._next = self._seek_to.get(target, target)
+        return target in self._good_seeks or target not in self._seek_to
+
+    def load_next_frame(self) -> dict[str, Any]:
+        if self._next >= self.num_frames:
+            return {"data": None, "index": self._next}
+        frame = {"data": np.full((2, 2, 3), self._next, dtype=np.uint8), "index": self._next}
+        self._next += 1
+        return frame
+
+
+def _decode_with(
+    monkeypatch: pytest.MonkeyPatch, reader: _MisseekingReader, frames: list[int]
+) -> list[int]:
+    """Decode one clip of ``frames``; each slot holds the pixel value of the frame warped into it."""
+    monkeypatch.setattr(clip_extractor, "VideoReader", lambda _path: reader)
+    monkeypatch.setattr(
+        clip_extractor,
+        "warp_frame_egocentric",
+        lambda frame, _tx, size: np.full((size, size, 3), frame[0, 0, 0], dtype=np.uint8),
+    )
+    monkeypatch.setattr(
+        clip_extractor,
+        "warp_frame_arena_gray",
+        lambda frame, _tx, size: np.full((size, size), frame[0, 0, 0], dtype=np.uint8),
+    )
+    plan = SimpleNamespace(
+        sample_pos=0,
+        fps_from_pose=30.0,
+        anchor_frame=frames[0],
+        bout_start_frame=frames[0],
+        bout_end_frame=frames[-1],
+        frame_indices=np.array(frames, dtype=np.int32),
+        transforms=[SimpleNamespace(unrotated_fallback=False) for _ in frames],
+    )
+    results = clip_extractor._decode_video_clips(
+        Path("v.mp4"),
+        [plan],
+        4,
+        4,
+        "onset_12h",
+        None,  # type: ignore[list-item]
+    )
+    assert len(results) == 1
+    return [int(slot[0, 0, 0]) for slot in results[0][1].egocentric_rgb]
+
+
+def test_decode_never_fills_a_slot_with_another_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A seek that reports success but lands on the wrong frame leaves the slot blank."""
+    reader = _MisseekingReader(100, seek_to={40: 41}, good_seeks={40})
+    # 43 is the blank placeholder; frame 41's pixels must not go into frame 40's slot
+    assert _decode_with(monkeypatch, reader, [0, 40, 41]) == [0, 43, 41]
+
+
+def test_decode_seeks_again_after_a_failed_seek(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed seek leaves its slot blank, and the next frame is found by seeking again."""
+    reader = _MisseekingReader(100, seek_to={40: 7}, good_seeks=set())
+    assert _decode_with(monkeypatch, reader, [0, 40, 60]) == [0, 43, 60]

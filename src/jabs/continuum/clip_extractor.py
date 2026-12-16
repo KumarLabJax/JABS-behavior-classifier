@@ -460,6 +460,8 @@ def _decode_video_clips(
                     return []
                 if cur_frame < 0 or target_f > cur_frame + 16 or target_f < cur_frame:
                     if not reader.seek(target_f):
+                        # the stream is somewhere unknown now: seek again for the next frame
+                        cur_frame = -1
                         continue
                     cur_frame = target_f
                 while cur_frame < target_f:
@@ -472,6 +474,15 @@ def _decode_video_clips(
                 if frame_dict["data"] is None:
                     continue
                 cur_frame = int(frame_dict["index"]) + 1
+                if int(frame_dict["index"]) != target_f:
+                    # never warp a frame into a slot for another time; the slot stays blank
+                    logger.debug(
+                        "BV clip decode for %s wanted frame %d but read frame %s",
+                        vid_path.name,
+                        target_f,
+                        frame_dict["index"],
+                    )
+                    continue
                 frame_bgr = np.asarray(frame_dict["data"], dtype=np.uint8)
                 for sample_pos, t_idx, tx in needed_frames[target_f]:
                     ego_arrays[sample_pos][t_idx] = warp_frame_egocentric(
