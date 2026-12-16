@@ -48,6 +48,7 @@ from jabs.bale import (
     ProjectionMethod,
     RepresentationSpace,
     SubtypeScope,
+    UndoConflictError,
     VideoMetricSource,
     VideoScreenerReport,
     VideoScreeningPreset,
@@ -72,10 +73,11 @@ from jabs.bale import (
     matches_tag_filter,
     nearest_bouts,
     normalize_tag_selection,
+    resolve_video_animal_id,
     resolve_video_fps,
     run_bale,
+    scale_bale_feature_matrix,
     select_batch_targets,
-    select_feature_lens_mask,
     simulate_track_count_delta,
     summarize_cv_track_counts,
     summarize_project_videos,
@@ -139,7 +141,6 @@ from jabs.bale.video_seen import pinned_videos_to_drop, update_videos_seen
 from jabs.behavior_search import SearchHit
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.pose_estimation.metadata import read_external_identities
 from jabs.ui.colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR, make_behavior_color_map
 
 from ..dialogs.message_dialog import MessageDialog
@@ -1759,6 +1760,7 @@ class BaleDialog(QtWidgets.QDialog):
     """Simplified, fast non-modal companion window for triaging labels & predictions in JABS."""
 
     _AUTO_ADVANCE_DELAY_MS: int = 400
+    bout_focus_changed = QtCore.Signal(str, int, int, int)
 
     def __init__(
         self,
@@ -1819,7 +1821,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         # Fast in-place triage state (< 25 ms per edit without cold 5-fold CV reload)
         self._examined_store = ExaminedBoutStore(Path(project.project_paths.project_dir))
-        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH)
+        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True)
         self._ui_undo_history: list[dict[str, Any]] = []
         self._last_table_multi_sel_count: int = 0
         self._last_table_multi_sel_rows: tuple[int, ...] = ()
@@ -1879,6 +1881,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._queued_refresh: bool = False
         self._is_closing: bool = False
         self._suppress_auto_seek: bool = False
+        self._suppress_external_bout_signal: bool = False
         self._pending_click_already_sought_row: int | None = None
         self._pending_bring_main_window_to_front: bool = False
         self._table_left_press_pending_seek: bool = False
@@ -1961,6 +1964,16 @@ class BaleDialog(QtWidgets.QDialog):
         self._busy_spinner_timer = QtCore.QTimer(self)
         self._busy_spinner_timer.setInterval(80)
         self._busy_spinner_timer.timeout.connect(self._on_busy_spinner_tick)
+
+    @property
+    def project(self) -> Project:
+        """Loaded JABS project bound to this BALE window."""
+        return self._project
+
+    @property
+    def is_closing(self) -> bool:
+        """Return ``True`` once window shutdown has started."""
+        return self._is_closing
 
     def _apply_default_splitter_sizes(
         self, total_w: int | None = None, total_h: int | None = None
@@ -3530,51 +3543,20 @@ class BaleDialog(QtWidgets.QDialog):
         else:
             self.status_summary_label.setText("Timeline labels updated — click ↻ (R) to rescore.")
 
-    def _video_external_identities(self, video: str) -> list[str] | None:
-        """Read ``video``'s external identity names from its pose file, without loading keypoints."""
-        if video in self._video_ext_id_cache:
-            return self._video_ext_id_cache[video]
-        ext_ids: list[str] | None = None
-        try:
-            vm = getattr(self._project, "video_manager", None)
-            pose_path = None
-            if vm is not None:
-                if hasattr(vm, "get_cached_pose_path"):
-                    pose_path = vm.get_cached_pose_path(video)
-                elif hasattr(vm, "pose_path"):
-                    pose_path = vm.pose_path(video)
-            if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
-                ext_ids = read_external_identities(Path(pose_path))
-        except Exception:
-            ext_ids = None
-        self._video_ext_id_cache[video] = ext_ids
-        return ext_ids
-
     def _resolve_animal_id(self, video: str, identity: int) -> str:
         """Resolve canonical animal ID string (without prefix) for display and TSV export."""
         idx = int(identity)
         key = (video, idx)
         loaded_name = self._loaded_video_name()
         pose_live = self._cw_pose_est()
-        if loaded_name is not None and pose_live is not None and loaded_name == Path(video).name:
-            try:
-                raw_disp = pose_live.identity_index_to_display(idx)
-                if isinstance(raw_disp, str | int | np.integer) and str(raw_disp).strip():
-                    raw_id = str(raw_disp).strip()
-                    self._identity_label_cache[key] = raw_id
-                    return raw_id
-            except (AttributeError, IndexError, ValueError):
-                pass
-        cached = self._identity_label_cache.get(key)
-        if cached is not None:
-            return cached.removeprefix("Animal ")
-        disp = str(idx)
-        try:
-            ext_ids = self._video_external_identities(video)
-            if ext_ids and 0 <= idx < len(ext_ids) and str(ext_ids[idx]).strip():
-                disp = str(ext_ids[idx]).strip()
-        except (OSError, KeyError, ValueError):
-            disp = str(idx)
+        disp = resolve_video_animal_id(
+            self._project,
+            video,
+            idx,
+            ext_id_cache=self._video_ext_id_cache,
+            pose_live=pose_live,
+            loaded_video_name=loaded_name,
+        )
         self._identity_label_cache[key] = disp
         return disp
 
@@ -3802,9 +3784,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._pinned_todo_video_names.clear()
         self._selected_class_filters = None
         self._selected_state_filters = None
-        self._selected_tag_filters = None
         self._selected_cohort_filters = None
-        self._selected_video_tag_filters = None
         self._refresh_category_filter_buttons()
         self._refresh_video_tag_filter_button()
         self._refresh_target_pos_combo()
@@ -4405,7 +4385,7 @@ class BaleDialog(QtWidgets.QDialog):
         )
 
     def _available_tag_rows(self, eligible: list[int]) -> list[dict[str, Any]]:
-        """Build Hashtags & Comments rows across ``eligible`` bouts; empty if none exist."""
+        """Build Hashtags & Comments rows across ``eligible`` bouts, seeding active tags."""
         if self._report is None:
             return []
         records = self._report.feature_matrix.records
@@ -4415,7 +4395,24 @@ class BaleDialog(QtWidgets.QDialog):
             tags = [ht for ann in anns for ht in ann.hashtags]
             cmap = {ht: ann.color for ann in anns for ht in ann.hashtags}
             items.append((tags, cmap))
-        counts, colors, untagged_cnt = tally_comment_tags(items, default_color=DEFAULT_TAG_COLOR)
+        seed_tags: list[tuple[str, str]] = []
+        if self._selected_tag_filters:
+            known_colors = {
+                ht: ann.color
+                for anns in (
+                    getattr(self._report, "video_comment_annotations", None) or {}
+                ).values()
+                for ann in anns
+                for ht in ann.hashtags
+            }
+            seed_tags = [
+                (tag, known_colors.get(tag, DEFAULT_TAG_COLOR))
+                for tag in sorted(self._selected_tag_filters)
+                if tag != UNTAGGED_FILTER_KEY
+            ]
+        counts, colors, untagged_cnt = tally_comment_tags(
+            items, seed_tags=seed_tags, default_color=DEFAULT_TAG_COLOR
+        )
         return self._build_tag_rows_from_tally(
             counts, colors, untagged_cnt, self._selected_tag_filters
         )
@@ -4562,7 +4559,11 @@ class BaleDialog(QtWidgets.QDialog):
             if tags is None:
                 self._selected_tag_filters = None
             elif self._report is not None:
-                all_tag_keys = {str(r["key"]) for r in self._available_tag_rows(eligible)}
+                all_tag_keys = {str(r["key"]) for r in self._available_tag_rows(eligible)} | {
+                    str(t) for t in tags if t
+                }
+                if tags:
+                    all_tag_keys.add(UNTAGGED_FILTER_KEY)
                 self._selected_tag_filters = normalize_tag_selection(tags, all_tag_keys)
             else:
                 self._selected_tag_filters = set(tags)
@@ -4724,20 +4725,19 @@ class BaleDialog(QtWidgets.QDialog):
         active_beh = behaviors[0] if include_all_mc else str(beh_data or behaviors[0])
         beh_label = "All Classes" if include_all_mc else active_beh
 
-        if (
-            self._report is not None
-            and self._selected_bout_idx is not None
-            and 0 <= self._selected_bout_idx < len(self._report.feature_matrix.records)
-        ):
-            sel_rec = self._report.feature_matrix.records[self._selected_bout_idx]
-            self._reselect_bout_key_on_finish = (
-                sel_rec.video,
-                int(sel_rec.identity),
-                int(sel_rec.start_frame),
-                int(sel_rec.end_frame),
-            )
-        else:
-            self._reselect_bout_key_on_finish = None
+        if self._report is not None:
+            if self._selected_bout_idx is not None and 0 <= self._selected_bout_idx < len(
+                self._report.feature_matrix.records
+            ):
+                sel_rec = self._report.feature_matrix.records[self._selected_bout_idx]
+                self._reselect_bout_key_on_finish = (
+                    sel_rec.video,
+                    int(sel_rec.identity),
+                    int(sel_rec.start_frame),
+                    int(sel_rec.end_frame),
+                )
+            else:
+                self._reselect_bout_key_on_finish = None
 
         include_preds = self._mode == "predict" or self._report_includes_predictions
         space = self._effective_space()
@@ -4800,19 +4800,26 @@ class BaleDialog(QtWidgets.QDialog):
         reselect_key = self._reselect_bout_key_on_finish
         self._reselect_bout_key_on_finish = None
         if reselect_key is not None:
+            target_name = Path(reselect_key[0]).name
             matched_idx: int | None = None
+            overlap_idx: int | None = None
             for i, r in enumerate(report.feature_matrix.records):
-                if (
-                    r.video,
-                    int(r.identity),
-                    int(r.start_frame),
-                    int(r.end_frame),
-                ) == reselect_key:
+                if Path(r.video).name != target_name or int(r.identity) != int(reselect_key[1]):
+                    continue
+                if int(r.start_frame) == int(reselect_key[2]) and int(r.end_frame) == int(
+                    reselect_key[3]
+                ):
                     matched_idx = i
                     break
-            self._selected_bout_idx = matched_idx
+                if (
+                    overlap_idx is None
+                    and int(r.start_frame) <= int(reselect_key[3])
+                    and int(r.end_frame) >= int(reselect_key[2])
+                ):
+                    overlap_idx = i
+            self._selected_bout_idx = matched_idx if matched_idx is not None else overlap_idx
         self._ui_undo_history.clear()
-        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH)
+        self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True)
         self._update_undo_button()
         self._pending_recalc_count = 0
         self._external_labels_dirty = False
@@ -4868,6 +4875,8 @@ class BaleDialog(QtWidgets.QDialog):
             self._sync_projection_controls()
             spatial_fallback_note = "Arena coordinates unavailable - showing Similarity map"
         self._draw_scatter()
+        if reselect_key is not None and self._mode != "videos":
+            self.select_bout_by_location(*reselect_key, bring_to_front=False)
 
         n_tot = len(self._mode_eligible_indices())
         total_ms = report.timings_ms.get("total_ms", 0.0)
@@ -5841,6 +5850,103 @@ class BaleDialog(QtWidgets.QDialog):
         tbl.selectRow(row)
         BaleDialog._ensure_table_row_visible(tbl, row)
 
+    def _emit_external_bout_focus(self, b_idx: int) -> None:
+        """Emit ``bout_focus_changed`` for companion windows unless suppressed."""
+        if (
+            self._suppress_external_bout_signal
+            or self._report is None
+            or not (0 <= b_idx < len(self._report.feature_matrix.records))
+        ):
+            return
+        sel_rec = self._report.feature_matrix.records[b_idx]
+        self.bout_focus_changed.emit(
+            sel_rec.video,
+            int(sel_rec.identity),
+            int(sel_rec.start_frame),
+            int(sel_rec.end_frame),
+        )
+
+    def select_bout_by_location(
+        self,
+        video: str,
+        identity: int,
+        start_frame: int,
+        end_frame: int,
+        *,
+        bring_to_front: bool = False,
+    ) -> bool:
+        """Select and scroll to the bout matching ``(video, identity, start_frame, end_frame)``.
+
+        Args:
+            video: Video filename or path.
+            identity: Zero-based animal identity index.
+            start_frame: Inclusive start frame index.
+            end_frame: Inclusive end frame index.
+            bring_to_front: When ``True``, show and raise the BALE dialog.
+
+        Returns:
+            ``True`` if a matching row is visible and selected, else ``False``.
+        """
+        if self._is_closing:
+            return False
+        if self._report is None:
+            self._reselect_bout_key_on_finish = (
+                video,
+                int(identity),
+                int(start_frame),
+                int(end_frame),
+            )
+            if bring_to_front:
+                self.show()
+                if self.isMinimized():
+                    self.showNormal()
+                self.raise_()
+                self.activateWindow()
+            return True
+        target_name = Path(video).name
+        recs = self._report.feature_matrix.records
+        exact_row: int | None = None
+        overlap_row: int | None = None
+        for row in range(self.table.rowCount()):
+            it = self.table.item(row, 0)
+            if it is None:
+                continue
+            b_idx = it.data(Qt.ItemDataRole.UserRole)
+            if not isinstance(b_idx, int) or not (0 <= b_idx < len(recs)):
+                continue
+            rec = recs[b_idx]
+            if Path(rec.video).name != target_name or int(rec.identity) != int(identity):
+                continue
+            if int(rec.start_frame) == int(start_frame) and int(rec.end_frame) == int(end_frame):
+                exact_row = row
+                break
+            if (
+                overlap_row is None
+                and int(rec.start_frame) <= int(end_frame)
+                and int(rec.end_frame) >= int(start_frame)
+            ):
+                overlap_row = row
+
+        matched_row = exact_row if exact_row is not None else overlap_row
+        if matched_row is None:
+            return False
+        prev_ext = self._suppress_external_bout_signal
+        prev_seek = self._suppress_auto_seek
+        self._suppress_external_bout_signal = True
+        self._suppress_auto_seek = True
+        try:
+            self._select_and_scroll_row(self.table, matched_row)
+        finally:
+            self._suppress_auto_seek = prev_seek
+            self._suppress_external_bout_signal = prev_ext
+        if bring_to_front:
+            self.show()
+            if self.isMinimized():
+                self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        return True
+
     def _sync_selected_bout_to_main_window_if_enabled(
         self, *, force_explicit: bool = False
     ) -> None:
@@ -6081,6 +6187,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._scrubbed_frame = None
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         skip_seek_for_click = (
             self._table_mouse_press_col == 4
             or self._table_mouse_press_btn
@@ -6168,6 +6275,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._scrubbed_frame = None
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         if self.auto_seek_action.isChecked():
             rec = self._report.feature_matrix.records[b_idx]
             self._seek_bout_in_main_window(
@@ -7886,6 +7994,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.blockSignals(False)
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         if seek_and_mark and self.auto_seek_action.isChecked():
             self._seek_bout_in_main_window(
                 self._report.feature_matrix.records[b_idx],
@@ -7966,46 +8075,17 @@ class BaleDialog(QtWidgets.QDialog):
             return self._repr_matrix_cache[2]
 
         fm = self._report.feature_matrix
-        X_bout = fm.X_bout
-        n_bouts, n_stats = X_bout.shape
-        if n_bouts == 0:
+        if fm.X_bout.shape[0] == 0:
             empty = np.zeros((0, 1), dtype=np.float32)
             self._repr_matrix_cache = (cache_key_id, cache_key, empty)
             return empty
 
-        X_clean = np.nan_to_num(X_bout, nan=0.0, posinf=0.0, neginf=0.0)
-        lens_mask = select_feature_lens_mask(fm.stat_names, lens)
-        std_mask = lens_mask & (np.std(X_clean, axis=0) > 1e-8)
-        if not np.any(std_mask):
-            std_mask = lens_mask
-        if not np.any(std_mask):
-            std_mask = np.ones(n_stats, dtype=bool)
-        X_sub = X_clean[:, std_mask]
-        s_sorted = np.sort(X_sub, axis=0)
-        med = (
-            s_sorted[n_bouts // 2]
-            if (n_bouts % 2 == 1)
-            else 0.5 * (s_sorted[n_bouts // 2 - 1] + s_sorted[n_bouts // 2])
-        )
-        q25 = s_sorted[int(0.25 * max(0, n_bouts - 1))]
-        q75 = s_sorted[int(0.75 * max(0, n_bouts - 1))]
-        scale = np.maximum((q75 - q25) / 1.3489795, 0.5 * np.std(X_sub, axis=0))
-        robust_sd = np.where(scale > 1e-5, scale, 1.0).astype(np.float32)
-        X_scaled = np.clip(
-            np.nan_to_num(
-                (X_sub - med[None, :]) / robust_sd[None, :],
-                nan=0.0,
-                posinf=0.0,
-                neginf=0.0,
-            ),
-            -3.5,
-            3.5,
-        ).astype(np.float32)
-        if space in ("classifier", "rf_proximity") or lens == "classifier_weighted":
-            w_act = self._report.diagnostics.stat_feature_weights[std_mask]
-            X_repr = X_scaled * np.sqrt(np.maximum(w_act, 1e-6))[None, :]
-        else:
-            X_repr = X_scaled
+        X_repr = scale_bale_feature_matrix(
+            fm,
+            stat_feature_weights=self._report.diagnostics.stat_feature_weights,
+            feature_lens=lens,
+            space=space,
+        ).X_repr
         self._repr_matrix_cache = (cache_key_id, cache_key, X_repr)
         return X_repr
 
@@ -9966,58 +10046,131 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._execute_guarded_edit("delete")
 
+    def _apply_batch_ui_undo_items(
+        self,
+        item_snaps: list[dict[str, Any]],
+        *,
+        disk_mutated: bool,
+        touched_videos: Sequence[str],
+    ) -> None:
+        """Apply in-memory UI state rollback for completed batch undo items."""
+        if self._report is None:
+            return
+        for item_snap in reversed(item_snaps):
+            restore_bout_review(
+                item_snap,
+                self._report.feature_matrix.records,
+                self._report.diagnostics,
+                self._review_state(),
+                self._examined_store,
+            )
+        self._examined_store.save()
+
+        if disk_mutated:
+            self._pending_recalc_count = max(0, self._pending_recalc_count - len(item_snaps))
+            self._update_recalc_button_badge()
+            touched_vids = set(touched_videos)
+            self._refresh_cv_badge_from_project(touched_vids or None)
+
+        if self._queue_filter == "reviewed" and any(
+            not it_s["was_reviewed"] for it_s in item_snaps
+        ):
+            self._set_queue_filter("needs_review", redraw=False)
+        self._populate_table(redraw_scatter_on_change=False)
+        self._draw_scatter()
+
     def _on_undo_clicked(self) -> None:
         self._cancel_pending_auto_advance()
         if not self._ui_undo_history:
             return
-        ui_snap = self._ui_undo_history.pop()
+        ui_snap = self._ui_undo_history[-1]
         disk_mutated = bool(ui_snap.get("disk_mutated", True))
 
         if disk_mutated:
+            saved_videos: set[str] = set()
+
+            def _track_saved_undo(vid: str, lbls: Any) -> None:
+                saved_videos.add(vid)
+                self._sync_central_video_labels(vid, lbls)
+
             self._ignoring_self_label_signal = True
             try:
                 snap = self._undo_stack.undo(
-                    self._project, on_video_labels_saved=self._sync_central_video_labels
+                    self._project, on_video_labels_saved=_track_saved_undo
                 )
+            except UndoConflictError as exc:
+                logger.warning("BALE undo blocked by external label edit: %s", exc)
+                self._ui_undo_history.clear()
+                self._undo_stack = BaleUndoStack(
+                    max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True
+                )
+                self._update_undo_button()
+                MessageDialog.warning(
+                    self,
+                    title="Undo Blocked",
+                    message=(
+                        f"{exc} BALE's undo history was cleared so newer edits are not "
+                        "overwritten. Click ↻ (R) to reload labels."
+                    ),
+                )
+                return
+            except Exception as exc:
+                logger.exception("BALE undo failed")
+                if ui_snap.get("is_batch") and saved_videos:
+                    all_items: list[dict[str, Any]] = list(ui_snap.get("items", []))
+                    done_items = [it for it in all_items if it["rec_before"].video in saved_videos]
+                    pending_items = [
+                        it for it in all_items if it["rec_before"].video not in saved_videos
+                    ]
+                    if pending_items:
+                        updated_snap = dict(ui_snap)
+                        updated_snap["items"] = pending_items
+                        updated_snap["touched_videos"] = sorted(
+                            {it["rec_before"].video for it in pending_items}
+                        )
+                        self._ui_undo_history[-1] = updated_snap
+                    else:
+                        self._ui_undo_history.pop()
+                    if done_items:
+                        self._video_report_key = None
+                        self._video_labels_dirty = True
+                        self._apply_batch_ui_undo_items(
+                            done_items,
+                            disk_mutated=True,
+                            touched_videos=sorted(saved_videos),
+                        )
+                self._update_undo_button()
+                MessageDialog.error(
+                    self,
+                    title="Undo Failed",
+                    message=f"Could not undo edit on disk: {exc}",
+                )
+                return
             finally:
                 self._ignoring_self_label_signal = False
+            self._ui_undo_history.pop()
             if snap is None:
                 self._update_undo_button()
                 return
             self._video_report_key = None
             self._video_labels_dirty = True
+        else:
+            self._ui_undo_history.pop()
 
         self._update_undo_button()
 
         if self._report is not None and ui_snap.get("is_batch"):
             item_snaps: list[dict[str, Any]] = list(ui_snap.get("items", []))
-            for item_snap in reversed(item_snaps):
-                restore_bout_review(
-                    item_snap,
-                    self._report.feature_matrix.records,
-                    self._report.diagnostics,
-                    self._review_state(),
-                    self._examined_store,
-                )
-            self._examined_store.save()
-
-            if disk_mutated:
-                self._pending_recalc_count = max(0, self._pending_recalc_count - len(item_snaps))
-                self._update_recalc_button_badge()
-                touched_vids = set(ui_snap.get("touched_videos", []))
-                self._refresh_cv_badge_from_project(touched_vids or None)
-
+            self._apply_batch_ui_undo_items(
+                item_snaps,
+                disk_mutated=disk_mutated,
+                touched_videos=list(ui_snap.get("touched_videos", [])),
+            )
             sel_before = ui_snap.get("selected_before")
             self._selected_bout_idx = int(sel_before) if sel_before is not None else None
             self._last_card_bout_idx = None
             self._last_table_multi_sel_count = 0
             self._last_table_multi_sel_rows = ()
-            if self._queue_filter == "reviewed" and any(
-                not it_s["was_reviewed"] for it_s in item_snaps
-            ):
-                self._set_queue_filter("needs_review", redraw=False)
-            self._populate_table(redraw_scatter_on_change=False)
-            self._draw_scatter()
             n_undone = len(item_snaps)
             n_vids = len(ui_snap.get("touched_videos", []))
             self.status_summary_label.setText(

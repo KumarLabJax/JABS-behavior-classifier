@@ -5,17 +5,21 @@ from __future__ import annotations
 import logging
 import math
 import numbers
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import numpy as np
+
 from jabs.core.constants import DEFAULT_FPS, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
+from jabs.io.internal.pose_file.convert import LegacyConversionError
 from jabs.pose_estimation.discovery import is_unified_pose_file
 from jabs.pose_estimation.errors import PoseOpenError
+from jabs.pose_estimation.metadata import read_external_identities
 from jabs.video_reader.utilities import get_fps_and_nframes
 
 from .models import BoutRecord
@@ -220,6 +224,68 @@ def _positive_finite_fps(raw_fps: object) -> float | None:
     return None
 
 
+def _probe_video_stream_fps(vm: object, v_name: str) -> float | None:
+    """Read video header frame rate via ``vm.video_path(v_name)`` without decoding."""
+    video_path_fn = getattr(vm, "video_path", None)
+    if not callable(video_path_fn):
+        return None
+    try:
+        raw_vid = video_path_fn(v_name)
+        if raw_vid is not None:
+            vid_path = Path(str(raw_vid))
+            if vid_path.is_file():
+                raw_fps, _ = get_fps_and_nframes(str(vid_path))
+                return _positive_finite_fps(raw_fps)
+    except (OSError, KeyError, ValueError, RuntimeError, AttributeError):
+        logger.debug("Could not read video stream fps for %s", v_name, exc_info=True)
+    return None
+
+
+def probe_video_fps(project: Project, video: str) -> float | None:
+    """Probe actual recording frame rate from unified pose manifest or video header.
+
+    Unlike :func:`resolve_video_fps`, returns ``None`` instead of ``DEFAULT_VIDEO_FPS``
+    when neither the pose manifest nor the video stream header provides a valid FPS.
+
+    Args:
+        project: Active JABS ``Project`` owning the recording.
+        video: Video filename or path string.
+
+    Returns:
+        Positive finite frame rate in frames per second, or ``None`` if unavailable.
+    """
+    v_name = Path(str(video)).name if str(video) else str(video)
+    vm = getattr(project, "video_manager", None) if project is not None else None
+    if vm is None:
+        return None
+
+    fps: float | None = None
+    get_pose_path = getattr(vm, "get_cached_pose_path", None)
+    if callable(get_pose_path):
+        try:
+            raw_pose = get_pose_path(v_name)
+            if raw_pose is not None:
+                pose_path = Path(str(raw_pose))
+                if pose_path.is_file() and is_unified_pose_file(pose_path):
+                    with ComponentReader(pose_path) as reader:
+                        video_meta = reader.manifest.get("video") or {}
+                        fps = _positive_finite_fps(video_meta.get("fps"))
+        except (
+            PoseOpenError,
+            PoseFileError,
+            OSError,
+            KeyError,
+            ValueError,
+            RuntimeError,
+            AttributeError,
+        ):
+            logger.debug("Could not read pose manifest fps for %s", v_name, exc_info=True)
+
+    if fps is None:
+        fps = _probe_video_stream_fps(vm, v_name)
+    return fps
+
+
 def resolve_video_fps(
     project: Project,
     video: str,
@@ -250,41 +316,12 @@ def resolve_video_fps(
             return cached
 
     fps = _positive_finite_fps(getattr(live_pose, "fps", None))
-    vm = getattr(project, "video_manager", None) if project is not None else None
-    if fps is None and live_pose is None and vm is not None:
-        get_pose_path = getattr(vm, "get_cached_pose_path", None)
-        if callable(get_pose_path):
-            try:
-                raw_pose = get_pose_path(v_name)
-                if raw_pose is not None:
-                    pose_path = Path(str(raw_pose))
-                    if pose_path.is_file() and is_unified_pose_file(pose_path):
-                        with ComponentReader(pose_path) as reader:
-                            video_meta = reader.manifest.get("video") or {}
-                            fps = _positive_finite_fps(video_meta.get("fps"))
-            except (
-                PoseOpenError,
-                PoseFileError,
-                OSError,
-                KeyError,
-                ValueError,
-                RuntimeError,
-                AttributeError,
-            ):
-                logger.debug("Could not read pose manifest fps for %s", v_name, exc_info=True)
-
-    if fps is None and vm is not None:
-        video_path_fn = getattr(vm, "video_path", None)
-        if callable(video_path_fn):
-            try:
-                raw_vid = video_path_fn(v_name)
-                if raw_vid is not None:
-                    vid_path = Path(str(raw_vid))
-                    if vid_path.is_file():
-                        raw_fps, _ = get_fps_and_nframes(str(vid_path))
-                        fps = _positive_finite_fps(raw_fps)
-            except (OSError, KeyError, ValueError, RuntimeError, AttributeError):
-                logger.debug("Could not read video stream fps for %s", v_name, exc_info=True)
+    if fps is None and live_pose is None:
+        fps = probe_video_fps(project, v_name)
+    elif fps is None:
+        vm = getattr(project, "video_manager", None) if project is not None else None
+        if vm is not None:
+            fps = _probe_video_stream_fps(vm, v_name)
 
     resolved = fps if fps is not None else DEFAULT_VIDEO_FPS
     if cache is not None and v_name:
@@ -304,3 +341,89 @@ def frames_to_seconds(frames: int | float, fps: float) -> float:
     """
     eff_fps = _positive_finite_fps(fps) or DEFAULT_VIDEO_FPS
     return float(frames) / eff_fps
+
+
+def _read_video_external_identities(
+    project: Project | None,
+    video: str,
+    ext_id_cache: MutableMapping[str, list[str] | None] | None,
+) -> list[str] | None:
+    """Read unified ``jabs.identity.external_ids`` or legacy HDF5 identity mapping."""
+    if ext_id_cache is not None and video in ext_id_cache:
+        return ext_id_cache[video]
+    ext_ids: list[str] | None = None
+    vm = getattr(project, "video_manager", None) if project is not None else None
+    pose_path: object = None
+    if vm is not None:
+        try:
+            if hasattr(vm, "get_cached_pose_path"):
+                pose_path = vm.get_cached_pose_path(video)
+            elif hasattr(vm, "pose_path"):
+                pose_path = vm.pose_path(video)
+        except (OSError, ValueError, KeyError, AttributeError):
+            logger.debug("Could not resolve pose path for %s", video, exc_info=True)
+            pose_path = None
+    if isinstance(pose_path, str | Path) and Path(pose_path).is_file():
+        try:
+            # unified or legacy, with the legacy converter's rules (one name per identity)
+            ext_ids = read_external_identities(Path(pose_path))
+        except (
+            LegacyConversionError,
+            PoseOpenError,
+            PoseFileError,
+            OSError,
+            KeyError,
+            ValueError,
+            RuntimeError,
+            AttributeError,
+            UnicodeDecodeError,
+        ):
+            logger.debug("Could not read external identity mapping for %s", video, exc_info=True)
+            ext_ids = None
+    if ext_id_cache is not None:
+        ext_id_cache[video] = ext_ids
+    return ext_ids
+
+
+def resolve_video_animal_id(
+    project: Project | None,
+    video: str,
+    identity: int,
+    *,
+    ext_id_cache: MutableMapping[str, list[str] | None] | None = None,
+    pose_live: PoseLike | None = None,
+    loaded_video_name: str | None = None,
+) -> str:
+    """Resolve canonical animal ID string matching JABS and BALE clipboard exports.
+
+    Checks live in-memory pose metadata first when ``loaded_video_name`` matches
+    ``video``, then reads either unified ``jabs.identity.external_ids`` or legacy
+    ``poseest/external_identity_mapping`` from the pose file with optional caching.
+
+    Args:
+        project: Active JABS ``Project`` owning pose file metadata.
+        video: Video filename or path string associated with the track.
+        identity: Zero-based animal identity index.
+        ext_id_cache: Optional per-dialog cache mapping video names to decoded ID lists.
+        pose_live: Optional live loaded ``PoseLike`` object in the main window.
+        loaded_video_name: Filename of the video currently open in ``pose_live``.
+
+    Returns:
+        Canonical animal ID string without any leading ``"Animal "`` prefix.
+    """
+    idx = int(identity)
+    if (
+        loaded_video_name is not None
+        and pose_live is not None
+        and Path(loaded_video_name).name == Path(video).name
+    ):
+        try:
+            raw_disp = pose_live.identity_index_to_display(idx)
+            if isinstance(raw_disp, str | int | np.integer) and str(raw_disp).strip():
+                return str(raw_disp).strip().removeprefix("Animal ")
+        except (AttributeError, IndexError, ValueError):
+            pass
+    ext_ids = _read_video_external_identities(project, video, ext_id_cache)
+    if ext_ids and 0 <= idx < len(ext_ids) and str(ext_ids[idx]).strip():
+        return str(ext_ids[idx]).strip().removeprefix("Animal ")
+    return str(idx)

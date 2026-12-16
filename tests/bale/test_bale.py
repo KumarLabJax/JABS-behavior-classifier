@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import h5py
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -23,7 +25,10 @@ from jabs.bale import (
     BaleUndoStack,
     BatchBoutEditItem,
     BatchEditSnapshot,
+    BoutFeatureMatrix,
+    BoutRecord,
     ExaminedBoutStore,
+    UndoConflictError,
     VideoCommentAnnotation,
     VideoSummaryRecord,
     apply_batch_bout_edits,
@@ -46,7 +51,9 @@ from jabs.bale import (
     nearest_bouts,
     normalize_tag_selection,
     recompute_embedding_only,
+    resolve_video_animal_id,
     run_bale,
+    scale_bale_feature_matrix,
     summarize_multiclass_counts_by_behavior,
     summarize_project_videos,
     tally_comment_tags,
@@ -61,6 +68,15 @@ from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_be
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.io.annotations import LocalAnnotationStore
+from jabs.io.internal.pose_file import (
+    Component,
+    HistoryEntry,
+    PoseFile,
+    Provenance,
+    VideoInfo,
+    write_pose_file,
+)
+from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
 from jabs.project import Project, TrackLabels, VideoLabels
 
 
@@ -3517,6 +3533,30 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
                 "identity": 0,
             },
             {
+                "start": 450,
+                "end": 465,
+                "tag": "note",
+                "color": "#475569",
+                "description": "#22 [Drug] #1 #02 #1-2 clip check #2a_check",
+                "identity": 0,
+            },
+            {
+                "start": 470,
+                "end": 480,
+                "tag": "40",
+                "color": "#475569",
+                "description": "#03 explicit numeric tag stays while prose hash drops",
+                "identity": 0,
+            },
+            {
+                "start": 485,
+                "end": 495,
+                "tag": "2024",
+                "color": "#475569",
+                "description": "",
+                "identity": 0,
+            },
+            {
                 "start": True,
                 "end": 50,
                 "tag": "bad_bool",
@@ -3525,11 +3565,17 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
         ]
     }
     parsed = extract_comment_annotations_from_doc(doc)
-    assert len(parsed) == 2
+    assert len(parsed) == 5
     assert parsed[0].hashtags == ("s1_huddle_sleep_fp",)
     assert parsed[0].identity == 1
     assert parsed[1].tag == "s5_role_ambiguity"
     assert parsed[1].hashtags == ("s5_role_ambiguity",)
+    assert parsed[2].tag == "2a_check"
+    assert parsed[2].hashtags == ("2a_check",)
+    assert parsed[3].tag == "40"
+    assert parsed[3].hashtags == ("40",)
+    assert parsed[4].tag == "2024"
+    assert parsed[4].hashtags == ("2024",)
     assert "huddle pile check" in build_comment_search_text(parsed)
     assert "#s5_role_ambiguity" in build_comment_search_text(parsed)
     compact, multi = format_comment_summary(parsed, bout_identity=0, bout_start=295, bout_end=355)
@@ -4354,3 +4400,289 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
     assert bin_rep_ok.cv_groups_count == exp_ok_b == 2
     assert bin_rep_ok.jabs_threshold_met is exp_jabs_b is True
     assert bin_rep_ok.dual_class_cv_met is exp_dual_b is False
+
+
+def test_bale_undo_stack_partial_batch_undo_and_redo_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Partial 2nd-video failure during undo/redo splits BatchEditSnapshot cleanly across stacks."""
+    proj, _ = _build_synthetic_explorer_project(tmp_path / "split_batch_proj")
+    v1, v2 = proj.video_manager.videos[0], proj.video_manager.videos[1]
+    undo_stack = BaleUndoStack(max_depth=200)
+    items = [
+        BatchBoutEditItem(
+            video=v1,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+        BatchBoutEditItem(
+            video=v2,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+    ]
+    apply_batch_bout_edits(
+        proj,
+        "Grooming",
+        items,
+        batch_action="set_not_behavior",
+        undo_stack=undo_stack,
+    )
+    assert undo_stack.can_undo and not undo_stack.can_redo
+
+    orig_save = proj.save_annotations
+    fail_video: list[str] = [v2]
+
+    def _flaky_save(video_labels: VideoLabels, pose: object) -> None:
+        if fail_video and video_labels.filename == fail_video[0]:
+            raise OSError(f"simulated write failure on {video_labels.filename}")
+        orig_save(video_labels, pose)
+
+    monkeypatch.setattr(proj, "save_annotations", _flaky_save)
+
+    # 1. Partial failure on 2nd video during undo: v1 moves to redo, v2 stays on undo
+    with pytest.raises(OSError, match="simulated write failure"):
+        undo_stack.undo(proj)
+    assert undo_stack.can_undo and undo_stack.can_redo
+    assert undo_stack._undo_stack[-1].snapshots[0].video == v2
+    assert undo_stack._redo_stack[-1].snapshots[0].video == v1
+
+    # 2. Zero-saved failure leaves pending v2 intact on undo stack
+    with pytest.raises(OSError, match="simulated write failure"):
+        undo_stack.undo(proj)
+    assert undo_stack._undo_stack[-1].snapshots[0].video == v2
+    assert len(undo_stack._redo_stack) == 1
+
+    # 3. Clear failure, undo v2 cleanly, then test partial failure on redo (fail v2 again)
+    fail_video.clear()
+    undo_stack.undo(proj)
+    assert not undo_stack.can_undo and undo_stack.can_redo
+
+    fail_video.append(v2)
+    # First redo entry on top is v2 -> zero-saved leaves redo intact; swap order or test top:
+    # _redo_stack has [v1, v2], so top is v2; fail on v1 after redoing v2!
+    fail_video[0] = v1
+    undo_stack.redo(proj)  # Redoes single-video top (v2) cleanly!
+    assert undo_stack.can_undo and undo_stack.can_redo
+    with pytest.raises(OSError, match="simulated write failure"):
+        undo_stack.redo(proj)
+    assert undo_stack._redo_stack[-1].snapshots[0].video == v1
+
+
+def test_scale_bale_feature_matrix_and_resolve_video_animal_id_unified_legacy(
+    tmp_path: Path,
+) -> None:
+    """Verify scale_bale_feature_matrix weights and resolve_video_animal_id unified+legacy."""
+    recs = [
+        BoutRecord(i, "labeled", "v0.mp4", 0, "HTR", "HTR", i < 2, 10 + i * 20, 20 + i * 20, 11)
+        for i in range(4)
+    ]
+    X = np.array(
+        [
+            [1.0, 10.0],
+            [2.0, 20.0],
+            [5.0, 50.0],
+            [6.0, 60.0],
+        ],
+        dtype=np.float32,
+    )
+    fm = BoutFeatureMatrix(
+        records=recs,
+        X_bout=X,
+        stat_names=["head_speed_mean", "body_length_mean"],
+        base_feature_names=["head_speed", "body_length"],
+        stat_to_base_idx=np.array([0, 1], dtype=np.int32),
+    )
+    weights = np.array([4.0, 0.25], dtype=np.float32)
+    scaled = scale_bale_feature_matrix(
+        fm,
+        stat_feature_weights=weights,
+        feature_lens="all",
+        space="classifier",
+    )
+    assert scaled.X_repr.shape == (4, 2)
+    assert np.allclose(scaled.X_repr, scaled.X_scaled * np.sqrt(weights)[None, :])
+
+    # Legacy HDF5 external_identity_mapping vs unified jabs.identity.external_ids
+    # A real legacy file: the converter rules refuse anything else, so its names would not show
+    legacy_h5 = tmp_path / "legacy_pose_est_v4.h5"
+    shutil.copyfile(Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5", legacy_h5)
+    with h5py.File(legacy_h5, "r+") as h5f:
+        h5f["poseest"].create_dataset(
+            "external_identity_mapping",
+            data=np.array([f"CageA_M{i}".encode() for i in range(5)]),
+        )
+
+    unified_h5 = tmp_path / "unified_pose.h5"
+    pts = np.zeros((4, 2, 12, 2), dtype=np.float32)
+    valid = np.ones((4, 2, 12), dtype=bool)
+    pf = PoseFile(
+        dimensions={"frame": 4, "slot": 2, "identity": 2},
+        video=VideoInfo(frame_count=4, fps=30.0, cm_per_pixel=0.1),
+        skeletons={JABS_MOUSE12: jabs_mouse12()},
+        components=(
+            Component(
+                id="jabs.pose.points",
+                axes=("frame", "slot", "keypoint", "coord"),
+                data=pts,
+                missing={"policy": "nan"},
+                units="pixel",
+                coord_order="xy",
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.point_valid",
+                axes=("frame", "slot", "keypoint"),
+                data=valid,
+                missing={"policy": "none"},
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.slot_occupied",
+                axes=("frame", "slot"),
+                data=np.ones((4, 2), dtype=bool),
+                missing={"policy": "none"},
+            ),
+            Component(
+                id="jabs.identity.external_ids",
+                axes=("identity",),
+                data=np.array(["Unified_M0", "Unified_M1"], dtype=object),
+                missing={"policy": "none"},
+            ),
+        ),
+        provenance=Provenance(
+            history=(
+                HistoryEntry(
+                    operation="infer", tool="test", version="1", time="2026-12-13T00:00:00Z"
+                ),
+            )
+        ),
+    )
+    write_pose_file(pf, unified_h5, created="2026-12-13T00:00:00Z")
+
+    vm = MagicMock()
+    vm.get_cached_pose_path.side_effect = lambda v: legacy_h5 if v == "legacy.mp4" else unified_h5
+    proj = SimpleNamespace(video_manager=vm)
+    cache: dict[str, list[str] | None] = {}
+    assert resolve_video_animal_id(proj, "legacy.mp4", 1, ext_id_cache=cache) == "CageA_M1"
+    assert resolve_video_animal_id(proj, "unified.mp4", 0, ext_id_cache=cache) == "Unified_M0"
+    assert resolve_video_animal_id(proj, "unified.mp4", 9, ext_id_cache=cache) == "9"
+
+    vm_err = MagicMock()
+    vm_err.get_cached_pose_path.side_effect = ValueError("No pose file")
+    proj_err = SimpleNamespace(video_manager=vm_err)
+    assert resolve_video_animal_id(proj_err, "missing.mp4", 2, ext_id_cache={}) == "2"
+
+
+def test_bale_undo_stack_verify_expected_spans_blocks_external_overwrites(tmp_path: Path) -> None:
+    """UndoConflictError blocks single and multi-video batch undo when external labels changed."""
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path / "conflict_guard_proj")
+    v1, v2 = proj.video_manager.videos[0], proj.video_manager.videos[1]
+    undo_stack = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+
+    # 1. Single-bout edit [320..360] Grooming -> Not-Grooming, then overwrite externally
+    apply_bout_edit(
+        proj,
+        "Grooming",
+        video=v1,
+        identity=0,
+        action="flip",
+        start_frame=320,
+        end_frame=360,
+        current_is_positive=True,
+        target_is_positive=False,
+        undo_stack=undo_stack,
+    )
+    pose_v1 = proj.load_pose_est(proj.video_manager.video_path(v1))
+    vl_v1 = proj.video_manager.load_video_labels(v1, pose_v1)
+    assert vl_v1 is not None
+    vl_v1.get_track_labels("0", "Grooming").label_behavior(320, 360)
+    proj.save_annotations(vl_v1, pose_v1)
+
+    with pytest.raises(UndoConflictError, match="changed in another window"):
+        undo_stack.undo(proj)
+    v1_stem = Path(v1).stem
+    doc_v1 = json.loads((proj_dir / "jabs" / "annotations" / f"{v1_stem}.json").read_text())
+    restored = next(b for b in doc_v1["unfragmented_labels"]["0"]["Grooming"] if b["start"] == 320)
+    assert restored["present"] is True
+
+    # 2. Multi-video batch edit: overwrite v2 externally; v1 must NOT be reverted either
+    stack2 = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+    batch_items = [
+        BatchBoutEditItem(
+            video=v1,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+        BatchBoutEditItem(
+            video=v2,
+            identity=0,
+            behavior="Grooming",
+            start_frame=320,
+            end_frame=360,
+            current_is_positive=True,
+            source_is_predicted=False,
+        ),
+    ]
+    apply_batch_bout_edits(
+        proj,
+        "Grooming",
+        batch_items,
+        batch_action="set_not_behavior",
+        undo_stack=stack2,
+    )
+    pose_v2 = proj.load_pose_est(proj.video_manager.video_path(v2))
+    vl_v2 = proj.video_manager.load_video_labels(v2, pose_v2)
+    assert vl_v2 is not None
+    vl_v2.get_track_labels("0", "Grooming").label_behavior(320, 360)
+    proj.save_annotations(vl_v2, pose_v2)
+
+    with pytest.raises(UndoConflictError, match="changed in another window"):
+        stack2.undo(proj)
+    doc_v1_after = json.loads((proj_dir / "jabs" / "annotations" / f"{v1_stem}.json").read_text())
+    still_neg = next(
+        b for b in doc_v1_after["unfragmented_labels"]["0"]["Grooming"] if b["start"] == 320
+    )
+    assert still_neg["present"] is False
+
+    # 3. Fallback-blocks snapshot (touched_spans=[]) must also block external overwrites
+    from jabs.bale.relabel_guard import BoutEditSnapshot
+
+    stack3 = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+    pose_v1_cur = proj.load_pose_est(proj.video_manager.video_path(v1))
+    vl_before = proj.video_manager.load_video_labels(v1, pose_v1_cur)
+    assert vl_before is not None
+    blocks_before = {
+        "Grooming": [dict(blk) for blk in vl_before.get_track_labels("0", "Grooming").get_blocks()]
+    }
+    vl_before.get_track_labels("0", "Grooming").label_behavior(320, 360)
+    blocks_after = {
+        "Grooming": [dict(blk) for blk in vl_before.get_track_labels("0", "Grooming").get_blocks()]
+    }
+    stack3.push(
+        BoutEditSnapshot(
+            description="legacy fallback snapshot",
+            video=v1,
+            identity=0,
+            blocks_by_behavior_before=blocks_before,
+            blocks_by_behavior_after=blocks_after,
+            touched_spans=[],
+            span_slices_before={},
+            span_slices_after={},
+        )
+    )
+    # Disk still holds blocks_before (present=False on 320..360), not blocks_after -> conflict!
+    with pytest.raises(UndoConflictError, match="changed in another window"):
+        stack3.undo(proj)

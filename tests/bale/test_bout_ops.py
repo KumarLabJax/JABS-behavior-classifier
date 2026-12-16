@@ -14,6 +14,7 @@ from jabs.bale.bout_ops import (
     filter_batch_action_indices,
     frames_to_seconds,
     is_manual_label,
+    probe_video_fps,
     relabel_record,
     resolve_video_fps,
     select_batch_targets,
@@ -326,3 +327,33 @@ def test_resolve_video_fps_defaults_for_invalid_values(
 def test_frames_to_seconds(frames: int, fps: float, expected_sec: float) -> None:
     """Verify frame-to-second conversion with invalid fps fallback."""
     assert frames_to_seconds(frames, fps) == pytest.approx(expected_sec)
+
+
+def test_probe_video_fps_returns_none_or_header_fps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """probe_video_fps returns None when absent and video header fps when manifest omits fps."""
+    proj, vm = _mock_project(tmp_path)
+    assert probe_video_fps(proj, "missing.mp4") is None
+
+    pose_file = tmp_path / "nofps_pose.h5"
+    pose_file.write_bytes(b"stub")
+    vid_file = tmp_path / "v60.mp4"
+    vid_file.write_bytes(b"stub")
+    vm.get_cached_pose_path.return_value = pose_file
+    vm.video_path.return_value = vid_file
+
+    class _NoFpsReader:
+        def __init__(self, _path: Path) -> None:
+            self.manifest = {"video": {"fps": None}}
+
+        def __enter__(self) -> _NoFpsReader:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+    monkeypatch.setattr("jabs.bale.bout_ops.ComponentReader", _NoFpsReader)
+    monkeypatch.setattr("jabs.bale.bout_ops.get_fps_and_nframes", lambda _p: (60.0, 120))
+    assert probe_video_fps(proj, "v60.mp4") == 60.0

@@ -206,6 +206,15 @@ class UserGuideDialog(QDialog):
                 "Exporting Results": "bale.md#exporting-results",
                 "Keyboard Shortcuts": "bale.md#keyboard-shortcuts",
             },
+            "Bout-Visualizer (BV)": {
+                "_file": "bout-visualizer.md",
+                "Quick Start": "bout-visualizer.md#quick-start",
+                "Viewing Modes": "bout-visualizer.md#viewing-modes",
+                "Alignment, Timing & Blind Inspection": "bout-visualizer.md#alignment-timing-blind-inspection",
+                "Shared BALE Filters & #Hashtags": "bout-visualizer.md#shared-bale-filters-hashtags",
+                "Relabeling, Clipboard Copy & BALE Linking": "bout-visualizer.md#relabeling-clipboard-copy-bale-linking",
+                "Keyboard Shortcuts": "bout-visualizer.md#keyboard-shortcuts",
+            },
             "JABS Viewer": {
                 "_file": "viewer.md",
                 "Opening a Pose File": "viewer.md#opening-a-pose-file-without-video",

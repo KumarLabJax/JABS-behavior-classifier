@@ -36,6 +36,8 @@ from .models import (
 logger = logging.getLogger(__name__)
 DEFAULT_NEAREST_BOUTS_LIMIT = 15
 EUCLIDEAN_SIMILARITY_DECAY = 0.45
+_BALE_IQR_DIVISOR = 1.3489795
+_DEFAULT_CLIP_SD = 3.5
 
 
 @dataclass(frozen=True)
@@ -570,6 +572,144 @@ def _compute_cage_skew(
     return float(p_val), min(1.0, cramers_v), dominant_by_cluster
 
 
+def _robust_scale_columns(
+    X_fit: npt.NDArray[np.float64] | npt.NDArray[np.float32],
+    X_apply: npt.NDArray[np.float64] | npt.NDArray[np.float32],
+    clip_sd: float = _DEFAULT_CLIP_SD,
+) -> npt.NDArray[np.float64]:
+    """Fit median and ``max(IQR / 1.349, 0.5 * std)`` on ``X_fit`` and scale ``X_apply``."""
+    arr_apply = np.asarray(X_apply, dtype=np.float64)
+    if arr_apply.ndim != 2 or arr_apply.shape[0] == 0 or arr_apply.shape[1] == 0:
+        rows = arr_apply.shape[0] if arr_apply.ndim >= 1 else 0
+        return np.zeros((rows, 0), dtype=np.float64)
+
+    arr_fit = np.asarray(X_fit, dtype=np.float64)
+    if arr_fit.ndim != 2 or arr_fit.shape[0] == 0 or arr_fit.shape[1] != arr_apply.shape[1]:
+        arr_fit = arr_apply
+
+    clean_fit = np.nan_to_num(arr_fit, nan=0.0, posinf=0.0, neginf=0.0)
+    clean_apply = np.nan_to_num(arr_apply, nan=0.0, posinf=0.0, neginf=0.0)
+    n_fit = clean_fit.shape[0]
+    sorted_fit = np.sort(clean_fit, axis=0)
+    med = (
+        sorted_fit[n_fit // 2]
+        if (n_fit % 2 == 1)
+        else 0.5 * (sorted_fit[n_fit // 2 - 1] + sorted_fit[n_fit // 2])
+    )
+    q25 = sorted_fit[int(0.25 * max(0, n_fit - 1))]
+    q75 = sorted_fit[int(0.75 * max(0, n_fit - 1))]
+    std_col = np.std(clean_fit, axis=0)
+    scale = np.maximum((q75 - q25) / _BALE_IQR_DIVISOR, 0.5 * std_col)
+    robust_sd = np.where(scale > 1e-5, scale, 1.0)
+    scaled = np.nan_to_num(
+        (clean_apply - med[None, :]) / robust_sd[None, :],
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    return np.clip(scaled, -float(clip_sd), float(clip_sd))
+
+
+def standardize_bout_features(
+    X: npt.NDArray[np.float64] | npt.NDArray[np.float32],
+    clip_sd: float = _DEFAULT_CLIP_SD,
+) -> npt.NDArray[np.float64]:
+    """Robustly standardize a bout feature matrix using BALE median/(IQR, 0.5*std) scaling.
+
+    Args:
+        X: Raw bout feature matrix of shape ``(n_bouts, n_features)``.
+        clip_sd: Symmetric Winsorization bound applied after scaling.
+
+    Returns:
+        Standardized ``float64`` array of shape ``(n_bouts, n_features)`` with
+        non-finite entries imputed to ``0.0``.
+    """
+    return _robust_scale_columns(X, X, clip_sd=clip_sd)
+
+
+@dataclass(frozen=True)
+class ScaledBaleFeatures:
+    """Robustly scaled and optionally RF-weighted BALE bout feature matrices."""
+
+    X_repr: npt.NDArray[np.float32]
+    X_scaled: npt.NDArray[np.float32]
+    std_mask: npt.NDArray[np.bool_]
+
+
+def scale_bale_feature_matrix(
+    feature_matrix: BoutFeatureMatrix,
+    *,
+    stat_feature_weights: npt.NDArray[np.float32]
+    | npt.NDArray[np.float64]
+    | Sequence[float]
+    | None = None,
+    feature_lens: FeatureLens = "all",
+    space: RepresentationSpace = "classifier",
+    fit_indices: npt.NDArray[np.intp] | Sequence[int] | None = None,
+    clip_sd: float = _DEFAULT_CLIP_SD,
+) -> ScaledBaleFeatures:
+    """Select active feature lens columns, robustly scale, and apply optional RF weights.
+
+    Args:
+        feature_matrix: Extracted ``BoutFeatureMatrix`` containing ``X_bout`` and ``stat_names``.
+        stat_feature_weights: Optional per-feature RF importance weights matching ``stat_names``.
+        feature_lens: Ethological feature subset filter.
+        space: Representation space controlling whether RF weights are applied.
+        fit_indices: Optional subset of bout row indices used to fit scale parameters.
+        clip_sd: Symmetric Winsorization bound applied after scaling.
+
+    Returns:
+        :class:`ScaledBaleFeatures` containing RF-weighted ``X_repr``, unweighted ``X_scaled``,
+        and the boolean column selection mask ``std_mask``.
+    """
+    X_bout = feature_matrix.X_bout
+    n_bouts, n_stats = X_bout.shape
+    if n_bouts == 0 or n_stats == 0:
+        empty = np.zeros((n_bouts, 0), dtype=np.float32)
+        return ScaledBaleFeatures(
+            X_repr=empty,
+            X_scaled=empty,
+            std_mask=np.zeros(n_stats, dtype=bool),
+        )
+
+    X_clean = np.nan_to_num(X_bout, nan=0.0, posinf=0.0, neginf=0.0)
+    fit_arr = (
+        np.asarray(fit_indices, dtype=np.intp)
+        if fit_indices is not None
+        else np.arange(n_bouts, dtype=np.intp)
+    )
+    lens_mask = select_feature_lens_mask(feature_matrix.stat_names, feature_lens)
+    std_mask = (
+        lens_mask & (np.std(X_clean[fit_arr], axis=0) > 1e-8)
+        if fit_arr.size > 0
+        else lens_mask & (np.std(X_clean, axis=0) > 1e-8)
+    )
+    if not np.any(std_mask):
+        std_mask = lens_mask & (np.std(X_clean, axis=0) > 1e-8)
+    if not np.any(std_mask):
+        std_mask = lens_mask
+    if not np.any(std_mask):
+        std_mask = np.ones(n_stats, dtype=bool)
+
+    X_sub = X_clean[:, std_mask]
+    X_fit = X_sub[fit_arr] if fit_arr.size > 0 else X_sub
+    X_scaled = _robust_scale_columns(X_fit, X_sub, clip_sd=clip_sd).astype(np.float32)
+
+    use_rf_weights = (
+        space in ("classifier", "rf_proximity") or feature_lens == "classifier_weighted"
+    )
+    if (
+        use_rf_weights
+        and stat_feature_weights is not None
+        and len(stat_feature_weights) >= n_stats
+    ):
+        w_active = np.asarray(stat_feature_weights, dtype=np.float32)[std_mask]
+        X_repr = (X_scaled * np.sqrt(np.maximum(w_active, 1e-6))[None, :]).astype(np.float32)
+    else:
+        X_repr = X_scaled
+    return ScaledBaleFeatures(X_repr=X_repr, X_scaled=X_scaled, std_mask=std_mask)
+
+
 def compute_clustering_and_embedding(
     feature_matrix: BoutFeatureMatrix,
     diagnostics: ConfusionAndOutlierResult,
@@ -621,51 +761,19 @@ def compute_clustering_and_embedding(
             target_behavior=target_behavior,
         )
 
-    X_clean = np.nan_to_num(X_bout, nan=0.0, posinf=0.0, neginf=0.0)
     fit_idx = _resolve_fit_indices(records, subtype_scope, target_behavior=target_behavior)
-    lens_mask = select_feature_lens_mask(feature_matrix.stat_names, feature_lens)
-
-    std_mask = lens_mask & (np.std(X_clean[fit_idx], axis=0) > 1e-8)
-    if not np.any(std_mask):
-        std_mask = lens_mask & (np.std(X_clean, axis=0) > 1e-8)
-    if not np.any(std_mask):
-        std_mask = lens_mask
-    if not np.any(std_mask):
-        std_mask = np.ones(n_stats, dtype=bool)
-
-    active_stat_indices = np.flatnonzero(std_mask)
-    X_sub_clean = X_clean[:, std_mask]
-    X_fit_clean = X_sub_clean[fit_idx]
     n_fit = len(fit_idx)
-
-    s_sorted = np.sort(X_fit_clean, axis=0)
-    med = (
-        s_sorted[n_fit // 2]
-        if (n_fit % 2 == 1)
-        else 0.5 * (s_sorted[n_fit // 2 - 1] + s_sorted[n_fit // 2])
+    scaled = scale_bale_feature_matrix(
+        feature_matrix,
+        stat_feature_weights=diagnostics.stat_feature_weights,
+        feature_lens=feature_lens,
+        space=space,
+        fit_indices=fit_idx,
     )
-    q25 = s_sorted[int(0.25 * max(0, n_fit - 1))]
-    q75 = s_sorted[int(0.75 * max(0, n_fit - 1))]
-    std_col = np.std(X_fit_clean, axis=0)
-    # Robust SD scaling (`IQR / 1.349` or `0.5 * std`) + tight ±3.5 SD Winsorization
-    scale = np.maximum((q75 - q25) / 1.3489795, 0.5 * std_col)
-    robust_sd = np.where(scale > 1e-5, scale, 1.0).astype(np.float32)
-    X_scaled = np.nan_to_num(
-        (X_sub_clean - med[None, :]) / robust_sd[None, :],
-        nan=0.0,
-        posinf=0.0,
-        neginf=0.0,
-    )
-    X_scaled = np.clip(X_scaled, -3.5, 3.5).astype(np.float32)
-
-    use_rf_weights = (
-        space in ("classifier", "rf_proximity") or feature_lens == "classifier_weighted"
-    )
-    if use_rf_weights:
-        w_active = diagnostics.stat_feature_weights[std_mask]
-        X_repr = X_scaled * np.sqrt(np.maximum(w_active, 1e-6))[None, :]
-    else:
-        X_repr = X_scaled
+    X_repr = scaled.X_repr
+    X_scaled = scaled.X_scaled
+    std_mask = scaled.std_mask
+    active_stat_indices = np.flatnonzero(std_mask)
 
     # 1. PCA 2D and 95%-variance PCA subspace fitted on `fit_idx`, projected to all bouts
     max_comp = min(n_fit, X_repr.shape[1], 50)
