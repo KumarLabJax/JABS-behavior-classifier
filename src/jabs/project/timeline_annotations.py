@@ -1,12 +1,14 @@
-"""Timeline annotation storage, validation, and merge helpers."""
+"""Timeline annotation storage, validation, hashtag extraction, and merge helpers."""
 
 from __future__ import annotations
 
 import copy
 import logging
 import numbers
+import re
+import unicodedata
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,7 +18,22 @@ logger = logging.getLogger(__name__)
 
 MAX_TAG_LEN = 32
 _KNOWN_SERIALIZED_KEYS: frozenset[str] = frozenset(
-    {"start", "end", "tag", "color", "description", "identity", "id", "display_identity", "extras"}
+    {
+        "start",
+        "end",
+        "tag",
+        "color",
+        "description",
+        "identity",
+        "id",
+        "display_identity",
+        "extras",
+        "hashtags",
+    }
+)
+_HASHTAG_TOKEN_RE: re.Pattern[str] = re.compile(
+    rf"""(?:^|(?<=\s)|(?<=[(\[{{"',;/]))#(?=[0-9_-]*[A-Za-z])"""
+    rf"""([A-Za-z0-9_-]{{1,{MAX_TAG_LEN}}})(?![\w\u0300-\u036f-])"""
 )
 
 
@@ -130,6 +147,136 @@ def is_valid_tag(tag: str) -> bool:
     return _tag_length_valid(tag) and _tag_characters_valid(tag)
 
 
+def extract_hashtags(description: str | None) -> tuple[str, ...]:
+    """Extract unique lowercase ``#hashtag`` tokens from an annotation description.
+
+    Tokens must be 1 to ``MAX_TAG_LEN`` characters drawn from ``[A-Za-z0-9_-]``
+    and contain at least one ASCII letter so prose numbers such as ``Mouse #2``
+    are not treated as hashtags. Tokens exceeding ``MAX_TAG_LEN`` characters or
+    embedded inside words/URLs (such as ``page#section``) are ignored.
+
+    Args:
+        description: Optional free-text annotation description.
+
+    Returns:
+        Tuple of unique lowercase tag names (without leading ``#``) in first-seen
+        order, or ``()`` when ``description`` contains no valid hashtags.
+    """
+    if not isinstance(description, str) or "#" not in description:
+        return ()
+    normalized_text = unicodedata.normalize("NFC", description)
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for match in _HASHTAG_TOKEN_RE.findall(normalized_text):
+        normalized = match.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            ordered.append(normalized)
+    return tuple(ordered)
+
+
+def _normalize_hashtag_sequence(raw_tags: Sequence[str]) -> tuple[str, ...]:
+    """Normalize and deduplicate an explicit sequence of tag strings to lowercase."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in raw_tags:
+        if not isinstance(raw, str):
+            continue
+        candidate = raw.strip()
+        if candidate.startswith("#"):
+            candidate = candidate[1:]
+        normalized = candidate.lower()
+        if is_valid_tag(normalized) and normalized not in seen:
+            seen.add(normalized)
+            ordered.append(normalized)
+    return tuple(ordered)
+
+
+@dataclass(frozen=True)
+class SearchableTimelineAnnotation:
+    """Validated timeline annotation span and tags extracted from an annotation document.
+
+    Attributes:
+        start: Inclusive first frame of the annotation.
+        end: Inclusive last frame of the annotation.
+        identity: Stringified non-negative identity index, or ``None`` when the
+            annotation applies to the whole video.
+        display_tags: Case-preserving primary tag followed by extracted lowercase
+            ``#hashtags`` from ``description``, deduplicated case-insensitively.
+        normalized_tags: Lowercase tag names corresponding 1-to-1 with ``display_tags``.
+    """
+
+    start: int
+    end: int
+    identity: str | None
+    display_tags: tuple[str, ...]
+    normalized_tags: tuple[str, ...]
+
+
+def iter_searchable_annotations(
+    doc: Mapping[str, Any] | None,
+) -> Iterator[SearchableTimelineAnnotation]:
+    """Yield validated timeline annotations and their extracted tags from a JSON document.
+
+    Shared by :func:`~jabs.behavior_search.search_behaviors` and the search
+    dialog's background tag collector so every tag offered in the UI matches the
+    exact set of annotations returned by a search.
+
+    Args:
+        doc: Parsed per-video annotation JSON mapping, or ``None``.
+
+    Yields:
+        Validated :class:`SearchableTimelineAnnotation` records in document order.
+    """
+    if not isinstance(doc, Mapping):
+        return
+    raw_list = doc.get("annotations")
+    if not isinstance(raw_list, list):
+        return
+
+    for entry in raw_list:
+        if not isinstance(entry, Mapping):
+            continue
+        start = entry.get("start")
+        end = entry.get("end")
+        raw_tag = entry.get("tag")
+        if not _frame_range_valid(start, end):
+            continue
+        if not isinstance(raw_tag, str) or not is_valid_tag(raw_tag):
+            continue
+
+        raw_desc = entry.get("description")
+        desc_hashtags = extract_hashtags(raw_desc if isinstance(raw_desc, str) else None)
+
+        display_list: list[str] = []
+        norm_list: list[str] = []
+        seen_norm: set[str] = set()
+        for candidate in (raw_tag, *desc_hashtags):
+            norm = candidate.lower()
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                display_list.append(candidate)
+                norm_list.append(norm)
+
+        raw_identity = entry.get("identity")
+        identity: str | None
+        if raw_identity is None:
+            identity = None
+        else:
+            try:
+                identity = str(parse_nonneg_identity(raw_identity))
+            except (TypeError, ValueError):
+                identity = None
+
+        yield SearchableTimelineAnnotation(
+            start=int(start),
+            end=int(end),
+            identity=identity,
+            display_tags=tuple(display_list),
+            normalized_tags=tuple(norm_list),
+        )
+
+
 class TimelineAnnotations:
     """A stand-alone helper class for managing timeline annotations stored in an IntervalTree.
 
@@ -144,7 +291,12 @@ class TimelineAnnotations:
 
     @dataclass
     class Annotation:
-        """Dataclass to define an Annotation to be stored in the IntervalTree."""
+        """Dataclass to define an Annotation to be stored in the IntervalTree.
+
+        Inline ``#hashtags`` in ``description`` are extracted automatically on
+        construction into ``hashtags`` (lowercase, without leading ``#``) and are
+        not written back as a separate field by :meth:`TimelineAnnotations.serialize`.
+        """
 
         start: int
         end: int
@@ -155,6 +307,14 @@ class TimelineAnnotations:
         display_identity: str | None = None
         id: str | None = None
         extras: dict[str, Any] | None = None
+        hashtags: tuple[str, ...] = ()
+
+        def __post_init__(self) -> None:
+            """Extract or normalize ``#hashtags`` from ``description``."""
+            if self.hashtags:
+                self.hashtags = _normalize_hashtag_sequence(self.hashtags)
+            elif self.description:
+                self.hashtags = extract_hashtags(self.description)
 
     def __init__(self) -> None:
         """Initialize a TimelineAnnotations instance with an empty IntervalTree."""
@@ -178,6 +338,8 @@ class TimelineAnnotations:
             "identity": annotation.identity_index,
             "display_identity": annotation.display_identity,
         }
+        if annotation.hashtags:
+            payload["hashtags"] = annotation.hashtags
         annotation_id = _normalize_annotation_id(annotation.id)
         if annotation_id is not None:
             if self.find_by_id(annotation_id):
@@ -216,8 +378,10 @@ class TimelineAnnotations:
         when it is not a dict, is missing a required field, when its frame range fails
         :func:`_frame_range_valid`, or when its tag fails :func:`is_valid_tag`. Entries
         with an invalid ``identity`` value are preserved as video-level annotations with
-        ``raw_identity`` stored in ``extras``. Unknown keys are preserved in ``extras``
-        and round-tripped by :meth:`serialize`, and duplicate IDs are re-minted on add.
+        ``raw_identity`` stored in ``extras``. Inline ``#hashtags`` in ``description``
+        are extracted on load into ``Annotation.hashtags`` (not serialized separately).
+        Unknown keys are preserved in ``extras`` and round-tripped by :meth:`serialize`,
+        and duplicate IDs are re-minted on add.
         """
         annotations = cls()
 
@@ -328,6 +492,8 @@ class TimelineAnnotations:
             except KeyError as e:
                 logger.warning("Missing required annotation data: %s", e)
                 continue
+            raw_hashtags = data.get("hashtags")
+            stored_hashtags = tuple(raw_hashtags) if isinstance(raw_hashtags, tuple | list) else ()
             yield self.Annotation(
                 start=element.begin,
                 end=element.end - 1,
@@ -338,6 +504,7 @@ class TimelineAnnotations:
                 display_identity=data.get("display_identity"),
                 id=_normalize_annotation_id(data.get("id")),
                 extras=_clean_extras(data.get("extras")),
+                hashtags=stored_hashtags,
             )
 
     def serialize(self) -> list[dict[str, Any]]:

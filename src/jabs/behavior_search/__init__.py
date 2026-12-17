@@ -8,5 +8,20 @@ from .behavior_search_util import (
     PredictionSearchKind,
     SearchHit,
     TimelineAnnotationSearchQuery,
+    collect_project_timeline_annotation_tags,
+    parse_search_tag_input,
     search_behaviors,
 )
+
+__all__ = [
+    "BehaviorSearchQuery",
+    "CustomBoutListSearchQuery",
+    "LabelBehaviorSearchQuery",
+    "PredictionBehaviorSearchQuery",
+    "PredictionSearchKind",
+    "SearchHit",
+    "TimelineAnnotationSearchQuery",
+    "collect_project_timeline_annotation_tags",
+    "parse_search_tag_input",
+    "search_behaviors",
+]

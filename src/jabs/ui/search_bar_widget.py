@@ -1,4 +1,10 @@
+"""Toolbar widget for stepping through behavior and timeline annotation search hits."""
+
+from __future__ import annotations
+
 import logging
+from collections.abc import Callable
+from typing import TYPE_CHECKING, TypeVar
 
 from PySide6 import QtCore, QtWidgets
 
@@ -12,9 +18,14 @@ from jabs.behavior_search import (
     TimelineAnnotationSearchQuery,
     search_behaviors,
 )
-from jabs.project import Project
+
+if TYPE_CHECKING:
+    from jabs.project import Project
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+_K = TypeVar("_K")
 
 
 class SearchBarWidget(QtWidgets.QWidget):
@@ -324,6 +335,18 @@ class SearchBarWidget(QtWidgets.QWidget):
         return None
 
 
+def _format_frame_count_clause(min_frames: int | None, max_frames: int | None) -> str | None:
+    """Format an optional contiguous-frame range clause for search bar descriptions."""
+    if max_frames is not None and min_frames is not None:
+        return f"having {min_frames} to {max_frames} contiguous frames"
+    if min_frames is not None and min_frames > 1:
+        return f"having at least {min_frames} contiguous frames"
+    if max_frames is not None:
+        unit = "frame" if max_frames == 1 else "frames"
+        return f"having at most {max_frames} contiguous {unit}"
+    return None
+
+
 def _describe_query(query: BehaviorSearchQuery) -> str:
     """Return a descriptive string for the given search query."""
     match query:
@@ -370,32 +393,34 @@ def _describe_query(query: BehaviorSearchQuery) -> str:
                     elif lt is not None:
                         parts.append(f"behavior prob. < {lt}")
 
-            if max_frames is not None and min_frames is not None:
-                parts.append(f"having {min_frames} to {max_frames} contiguous frames")
-            elif min_frames is not None and min_frames > 1:
-                parts.append(f"having at least {min_frames} contiguous frames")
-            elif max_frames is not None and max_frames > 1:
-                parts.append(f"having at most {max_frames} contiguous frames")
+            frame_clause = _format_frame_count_clause(min_frames, max_frames)
+            if frame_clause is not None:
+                parts.append(frame_clause)
 
             return " ".join(parts)
 
-        case TimelineAnnotationSearchQuery(
-            tag=tag,
-            min_contiguous_frames=min_frames,
-            max_contiguous_frames=max_frames,
+        case (
+            TimelineAnnotationSearchQuery(
+                min_contiguous_frames=min_frames,
+                max_contiguous_frames=max_frames,
+            ) as timeline_query
         ):
             parts = []
-            if tag is None:
+            valid_tags = timeline_query.valid_query_tags
+            if not timeline_query.has_tag_filter:
                 parts.append("All timeline annotations")
+            elif timeline_query.is_unsatisfiable_tag_filter:
+                parts.append("Timeline annotations matching invalid tag")
+            elif len(valid_tags) == 1:
+                parts.append(f"Timeline annotations with tag '{valid_tags[0]}'")
             else:
-                parts.append(f"Timeline annotations with tag '{tag}'")
+                mode_word = "all" if timeline_query.match_all else "any"
+                joined = ", ".join(f"'{t}'" for t in valid_tags)
+                parts.append(f"Timeline annotations with {mode_word} of tags {joined}")
 
-            if max_frames is not None and min_frames is not None:
-                parts.append(f"having {min_frames} to {max_frames} contiguous frames")
-            elif min_frames is not None and min_frames > 1:
-                parts.append(f"having at least {min_frames} contiguous frames")
-            elif max_frames is not None and max_frames > 1:
-                parts.append(f"having at most {max_frames} contiguous frames")
+            frame_clause = _format_frame_count_clause(min_frames, max_frames)
+            if frame_clause is not None:
+                parts.append(frame_clause)
 
             return " ".join(parts)
         case CustomBoutListSearchQuery(description=desc):
@@ -404,7 +429,11 @@ def _describe_query(query: BehaviorSearchQuery) -> str:
             return "No Search"
 
 
-def _binary_search_with_comparator(arr, key, cmp):
+def _binary_search_with_comparator(
+    arr: list[_T],
+    key: _K,
+    cmp: Callable[[_K, _T], int],
+) -> tuple[_T | None, int]:
     """
     Binary search on a sorted array using a custom comparator.
 
@@ -436,7 +465,10 @@ def _binary_search_with_comparator(arr, key, cmp):
     return (None, lo)
 
 
-def _compare_file_frame_vs_search_hit(file_frame_key_dict: dict, search_hit: SearchHit) -> int:
+def _compare_file_frame_vs_search_hit(
+    file_frame_key_dict: dict[str, str | int],
+    search_hit: SearchHit,
+) -> int:
     """
     Compare a file/frame dictionary to a SearchHit object for binary search.
 
