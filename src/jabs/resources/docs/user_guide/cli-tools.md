@@ -200,6 +200,7 @@ Commands:
   postprocess           Apply a postprocessing pipeline to a JABS prediction HDF5 file.
   convert-to-nwb        Convert a JABS pose HDF5 file to NWB format.
   cross-validation      Run leave-one-group-out cross-validation for a JABS project.
+  draw-path             Draw where each identity went in a video over its first frame.
   evaluate              Evaluate a trained JABS classifier against a densely labeled project.
   export-training       Export training data for a specified behavior and JABS project directory.
   export-video          Export a copy of a video with the JABS pose overlay drawn on every frame.
@@ -338,6 +339,73 @@ jabs-cli compute-features --pose-file session_pose_est_v6.h5 --feature-dir /path
 # Shared cache across pipelines, forcing recomputation
 jabs-cli compute-features --pose-file session_pose_est_v6.h5 --feature-dir /shared/features \
     --use-pose-hash --force
+```
+
+## jabs-cli draw-path
+
+The `jabs-cli draw-path` command shows where each animal went in a video, over the
+video's first frame, and writes it as a PNG: either the path it took or a heat map of
+where it spent its time. It works on any video and pose file pair and does not need a
+JABS project.
+
+**Usage:**
+
+```bash
+jabs-cli draw-path --pose-file <POSE_FILE> --video <VIDEO> --output <IMAGE.png>
+                   [--point <POINT>] [--style {path,heatmap}] [--per-identity]
+                   [--force] [--cache-dir <DIR>]
+```
+
+- `--pose-file <POSE_FILE>`: Pose file to draw the paths from, a unified `*_pose.h5` or a legacy `*_pose_est_v<N>.h5` file.
+- `--video <VIDEO>`: The pose file's video. Its first frame is the background, and its frame count must match the pose file's.
+- `--output`, `-o <IMAGE.png>`: PNG file to write. Missing parent directories are created.
+- `--point <POINT>`: The point to trace. `hull-centroid` (the default) is the centroid of the convex hull of the animal's keypoints other than the mid and tip of the tail, which is where the GUI places an identity's label. Any keypoint can be traced instead, by its lowercase name: `nose`, `left_ear`, `right_ear`, `base_neck`, `left_front_paw`, `right_front_paw`, `center_spine`, `left_rear_paw`, `right_rear_paw`, `base_tail`, `mid_tail` or `tip_tail`.
+- `--style {path,heatmap}`: What to draw. `path` (the default) draws the line the traced point followed. `heatmap` colors the frame by how much time the traced point spent at each spot, from dark purple through red to pale yellow (the most), using the perceptually uniform *inferno* colormap. Where no time was spent the overlay is clear, so the video shows through.
+- `--per-identity`: Write one image per identity instead of one image covering every identity. Each is named `<output stem>_<identity>.png`, beside `--output`; for example, `-o paths/clip_path.png` writes `paths/clip_path_0.png`, `paths/clip_path_1.png`, and so on. `--output` itself is not written.
+- `--force`, `-f`: Overwrite output files that already exist.
+- `--cache-dir <DIR>`: Keep the conversion of a legacy pose file in `<DIR>` for later runs. By default it is converted into a temporary directory removed when the command finishes (see [Legacy pose files and the conversion cache](#legacy-pose-files-and-the-conversion-cache)).
+
+Each identity is drawn in its own color, and an identity keeps that color in both
+output modes. A frame where the traced point is missing (the animal is absent, the
+keypoint was not detected, or too few keypoints were detected to form a hull) breaks
+the path: the line stops there and starts again where the point next appears, instead
+of jumping across the gap.
+
+A heat map counts the frames the traced point spent on each pixel, blurs the counts
+so that the area around where the animal was shows as warm, not just the exact
+pixels it crossed, and colors the result on a log scale. A log scale is used
+because animals rest: in a long session, the spot where a mouse sleeps can hold
+more time than the rest of the arena put together, so a linear scale would show that
+one spot bright and everything else the same dark color. The colors are relative to the
+image's own most-visited spot, so they cannot be compared between images. Frames
+where the traced point is missing add no time. Without `--per-identity`, every
+identity's time is pooled into one heat map.
+
+The overlay fades to clear where the time spent drops below 1/100 of the
+most-visited spot, and is fully clear where no time was spent. The fade gives the
+edge of the visited area a soft boundary; below 1/100, the faintest colors are
+partly tinted by the video beneath. Anything the animals never went near, such as the area
+outside the arena or the bedding in a part of the cage they avoided, stays visible
+as it is in the video.
+
+A heat map image has a legend below the video frame: a color bar from "no time" to
+"most time", captioned "time spent (log scale)". The bar's "no time" end fades onto a
+checkerboard, the usual sign for transparency. The image is therefore taller than
+the video; the frame itself is unchanged in size.
+
+**Examples:**
+
+```bash
+# every identity's path in one image, tracing the hull centroid
+jabs-cli draw-path --pose-file clip_pose.h5 --video clip.mp4 -o clip_path.png
+
+# one image per identity, tracing the nose
+jabs-cli draw-path --pose-file clip_pose.h5 --video clip.mp4 -o clip_path.png \
+    --point nose --per-identity
+
+# a heat map of where the animals spent their time
+jabs-cli draw-path --pose-file clip_pose.h5 --video clip.mp4 -o clip_heatmap.png \
+    --style heatmap
 ```
 
 ## jabs-cli update-pose
