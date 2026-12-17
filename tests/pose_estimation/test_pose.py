@@ -3,6 +3,8 @@
 import gc
 import json
 import logging
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -443,6 +445,59 @@ def test_segmentation_window_matches_the_file(pose_file_factory: Factory) -> Non
         empty = pose.segmentation_window(0, 10, 10)
         assert empty.contours.shape[0] == 0
         assert empty.contour_count.shape == (0,)
+
+
+def test_segmentation_cache_is_used_by_one_thread_at_a_time(
+    pose_file_factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent readers never interleave inside the segmentation cache.
+
+    The GUI's video export reads segmentation on a worker thread from the player's
+    Pose; an unguarded cache could evict a block between another thread's lookup and
+    reorder. The cache body is slowed down so overlapping calls would be seen.
+    """
+    path = pose_file_factory(frames=3000, segmentation=True)
+    seg = make_segmentation(3000, 2)
+    with Pose(path) as pose:
+        locked = pose._segmentation_block_locked
+        inside = 0
+        most_inside = 0
+        counter_lock = threading.Lock()
+
+        def slow_locked(block: int) -> object:
+            nonlocal inside, most_inside
+            with counter_lock:
+                inside += 1
+                most_inside = max(most_inside, inside)
+            time.sleep(0.002)
+            try:
+                return locked(block)
+            finally:
+                with counter_lock:
+                    inside -= 1
+
+        monkeypatch.setattr(pose, "_segmentation_block_locked", slow_locked)
+        errors: list[BaseException] = []
+
+        def read_every_block(identity: int) -> None:
+            try:
+                # ten blocks, more than the cache holds, so blocks are evicted
+                for start in range(0, 3000, 300):
+                    window = pose.segmentation_window(identity, start, start + 1)
+                    np.testing.assert_array_equal(
+                        window.contour_count, seg["count"][start : start + 1, identity]
+                    )
+            except BaseException as e:  # surfaced in the main thread below
+                errors.append(e)
+
+        threads = [threading.Thread(target=read_every_block, args=(i % 2,)) for i in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+    assert not errors
+    assert most_inside == 1
 
 
 def test_iter_segmentation_tiles_the_file(pose_file_factory: Factory) -> None:

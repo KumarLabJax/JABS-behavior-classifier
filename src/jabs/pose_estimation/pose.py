@@ -9,6 +9,7 @@ lazily in frame windows. It never loads the whole file.
 import logging
 import re
 import shutil
+import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -357,6 +358,10 @@ class Pose:
         self._convex_hull_cache: dict[int, list[BaseGeometry | None]] = {}
         self._connected_segments: tuple[tuple[KeypointIndex, ...], ...] | None = None
         self._segmentation_cache: OrderedDict[int, _SegmentationBlock] = OrderedDict()
+        # The GUI's video export reads segmentation on a worker thread from the same
+        # Pose the player paints from, and every label reads it for its anchor, so the
+        # cache's lookup, reorder and eviction must not interleave.
+        self._segmentation_lock = threading.Lock()
         try:
             self._load()
         except BaseException:
@@ -485,8 +490,10 @@ class Pose:
 
         Eagerly loaded data stays readable; segmentation does not.
         """
-        self._finalizer()
-        self._segmentation_cache.clear()
+        # under the lock, so a segmentation read on another thread finishes first
+        with self._segmentation_lock:
+            self._finalizer()
+            self._segmentation_cache.clear()
 
     def __enter__(self) -> "Pose":
         """Return self, for use as a context manager."""
@@ -864,7 +871,15 @@ class Pose:
     # -- segmentation -----------------------------------------------------
 
     def _segmentation_block(self, block: int) -> _SegmentationBlock:
-        """Return one cached 300-frame segmentation window across every slot."""
+        """Return one cached 300-frame segmentation window across every slot.
+
+        Safe to call from several threads at once.
+        """
+        with self._segmentation_lock:
+            return self._segmentation_block_locked(block)
+
+    def _segmentation_block_locked(self, block: int) -> _SegmentationBlock:
+        """Return one segmentation window; the caller holds the segmentation lock."""
         cached = self._segmentation_cache.get(block)
         if cached is not None:
             self._segmentation_cache.move_to_end(block)

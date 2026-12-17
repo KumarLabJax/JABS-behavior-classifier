@@ -1,11 +1,22 @@
 """Unit tests for jabs.core.utils.pose_util module."""
 
+from collections.abc import Callable
+
 import numpy as np
+import numpy.typing as npt
 import pytest
-from shapely.geometry import MultiPoint
+from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
-from jabs.core.utils.pose_util import build_identity_mask, identity_centroids, identity_hull_at
+from jabs.core.types import SegmentationWindow
+from jabs.core.utils.pose_util import (
+    build_identity_mask,
+    contours_center_of_mass,
+    identity_anchor_at,
+    identity_centroids,
+    identity_contours_at,
+    identity_hull_at,
+)
 
 
 class _StubPose:
@@ -188,3 +199,253 @@ def test_identity_hull_at(
 
     expected = None if expected_index is None else hulls[expected_index]
     assert identity_hull_at(poses, 0, frame_index) is expected
+
+
+# -- segmentation anchor ----------------------------------------------------------
+
+# counter-clockwise 10x10 square from (0, 0); center (5, 5), area 100
+_SQUARE_10 = np.array([[0, 0], [10, 0], [10, 10], [0, 10]], dtype=np.int32)
+
+
+class _SegStubPose(_StubPose):
+    """Stub pose with one frame of segmentation per entry of ``frames``.
+
+    Args:
+        frames: Per-frame list of ``(contour, is_external)`` pairs; a contour is an
+            ``(L, 2)`` array, and an empty list means no contours on that frame.
+        hulls: Per-frame convex hulls, ``None`` where there is none.
+        has_flags: Whether the window carries external flags.
+        has_segmentation: Whether the pose file has segmentation at all.
+    """
+
+    def __init__(
+        self,
+        frames: list[list[tuple[npt.NDArray[np.int32], bool]]],
+        hulls: list[BaseGeometry | None] | None = None,
+        has_flags: bool = True,
+        has_segmentation: bool = True,
+    ) -> None:
+        hulls = [None] * len(frames) if hulls is None else hulls
+        super().__init__(np.ones(len(frames), dtype=np.uint8), hulls)
+        self.has_segmentation = has_segmentation
+        capacity_c = max(1, max(len(f) for f in frames))
+        capacity_p = max(1, max((len(c) for f in frames for c, _ in f), default=1))
+        n = len(frames)
+        # padding is filled with junk that must never be read
+        self._contours = np.full((n, capacity_c, capacity_p, 2), -999, dtype=np.int32)
+        self._count = np.zeros(n, dtype=np.uint32)
+        self._length = np.zeros((n, capacity_c), dtype=np.uint32)
+        self._flags = np.zeros((n, capacity_c), dtype=bool) if has_flags else None
+        for i, frame in enumerate(frames):
+            self._count[i] = len(frame)
+            for c, (contour, external) in enumerate(frame):
+                self._contours[i, c, : len(contour)] = contour
+                self._length[i, c] = len(contour)
+                if self._flags is not None:
+                    self._flags[i, c] = external
+
+    def segmentation_window(self, identity: int, start: int, stop: int) -> SegmentationWindow:
+        """Return the frames ``[start, stop)``."""
+        return SegmentationWindow(
+            contours=self._contours[start:stop],
+            contour_count=self._count[start:stop],
+            contour_length=self._length[start:stop],
+            external_flag=None if self._flags is None else self._flags[start:stop],
+            start=start,
+        )
+
+
+def test_center_of_mass_square() -> None:
+    """A single square's center of mass is its center."""
+    assert contours_center_of_mass([_SQUARE_10], np.array([True])) == pytest.approx((5.0, 5.0))
+
+
+def test_center_of_mass_independent_of_winding() -> None:
+    """A clockwise contour gives the same center as a counter-clockwise one."""
+    clockwise = _SQUARE_10[::-1]
+    assert contours_center_of_mass([clockwise], np.array([True])) == pytest.approx((5.0, 5.0))
+
+
+def test_center_of_mass_weights_blobs_by_area() -> None:
+    """Several blobs are weighted by their areas, not counted equally."""
+    # area 100 centered on (5, 5) and area 400 centered on (30, 10)
+    big = np.array([[20, 0], [40, 0], [40, 20], [20, 20]], dtype=np.int32)
+    center = contours_center_of_mass([_SQUARE_10, big], np.array([True, True]))
+    assert center == pytest.approx(((100 * 5 + 400 * 30) / 500, (100 * 5 + 400 * 10) / 500))
+
+
+def test_center_of_mass_subtracts_holes() -> None:
+    """A hole removes its area from the blob it sits in."""
+    outer = np.array([[0, 0], [20, 0], [20, 10], [0, 10]], dtype=np.int32)  # area 200
+    hole = np.array([[12, 2], [18, 2], [18, 8], [12, 8]], dtype=np.int32)  # area 36 at (15, 5)
+    center = contours_center_of_mass([outer, hole], np.array([True, False]))
+    assert center == pytest.approx(((200 * 10 - 36 * 15) / 164, 5.0))
+
+
+@pytest.mark.parametrize(
+    "contours",
+    [
+        [],
+        [np.array([[3, 4]], dtype=np.int32)],
+        [np.array([[0, 0], [5, 5]], dtype=np.int32)],
+        [np.array([[0, 0], [5, 5], [10, 10]], dtype=np.int32)],
+    ],
+    ids=["none", "single-point", "two-points", "collinear"],
+)
+def test_center_of_mass_without_area_is_none(contours: list[npt.NDArray[np.int32]]) -> None:
+    """Contours that enclose no area have no center of mass."""
+    assert contours_center_of_mass(contours, np.ones(len(contours), dtype=bool)) is None
+
+
+def test_identity_contours_at_skips_padding_and_empty_slots() -> None:
+    """Only real points of non-empty contours are returned, with their flags."""
+    empty = np.zeros((0, 2), dtype=np.int32)
+    hole = np.array([[2, 2], [4, 2], [4, 4]], dtype=np.int32)
+    poses = _SegStubPose([[(_SQUARE_10, True), (empty, True), (hole, False)]])
+
+    contours, flags = identity_contours_at(poses, 0, 0)
+
+    assert len(contours) == 2
+    np.testing.assert_array_equal(contours[0], _SQUARE_10)
+    np.testing.assert_array_equal(contours[1], hole)
+    np.testing.assert_array_equal(flags, [True, False])
+
+
+def test_identity_contours_at_without_flags_treats_all_as_external() -> None:
+    """A source with no external flags has every contour external."""
+    poses = _SegStubPose([[(_SQUARE_10, False)]], has_flags=False)
+    _, flags = identity_contours_at(poses, 0, 0)
+    np.testing.assert_array_equal(flags, [True])
+
+
+@pytest.mark.parametrize("frame_index", [-1, 1], ids=["negative", "past-end"])
+def test_identity_contours_at_out_of_range_is_empty(frame_index: int) -> None:
+    """A frame outside the video has no contours."""
+    contours, flags = identity_contours_at(_SegStubPose([[(_SQUARE_10, True)]]), 0, frame_index)
+    assert contours == []
+    assert len(flags) == 0
+
+
+def test_identity_anchor_at_prefers_segmentation(square_hull: BaseGeometry) -> None:
+    """With segmentation on the frame, the anchor is its center of mass, not the hull's."""
+    poses = _SegStubPose([[(_SQUARE_10, True)]], hulls=[square_hull])
+    anchor = identity_anchor_at(poses, 0, 0)
+    assert (anchor.x, anchor.y) == pytest.approx((5.0, 5.0))
+
+
+def test_identity_anchor_at_without_hull_uses_segmentation() -> None:
+    """A frame with segmentation but no hull still gets an anchor."""
+    anchor = identity_anchor_at(_SegStubPose([[(_SQUARE_10, True)]]), 0, 0)
+    assert (anchor.x, anchor.y) == pytest.approx((5.0, 5.0))
+
+
+@pytest.mark.parametrize(
+    "poses_factory",
+    [
+        lambda hull: _SegStubPose([[(_SQUARE_10, True)]], [hull], has_segmentation=False),
+        lambda hull: _SegStubPose([[]], [hull]),
+        lambda hull: _SegStubPose([[(np.array([[3, 4]], dtype=np.int32), True)]], [hull]),
+    ],
+    ids=["no-segmentation-in-file", "no-contours-on-frame", "contours-without-area"],
+)
+def test_identity_anchor_at_falls_back_to_hull(
+    square_hull: BaseGeometry, poses_factory: Callable[[BaseGeometry], _SegStubPose]
+) -> None:
+    """Without usable segmentation on the frame, the anchor is the hull centroid."""
+    anchor = identity_anchor_at(poses_factory(square_hull), 0, 0)
+    assert (anchor.x, anchor.y) == pytest.approx((0.5, 0.5))
+
+
+@pytest.mark.parametrize("frame_index", [-1, 1], ids=["negative", "past-end"])
+def test_identity_anchor_at_out_of_range_is_none(
+    square_hull: BaseGeometry, frame_index: int
+) -> None:
+    """A frame outside the video has no anchor."""
+    poses = _SegStubPose([[(_SQUARE_10, True)]], hulls=[square_hull])
+    assert identity_anchor_at(poses, 0, frame_index) is None
+
+
+def _square(x0: int, y0: int, size: int) -> npt.NDArray[np.int32]:
+    """Return a square contour with corner ``(x0, y0)`` and side ``size``."""
+    return np.array(
+        [[x0, y0], [x0 + size, y0], [x0 + size, y0 + size], [x0, y0 + size]], dtype=np.int32
+    )
+
+
+def test_identity_anchor_at_uses_the_largest_blob() -> None:
+    """A stray second blob does not pull the anchor off the animal."""
+    poses = _SegStubPose([[(_square(0, 0, 40), True), (_square(100, 100, 10), True)]])
+    anchor = identity_anchor_at(poses, 0, 0)
+    assert (anchor.x, anchor.y) == pytest.approx((20.0, 20.0))
+
+
+def test_identity_anchor_at_counts_only_the_largest_blobs_holes() -> None:
+    """A hole in the largest blob shifts its center; a hole elsewhere does not."""
+    frame = [
+        (_square(0, 0, 40), True),
+        (_square(5, 5, 10), False),  # off-center, inside the largest blob
+        (_square(100, 100, 10), True),
+        (_square(102, 102, 4), False),
+    ]
+    anchor = identity_anchor_at(_SegStubPose([frame]), 0, 0)
+    expected = contours_center_of_mass(
+        [_square(0, 0, 40), _square(5, 5, 10)], np.array([True, False])
+    )
+    assert (anchor.x, anchor.y) == pytest.approx(expected)
+
+
+def test_identity_anchor_at_counts_a_hole_that_starts_on_the_outline() -> None:
+    """A hole behind a 1-pixel wall starts on the blob's outline and still counts."""
+    hole = np.array([[0, 20], [10, 15], [10, 25]], dtype=np.int32)  # first point on the edge
+    anchor = identity_anchor_at(_SegStubPose([[(_square(0, 0, 40), True), (hole, False)]]), 0, 0)
+    expected = contours_center_of_mass([_square(0, 0, 40), hole], np.array([True, False]))
+    assert (anchor.x, anchor.y) == pytest.approx(expected)
+
+
+def test_identity_anchor_at_ignores_holes_of_a_blob_nested_in_a_hole() -> None:
+    """A hole of a blob sitting inside one of the largest blob's holes is not its hole."""
+    shell = _square(0, 0, 60)
+    own_hole = _square(35, 35, 20)
+    frame = [
+        (shell, True),
+        (own_hole, False),
+        (_square(40, 40, 10), True),  # a stray blob inside own_hole
+        (_square(41, 41, 3), False),  # the stray blob's hole
+    ]
+    anchor = identity_anchor_at(_SegStubPose([frame]), 0, 0)
+    expected = contours_center_of_mass([shell, own_hole], np.array([True, False]))
+    assert (anchor.x, anchor.y) == pytest.approx(expected)
+
+
+def test_identity_anchor_at_ranks_blobs_by_covered_area() -> None:
+    """A thin ring-shaped stray detection does not outrank a solid animal.
+
+    The ring's outline encloses 2500 px but its 2 px wall covers only 384; the solid
+    animal covers 900.
+    """
+    frame = [
+        (_square(0, 0, 30), True),
+        (_square(100, 0, 50), True),
+        (_square(102, 2, 46), False),
+    ]
+    anchor = identity_anchor_at(_SegStubPose([frame]), 0, 0)
+    assert (anchor.x, anchor.y) == pytest.approx((15.0, 15.0))
+
+
+def test_identity_anchor_at_curled_mask_stays_on_the_mask() -> None:
+    """A C-shaped mask, whose center of mass is in the gap, anchors inside the mask."""
+    curled = np.array(
+        [[0, 0], [30, 0], [30, 10], [10, 10], [10, 30], [30, 30], [30, 40], [0, 40]],
+        dtype=np.int32,
+    )
+    center = contours_center_of_mass([curled], np.array([True]))
+    assert not Polygon(curled).contains(Point(center))  # the case under test
+
+    anchor = identity_anchor_at(_SegStubPose([[(curled, True)]]), 0, 0)
+
+    assert Polygon(curled).contains(anchor)
+
+
+def test_identity_anchor_at_without_segmentation_or_hull_is_none() -> None:
+    """A frame with neither segmentation nor a hull has no anchor."""
+    assert identity_anchor_at(_SegStubPose([[]]), 0, 0) is None
