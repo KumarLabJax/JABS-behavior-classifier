@@ -223,9 +223,9 @@ def _largest_blob_anchor(
 
     An identity's mask often has more than one blob (a stray detection beside the
     animal), and a curled animal's mask can be C-shaped, so the center of mass of
-    everything can fall in empty space. This uses the largest external contour and its
-    own holes (not those of a blob nested inside one of them), and when that blob's own
-    center still falls outside it, a point inside the blob instead. None when no external contour encloses any area.
+    everything can fall in empty space. This uses the blob that covers the most area,
+    with its own holes, and when that blob's center still falls outside it, a point
+    inside the blob instead. None when no external contour encloses any area.
     """
     shells = [
         (contour, Polygon(contour))
@@ -235,19 +235,28 @@ def _largest_blob_anchor(
     shells = [(contour, polygon) for contour, polygon in shells if polygon.area > 0]
     if not shells:
         return None
-    shell, blob = max(shells, key=lambda item: item[1].area)
-    others = [polygon for _, polygon in shells if polygon is not blob]
-    holes: list[npt.NDArray[np.int32]] = []
+
+    # A hole belongs to the innermost outline around it. The pose file does not say
+    # which outline that is, but outlines never cross, so it is the smallest outline
+    # that covers the hole. covers, not contains: a hole behind a 1-pixel wall starts
+    # on the outline.
+    own_holes: list[list[npt.NDArray[np.int32]]] = [[] for _ in shells]
     for contour, is_external in zip(contours, external, strict=True):
         if is_external or len(contour) < 3:
             continue
         start = Point(contour[0])
-        # A hole belongs to the innermost outline around it. The pose file does not say
-        # which outline that is, but outlines never cross, so a hole inside another
-        # outline as well belongs to a blob nested in one of this blob's holes. covers,
-        # not contains: a hole behind a 1-pixel wall starts on the outline.
-        if blob.covers(start) and not any(other.covers(start) for other in others):
-            holes.append(contour)
+        owners = [i for i, (_, polygon) in enumerate(shells) if polygon.covers(start)]
+        if owners:
+            own_holes[min(owners, key=lambda i: shells[i][1].area)].append(contour)
+
+    # Rank blobs by the area they cover, outline less holes: a thin ring-shaped stray
+    # detection encloses more than a solid animal but covers less.
+    covered = [
+        polygon.area - sum(Polygon(hole).area for hole in holes)
+        for (_, polygon), holes in zip(shells, own_holes, strict=True)
+    ]
+    largest = int(np.argmax(covered))
+    shell, holes = shells[largest][0], own_holes[largest]
     center = contours_center_of_mass(
         [shell, *holes], np.array([True] + [False] * len(holes), dtype=bool)
     )

@@ -417,6 +417,21 @@ def test_identity_anchor_at_ignores_holes_of_a_blob_nested_in_a_hole() -> None:
     assert (anchor.x, anchor.y) == pytest.approx(expected)
 
 
+def test_identity_anchor_at_ranks_blobs_by_covered_area() -> None:
+    """A thin ring-shaped stray detection does not outrank a solid animal.
+
+    The ring's outline encloses 2500 px but its 2 px wall covers only 384; the solid
+    animal covers 900.
+    """
+    frame = [
+        (_square(0, 0, 30), True),
+        (_square(100, 0, 50), True),
+        (_square(102, 2, 46), False),
+    ]
+    anchor = identity_anchor_at(_SegStubPose([frame]), 0, 0)
+    assert (anchor.x, anchor.y) == pytest.approx((15.0, 15.0))
+
+
 def test_identity_anchor_at_curled_mask_stays_on_the_mask() -> None:
     """A C-shaped mask, whose center of mass is in the gap, anchors inside the mask."""
     curled = np.array(
