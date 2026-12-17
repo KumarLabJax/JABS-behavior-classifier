@@ -114,8 +114,9 @@ def _write_png(path: Path, image: npt.NDArray[np.uint8]) -> None:
     show_default=True,
     help=(
         "path: the line each identity took, a color per identity. heatmap: where the "
-        "time was spent, dark to bright for the most on a log scale, and clear where "
-        "none was; without --per-identity every identity's time is pooled into one map."
+        "time was spent, dark to bright for the most on a square-root scale, and clear "
+        "where none was; without --per-identity every identity's time is pooled into "
+        "one map."
     ),
 )
 @click.option(

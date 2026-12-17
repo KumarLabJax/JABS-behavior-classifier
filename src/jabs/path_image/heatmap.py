@@ -8,11 +8,16 @@ frame. Where no time was spent the overlay fades to clear, so the video still sh
 wherever the animal never went: the area outside the arena, the lighting along the
 walls, the boli.
 
-The color scale is logarithmic. Animals rest: in a one-hour open-field session the
-place a mouse sleeps can hold more time than the rest of the arena put together, so a
-linear scale shows that one spot bright and everything else, walls included, the same
-dark. A log scale spanning ``_DYNAMIC_RANGE`` keeps the wall-hugging and corner
-preferences visible next to it.
+The color scale is the square root of the time spent, topped at the 99th percentile
+of the visited area rather than at its single most-visited spot. Animals rest: in a
+one-hour open-field session the place a mouse sleeps can hold more time than the rest
+of the arena put together, so a linear scale up to the peak shows that one spot bright
+and everything else, walls included, the same dark. Topping the scale at a percentile
+lets the resting spot saturate instead of setting the scale, and the square root
+spreads the rest of the visited area over the colors. A log scale overcorrects: after
+an hour of exploring, nearly the whole floor holds within a thousandth of the peak's
+time, so it all lands near the top of a log scale and the walls barely stand out
+from the center.
 
 Inferno is perceptually uniform: equal steps in time spent look like equal steps in
 color. A rainbow map such as jet is not; its bright cyan and yellow bands read as
@@ -36,17 +41,18 @@ logger = logging.getLogger(__name__)
 # third of a mouse's body length in open-field video.
 _BLUR_FRACTION = 0.025
 
-# Ratio between the most and the least time the color scale tells apart.
-_DYNAMIC_RANGE = 1000.0
+# The top of the color scale, as a percentile of the visited area's time. The 1% of
+# the visited area above it, in practice where the animal rested, saturates.
+_SCALE_TOP_PERCENTILE = 99.0
 
 # The overlay fades from clear at no time to fully opaque at 1/_OPAQUE_FROM of the
-# peak. Fading all the way to the bottom of the color scale (1/_DYNAMIC_RANGE) left a
-# hard dark rim around the visited area; fading over the scale's bottom decade gives
-# a soft edge, at the cost of the faintest colors being tinted by the frame beneath.
+# scale's top. Fading all the way to no time left a hard dark rim around the visited
+# area; fading over its faintest hundredth gives a soft edge, at the cost of the
+# faintest colors being tinted by the frame beneath.
 _OPAQUE_FROM = 100.0
 
 # The scaled value where the overlay becomes fully opaque.
-_FADE_END = float(np.log1p(_DYNAMIC_RANGE / _OPAQUE_FROM) / np.log1p(_DYNAMIC_RANGE))
+_FADE_END = float(np.sqrt(1.0 / _OPAQUE_FROM))
 
 # The colormap the heat map and its legend share.
 HEAT_COLORMAP = cv2.COLORMAP_INFERNO
@@ -80,14 +86,22 @@ def occupancy(positions: Sequence[Positions], height: int, width: int) -> npt.ND
 
 
 def heat_scale(counts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-    """Smooth frame counts and map them onto a 0-1 log scale.
+    """Smooth frame counts and map them onto a 0-1 square-root scale.
+
+    The scale's top is the ``_SCALE_TOP_PERCENTILE`` percentile of the smoothed time
+    over the visited area, every pixel the blur reaches from a visited one; anything
+    above it is 1. Most of the frame is never visited, and counting it would put the
+    percentile wherever the visited area's edge happens to fall. A threshold relative
+    to the peak would not do either: a long rest raises the peak, the threshold would
+    drop the lightly visited floor, and the percentile would move back into the
+    resting spot.
 
     Args:
         counts: ``(H, W)`` frame counts, as :func:`occupancy` returns.
 
     Returns:
-        ``(H, W)`` values in ``[0, 1]``: 1 where the most time was spent, 0 where
-        none was (or less than ``1/_DYNAMIC_RANGE`` of the most). All zeros when
+        ``(H, W)`` values in ``[0, 1]``: 1 where the most time was spent (the top
+        percentile of the visited area), 0 where none was. All zeros when
         ``counts`` is.
     """
     height, width = counts.shape
@@ -95,16 +109,18 @@ def heat_scale(counts: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     peak = smoothed.max()
     if peak <= 0:
         return np.zeros_like(smoothed)
-    return np.log1p(smoothed / peak * _DYNAMIC_RANGE) / np.log1p(_DYNAMIC_RANGE)
+    visited = smoothed[smoothed > 0]
+    top = float(np.percentile(visited, _SCALE_TOP_PERCENTILE))
+    return np.sqrt(np.clip(smoothed / top, 0.0, 1.0))
 
 
 def heat_alpha(scaled: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     """Return how opaque the heat colors are, from 0 (clear) to 1, per scaled value.
 
-    Clear at no time, rising linearly on the log scale to fully opaque at
-    1/_OPAQUE_FROM of the peak, and opaque from there up. Fading only over the scale's
-    bottom decade keeps the rest at full strength; fading across the whole scale would
-    leave lightly visited areas looking as empty as unvisited ones.
+    Clear at no time, rising linearly on the scale to fully opaque at 1/_OPAQUE_FROM of
+    the scale's top, and opaque from there up. Fading only over that faintest time
+    keeps the rest at full strength; fading across the whole scale would leave lightly
+    visited areas looking as empty as unvisited ones.
 
     Args:
         scaled: Values from :func:`heat_scale`, in ``[0, 1]``.

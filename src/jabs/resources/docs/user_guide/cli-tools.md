@@ -373,23 +373,28 @@ of jumping across the gap.
 
 A heat map counts the frames the traced point spent on each pixel, blurs the counts
 so that the area around where the animal was shows as warm, not just the exact
-pixels it crossed, and colors the result on a log scale. A log scale is used
-because animals rest: in a long session, the spot where a mouse sleeps can hold
-more time than the rest of the arena put together, so a linear scale would show that
-one spot bright and everything else the same dark color. The colors are relative to the
-image's own most-visited spot, so they cannot be compared between images. Frames
+pixels it crossed, and colors the result on a square-root scale. The top of the scale
+is the 99th percentile of the visited area's time, not its single most-visited spot,
+because animals rest: in a long session, the spot where a mouse sleeps can hold more
+time than the rest of the arena put together, so a scale topped at that spot would
+show it bright and everything else the same dark color. Instead the top 1% of the
+visited area, usually where the animal rested, saturates at the brightest color, and
+the square root spreads the rest over the scale. (A log scale compresses too much:
+after an hour of exploring, nearly the whole floor ends up near its top.) The colors
+are relative to the image's own visited area, so they cannot be compared between
+images. Frames
 where the traced point is missing add no time. Without `--per-identity`, every
 identity's time is pooled into one heat map.
 
-The overlay fades to clear where the time spent drops below 1/100 of the
-most-visited spot, and is fully clear where no time was spent. The fade gives the
+The overlay fades to clear where the time spent drops below 1/100 of the top of the
+scale, and is fully clear where no time was spent. The fade gives the
 edge of the visited area a soft boundary; below 1/100, the faintest colors are
 partly tinted by the video beneath. Anything the animals never went near, such as the area
 outside the arena or the bedding in a part of the cage they avoided, stays visible
 as it is in the video.
 
 A heat map image has a legend below the video frame: a color bar from "no time" to
-"most time", captioned "time spent (log scale)". The bar's "no time" end fades onto a
+"most time", captioned "time spent (square-root scale)". The bar's "no time" end fades onto a
 checkerboard, the usual sign for transparency. The image is therefore taller than
 the video; the frame itself is unchanged in size.
 
