@@ -18,6 +18,8 @@ import distinctipy
 import numpy as np
 import numpy.typing as npt
 
+from jabs.core.utils import contiguous_true_runs
+
 from .tracked_points import Positions
 
 logger = logging.getLogger(__name__)
@@ -83,12 +85,9 @@ def path_runs(positions: Positions) -> list[npt.NDArray[np.float64]]:
         The ``(N, 2)`` runs of two or more consecutive valid positions, in order.
     """
     valid = np.isfinite(positions).all(axis=1)
-    # boundaries where validity changes; padding with False closes runs at the ends
-    edges = np.flatnonzero(np.diff(np.concatenate([[False], valid, [False]]).astype(np.int8)))
+    # contiguous_true_runs reports inclusive ends; slicing needs one past the last frame
     return [
-        positions[start:stop]
-        for start, stop in zip(edges[::2], edges[1::2], strict=True)
-        if stop - start >= 2
+        positions[start : end + 1] for start, end in contiguous_true_runs(valid) if end > start
     ]
 
 
