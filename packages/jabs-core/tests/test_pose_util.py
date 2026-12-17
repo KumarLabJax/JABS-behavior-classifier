@@ -394,6 +394,14 @@ def test_identity_anchor_at_counts_only_the_largest_blobs_holes() -> None:
     assert (anchor.x, anchor.y) == pytest.approx(expected)
 
 
+def test_identity_anchor_at_counts_a_hole_that_starts_on_the_outline() -> None:
+    """A hole behind a 1-pixel wall starts on the blob's outline and still counts."""
+    hole = np.array([[0, 20], [10, 15], [10, 25]], dtype=np.int32)  # first point on the edge
+    anchor = identity_anchor_at(_SegStubPose([[(_square(0, 0, 40), True), (hole, False)]]), 0, 0)
+    expected = contours_center_of_mass([_square(0, 0, 40), hole], np.array([True, False]))
+    assert (anchor.x, anchor.y) == pytest.approx(expected)
+
+
 def test_identity_anchor_at_curled_mask_stays_on_the_mask() -> None:
     """A C-shaped mask, whose center of mass is in the gap, anchors inside the mask."""
     curled = np.array(

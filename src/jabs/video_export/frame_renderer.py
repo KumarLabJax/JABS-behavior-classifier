@@ -208,7 +208,8 @@ def _draw_label_markers(
 
         center = identity_anchor_at(pose_est, identity, frame_index)
         if center is None:
-            # No pose for this identity on this frame, so nothing to sit beside.
+            # No segmentation and no hull for this identity on this frame, so nothing
+            # to sit beside.
             continue
 
         group_x = round(float(center.x)) - group_width - gap

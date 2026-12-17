@@ -32,8 +32,8 @@ HULL_CENTROID = "hull-centroid"
 def hull_centroids(pose: PoseLike, identity: int) -> Positions:
     """Return the centroid of an identity's convex hull on every frame.
 
-    Uses the pose's own convex hulls, the ones the GUI places an identity's label at,
-    so the two agree.
+    Uses the pose's own convex hulls, the ones the GUI places an identity's label at
+    when the pose file has no segmentation, so the two agree there.
 
     Args:
         pose: Pose to read the hulls from.

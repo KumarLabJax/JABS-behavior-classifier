@@ -1,5 +1,7 @@
 """Tests for the per-frame label anchor cache of FrameWithOverlaysWidget."""
 
+from __future__ import annotations
+
 import gc
 import weakref
 from collections.abc import Callable, Iterator

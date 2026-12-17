@@ -239,7 +239,8 @@ def _largest_blob_anchor(
     holes = [
         contour
         for contour, is_external in zip(contours, external, strict=True)
-        if not is_external and len(contour) >= 3 and blob.contains(Point(contour[0]))
+        # covers, not contains: a hole behind a 1-pixel wall starts on the outline
+        if not is_external and len(contour) >= 3 and blob.covers(Point(contour[0]))
     ]
     center = contours_center_of_mass(
         [shell, *holes], np.array([True] + [False] * len(holes), dtype=bool)
