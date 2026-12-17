@@ -269,6 +269,14 @@ def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Poin
         The anchor point in image pixel coordinates, or None if the frame is outside
         the video or the identity has neither segmentation nor a hull on it.
     """
+    # Memory tradeoff, accepted on purpose: anchoring on the segmentation means every
+    # label, annotation and marker reads it, so a pose file with segmentation has its
+    # segmentation loaded even when the segmentation overlay is off. The unified Pose
+    # keeps up to 8 decompressed 300-frame blocks covering every identity, and their
+    # size follows the file's contour and vertex capacities, which have no upper
+    # limit, so this can cost hundreds of MB and the occasional stall while a block
+    # loads. If that becomes a problem, add a user preference to anchor on the convex
+    # hull centroid instead, which reads no segmentation.
     contours, external = identity_contours_at(poses, identity, frame_index)
     anchor = _largest_blob_anchor(contours, external)
     if anchor is not None:
