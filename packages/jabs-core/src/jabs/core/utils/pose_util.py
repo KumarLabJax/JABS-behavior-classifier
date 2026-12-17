@@ -5,6 +5,7 @@ from collections.abc import Generator, Iterable
 import numpy as np
 import numpy.typing as npt
 import shapely
+from shapely.geometry import Point
 from shapely.geometry.base import BaseGeometry
 
 from jabs.core.pose_protocol import PoseLike
@@ -129,3 +130,115 @@ def identity_hull_at(poses: PoseLike, identity: int, frame_index: int) -> BaseGe
     if frame_index >= len(hulls):
         return None
     return hulls[frame_index]
+
+
+def identity_contours_at(
+    poses: PoseLike, identity: int, frame_index: int
+) -> tuple[list[npt.NDArray[np.int32]], npt.NDArray[np.bool_]]:
+    """Return an identity's segmentation contours and external flags on one frame.
+
+    Reads the one-frame window ``[frame_index, frame_index + 1)``, whose valid contours
+    are packed first, and keeps only each contour's real points.
+
+    Args:
+        poses: Pose estimation object to read the segmentation from.
+        identity: Identity whose contours to return.
+        frame_index: Frame to look up.
+
+    Returns:
+        A list of ``(n_points, 2)`` int32 arrays of ``(x, y)`` image coordinates, and a
+        bool array aligned with it: True where the contour is an external boundary,
+        False where it is a hole. Every contour is external when the source has no
+        flags. Both are empty when the pose file has no segmentation, the frame is
+        outside the video, or the identity has no contours on the frame.
+    """
+    if not poses.has_segmentation or frame_index < 0 or frame_index >= poses.num_frames:
+        return [], np.zeros(0, dtype=bool)
+
+    window = poses.segmentation_window(identity, frame_index, frame_index + 1)
+    count = int(window.contour_count[0])
+    lengths = window.contour_length[0, :count]
+    valid = lengths > 0
+    contours = [
+        window.contours[0, c, : int(lengths[c])].astype(np.int32, copy=False)
+        for c in np.flatnonzero(valid)
+    ]
+    if window.external_flag is None:
+        flags = np.ones(len(contours), dtype=bool)
+    else:
+        flags = np.asarray(window.external_flag[0, :count], dtype=bool)[valid]
+    return contours, flags
+
+
+def contours_center_of_mass(
+    contours: list[npt.NDArray[np.integer]], external: npt.NDArray[np.bool_]
+) -> tuple[float, float] | None:
+    """Return the area-weighted center of mass of a set of contour polygons.
+
+    Each contour is treated as a polygon. External contours add their area, and holes
+    subtract theirs, so a blob with a hole is weighted by the area actually covered and
+    several blobs are weighted by their sizes. Contours with fewer than three points
+    have no area and are ignored.
+
+    Args:
+        contours: ``(n_points, 2)`` arrays of ``(x, y)`` polygon vertices.
+        external: True where the matching contour is an external boundary, False where
+            it is a hole.
+
+    Returns:
+        The ``(x, y)`` center of mass, or None when the contours enclose no area.
+    """
+    total_area = 0.0
+    moment_x = 0.0
+    moment_y = 0.0
+    for contour, is_external in zip(contours, external, strict=True):
+        if len(contour) < 3:
+            continue
+        x = contour[:, 0].astype(np.float64)
+        y = contour[:, 1].astype(np.float64)
+        x_next = np.roll(x, -1)
+        y_next = np.roll(y, -1)
+        cross = x * y_next - x_next * y
+        signed_area = cross.sum() / 2.0
+        if signed_area == 0.0:
+            continue
+        # first moments divided by the signed area give the centroid whatever the
+        # winding order; weight it by the unsigned area, negated for a hole
+        centroid_x = ((x + x_next) * cross).sum() / (6.0 * signed_area)
+        centroid_y = ((y + y_next) * cross).sum() / (6.0 * signed_area)
+        weight = abs(signed_area) if is_external else -abs(signed_area)
+        total_area += weight
+        moment_x += weight * centroid_x
+        moment_y += weight * centroid_y
+
+    if total_area <= 0.0:
+        return None
+    return moment_x / total_area, moment_y / total_area
+
+
+def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Point | None:
+    """Return the point an identity's on-screen labels attach to on one frame.
+
+    The center of mass of the identity's segmentation when it has any on the frame,
+    otherwise the centroid of its keypoint convex hull. A frame with segmentation but
+    no hull (fewer than three valid body keypoints) still gets an anchor.
+
+    Args:
+        poses: Pose estimation object to read the segmentation and convex hulls from.
+        identity: Identity to anchor.
+        frame_index: Frame to look up.
+
+    Returns:
+        The anchor point in image pixel coordinates, or None if the frame is outside
+        the video or the identity has neither segmentation nor a hull on it.
+    """
+    contours, external = identity_contours_at(poses, identity, frame_index)
+    if contours:
+        center = contours_center_of_mass(contours, external)
+        if center is not None:
+            return Point(center)
+
+    hull = identity_hull_at(poses, identity, frame_index)
+    if hull is None:
+        return None
+    return hull.centroid

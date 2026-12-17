@@ -211,6 +211,8 @@ When you select **Filename Pattern**, a text field appears for the regular expre
 
 JABS offers several ways to overlay mouse identities on the video. Choose a mode from View → Identity Overlay.
 
+Identity labels, label markers, and annotations attach to the center of the animal's segmentation mask when the pose file has segmentation for that frame, and to the center of the convex hull of its body keypoints (excluding the tail) otherwise.
+
 In all modes, you can select the subject directly in the video: click inside the convex hull of body keypoints (excluding the tail) to select that animal. You can also click the floating identity label. With the Bounding Box overlay, clicking the tab selects the animal. These options are in addition to the Identity dropdown in the main window and the Shift+↑ / Shift+↓ keyboard shortcuts.
 
 #### Floating

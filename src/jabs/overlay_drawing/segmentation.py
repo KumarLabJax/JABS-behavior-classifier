@@ -18,6 +18,8 @@ import numpy as np
 import numpy.typing as npt
 from PySide6 import QtCore, QtGui
 
+from jabs.core.utils.pose_util import identity_contours_at
+
 from .colors import BEHAVIOR_COLOR, NOT_BEHAVIOR_COLOR
 from .mapping import visible_runs
 from .scaling import native_overlay_scale
@@ -91,11 +93,10 @@ def segmentation_prediction_color(
 
 def identity_contours(
     pose: "PoseLike", frame_index: int, identity: int
-) -> list[npt.NDArray[np.int_]]:
+) -> list[npt.NDArray[np.int32]]:
     """Return one identity's segmentation contours for a frame.
 
-    Reads the one-frame window ``[frame_index, frame_index + 1)``, whose valid
-    contours are packed first, and keeps only each contour's real points.
+    See :func:`jabs.core.utils.pose_util.identity_contours_at`.
 
     Args:
         pose: Pose for the video.
@@ -107,17 +108,8 @@ def identity_contours(
         this identity has no contours on this frame, or when the pose file has no
         segmentation data at all.
     """
-    if not pose.has_segmentation or frame_index < 0 or frame_index >= pose.num_frames:
-        return []
-
-    window = pose.segmentation_window(identity, frame_index, frame_index + 1)
-    count = int(window.contour_count[0])
-    lengths = window.contour_length[0, :count]
-    return [
-        window.contours[0, c, : int(lengths[c])].astype(int)
-        for c in range(count)
-        if lengths[c] > 0
-    ]
+    contours, _ = identity_contours_at(pose, identity, frame_index)
+    return contours
 
 
 def draw_identity_segmentation(

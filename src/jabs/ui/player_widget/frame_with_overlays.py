@@ -6,8 +6,10 @@ import numpy as np
 import numpy.typing as npt
 from intervaltree import IntervalTree
 from PySide6 import QtCore, QtGui, QtWidgets
+from shapely import Point
 
 from jabs.core.pose_protocol import PoseLike
+from jabs.core.utils.pose_util import identity_anchor_at
 from jabs.ui.constants import MIN_CROP_SIZE
 
 from .follow_stabilizer import (
@@ -113,6 +115,9 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._follow_track_cache: dict[int, npt.NDArray[np.float64]] = {}
         self._follow_cam_center: tuple[float, float] | None = None
         self._last_follow_frame: int | None = None
+        # label anchors of the frame (pose, frame number) the cache was filled for
+        self._anchor_cache_key: tuple[PoseLike | None, int] | None = None
+        self._anchor_cache: dict[int, Point | None] = {}
         self._pan_press_pos: QtCore.QPoint | None = None
         self._pan_start_rect: QtCore.QRect | None = None
         self._is_panning: bool = False
@@ -566,6 +571,33 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
             if self._follow_active_animal and not self.can_follow_active_animal:
                 self.follow_active_animal = False
             self.update()
+
+    def identity_anchor(self, identity: int) -> Point | None:
+        """Return the point an identity's labels attach to on the current frame.
+
+        The segmentation center of mass, falling back to the convex hull centroid (see
+        :func:`~jabs.core.utils.pose_util.identity_anchor_at`). Several overlays ask
+        for the same anchors on every paint, so they are kept for the current frame and
+        recomputed once the frame or the pose changes.
+
+        Args:
+            identity: Identity index.
+
+        Returns:
+            The anchor in image coordinates, or None when there is no pose or the
+            identity has neither segmentation nor a convex hull on the current frame.
+        """
+        if self._pose is None:
+            return None
+        cached_pose, cached_frame = self._anchor_cache_key or (None, None)
+        if cached_pose is not self._pose or cached_frame != self._frame_number:
+            self._anchor_cache_key = (self._pose, self._frame_number)
+            self._anchor_cache = {}
+        if identity not in self._anchor_cache:
+            self._anchor_cache[identity] = identity_anchor_at(
+                self._pose, identity, self._frame_number
+            )
+        return self._anchor_cache[identity]
 
     def is_drawn_active(self, identity: int) -> bool:
         """Return whether an identity's overlays are drawn as the active identity's."""
