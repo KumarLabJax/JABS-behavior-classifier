@@ -28,12 +28,10 @@ _KNOWN_SERIALIZED_KEYS: frozenset[str] = frozenset(
         "id",
         "display_identity",
         "extras",
-        "hashtags",
     }
 )
 _HASHTAG_TOKEN_RE: re.Pattern[str] = re.compile(
-    rf"""(?:^|(?<=\s)|(?<=[(\[{{"',;/]))#(?=[0-9_-]*[A-Za-z])"""
-    rf"""([A-Za-z0-9_-]{{1,{MAX_TAG_LEN}}})(?![\w\u0300-\u036f-])"""
+    r"""(?:^|(?<=\s)|(?<=[(\[{"',;]))#([A-Za-z0-9_-]+)(?![\w\u0300-\u036f])"""
 )
 
 
@@ -168,7 +166,10 @@ def extract_hashtags(description: str | None) -> tuple[str, ...]:
     seen: set[str] = set()
     ordered: list[str] = []
     for match in _HASHTAG_TOKEN_RE.findall(normalized_text):
-        normalized = match.lower()
+        token = match.rstrip("-")
+        if not _tag_length_valid(token) or not any(c.isascii() and c.isalpha() for c in token):
+            continue
+        normalized = token.lower()
         if normalized not in seen:
             seen.add(normalized)
             ordered.append(normalized)
@@ -182,10 +183,7 @@ def _normalize_hashtag_sequence(raw_tags: Sequence[str]) -> tuple[str, ...]:
     for raw in raw_tags:
         if not isinstance(raw, str):
             continue
-        candidate = raw.strip()
-        if candidate.startswith("#"):
-            candidate = candidate[1:]
-        normalized = candidate.lower()
+        normalized = raw.strip().lstrip("#").strip().lower()
         if is_valid_tag(normalized) and normalized not in seen:
             seen.add(normalized)
             ordered.append(normalized)
@@ -245,13 +243,19 @@ def iter_searchable_annotations(
         if not isinstance(raw_tag, str) or not is_valid_tag(raw_tag):
             continue
 
+        raw_explicit_hashtags = entry.get("hashtags")
+        explicit_hashtags = (
+            _normalize_hashtag_sequence(raw_explicit_hashtags)
+            if isinstance(raw_explicit_hashtags, list)
+            else ()
+        )
         raw_desc = entry.get("description")
         desc_hashtags = extract_hashtags(raw_desc if isinstance(raw_desc, str) else None)
 
         display_list: list[str] = []
         norm_list: list[str] = []
         seen_norm: set[str] = set()
-        for candidate in (raw_tag, *desc_hashtags):
+        for candidate in (raw_tag, *explicit_hashtags, *desc_hashtags):
             norm = candidate.lower()
             if norm not in seen_norm:
                 seen_norm.add(norm)
@@ -462,17 +466,29 @@ class TimelineAnnotations:
             if raw_id is not None and annotation_id is None:
                 logger.warning("Ignoring invalid annotation id %r: %s", raw_id, entry)
 
+            raw_explicit_hashtags = entry.get("hashtags")
+            explicit_hashtags = (
+                _normalize_hashtag_sequence(raw_explicit_hashtags)
+                if isinstance(raw_explicit_hashtags, list)
+                else ()
+            )
+            raw_description = entry.get("description")
+            merged_hashtags = _normalize_hashtag_sequence(
+                (*explicit_hashtags, *extract_hashtags(raw_description))
+            )
+
             annotations.add_annotation(
                 cls.Annotation(
                     start=start,
                     end=end,
                     tag=tag,
                     color=color,
-                    description=entry.get("description"),
+                    description=raw_description,
                     identity_index=identity_index,
                     display_identity=display_identity,
                     id=annotation_id,
                     extras=extras,
+                    hashtags=merged_hashtags,
                 )
             )
         return annotations

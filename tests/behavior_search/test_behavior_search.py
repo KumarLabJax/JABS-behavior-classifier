@@ -814,3 +814,26 @@ def test_search_results_sort_ties_on_same_start_frame_and_none_behavior() -> Non
         (10, 20, None),
         (10, 20, "Grooming"),
     ]
+
+
+def test_timeline_annotation_search_matches_explicit_hashtags_list() -> None:
+    """Explicit hashtags lists stored on annotation entries are searchable and collected."""
+    annotations = {
+        "video1": {
+            "annotations": [
+                {
+                    "start": 5,
+                    "end": 15,
+                    "tag": "note",
+                    "hashtags": ["s7_cross_study_extreme"],
+                    "description": "Cross study clip",
+                }
+            ]
+        }
+    }
+    project = _make_project(videos=["video1"], annotations=annotations)
+
+    assert collect_project_timeline_annotation_tags(project) == ["note", "s7_cross_study_extreme"]
+
+    hits = search_behaviors(project, TimelineAnnotationSearchQuery(tag="s7_cross_study_extreme"))
+    assert [(h.file, h.start_frame, h.end_frame) for h in hits] == [("video1", 5, 15)]

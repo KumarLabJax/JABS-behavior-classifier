@@ -822,14 +822,19 @@ def test_legacy_only_matching_and_removal_leaves_identified_sibling() -> None:
         ("Plain comment without hash token", ()),
         ("#Shake mouse looks #SICK and #shake", ("shake", "sick")),
         (
-            "(#shake, #sick; [#exemplar] {#wds} #fp/#fn!)",
-            ("shake", "sick", "exemplar", "wds", "fp", "fn"),
+            "(#shake, #sick; [#exemplar] {#wds} #fp!)",
+            ("shake", "sick", "exemplar", "wds", "fp"),
         ),
         ("Quoted \"#shake\" and '#sick' tags", ("shake", "sick")),
+        ("mouse #sick- maybe #a-b #done-- #---", ("sick", "a-b", "done")),
         ("#cafe\u0301 #caf\u00e9 #m\u00fcller #na\u00efve #mouse\u00b2 #real_tag", ("real_tag",)),
         ("Mouse #2 bout #10 #1-2 had #2a_check", ("2a_check",)),
-        ("https://example.com/docs#section foo#bar #real_tag", ("real_tag",)),
+        (
+            "see https://example.com/#section https://example.com/docs#anchor foo#bar #real_tag",
+            ("real_tag",),
+        ),
         (f"#{'a' * MAX_TAG_LEN}", ("a" * MAX_TAG_LEN,)),
+        (f"#{'a' * MAX_TAG_LEN}- maybe", ("a" * MAX_TAG_LEN,)),
         (f"#{'a' * (MAX_TAG_LEN + 1)}", ()),
         (f"#{'a' * MAX_TAG_LEN}-extra", ()),
     ],
@@ -840,10 +845,12 @@ def test_legacy_only_matching_and_removal_leaves_identified_sibling() -> None:
         "case-insensitive-dedup",
         "punctuation-delimiters",
         "quoted-delimiters",
+        "trailing-hyphens-stripped",
         "non-ascii-words-not-sliced",
         "prose-numbers-ignored",
         "url-and-midword-ignored",
         "max-length-accepted",
+        "max-length-with-trailing-hyphen-accepted",
         "over-max-length-rejected",
         "over-max-length-hyphen-not-truncated",
     ],
@@ -854,7 +861,7 @@ def test_extract_hashtags(description: str | None, expected: tuple[str, ...]) ->
 
 
 def test_load_extracts_hashtags_without_serializing_duplicate_field() -> None:
-    """load() populates Annotation.hashtags from description and drops stale hashtags JSON keys."""
+    """load() populates Annotation.hashtags from description without adding a hashtags key on save."""
     raw = [
         {
             "id": "u-hash-1",
@@ -864,7 +871,6 @@ def test_load_extracts_hashtags_without_serializing_duplicate_field() -> None:
             "color": "#123456",
             "description": "#Shake head tremor, mouse looks #Sick",
             "identity": 1,
-            "hashtags": ["stale_prototype_tag"],
         }
     ]
     ta = TimelineAnnotations.load(raw)
@@ -878,8 +884,33 @@ def test_load_extracts_hashtags_without_serializing_duplicate_field() -> None:
     assert serialized[0]["description"] == "#Shake head tremor, mouse looks #Sick"
 
 
+def test_load_preserves_explicit_hashtags_list_in_extras_on_roundtrip() -> None:
+    """An explicit hashtags list from external tools or BALE is preserved on save and loaded."""
+    raw = [
+        {
+            "id": "u-hash-bale",
+            "start": 12,
+            "end": 18,
+            "tag": "note",
+            "color": "#123456",
+            "description": "Check posture #Shake",
+            "identity": 1,
+            "hashtags": ["s1_huddle_sleep_fp"],
+        }
+    ]
+    ta = TimelineAnnotations.load(raw)
+    (ann,) = list(ta.iter_annotations())
+    assert ann.hashtags == ("s1_huddle_sleep_fp", "shake")
+    assert ann.extras == {"hashtags": ["s1_huddle_sleep_fp"]}
+
+    serialized = ta.serialize()
+    assert len(serialized) == 1
+    assert serialized[0]["hashtags"] == ["s1_huddle_sleep_fp"]
+    assert serialized[0]["description"] == "Check posture #Shake"
+
+
 def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
-    """iter_searchable_annotations() deduplicates tags and filters malformed records."""
+    """iter_searchable_annotations() deduplicates tags, explicit hashtags, and filters malformed records."""
     doc = {
         "annotations": [
             "not-a-dict",
@@ -900,12 +931,19 @@ def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
                 "description": "Mouse #2 explicit numeric tag",
                 "identity": "unparseable",
             },
+            {
+                "start": 20,
+                "end": 30,
+                "tag": "note",
+                "hashtags": ["s7_cross_study_extreme", "#Shake", "bad tag!"],
+                "description": "Cross study clip #shake",
+            },
         ]
     }
     records = list(iter_searchable_annotations(doc))
-    assert len(records) == 2
+    assert len(records) == 3
 
-    first, second = records
+    first, second, third = records
     assert first.start == 5
     assert first.end == 10
     assert first.identity == "2"
@@ -917,3 +955,9 @@ def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
     assert second.identity is None
     assert second.display_tags == ("40",)
     assert second.normalized_tags == ("40",)
+
+    assert third.start == 20
+    assert third.end == 30
+    assert third.identity is None
+    assert third.display_tags == ("note", "s7_cross_study_extreme", "shake")
+    assert third.normalized_tags == ("note", "s7_cross_study_extreme", "shake")
