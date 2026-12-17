@@ -402,6 +402,21 @@ def test_identity_anchor_at_counts_a_hole_that_starts_on_the_outline() -> None:
     assert (anchor.x, anchor.y) == pytest.approx(expected)
 
 
+def test_identity_anchor_at_ignores_holes_of_a_blob_nested_in_a_hole() -> None:
+    """A hole of a blob sitting inside one of the largest blob's holes is not its hole."""
+    shell = _square(0, 0, 60)
+    own_hole = _square(35, 35, 20)
+    frame = [
+        (shell, True),
+        (own_hole, False),
+        (_square(40, 40, 10), True),  # a stray blob inside own_hole
+        (_square(41, 41, 3), False),  # the stray blob's hole
+    ]
+    anchor = identity_anchor_at(_SegStubPose([frame]), 0, 0)
+    expected = contours_center_of_mass([shell, own_hole], np.array([True, False]))
+    assert (anchor.x, anchor.y) == pytest.approx(expected)
+
+
 def test_identity_anchor_at_curled_mask_stays_on_the_mask() -> None:
     """A C-shaped mask, whose center of mass is in the gap, anchors inside the mask."""
     curled = np.array(
