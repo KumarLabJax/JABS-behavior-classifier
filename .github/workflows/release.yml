@@ -202,7 +202,10 @@ jobs:
           draft: false
           prerelease: ${{ needs.detect-version-change.outputs.prerelease }}
           generate_release_notes: true
-          files: dist/*
+          # only the packages: uv build also writes dist/.gitignore
+          files: |
+            dist/*.whl
+            dist/*.tar.gz
 
   release-status:
     name: "Release Status"
