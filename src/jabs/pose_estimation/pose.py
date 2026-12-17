@@ -490,8 +490,9 @@ class Pose:
 
         Eagerly loaded data stays readable; segmentation does not.
         """
-        self._finalizer()
+        # under the lock, so a segmentation read on another thread finishes first
         with self._segmentation_lock:
+            self._finalizer()
             self._segmentation_cache.clear()
 
     def __enter__(self) -> "Pose":

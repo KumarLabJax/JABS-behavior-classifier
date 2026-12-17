@@ -185,13 +185,15 @@ def _draw_label_markers(
     width: int,
     height: int,
 ) -> None:
-    """Draw the overlay's label markers beside each identity's centroid.
+    """Draw the overlay's label markers beside each identity's label anchor.
 
-    Placed to the left of the centroid, the way the player places them in every
-    identity overlay mode but the floating one, so the markers sit beside the animal
-    rather than on top of its pose. Drawing both a label and a prediction puts them
-    side by side in that order, again matching the player, and the group as a whole
-    keeps clear of the centroid.
+    The anchor is the player's (see :func:`~jabs.core.utils.pose_util.identity_anchor_at`):
+    the segmentation center on frames with segmentation, else the hull centroid. Placed
+    to the left of it, the way the player places them in every identity overlay mode
+    but the floating one, so the markers sit beside the animal rather than on top of
+    its pose. Drawing both a label and a prediction puts them side by side in that
+    order, again matching the player, and the group as a whole keeps clear of the
+    anchor.
     """
     if frame_index < 0:
         return
