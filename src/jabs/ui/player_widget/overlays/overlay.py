@@ -66,8 +66,8 @@ class Overlay(QObject):
     def get_centroid(self, identity: int) -> Point | None:
         """Get the point the given identity's labels attach to in the current frame.
 
-        The center of mass of the identity's segmentation, or the centroid of its
-        keypoint convex hull when it has no segmentation on the frame.
+        The center of mass of the identity's largest segmentation blob, or the centroid
+        of its keypoint convex hull when it has no segmentation on the frame.
 
         Args:
             identity (int): The identity index to get the anchor point for.

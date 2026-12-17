@@ -1,6 +1,8 @@
 """Tests for the per-frame label anchor cache of FrameWithOverlaysWidget."""
 
-from collections.abc import Iterator
+import gc
+import weakref
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from unittest import mock
 
@@ -110,3 +112,32 @@ def test_identity_anchor_recomputed_when_pose_changes(
 
     assert anchor_spy.call_args_list[-1] == mock.call(new_pose, 0, 3)
     assert anchor_spy.call_count == 2
+
+
+class _Pose:
+    """A pose stand-in that can be weakly referenced, unlike ``SimpleNamespace``."""
+
+
+@pytest.mark.parametrize(
+    "release",
+    [lambda w: w.set_pose(None), lambda w: w.reset()],
+    ids=["set_pose-none", "reset"],
+)
+def test_identity_anchor_cache_lets_go_of_the_pose(
+    widget: FrameWithOverlaysWidget,
+    anchor_spy: mock.Mock,
+    release: Callable[[FrameWithOverlaysWidget], None],
+) -> None:
+    """Once the widget drops its pose, the anchor cache does not keep it alive."""
+    pose = _Pose()
+    widget.set_pose(pose)
+    widget.update_frame(_frame(), 3)
+    widget.identity_anchor(0)
+    pose_ref = weakref.ref(pose)
+
+    release(widget)
+    anchor_spy.reset_mock()  # the spy's recorded calls hold the pose too
+    del pose
+    gc.collect()
+
+    assert pose_ref() is None

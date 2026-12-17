@@ -679,8 +679,11 @@ class FrameWithOverlaysWidget(QtWidgets.QLabel):
         self._last_follow_frame = None
 
     def _clear_follow_cache(self) -> None:
-        """Clear cached stabilized follow tracks and reset transient camera state."""
+        """Clear the per-pose caches (follow tracks, label anchors) and camera state."""
         self._follow_track_cache.clear()
+        # the anchor cache key holds the pose, which must not outlive the widget's use
+        self._anchor_cache_key = None
+        self._anchor_cache = {}
         self._clear_follow_camera_state()
 
     def _get_stabilized_follow_track(self, identity: int) -> npt.NDArray[np.float64] | None:

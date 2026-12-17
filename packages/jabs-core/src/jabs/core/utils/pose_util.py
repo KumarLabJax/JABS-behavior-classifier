@@ -5,7 +5,7 @@ from collections.abc import Generator, Iterable
 import numpy as np
 import numpy.typing as npt
 import shapely
-from shapely.geometry import Point
+from shapely.geometry import Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from jabs.core.pose_protocol import PoseLike
@@ -216,12 +216,48 @@ def contours_center_of_mass(
     return moment_x / total_area, moment_y / total_area
 
 
+def _largest_blob_anchor(
+    contours: list[npt.NDArray[np.int32]], external: npt.NDArray[np.bool_]
+) -> Point | None:
+    """Return a point on the largest segmentation blob: its center, kept inside it.
+
+    An identity's mask often has more than one blob (a stray detection beside the
+    animal), and a curled animal's mask can be C-shaped, so the center of mass of
+    everything can fall in empty space. This uses the largest external contour and the
+    holes inside it, and when that blob's own center still falls outside it, a point
+    inside the blob instead. None when no external contour encloses any area.
+    """
+    shells = [
+        (contour, Polygon(contour))
+        for contour, is_external in zip(contours, external, strict=True)
+        if is_external and len(contour) >= 3
+    ]
+    shells = [(contour, polygon) for contour, polygon in shells if polygon.area > 0]
+    if not shells:
+        return None
+    shell, blob = max(shells, key=lambda item: item[1].area)
+    holes = [
+        contour
+        for contour, is_external in zip(contours, external, strict=True)
+        if not is_external and len(contour) >= 3 and blob.contains(Point(contour[0]))
+    ]
+    center = contours_center_of_mass(
+        [shell, *holes], np.array([True] + [False] * len(holes), dtype=bool)
+    )
+    mask = Polygon(shell, holes=holes)
+    if center is None or not mask.contains(Point(center)):
+        return mask.representative_point()
+    return Point(center)
+
+
 def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Point | None:
     """Return the point an identity's on-screen labels attach to on one frame.
 
-    The center of mass of the identity's segmentation when it has any on the frame,
-    otherwise the centroid of its keypoint convex hull. A frame with segmentation but
-    no hull (fewer than three valid body keypoints) still gets an anchor.
+    The center of mass of the identity's largest segmentation blob when it has any on
+    the frame (or a point inside that blob when its center falls outside it, as for a
+    curled animal), otherwise the centroid of its keypoint convex hull. A frame with
+    segmentation but no hull (fewer than three valid body keypoints) still gets an
+    anchor.
 
     Args:
         poses: Pose estimation object to read the segmentation and convex hulls from.
@@ -233,10 +269,9 @@ def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Poin
         the video or the identity has neither segmentation nor a hull on it.
     """
     contours, external = identity_contours_at(poses, identity, frame_index)
-    if contours:
-        center = contours_center_of_mass(contours, external)
-        if center is not None:
-            return Point(center)
+    anchor = _largest_blob_anchor(contours, external)
+    if anchor is not None:
+        return anchor
 
     hull = identity_hull_at(poses, identity, frame_index)
     if hull is None:
