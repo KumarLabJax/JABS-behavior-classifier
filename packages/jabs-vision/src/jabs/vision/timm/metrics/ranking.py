@@ -19,6 +19,13 @@ def compute_ap_ar(match_results: list[MatchResult]) -> tuple[float, float]:
     Aggregates TP/FP labels and scores across all images, computes the
     precision-recall curve, and applies 101-point COCO interpolation.
 
+    Detections that were absorbed by a crowd ground truth are dropped before the
+    curve is built, so they count as neither a true nor a false positive.
+    ``MatchResult.ignore_flags`` is optional, and a result that leaves it empty
+    means "nothing ignored" for that image; such a result is expanded to
+    all-False flags of its own length so the flags stay aligned with the scores
+    of every other image.
+
     Args:
         match_results: List of MatchResult from each image at a single threshold.
 
@@ -30,27 +37,31 @@ def compute_ap_ar(match_results: list[MatchResult]) -> tuple[float, float]:
     if total_gt == 0:
         return 0.0, 0.0
 
-    # Concatenate all results, maintaining score-descending order via merge sort
-    non_empty_scores = [mr.scores for mr in match_results if len(mr.scores) > 0]
-    non_empty_tp = [mr.tp_flags for mr in match_results if len(mr.tp_flags) > 0]
-    non_empty_ignore = [mr.ignore_flags for mr in match_results if len(mr.ignore_flags) > 0]
+    # Collect the images that have detections. Scores, TP flags and ignore flags are
+    # gathered in one pass so the three stay index-aligned; MatchResult guarantees
+    # scores and tp_flags have the same length, while ignore_flags may be empty and is
+    # expanded here rather than concatenated as-is.
+    scores_parts: list[npt.NDArray[np.float64]] = []
+    tp_parts: list[npt.NDArray[np.bool_]] = []
+    ignore_parts: list[npt.NDArray[np.bool_]] = []
+    for mr in match_results:
+        if len(mr.scores) == 0:
+            continue
+        scores_parts.append(mr.scores)
+        tp_parts.append(mr.tp_flags)
+        ignore_parts.append(
+            mr.ignore_flags
+            if len(mr.ignore_flags) > 0
+            else np.zeros(len(mr.scores), dtype=np.bool_)
+        )
 
-    if len(non_empty_scores) == 0:
-        return 0.0, 0.0
-
-    all_scores = np.concatenate(non_empty_scores)
-    all_tp = np.concatenate(non_empty_tp)
-
-    if len(all_scores) == 0:
+    if not scores_parts:
         return 0.0, 0.0
 
     # Filter out crowd-matched (ignored) detections before building PR curve
-    if len(non_empty_ignore) > 0:
-        all_ignore = np.concatenate(non_empty_ignore)
-        if len(all_ignore) == len(all_scores):
-            keep = ~all_ignore
-            all_scores = all_scores[keep]
-            all_tp = all_tp[keep]
+    keep = ~np.concatenate(ignore_parts)
+    all_scores = np.concatenate(scores_parts)[keep]
+    all_tp = np.concatenate(tp_parts)[keep]
 
     if len(all_scores) == 0:
         return 0.0, 0.0
