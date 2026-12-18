@@ -65,7 +65,7 @@ extra-classifiers = [
 # version.
 #
 # pillow and filelock are floored only on Python 3.11+: their patched releases
-# (pillow 13.0.0, filelock 4.2.1) dropped Python 3.10, so the 3.10 fork stays on
+# (pillow 13.0.0, filelock 4.3.0) dropped Python 3.10, so the 3.10 fork stays on
 # the newest release that still supports it. Remove the markers when 3.10
 # support is dropped.
 constraint-dependencies = [
@@ -73,7 +73,7 @@ constraint-dependencies = [
   "anyio>=4.14.2",
   "certifi>=2026.10.18",
   "cryptography>=50.0.0",
-  "filelock>=4.2.1; python_full_version >= '3.11'",
+  "filelock>=4.3.0; python_full_version >= '3.11'",
   "fsspec>=2026.6.0",
   "gitpython>=3.2.1",
   "graphql-core>=3.2.12",
