@@ -195,23 +195,23 @@ Options:
   --help     Show this message and exit.
 
 Commands:
-  compute-features      Compute and cache JABS features for a pose file.
-  convert-parquet       Convert a parquet pose file to JABS HDF5 pose format.
-  postprocess           Apply a postprocessing pipeline to a JABS prediction HDF5 file.
-  convert-to-nwb        Convert a JABS pose HDF5 file to NWB format.
-  cross-validation      Run leave-one-group-out cross-validation for a JABS project.
-  draw-path             Draw where each identity went in a video over its first frame.
-  evaluate              Evaluate a trained JABS classifier against a densely labeled project.
-  export-training       Export training data for a specified behavior and JABS project directory.
-  export-video          Export a copy of a video with the JABS pose overlay drawn on every frame.
-  link-nwb-video        Link JABS pose NWB files to their source videos.
-  merge                 Merge one JABS project into another.
-  prune                 Prune unused videos from a JABS project directory.
-  rename-behavior       Rename a behavior in a JABS project.
-  sample-frames         Sample PNG frames from a JABS project filtered by a behavior label.
-  sample-pose-intervals Sample contiguous intervals from a batch of JABS pose and video files.
-  update-pose           Update a JABS project to use updated pose files while remapping labels.
-  update-labels         Replace a JABS project's labels with labels imported from another project.
+  compute-features       Compute and cache JABS features for a pose file.
+  convert-parquet        Convert a parquet pose file to JABS HDF5 pose format.
+  convert-to-nwb         Convert a JABS pose estimation file to NWB format.
+  cross-validation       Run leave-one-group-out cross-validation for a JABS project.
+  draw-path              Draw where each identity went in a video over its first frame.
+  evaluate               Evaluate a trained JABS classifier against a densely labeled JABS project.
+  export-training        Export training data for a JABS project directory.
+  export-video           Export a copy of a video with the JABS pose overlay drawn on every frame.
+  link-nwb-video         Link JABS pose NWB files to their source videos.
+  merge                  Merge one JABS project into another.
+  postprocess            Apply a postprocessing pipeline to an existing JABS prediction HDF5 file.
+  prune                  Prune unused videos from a JABS project directory.
+  rename-behavior        Rename a behavior in a JABS project.
+  sample-frames          Sample frames from a JABS project filtered by a behavior label.
+  sample-pose-intervals  Sample contiguous intervals from a batch of JABS pose and video files.
+  update-labels          Update a JABS project in place to replace labels with labels remapped from another project.
+  update-pose            Update a JABS project in place to use an updated pose set while remapping labels.
 ```
 
 For full documentation of the `convert-to-nwb` command, including output modes, subjects
