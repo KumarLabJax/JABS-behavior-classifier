@@ -140,6 +140,21 @@ class TestGenerateMarkdownReport:
         assert "**Mean F1 Score (Behavior):** 0.900" in report
         assert "### Iteration Details" in report
 
+    def test_report_contains_mean_precision_and_recall(self, sample_training_data):
+        """The binary summary reports mean precision and recall for the behavior class."""
+        report = generate_markdown_report(sample_training_data)
+
+        # precision (0.9323 + 0.9001) / 2 = 0.9162, recall (0.9012 + 0.8690) / 2 = 0.8851;
+        # each pair is 0.0322 apart, so the population std is 0.0161
+        assert "**Mean Precision (Behavior):** 0.9162 (± 0.0161)" in report
+        assert "**Mean Recall (Behavior):** 0.8851 (± 0.0161)" in report
+        # listed in the conventional order: accuracy, precision, recall, F1
+        positions = [
+            report.index(f"**Mean {name}")
+            for name in ("Accuracy:", "Precision (Behavior)", "Recall (Behavior)", "F1 Score")
+        ]
+        assert positions == sorted(positions)
+
     def test_report_contains_cv_table(self, sample_training_data):
         """Test that CV results table is included."""
         report = generate_markdown_report(sample_training_data)
@@ -336,6 +351,9 @@ class TestMulticlassReport:
         report = generate_markdown_report(training_data)
         assert "Mean F1 Score (Macro)" in report
         assert "Mean F1 Score (Micro)" in report
+        # the behavior-class means are binary only
+        assert "Mean Precision (Behavior)" not in report
+        assert "Mean Recall (Behavior)" not in report
         assert "Precision (Macro)" in report
         assert "F1 Score (Micro)" in report
         assert "**None frames:** 100" in report

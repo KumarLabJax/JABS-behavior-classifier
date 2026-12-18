@@ -270,7 +270,7 @@ def _format_label_counts(data: TrainingReportData) -> list[str]:
 
 
 def _format_performance_summary(cv_results: list[CrossValidationResult]) -> list[str]:
-    """Return markdown lines summarizing accuracy and F1 across iterations."""
+    """Return markdown lines summarizing accuracy, precision, recall and F1 across iterations."""
     accuracies = [r.accuracy for r in cv_results]
     lines = [f"- **Mean Accuracy:** {np.mean(accuracies):.4f} (± {np.std(accuracies):.4f})"]
     if _is_multiclass_cv(cv_results):
@@ -285,8 +285,19 @@ def _format_performance_summary(cv_results: list[CrossValidationResult]) -> list
                 f"- **Mean F1 Score (Micro):** {np.mean(f1_micro):.4f} (± {np.std(f1_micro):.4f})"
             )
     else:
-        f1_behavior = [r.f1_behavior for r in cv_results if isinstance(r, BinaryCVResult)]
-        if f1_behavior:
+        binary = [r for r in cv_results if isinstance(r, BinaryCVResult)]
+        precision_behavior = [r.precision_behavior for r in binary]
+        recall_behavior = [r.recall_behavior for r in binary]
+        f1_behavior = [r.f1_behavior for r in binary]
+        if binary:
+            lines.append(
+                f"- **Mean Precision (Behavior):** {np.mean(precision_behavior):.4f} "
+                f"(± {np.std(precision_behavior):.4f})"
+            )
+            lines.append(
+                f"- **Mean Recall (Behavior):** {np.mean(recall_behavior):.4f} "
+                f"(± {np.std(recall_behavior):.4f})"
+            )
             lines.append(
                 f"- **Mean F1 Score (Behavior):** {np.mean(f1_behavior):.4f} "
                 f"(± {np.std(f1_behavior):.4f})"
