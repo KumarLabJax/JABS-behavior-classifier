@@ -946,7 +946,7 @@ def test_stale_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch):
 def test_unloadable_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch, caplog):
     """A saved classifier that can't be unpickled is dropped and a retrain dialog shown once.
 
-    The failure is logged as a warning without a traceback.
+    The failure is logged as a warning without a traceback, and kept off the dialog.
     """
     dialog = MagicMock()
     monkeypatch.setattr(central_widget_module, "MessageDialog", dialog)
@@ -955,7 +955,7 @@ def test_unloadable_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch
     )
     stub = _stale_classifier_stub()
     stub._project.load_classifier.side_effect = ModuleNotFoundError("No module named 'jabs.types'")
-    stub._warn_unloadable_classifier = lambda e: CentralWidget._warn_unloadable_classifier(stub, e)
+    stub._warn_unloadable_classifier = lambda: CentralWidget._warn_unloadable_classifier(stub)
 
     with caplog.at_level(logging.WARNING, logger=central_widget_module.logger.name):
         CentralWidget._load_cached_classifier(stub)
@@ -965,7 +965,8 @@ def test_unloadable_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch
     stub._set_classify_enabled.assert_called_with(False)
     dialog.warning.assert_called_once()
     assert "retrain" in dialog.warning.call_args.args[2]
-    assert "jabs.types" in dialog.warning.call_args.args[2]
+    # the error means nothing to the user, so it is only logged
+    assert "jabs.types" not in dialog.warning.call_args.args[2]
     assert caplog.records
     assert all(r.levelno == logging.WARNING and r.exc_info is None for r in caplog.records)
 
