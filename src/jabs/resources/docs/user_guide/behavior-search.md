@@ -1,12 +1,12 @@
 # Behavior Search
 
-JABS includes a powerful Behavior Search tool designed to help users efficiently locate and inspect labeled or predicted bouts of a specific behavior.
+JABS includes a Behavior Search tool designed to help users locate and inspect labeled bouts, predicted bouts, and timeline annotations across a project.
 
 <img src="imgs/search-dialog.png" alt="Behavior Search Dialog" style="max-width: 600px;">
 
 ## What is Behavior Search?
 
-Behavior Search allows you to quickly find and review all labeled bouts of a specified behavior in your JABS project, or to find all predicted bouts for a behavior using the current classifier. When searching predicted bouts, you can filter by confidence threshold to focus on low-confidence predictions that may need review or correction.
+Behavior Search allows you to find and review labeled bouts of a specified behavior, classifier predictions (including probability and duration ranges), or timeline annotations and `#hashtags` across your JABS project. When searching predicted bouts, you can filter by confidence threshold to focus on low-confidence predictions that may need review or correction.
 
 ## When to Use Behavior Search
 
@@ -20,9 +20,10 @@ Behavior Search allows you to quickly find and review all labeled bouts of a spe
 2. **Select Search Mode:**
     - Label Search: find user-labeled bouts
     - Prediction Search: find classifier predictions
-    - Timeline Annotation Search: find timeline annotations
-3. **Select a Behavior:**
-    - Choose the behavior you want to search for from the dropdown menu (for Label or Prediction Search).
+    - Timeline Annotation Search: find timeline annotations by primary tag or `#hashtags` in description text
+3. **Select a Behavior or Annotation Tag Filter:**
+    - For Label or Prediction Search, choose a behavior (or **All Behaviors**) from the dropdown menu.
+    - For Timeline Annotation Search, leave **Annotation Tags** blank to match all timeline annotations, or enter one or more tags separated by commas, semicolons, or spaces (for example `#shake, #sick`). You can also pick discovered project tags and `#hashtags` from **Add Tag...**. Tag matching ignores letter case, and you can choose whether results must match **any** listed tag or **all** listed tags. Inline `#hashtags` in description text use 1 to 32 letters, numbers, hyphens, or underscores and include at least one letter so plain numbers such as `Mouse #2` are ignored.
 4. **Configure Search Options:**
     - Set filters such as minimum confidence, minimum/maximum duration, etc.
     - Search options may vary based on the selected search mode.

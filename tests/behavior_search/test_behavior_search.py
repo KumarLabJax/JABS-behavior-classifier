@@ -1,15 +1,19 @@
+import threading
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
 from jabs.behavior_search.behavior_search_util import (
+    CustomBoutListSearchQuery,
     LabelBehaviorSearchQuery,
     PredictionBehaviorSearchQuery,
     PredictionSearchKind,
     SearchHit,
     TimelineAnnotationSearchQuery,
     _search_behaviors_gen,
+    collect_project_timeline_annotation_tags,
+    parse_search_tag_input,
     search_behaviors,
 )
 
@@ -502,6 +506,186 @@ def test_timeline_annotation_search_query_none():
     assert hits == []
 
 
+def test_timeline_annotation_search_extracts_hashtags_case_insensitively() -> None:
+    """Timeline annotation search matches primary tags and description #hashtags ignoring case."""
+    annotations = {
+        "video1": {
+            "annotations": [
+                {
+                    "start": 10,
+                    "end": 20,
+                    "tag": "Shake",
+                    "description": "#Shake head tremor, mouse looks #Sick",
+                    "identity": 1,
+                },
+                {
+                    "start": 30,
+                    "end": 35,
+                    "tag": "note",
+                    "description": "Clear #Exemplar bout",
+                    "identity": 0,
+                },
+            ]
+        }
+    }
+    project = _make_project(videos=["video1"], annotations=annotations)
+
+    assert search_behaviors(project, TimelineAnnotationSearchQuery(tag="shake")) == [
+        SearchHit(file="video1", identity="1", behavior=None, start_frame=10, end_frame=20)
+    ]
+    assert search_behaviors(project, TimelineAnnotationSearchQuery(tag="#SICK")) == [
+        SearchHit(file="video1", identity="1", behavior=None, start_frame=10, end_frame=20)
+    ]
+    assert search_behaviors(project, TimelineAnnotationSearchQuery(tag="EXEMPLAR")) == [
+        SearchHit(file="video1", identity="0", behavior=None, start_frame=30, end_frame=35)
+    ]
+
+
+def test_timeline_annotation_search_multi_tag_any_and_all_without_duplicates() -> None:
+    """Multi-tag queries support OR and AND matching and emit one SearchHit per annotation."""
+    annotations = {
+        "video1": {
+            "annotations": [
+                {
+                    "start": 5,
+                    "end": 12,
+                    "tag": "Shake",
+                    "description": "Mouse also looks #sick",
+                    "identity": 1,
+                },
+                {
+                    "start": 20,
+                    "end": 25,
+                    "tag": "note",
+                    "description": "Isolated #SHAKE bout",
+                    "identity": 2,
+                },
+                {
+                    "start": 40,
+                    "end": 42,
+                    "tag": "note",
+                    "description": "Pose #id_swap",
+                    "identity": None,
+                },
+            ]
+        }
+    }
+    project = _make_project(videos=["video1"], annotations=annotations)
+
+    any_query = TimelineAnnotationSearchQuery(tags=("#SICK", "shake"), match_all=False)
+    assert hash(any_query) is not None
+    assert search_behaviors(project, any_query) == [
+        SearchHit(file="video1", identity="1", behavior=None, start_frame=5, end_frame=12),
+        SearchHit(file="video1", identity="2", behavior=None, start_frame=20, end_frame=25),
+    ]
+
+    raw_list_tags: object = ["#Shake", "SICK"]
+    all_query = TimelineAnnotationSearchQuery(
+        tags=raw_list_tags,  # runtime list coerced to tuple in __post_init__
+        match_all=True,
+    )
+    assert isinstance(all_query.tags, tuple)
+    assert hash(all_query) is not None
+    assert search_behaviors(project, all_query) == [
+        SearchHit(file="video1", identity="1", behavior=None, start_frame=5, end_frame=12)
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_query",
+    [
+        TimelineAnnotationSearchQuery(tag=""),
+        TimelineAnnotationSearchQuery(tag="   "),
+        TimelineAnnotationSearchQuery(tag="#"),
+        TimelineAnnotationSearchQuery(tag="##shake"),
+        TimelineAnnotationSearchQuery(tag="bad tag!"),
+        TimelineAnnotationSearchQuery(tags=("shake", "missing"), match_all=True),
+    ],
+    ids=["empty", "spaces", "bare-hash", "double-hash", "invalid-chars", "unmatched-and"],
+)
+def test_timeline_annotation_search_invalid_or_unmatched_tag_returns_empty(
+    bad_query: TimelineAnnotationSearchQuery,
+) -> None:
+    """Explicit invalid or unmatched tag filters return zero hits rather than matching all."""
+    annotations = {
+        "video1": {
+            "annotations": [
+                {"start": 0, "end": 10, "tag": "shake", "description": "#sick", "identity": 1}
+            ]
+        }
+    }
+    project = _make_project(videos=["video1"], annotations=annotations)
+    assert search_behaviors(project, bad_query) == []
+
+
+def test_parse_search_tag_input_splits_dedupes_and_flags_invalid_tokens() -> None:
+    """parse_search_tag_input() normalizes valid tags and isolates invalid tokens."""
+    assert parse_search_tag_input("   ") == ((), ())
+    valid, invalid = parse_search_tag_input("#Shake, SICK; #shake #2a_check 40")
+    assert valid == ("shake", "sick", "2a_check", "40")
+    assert invalid == ()
+
+    valid_mixed, invalid_mixed = parse_search_tag_input("#shake, #, ##dup, bad!tag, #sick")
+    assert valid_mixed == ("shake", "sick")
+    assert invalid_mixed == ("#", "##dup", "bad!tag")
+
+
+def test_timeline_annotation_search_query_rejects_bare_string_tags() -> None:
+    """Passing a bare string to tags= raises TypeError instead of splitting into characters."""
+    bad_tags: object = "#shake"
+    with pytest.raises(TypeError, match="sequence of tag strings"):
+        TimelineAnnotationSearchQuery(tags=bad_tags)
+
+
+def test_collect_project_tags_includes_hashtags_and_respects_cancellation() -> None:
+    """Tag collector gathers primary tags and description #hashtags and stops when cancelled."""
+    annotations = {
+        "vid_b.mp4": {
+            "annotations": [
+                {
+                    "start": 10,
+                    "end": 20,
+                    "tag": "note",
+                    "description": "Mouse #2 looks #Sick and #shake",
+                },
+                {
+                    "start": 50,
+                    "end": 10,
+                    "tag": "reversed_ignored",
+                    "description": "#ignored_hashtag",
+                },
+            ]
+        },
+        "vid_a.mp4": {
+            "annotations": [
+                {
+                    "start": 0,
+                    "end": 5,
+                    "tag": "Shake",
+                    "description": "Strong bout with #id_swap",
+                },
+                {
+                    "start": 6,
+                    "end": 8,
+                    "tag": "remap-split",
+                },
+            ]
+        },
+    }
+    project = _make_project(videos=["vid_b.mp4", "vid_a.mp4"], annotations=annotations)
+    assert collect_project_timeline_annotation_tags(project) == [
+        "id_swap",
+        "note",
+        "remap-split",
+        "Shake",
+        "sick",
+    ]
+
+    cancelled = threading.Event()
+    cancelled.set()
+    assert collect_project_timeline_annotation_tags(project, cancel_event=cancelled) == []
+
+
 # --- result ordering tests ---
 
 
@@ -590,3 +774,66 @@ def test_search_results_sort_handles_missing_identity() -> None:
     hits = search_behaviors(project, query)
 
     assert [(hit.start_frame, hit.identity) for hit in hits] == [(0, None), (10, "1")]
+
+
+def test_search_results_sort_ties_on_same_start_frame_and_none_behavior() -> None:
+    """Co-starting timeline hits (behavior=None) sort deterministically by end_frame without TypeError."""
+    annotations = {
+        "video1": {
+            "annotations": [
+                {"id": "a2", "start": 10, "end": 50, "tag": "shake", "identity": 1},
+                {"id": "a1", "start": 10, "end": 10, "tag": "sick", "identity": 1},
+                {"id": "v2", "start": 5, "end": 20, "tag": "note"},
+                {"id": "v1", "start": 5, "end": 5, "tag": "exemplar"},
+            ]
+        }
+    }
+    project = _make_project(videos=["video1"], annotations=annotations)
+    hits = search_behaviors(project, TimelineAnnotationSearchQuery(tag=None))
+    assert [(h.start_frame, h.end_frame, h.identity) for h in hits] == [
+        (5, 5, None),
+        (5, 20, None),
+        (10, 10, "1"),
+        (10, 50, "1"),
+    ]
+
+    # Numeric-only identity tie with behavior=None vs named behavior also sorts cleanly.
+    mixed_query = CustomBoutListSearchQuery(
+        hits=(
+            SearchHit(
+                file="video1", identity="1", behavior="Grooming", start_frame=10, end_frame=20
+            ),
+            SearchHit(file="video1", identity="1", behavior=None, start_frame=10, end_frame=20),
+            SearchHit(file="video1", identity="1", behavior=None, start_frame=10, end_frame=12),
+        ),
+        preserve_rank_order=False,
+    )
+    mixed_hits = search_behaviors(project, mixed_query)
+    assert [(h.start_frame, h.end_frame, h.behavior) for h in mixed_hits] == [
+        (10, 12, None),
+        (10, 20, None),
+        (10, 20, "Grooming"),
+    ]
+
+
+def test_timeline_annotation_search_matches_explicit_hashtags_list() -> None:
+    """Explicit hashtags lists stored on annotation entries are searchable and collected."""
+    annotations = {
+        "video1": {
+            "annotations": [
+                {
+                    "start": 5,
+                    "end": 15,
+                    "tag": "note",
+                    "hashtags": ["s7_cross_study_extreme"],
+                    "description": "Cross study clip",
+                }
+            ]
+        }
+    }
+    project = _make_project(videos=["video1"], annotations=annotations)
+
+    assert collect_project_timeline_annotation_tags(project) == ["note", "s7_cross_study_extreme"]
+
+    hits = search_behaviors(project, TimelineAnnotationSearchQuery(tag="s7_cross_study_extreme"))
+    assert [(h.file, h.start_frame, h.end_frame) for h in hits] == [("video1", 5, 15)]

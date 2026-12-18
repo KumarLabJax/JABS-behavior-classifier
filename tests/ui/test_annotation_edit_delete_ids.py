@@ -98,6 +98,62 @@ def test_on_annotation_edited_preserves_id_and_extras_and_targets_single_id() ->
     stub._player_widget.update.assert_called_once()
 
 
+def test_on_annotation_edited_prunes_removed_description_hashtag_from_explicit_list() -> None:
+    """Removing a #hashtag from description also drops it from an explicit extras hashtags list."""
+    annotations = TimelineAnnotations.load(
+        [
+            {
+                "id": "uuid-sick",
+                "start": 10,
+                "end": 12,
+                "tag": "note",
+                "color": "#111111",
+                "description": "#sick",
+                "hashtags": ["sick"],
+            },
+            {
+                "id": "uuid-mixed",
+                "start": 20,
+                "end": 22,
+                "tag": "note",
+                "color": "#222222",
+                "description": "Check #sick posture",
+                "hashtags": ["s1_huddle_sleep_fp", "#Sick"],
+            },
+        ]
+    )
+    stub = _make_central_widget_stub(annotations)
+
+    # Remove #sick from uuid-sick: explicit hashtags list becomes empty and is removed.
+    CentralWidget.on_annotation_edited(
+        stub,
+        {"id": "uuid-sick", "start": 10, "end": 12, "tag": "note", "identity": None},
+        {"tag": "note", "color": "#111111", "description": "normal", "identity_scoped": False},
+    )
+    # Remove #sick from uuid-mixed: external non-description tag stays, #sick is pruned.
+    CentralWidget.on_annotation_edited(
+        stub,
+        {"id": "uuid-mixed", "start": 20, "end": 22, "tag": "note", "identity": None},
+        {
+            "tag": "note",
+            "color": "#222222",
+            "description": "Check posture",
+            "identity_scoped": False,
+        },
+    )
+
+    serialized = annotations.serialize()
+    by_id = {entry["id"]: entry for entry in serialized}
+    assert "hashtags" not in by_id["uuid-sick"]
+    assert by_id["uuid-mixed"]["hashtags"] == ["s1_huddle_sleep_fp"]
+
+    # Reloading from disk must not resurrect #sick on either entry.
+    reloaded = TimelineAnnotations.load(serialized)
+    reloaded_by_id = {ann.id: ann for ann in reloaded.iter_annotations()}
+    assert reloaded_by_id["uuid-sick"].hashtags == ()
+    assert reloaded_by_id["uuid-mixed"].hashtags == ("s1_huddle_sleep_fp",)
+
+
 def test_on_annotation_edited_legacy_keeps_extras_and_blocks_duplicate_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

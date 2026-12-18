@@ -1,6 +1,6 @@
 import pytest
 
-from jabs.behavior_search import SearchHit
+from jabs.behavior_search import SearchHit, TimelineAnnotationSearchQuery
 
 # Try to import the functions; if Qt/EGL is not available (e.g., headless CI),
 # mark all tests in this module to be skipped
@@ -8,6 +8,7 @@ try:
     from jabs.ui.search_bar_widget import (
         _binary_search_with_comparator,
         _compare_file_frame_vs_search_hit,
+        _describe_query,
     )
 
     SKIP_UI_TESTS = False
@@ -96,3 +97,58 @@ def test_binary_search_with_comparator_empty():
     found, idx = _binary_search_with_comparator(arr, 10, cmp)
     assert found is None
     assert idx == 0
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (TimelineAnnotationSearchQuery(tag=None), "All timeline annotations"),
+        (
+            TimelineAnnotationSearchQuery(tag="#Shake"),
+            "Timeline annotations with tag 'shake'",
+        ),
+        (
+            TimelineAnnotationSearchQuery(
+                tags=("#Shake", "SICK"), match_all=False, min_contiguous_frames=5
+            ),
+            "Timeline annotations with any of tags 'shake', 'sick' "
+            "having at least 5 contiguous frames",
+        ),
+        (
+            TimelineAnnotationSearchQuery(
+                tags=("shake", "sick"),
+                match_all=True,
+                min_contiguous_frames=2,
+                max_contiguous_frames=10,
+            ),
+            "Timeline annotations with all of tags 'shake', 'sick' "
+            "having 2 to 10 contiguous frames",
+        ),
+        (
+            TimelineAnnotationSearchQuery(tag="shake", max_contiguous_frames=1),
+            "Timeline annotations with tag 'shake' having at most 1 contiguous frame",
+        ),
+        (
+            TimelineAnnotationSearchQuery(tag="##shake"),
+            "Timeline annotations matching invalid tag",
+        ),
+        (
+            TimelineAnnotationSearchQuery(tags=("shake", ""), match_all=True),
+            "Timeline annotations matching invalid tag",
+        ),
+    ],
+    ids=[
+        "all-tags",
+        "single-tag",
+        "multi-any-min-frames",
+        "multi-all-frame-range",
+        "single-frame-upper-bound",
+        "invalid-double-hash",
+        "unsatisfiable-match-all",
+    ],
+)
+def test_describe_timeline_annotation_query(
+    query: TimelineAnnotationSearchQuery, expected: str
+) -> None:
+    """_describe_query() formats single-tag and multi-tag timeline queries clearly."""
+    assert _describe_query(query) == expected
