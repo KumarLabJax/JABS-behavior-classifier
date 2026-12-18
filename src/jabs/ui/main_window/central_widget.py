@@ -2427,10 +2427,11 @@ class CentralWidget(QtWidgets.QWidget):
             self._reset_classifier()
             self._warn_stale_classifier(e)
         except Exception as e:
-            logger.error(
-                "failed to load classifier, it will need to be retrained: %s", e, exc_info=True
-            )
+            # an unreadable saved classifier is expected (e.g. pickled by an older JABS
+            # whose modules have moved), so log it without a traceback and tell the user
+            logger.warning("failed to load classifier, it will need to be retrained: %s", e)
             self._reset_classifier()
+            self._warn_unloadable_classifier()
 
         if classifier_loaded:
             self._update_classifier_controls()
@@ -2480,6 +2481,23 @@ class CentralWidget(QtWidgets.QWidget):
             f"{subject} was trained with features from an earlier version of JABS, "
             f"so it could not be loaded. You will need to retrain it before you can "
             f"classify.<br><br>{html.escape(str(error))}"
+        )
+        QtCore.QTimer.singleShot(
+            0, self, lambda: MessageDialog.warning(self, "Retrain Classifier", message)
+        )
+
+    def _warn_unloadable_classifier(self) -> None:
+        """Tell the user the saved classifier could not be read and must be retrained.
+
+        Shown at most once per behavior per project, deferred like
+        :meth:`_warn_unsupported_classifier`. The error itself is only logged: it names
+        internals (such as a missing module) that mean nothing to the user.
+        """
+        subject = self._claim_saved_classifier_warning()
+        if subject is None:
+            return
+        message = (
+            f"{subject} could not be loaded. You will need to retrain it before you can classify."
         )
         QtCore.QTimer.singleShot(
             0, self, lambda: MessageDialog.warning(self, "Retrain Classifier", message)

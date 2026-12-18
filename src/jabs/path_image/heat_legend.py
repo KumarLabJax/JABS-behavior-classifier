@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 NO_TIME_LABEL = "no time"
 MOST_TIME_LABEL = "most time"
-CAPTION = "time spent (log scale)"
+CAPTION = "time spent (square-root scale)"
 
 _BACKGROUND = (32, 32, 32)
 _TEXT_COLOR = (255, 255, 255)
@@ -48,7 +48,7 @@ def heat_legend(width: int) -> npt.NDArray[np.uint8]:
     """Return a legend strip for a heat map image ``width`` pixels wide.
 
     The strip holds a color bar, in the heat map's colors, between "no time" and
-    "most time" labels, with a caption saying the scale is logarithmic. The bar fades
+    "most time" labels, with a caption naming the scale (square root). The bar fades
     onto a checkerboard at its "no time" end, as the heat map fades to clear.
     It shows the colors at full strength, not at the map's overall opacity.
 

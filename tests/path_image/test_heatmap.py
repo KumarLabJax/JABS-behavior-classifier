@@ -57,13 +57,32 @@ def test_heat_scale_peaks_at_one_and_falls_off() -> None:
     assert scaled.min() >= 0
 
 
-def test_heat_scale_is_logarithmic() -> None:
-    """A spot with a tenth of the peak's time is well above a tenth on the scale."""
-    counts = np.zeros((100, 100))
-    counts[25, 25] = 1000
-    counts[75, 75] = 100
+def test_heat_scale_is_square_root() -> None:
+    """Time a quarter of the scale's top is at half the scale.
+
+    Broad areas rather than spots, so the blur leaves each area's time as it is and
+    the 99th percentile is the busier area's.
+    """
+    counts = np.ones((100, 100))
+    counts[:, :50] = 4
     scaled = heat_scale(counts)
-    assert 0.5 < scaled[75, 75] < 1.0
+    assert scaled[50, 10] == pytest.approx(1.0)
+    assert scaled[50, 90] == pytest.approx(0.5)
+
+
+def test_heat_scale_saturates_above_the_top_percentile() -> None:
+    """A resting spot far above the rest saturates instead of setting the scale.
+
+    One frame of time on every pixel, plus a spot with 1500 frames: a scale topped at
+    that spot's blurred peak puts the spread time at about 0.16. Topped at the 99th
+    percentile of the visited area, it is at half the scale.
+    """
+    counts = np.ones((100, 100))
+    counts[50, 50] = 1500
+    scaled = heat_scale(counts)
+    assert scaled[50, 50] == pytest.approx(1.0)
+    assert scaled[10, 10] > 0.4
+    assert scaled.max() == pytest.approx(1.0)
 
 
 def test_heat_scale_without_time_is_zero() -> None:
@@ -73,8 +92,8 @@ def test_heat_scale_without_time_is_zero() -> None:
 
 
 def test_heat_alpha_fades_to_clear_below_the_scale() -> None:
-    """Clear at zero, opaque from 1/100 of the peak (log scale ~0.35) up."""
-    floor = np.log1p(10.0) / np.log1p(1000.0)
+    """Clear at zero, opaque from 1/100 of the scale's top (square root 0.1) up."""
+    floor = 0.1
     alpha = heat_alpha(np.array([0.0, floor / 2, floor, 0.5, 1.0]))
     np.testing.assert_allclose(alpha, [0.0, 0.5, 1.0, 1.0, 1.0])
 

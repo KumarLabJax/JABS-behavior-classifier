@@ -195,23 +195,23 @@ Options:
   --help     Show this message and exit.
 
 Commands:
-  compute-features      Compute and cache JABS features for a pose file.
-  convert-parquet       Convert a parquet pose file to JABS HDF5 pose format.
-  postprocess           Apply a postprocessing pipeline to a JABS prediction HDF5 file.
-  convert-to-nwb        Convert a JABS pose HDF5 file to NWB format.
-  cross-validation      Run leave-one-group-out cross-validation for a JABS project.
-  draw-path             Draw where each identity went in a video over its first frame.
-  evaluate              Evaluate a trained JABS classifier against a densely labeled project.
-  export-training       Export training data for a specified behavior and JABS project directory.
-  export-video          Export a copy of a video with the JABS pose overlay drawn on every frame.
-  link-nwb-video        Link JABS pose NWB files to their source videos.
-  merge                 Merge one JABS project into another.
-  prune                 Prune unused videos from a JABS project directory.
-  rename-behavior       Rename a behavior in a JABS project.
-  sample-frames         Sample PNG frames from a JABS project filtered by a behavior label.
-  sample-pose-intervals Sample contiguous intervals from a batch of JABS pose and video files.
-  update-pose           Update a JABS project to use updated pose files while remapping labels.
-  update-labels         Replace a JABS project's labels with labels imported from another project.
+  compute-features       Compute and cache JABS features for a pose file.
+  convert-parquet        Convert a parquet pose file to JABS HDF5 pose format.
+  convert-to-nwb         Convert a JABS pose estimation file to NWB format.
+  cross-validation       Run leave-one-group-out cross-validation for a JABS project.
+  draw-path              Draw where each identity went in a video over its first frame.
+  evaluate               Evaluate a trained JABS classifier against a densely labeled JABS project.
+  export-training        Export training data for a JABS project directory.
+  export-video           Export a copy of a video with the JABS pose overlay drawn on every frame.
+  link-nwb-video         Link JABS pose NWB files to their source videos.
+  merge                  Merge one JABS project into another.
+  postprocess            Apply a postprocessing pipeline to an existing JABS prediction HDF5 file.
+  prune                  Prune unused videos from a JABS project directory.
+  rename-behavior        Rename a behavior in a JABS project.
+  sample-frames          Sample frames from a JABS project filtered by a behavior label.
+  sample-pose-intervals  Sample contiguous intervals from a batch of JABS pose and video files.
+  update-labels          Update a JABS project in place to replace labels with labels remapped from another project.
+  update-pose            Update a JABS project in place to use an updated pose set while remapping labels.
 ```
 
 For full documentation of the `convert-to-nwb` command, including output modes, subjects
@@ -373,23 +373,28 @@ of jumping across the gap.
 
 A heat map counts the frames the traced point spent on each pixel, blurs the counts
 so that the area around where the animal was shows as warm, not just the exact
-pixels it crossed, and colors the result on a log scale. A log scale is used
-because animals rest: in a long session, the spot where a mouse sleeps can hold
-more time than the rest of the arena put together, so a linear scale would show that
-one spot bright and everything else the same dark color. The colors are relative to the
-image's own most-visited spot, so they cannot be compared between images. Frames
+pixels it crossed, and colors the result on a square-root scale. The top of the scale
+is the 99th percentile of the visited area's time, not its single most-visited spot,
+because animals rest: in a long session, the spot where a mouse sleeps can hold more
+time than the rest of the arena put together, so a scale topped at that spot would
+show it bright and everything else the same dark color. Instead the top 1% of the
+visited area, usually where the animal rested, saturates at the brightest color, and
+the square root spreads the rest over the scale. (A log scale compresses too much:
+after an hour of exploring, nearly the whole floor ends up near its top.) The colors
+are relative to the image's own visited area, so they cannot be compared between
+images. Frames
 where the traced point is missing add no time. Without `--per-identity`, every
 identity's time is pooled into one heat map.
 
-The overlay fades to clear where the time spent drops below 1/100 of the
-most-visited spot, and is fully clear where no time was spent. The fade gives the
+The overlay fades to clear where the time spent drops below 1/100 of the top of the
+scale, and is fully clear where no time was spent. The fade gives the
 edge of the visited area a soft boundary; below 1/100, the faintest colors are
 partly tinted by the video beneath. Anything the animals never went near, such as the area
 outside the arena or the bedding in a part of the cage they avoided, stays visible
 as it is in the video.
 
 A heat map image has a legend below the video frame: a color bar from "no time" to
-"most time", captioned "time spent (log scale)". The bar's "no time" end fades onto a
+"most time", captioned "time spent (square-root scale)". The bar's "no time" end fades onto a
 checkerboard, the usual sign for transparency. The image is therefore taller than
 the video; the frame itself is unchanged in size.
 
