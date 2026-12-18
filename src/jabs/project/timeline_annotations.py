@@ -190,6 +190,46 @@ def _normalize_hashtag_sequence(raw_tags: Sequence[str]) -> tuple[str, ...]:
     return tuple(ordered)
 
 
+def prune_removed_description_hashtags(
+    extras: Mapping[str, Any] | None,
+    old_description: str | None,
+    new_description: str | None,
+) -> dict[str, Any] | None:
+    """Drop explicit ``extras["hashtags"]`` entries removed from ``description``.
+
+    Preserves external ``hashtags`` lists on untouched annotations and keeps
+    explicit tags that were never part of ``old_description``, while preventing
+    a ``#hashtag`` deleted during a description edit from reappearing on reload.
+
+    Args:
+        extras: Existing ``extras`` mapping on the annotation, or ``None``.
+        old_description: Description text before the edit.
+        new_description: Description text after the edit.
+
+    Returns:
+        Updated deep-copied ``extras`` dict, or ``None`` if no extra keys remain.
+    """
+    cleaned = _clean_extras(extras)
+    if cleaned is None:
+        return None
+    raw_explicit = cleaned.get("hashtags")
+    if not isinstance(raw_explicit, list):
+        return cleaned
+    removed = set(extract_hashtags(old_description)) - set(extract_hashtags(new_description))
+    if not removed:
+        return cleaned
+    kept = [
+        item
+        for item in raw_explicit
+        if not (isinstance(item, str) and item.strip().lstrip("#").strip().lower() in removed)
+    ]
+    if kept:
+        cleaned["hashtags"] = kept
+    else:
+        cleaned.pop("hashtags", None)
+    return cleaned or None
+
+
 @dataclass(frozen=True)
 class SearchableTimelineAnnotation:
     """Validated timeline annotation span and tags extracted from an annotation document.
@@ -297,9 +337,11 @@ class TimelineAnnotations:
     class Annotation:
         """Dataclass to define an Annotation to be stored in the IntervalTree.
 
-        Inline ``#hashtags`` in ``description`` are extracted automatically on
-        construction into ``hashtags`` (lowercase, without leading ``#``) and are
-        not written back as a separate field by :meth:`TimelineAnnotations.serialize`.
+        Inline ``#hashtags`` in ``description`` (plus any pre-existing explicit
+        ``extras["hashtags"]`` list from external tools) are normalized into
+        ``hashtags`` on construction. JABS does not write a separate
+        ``"hashtags"`` field for inline description tags on :meth:`serialize`;
+        pre-existing ``extras["hashtags"]`` lists round-trip via ``extras``.
         """
 
         start: int
@@ -314,11 +356,19 @@ class TimelineAnnotations:
         hashtags: tuple[str, ...] = ()
 
         def __post_init__(self) -> None:
-            """Extract or normalize ``#hashtags`` from ``description``."""
+            """Extract or normalize ``#hashtags`` from ``description`` and ``extras``."""
             if self.hashtags:
                 self.hashtags = _normalize_hashtag_sequence(self.hashtags)
-            elif self.description:
-                self.hashtags = extract_hashtags(self.description)
+                return
+            raw_explicit = (
+                self.extras.get("hashtags") if isinstance(self.extras, Mapping) else None
+            )
+            explicit = (
+                _normalize_hashtag_sequence(raw_explicit) if isinstance(raw_explicit, list) else ()
+            )
+            desc_tags = extract_hashtags(self.description) if self.description else ()
+            if explicit or desc_tags:
+                self.hashtags = _normalize_hashtag_sequence((*explicit, *desc_tags))
 
     def __init__(self) -> None:
         """Initialize a TimelineAnnotations instance with an empty IntervalTree."""
@@ -383,9 +433,11 @@ class TimelineAnnotations:
         :func:`_frame_range_valid`, or when its tag fails :func:`is_valid_tag`. Entries
         with an invalid ``identity`` value are preserved as video-level annotations with
         ``raw_identity`` stored in ``extras``. Inline ``#hashtags`` in ``description``
-        are extracted on load into ``Annotation.hashtags`` (not serialized separately).
-        Unknown keys are preserved in ``extras`` and round-tripped by :meth:`serialize`,
-        and duplicate IDs are re-minted on add.
+        (and any explicit ``hashtags`` list from external tools) are extracted on load
+        into ``Annotation.hashtags``; JABS does not write a separate ``"hashtags"``
+        field on :meth:`serialize`, while pre-existing unknown keys (including external
+        ``hashtags`` lists) round-trip via ``extras``. Duplicate IDs are re-minted on
+        add.
         """
         annotations = cls()
 
@@ -466,29 +518,17 @@ class TimelineAnnotations:
             if raw_id is not None and annotation_id is None:
                 logger.warning("Ignoring invalid annotation id %r: %s", raw_id, entry)
 
-            raw_explicit_hashtags = entry.get("hashtags")
-            explicit_hashtags = (
-                _normalize_hashtag_sequence(raw_explicit_hashtags)
-                if isinstance(raw_explicit_hashtags, list)
-                else ()
-            )
-            raw_description = entry.get("description")
-            merged_hashtags = _normalize_hashtag_sequence(
-                (*explicit_hashtags, *extract_hashtags(raw_description))
-            )
-
             annotations.add_annotation(
                 cls.Annotation(
                     start=start,
                     end=end,
                     tag=tag,
                     color=color,
-                    description=raw_description,
+                    description=entry.get("description"),
                     identity_index=identity_index,
                     display_identity=display_identity,
                     id=annotation_id,
                     extras=extras,
-                    hashtags=merged_hashtags,
                 )
             )
         return annotations
