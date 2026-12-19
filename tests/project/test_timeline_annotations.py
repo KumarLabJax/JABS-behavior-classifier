@@ -7,7 +7,9 @@ from jabs.project.timeline_annotations import (
     MAX_TAG_LEN,
     TimelineAnnotations,
     _frame_range_valid,
+    extract_hashtags,
     is_valid_tag,
+    iter_searchable_annotations,
     new_annotation_id,
 )
 
@@ -810,3 +812,152 @@ def test_legacy_only_matching_and_removal_leaves_identified_sibling() -> None:
     )
     assert removed == 1
     assert [e.get("id") for e in ta.serialize()] == ["u-1"]
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        (None, ()),
+        ("", ()),
+        ("Plain comment without hash token", ()),
+        ("#Shake mouse looks #SICK and #shake", ("shake", "sick")),
+        (
+            "(#shake, #sick; [#exemplar] {#wds} #fp!)",
+            ("shake", "sick", "exemplar", "wds", "fp"),
+        ),
+        ("Quoted \"#shake\" and '#sick' tags", ("shake", "sick")),
+        ("mouse #sick- maybe #a-b #done-- #---", ("sick", "a-b", "done")),
+        ("#cafe\u0301 #caf\u00e9 #m\u00fcller #na\u00efve #mouse\u00b2 #real_tag", ("real_tag",)),
+        ("Mouse #2 bout #10 #1-2 had #2a_check", ("2a_check",)),
+        (
+            "see https://example.com/#section https://example.com/docs#anchor foo#bar #real_tag",
+            ("real_tag",),
+        ),
+        (f"#{'a' * MAX_TAG_LEN}", ("a" * MAX_TAG_LEN,)),
+        (f"#{'a' * MAX_TAG_LEN}- maybe", ("a" * MAX_TAG_LEN,)),
+        (f"#{'a' * (MAX_TAG_LEN + 1)}", ()),
+        (f"#{'a' * MAX_TAG_LEN}-extra", ()),
+    ],
+    ids=[
+        "none",
+        "empty",
+        "no-hash",
+        "case-insensitive-dedup",
+        "punctuation-delimiters",
+        "quoted-delimiters",
+        "trailing-hyphens-stripped",
+        "non-ascii-words-not-sliced",
+        "prose-numbers-ignored",
+        "url-and-midword-ignored",
+        "max-length-accepted",
+        "max-length-with-trailing-hyphen-accepted",
+        "over-max-length-rejected",
+        "over-max-length-hyphen-not-truncated",
+    ],
+)
+def test_extract_hashtags(description: str | None, expected: tuple[str, ...]) -> None:
+    """extract_hashtags() normalizes valid inline #hashtags without false prose/URL matches."""
+    assert extract_hashtags(description) == expected
+
+
+def test_load_extracts_hashtags_without_serializing_duplicate_field() -> None:
+    """load() populates Annotation.hashtags from description without adding a hashtags key on save."""
+    raw = [
+        {
+            "id": "u-hash-1",
+            "start": 12,
+            "end": 18,
+            "tag": "note",
+            "color": "#123456",
+            "description": "#Shake head tremor, mouse looks #Sick",
+            "identity": 1,
+        }
+    ]
+    ta = TimelineAnnotations.load(raw)
+    (ann,) = list(ta.iter_annotations())
+    assert ann.hashtags == ("shake", "sick")
+    assert ann.extras is None
+
+    serialized = ta.serialize()
+    assert len(serialized) == 1
+    assert "hashtags" not in serialized[0]
+    assert serialized[0]["description"] == "#Shake head tremor, mouse looks #Sick"
+
+
+def test_load_preserves_explicit_hashtags_list_in_extras_on_roundtrip() -> None:
+    """An explicit hashtags list from external tools or BALE is preserved on save and loaded."""
+    raw = [
+        {
+            "id": "u-hash-bale",
+            "start": 12,
+            "end": 18,
+            "tag": "note",
+            "color": "#123456",
+            "description": "Check posture #Shake",
+            "identity": 1,
+            "hashtags": ["s1_huddle_sleep_fp"],
+        }
+    ]
+    ta = TimelineAnnotations.load(raw)
+    (ann,) = list(ta.iter_annotations())
+    assert ann.hashtags == ("s1_huddle_sleep_fp", "shake")
+    assert ann.extras == {"hashtags": ["s1_huddle_sleep_fp"]}
+
+    serialized = ta.serialize()
+    assert len(serialized) == 1
+    assert serialized[0]["hashtags"] == ["s1_huddle_sleep_fp"]
+    assert serialized[0]["description"] == "Check posture #Shake"
+
+
+def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
+    """iter_searchable_annotations() deduplicates tags, explicit hashtags, and filters malformed records."""
+    doc = {
+        "annotations": [
+            "not-a-dict",
+            {"start": 20, "end": 10, "tag": "reversed"},
+            {"start": True, "end": 5, "tag": "bool_start"},
+            {"start": 1, "end": 2, "tag": "bad tag!", "description": "#orphan"},
+            {
+                "start": 5,
+                "end": 10,
+                "tag": "Shake",
+                "description": "#shake mouse is #Sick",
+                "identity": "2",
+            },
+            {
+                "start": 15,
+                "end": 15,
+                "tag": "40",
+                "description": "Mouse #2 explicit numeric tag",
+                "identity": "unparseable",
+            },
+            {
+                "start": 20,
+                "end": 30,
+                "tag": "note",
+                "hashtags": ["s7_cross_study_extreme", "#Shake", "bad tag!"],
+                "description": "Cross study clip #shake",
+            },
+        ]
+    }
+    records = list(iter_searchable_annotations(doc))
+    assert len(records) == 3
+
+    first, second, third = records
+    assert first.start == 5
+    assert first.end == 10
+    assert first.identity == "2"
+    assert first.display_tags == ("Shake", "sick")
+    assert first.normalized_tags == ("shake", "sick")
+
+    assert second.start == 15
+    assert second.end == 15
+    assert second.identity is None
+    assert second.display_tags == ("40",)
+    assert second.normalized_tags == ("40",)
+
+    assert third.start == 20
+    assert third.end == 30
+    assert third.identity is None
+    assert third.display_tags == ("note", "s7_cross_study_extreme", "shake")
+    assert third.normalized_tags == ("note", "s7_cross_study_extreme", "shake")

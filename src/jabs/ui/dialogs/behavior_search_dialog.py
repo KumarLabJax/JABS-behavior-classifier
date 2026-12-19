@@ -1,18 +1,32 @@
-from enum import IntEnum, auto
+"""Dialog for configuring label, prediction, and timeline annotation searches."""
 
-from PySide6 import QtGui, QtWidgets
-from PySide6.QtCore import QObject, QThread, Signal
+from __future__ import annotations
+
+import logging
+import threading
+from enum import IntEnum, auto
+from typing import TYPE_CHECKING, ClassVar
+
+from PySide6 import QtCore, QtGui, QtWidgets
+from PySide6.QtCore import QThread, Signal
 
 from jabs.behavior_search import (
     BehaviorSearchQuery,
     LabelBehaviorSearchQuery,
     PredictionBehaviorSearchQuery,
     PredictionSearchKind,
+    TimelineAnnotationSearchQuery,
+    collect_project_timeline_annotation_tags,
+    parse_search_tag_input,
 )
-from jabs.behavior_search.behavior_search_util import TimelineAnnotationSearchQuery
-from jabs.project import Project
+from jabs.project.timeline_annotations import MAX_TAG_LEN
 
 from .message_dialog import MessageDialog
+
+if TYPE_CHECKING:
+    from jabs.project import Project
+
+logger = logging.getLogger(__name__)
 
 
 class _SearchMethod(IntEnum):
@@ -23,42 +37,81 @@ class _SearchMethod(IntEnum):
     TIMELINE_ANNOTATION = auto()
 
 
-class _GatherTimelineAnnotationTagsWorker(QObject):
-    """Asynchronous worker to gather timeline annotation tags."""
+class _GatherTimelineAnnotationTagsThread(QThread):
+    """Background thread that gathers project timeline annotation tags and ``#hashtags``.
 
-    finished = Signal(list)
+    Retains active instances in ``_draining_threads`` until ``finished`` fires on
+    the main thread so closing the dialog while storage I/O is still in flight
+    never destroys a running ``QThread``.
+    """
 
-    def __init__(self, project: Project):
+    tags_ready = Signal(list)
+    _draining_threads: ClassVar[set[_GatherTimelineAnnotationTagsThread]] = set()
+
+    def __init__(self, project: Project) -> None:
+        """Initialize the background tag collector for ``project``."""
         super().__init__()
-        self.project = project
+        self._project = project
+        self._cancel_event = threading.Event()
+        self.finished.connect(self._on_thread_finished)
 
-    def run(self):
-        all_tags = set()
+    def cancel(self) -> None:
+        """Request cooperative cancellation before the next video read."""
+        self._cancel_event.set()
 
-        video_manager = self.project.video_manager
-        for video in video_manager.videos:
-            anno_dict = video_manager.load_annotations(video)
-            if anno_dict is not None:
-                for annotation in anno_dict.get("annotations", []):
-                    if "tag" in annotation:
-                        all_tags.add(annotation["tag"])
+    @property
+    def is_cancelled(self) -> bool:
+        """Return whether cancellation has been requested."""
+        return self._cancel_event.is_set()
 
-        self.finished.emit(sorted(all_tags))
+    def start_tracked(self) -> None:
+        """Retain a strong reference until ``finished`` fires and start the thread."""
+        self._draining_threads.add(self)
+        self.start()
+
+    def _on_thread_finished(self) -> None:
+        """Release the strong reference and schedule deletion once ``run()`` has exited."""
+        self._draining_threads.discard(self)
+        self.deleteLater()
+
+    def run(self) -> None:
+        """Scan project annotation documents and emit sorted unique tag names."""
+        try:
+            tags = collect_project_timeline_annotation_tags(
+                self._project, cancel_event=self._cancel_event
+            )
+        except Exception:
+            logger.exception("Failed to gather timeline annotation tags")
+            tags = []
+        if not self._cancel_event.is_set():
+            self.tags_ready.emit(tags)
 
 
 class BehaviorSearchDialog(QtWidgets.QDialog):
-    """Dialog for selecting behavior search parameters.
+    """Dialog for selecting behavior and timeline annotation search parameters.
 
-    This dialog allows the user to choose between search methods:
-    1. Label Search: Searches for specific behavior labels.
-    2. Prediction Search: Searches based on prediction probabilities.
+    Allows the user to choose between three search modes:
+    1. Label Search: Searches manual behavior and not-behavior labels.
+    2. Prediction Search: Searches classifier predictions and probability ranges.
+    3. Timeline Annotation Search: Searches timeline annotation tags and
+       ``#hashtags`` in annotation descriptions case-insensitively across one or
+       more tags.
     """
 
-    def __init__(self, project: Project, parent: QtWidgets.QWidget | None = None):
+    def __init__(self, project: Project, parent: QtWidgets.QWidget | None = None) -> None:
+        """Initialize the search dialog controls and start background tag discovery.
+
+        Args:
+            project: Active JABS project to search.
+            parent: Optional parent widget.
+        """
         super().__init__(parent)
         self.setWindowTitle("Behavior Search")
         self.setModal(True)
-        self.resize(500, 320)
+        self.resize(520, 340)
+
+        self._tag_gather_thread: _GatherTimelineAnnotationTagsThread | None = None
+        self._tag_thread_connected: bool = False
 
         proj_settings = project.settings
         self._behavior_labels = sorted(proj_settings.get("behavior", {}).keys())
@@ -168,15 +221,10 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         prediction_layout.addLayout(prob_range_layout)
 
         # Enable/disable probability range fields based on radio selection
-        def update_prob_range_enabled():
-            enabled = self.radio_pred_range.isChecked()
-            self.prob_greater_value.setEnabled(enabled)
-            self.prob_less_value.setEnabled(enabled)
-
-        self.radio_pred_positive.toggled.connect(update_prob_range_enabled)
-        self.radio_pred_negative.toggled.connect(update_prob_range_enabled)
-        self.radio_pred_range.toggled.connect(update_prob_range_enabled)
-        update_prob_range_enabled()
+        self.radio_pred_positive.toggled.connect(self._update_prob_range_enabled)
+        self.radio_pred_negative.toggled.connect(self._update_prob_range_enabled)
+        self.radio_pred_range.toggled.connect(self._update_prob_range_enabled)
+        self._update_prob_range_enabled()
 
         prediction_layout.addSpacing(10)
 
@@ -189,27 +237,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         self.stacked_widget.addWidget(prediction_widget)
 
         # --- Timeline Annotation Search Panel ---
-        timeline_anno_widget = QtWidgets.QWidget()
-        timeline_anno_layout = QtWidgets.QVBoxLayout(timeline_anno_widget)
-
-        # timeline annotation tag dropdown. Because computing tags can be relatively
-        # expensive and requires I/O, we will defer adding them here and compute
-        # them asynchronously.
-        timeline_anno_tag_row = QtWidgets.QHBoxLayout()
-        timeline_anno_tag_label = QtWidgets.QLabel("Annotation Tag:")
-        self.timeline_anno_tag_combo = QtWidgets.QComboBox()
-        self.timeline_anno_tag_combo.addItems(["Any Tag"])
-        timeline_anno_tag_row.addWidget(timeline_anno_tag_label)
-        timeline_anno_tag_row.addWidget(self.timeline_anno_tag_combo)
-        timeline_anno_tag_row.addStretch()
-        timeline_anno_layout.addLayout(timeline_anno_tag_row)
-
-        self.timeline_anno_min_frame_count, self.timeline_anno_max_frame_count = (
-            self._add_frame_range_ui_to_layout(timeline_anno_layout)
-        )
-        timeline_anno_layout.addStretch()
-
-        self.stacked_widget.addWidget(timeline_anno_widget)
+        self.stacked_widget.addWidget(self._build_timeline_annotation_search_panel())
 
         # Dialog buttons
         button_box = QtWidgets.QDialogButtonBox(
@@ -225,8 +253,83 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         # Compute timeline annotation tags asynchronously
         self._start_gather_timeline_annotation_tags_worker(project)
 
-    def _add_frame_range_ui_to_layout(self, layout: QtWidgets.QVBoxLayout):
-        """Add frame count UI elements to the given layout."""
+    def _build_timeline_annotation_search_panel(self) -> QtWidgets.QWidget:
+        """Build the stacked page for Timeline Annotation Search."""
+        timeline_anno_widget = QtWidgets.QWidget()
+        timeline_anno_layout = QtWidgets.QVBoxLayout(timeline_anno_widget)
+
+        timeline_anno_tag_row = QtWidgets.QHBoxLayout()
+        timeline_anno_tag_label = QtWidgets.QLabel("Annotation Tags:")
+        self.timeline_anno_tags_edit = QtWidgets.QLineEdit()
+        self.timeline_anno_tags_edit.setPlaceholderText("All tags (or e.g. #shake, #sick)")
+        self.timeline_anno_tags_edit.setClearButtonEnabled(True)
+
+        # Project tags are gathered asynchronously to avoid blocking dialog startup on disk I/O.
+        self.timeline_anno_tag_combo = QtWidgets.QComboBox()
+        self.timeline_anno_tag_combo.addItems(["Add Tag..."])
+        self.timeline_anno_tag_combo.setEnabled(False)
+        self.timeline_anno_tag_combo.setToolTip("Loading project annotation tags...")
+        self.timeline_anno_tag_combo.currentIndexChanged.connect(
+            self._on_timeline_tag_combo_changed
+        )
+
+        timeline_anno_tag_row.addWidget(timeline_anno_tag_label)
+        timeline_anno_tag_row.addWidget(self.timeline_anno_tags_edit, stretch=1)
+        timeline_anno_tag_row.addWidget(self.timeline_anno_tag_combo)
+        timeline_anno_layout.addLayout(timeline_anno_tag_row)
+
+        self.timeline_anno_match_group = QtWidgets.QButtonGroup(timeline_anno_widget)
+        self.radio_anno_match_any = QtWidgets.QRadioButton("Match any listed tag")
+        self.radio_anno_match_all = QtWidgets.QRadioButton("Match all listed tags")
+        self.radio_anno_match_any.setChecked(True)
+        self.timeline_anno_match_group.addButton(self.radio_anno_match_any, 0)
+        self.timeline_anno_match_group.addButton(self.radio_anno_match_all, 1)
+
+        match_mode_row = QtWidgets.QHBoxLayout()
+        match_mode_row.addWidget(self.radio_anno_match_any)
+        match_mode_row.addWidget(self.radio_anno_match_all)
+        match_mode_row.addStretch()
+        timeline_anno_layout.addLayout(match_mode_row)
+
+        self.timeline_anno_min_frame_count, self.timeline_anno_max_frame_count = (
+            self._add_frame_range_ui_to_layout(timeline_anno_layout)
+        )
+        timeline_anno_layout.addStretch()
+        return timeline_anno_widget
+
+    def _update_prob_range_enabled(self) -> None:
+        """Enable probability range inputs only when the probability-range radio is selected."""
+        enabled = self.radio_pred_range.isChecked()
+        self.prob_greater_value.setEnabled(enabled)
+        self.prob_less_value.setEnabled(enabled)
+
+    def _on_timeline_tag_combo_changed(self, index: int) -> None:
+        """Append a chosen project tag to ``timeline_anno_tags_edit`` and reset the picker."""
+        if index <= 0:
+            return
+        selected_tag = self.timeline_anno_tag_combo.itemText(index).strip()
+        with QtCore.QSignalBlocker(self.timeline_anno_tag_combo):
+            self.timeline_anno_tag_combo.setCurrentIndex(0)
+        if not selected_tag:
+            return
+
+        current_text = self.timeline_anno_tags_edit.text()
+        existing_valid, _ = parse_search_tag_input(current_text)
+        if selected_tag.lower() in existing_valid:
+            return
+
+        trimmed = current_text.strip()
+        if not trimmed:
+            self.timeline_anno_tags_edit.setText(selected_tag)
+        elif trimmed[-1] in ",;":
+            self.timeline_anno_tags_edit.setText(f"{trimmed} {selected_tag}")
+        else:
+            self.timeline_anno_tags_edit.setText(f"{trimmed}, {selected_tag}")
+
+    def _add_frame_range_ui_to_layout(
+        self, layout: QtWidgets.QVBoxLayout
+    ) -> tuple[QtWidgets.QLineEdit, QtWidgets.QLineEdit]:
+        """Add minimum and maximum frame-count line edits to ``layout``."""
         layout.addWidget(QtWidgets.QLabel("Limit results by frame count:"))
         frame_count_range_layout = QtWidgets.QHBoxLayout()
         min_frame_count_edit = QtWidgets.QLineEdit()
@@ -249,7 +352,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         self,
         min_frames_edit: QtWidgets.QLineEdit,
         max_frames_edit: QtWidgets.QLineEdit,
-    ):
+    ) -> bool:
         """Validate the minimum and maximum frame count inputs.
 
         Args:
@@ -291,7 +394,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
 
         return True
 
-    def validate_and_accept(self):
+    def validate_and_accept(self) -> None:
         """Validate user input and accept the dialog if all checks pass."""
         match self.method_combo.currentIndex():
             case _SearchMethod.PREDICTION:
@@ -342,6 +445,20 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
                     return
 
             case _SearchMethod.TIMELINE_ANNOTATION:
+                _, invalid_tokens = parse_search_tag_input(self.timeline_anno_tags_edit.text())
+                if invalid_tokens:
+                    bad_display = ", ".join(f"'{tok}'" for tok in invalid_tokens)
+                    MessageDialog.warning(
+                        self,
+                        title="Invalid Annotation Tag",
+                        message=(
+                            f"Invalid tag(s): {bad_display}. Each tag must be 1 to "
+                            f"{MAX_TAG_LEN} characters using letters, numbers, hyphens, "
+                            "or underscores."
+                        ),
+                    )
+                    return
+
                 # check frame range values
                 if not self._min_max_frames_valid(
                     self.timeline_anno_min_frame_count,
@@ -352,23 +469,57 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         # all checks passed
         self.accept()
 
-    def _start_gather_timeline_annotation_tags_worker(self, project: Project):
-        # Create thread and worker instances
-        thread = QThread()
-        worker = _GatherTimelineAnnotationTagsWorker(project)
-        worker.moveToThread(thread)
+    def _start_gather_timeline_annotation_tags_worker(self, project: Project) -> None:
+        """Launch a background thread to populate project timeline annotation tags."""
+        thread = _GatherTimelineAnnotationTagsThread(project)
+        self._tag_gather_thread = thread
+        thread.tags_ready.connect(self._on_timeline_tags_gathered)
+        self._tag_thread_connected = True
+        thread.start_tracked()
 
-        def on_finished(tags):
-            self.timeline_anno_tag_combo.addItems(tags)
-            thread.quit()
-            worker.deleteLater()
-            thread.deleteLater()
+    def _on_timeline_tags_gathered(self, tags: list[str]) -> None:
+        """Populate the project tag picker once background tag discovery completes."""
+        with QtCore.QSignalBlocker(self.timeline_anno_tag_combo):
+            if tags:
+                self.timeline_anno_tag_combo.addItems(tags)
+                self.timeline_anno_tag_combo.setEnabled(True)
+                self.timeline_anno_tag_combo.setToolTip(
+                    "Select a project tag or #hashtag to add it to the search"
+                )
+            else:
+                self.timeline_anno_tag_combo.setEnabled(False)
+                self.timeline_anno_tag_combo.setToolTip(
+                    "No timeline annotation tags found in this project"
+                )
+        self._stop_gather_timeline_annotation_tags_worker()
 
-        thread.started.connect(worker.run)
-        worker.finished.connect(on_finished)
+    def _stop_gather_timeline_annotation_tags_worker(self) -> None:
+        """Cancel and detach any active tag-gathering thread without blocking UI teardown."""
+        thread = self._tag_gather_thread
+        self._tag_gather_thread = None
+        if thread is not None:
+            thread.cancel()
+            if self._tag_thread_connected:
+                thread.tags_ready.disconnect(self._on_timeline_tags_gathered)
+                self._tag_thread_connected = False
 
-        # Start the thread
-        thread.start()
+    def done(self, result: int) -> None:
+        """Ensure background tag discovery stops cleanly when the dialog finishes.
+
+        Args:
+            result: Standard ``QDialog`` result code.
+        """
+        self._stop_gather_timeline_annotation_tags_worker()
+        super().done(result)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """Ensure background tag discovery stops cleanly when the dialog window closes.
+
+        Args:
+            event: Qt close event.
+        """
+        self._stop_gather_timeline_annotation_tags_worker()
+        super().closeEvent(event)
 
     def _text_to_maybe_float(self, text: str) -> float | None:
         """Convert text to float, returning None if empty.
@@ -455,17 +606,25 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
                     )
 
             case _SearchMethod.TIMELINE_ANNOTATION:
-                tag = (
-                    self.timeline_anno_tag_combo.currentText()
-                    if self.timeline_anno_tag_combo.currentIndex() != 0
-                    else None
-                )
-
+                valid_tags, _ = parse_search_tag_input(self.timeline_anno_tags_edit.text())
                 min_frames = self._text_to_maybe_int(self.timeline_anno_min_frame_count.text())
                 max_frames = self._text_to_maybe_int(self.timeline_anno_max_frame_count.text())
 
+                if not valid_tags:
+                    return TimelineAnnotationSearchQuery(
+                        tag=None,
+                        min_contiguous_frames=min_frames,
+                        max_contiguous_frames=max_frames,
+                    )
+                if len(valid_tags) == 1:
+                    return TimelineAnnotationSearchQuery(
+                        tag=valid_tags[0],
+                        min_contiguous_frames=min_frames,
+                        max_contiguous_frames=max_frames,
+                    )
                 return TimelineAnnotationSearchQuery(
-                    tag=tag,
+                    tags=valid_tags,
+                    match_all=self.radio_anno_match_all.isChecked(),
                     min_contiguous_frames=min_frames,
                     max_contiguous_frames=max_frames,
                 )

@@ -30,6 +30,7 @@ from jabs.core.enums import (
 from jabs.core.pose_protocol import PoseLike
 from jabs.pose_estimation import PoseOpenError
 from jabs.project import Project, TimelineAnnotations, TrackLabels, VideoLabels
+from jabs.project.timeline_annotations import prune_removed_description_hashtags
 from jabs.video_export import LabelMarkerOverlay
 
 from ..behavior_timeline import (
@@ -2781,7 +2782,11 @@ class CentralWidget(QtWidgets.QWidget):
 
         existing_data = (existing[0].data or {}) if existing else {}
         preserved_id = existing_data.get("id") or annotation_id
-        preserved_extras = existing_data.get("extras")
+        preserved_extras = prune_removed_description_hashtags(
+            existing_data.get("extras"),
+            existing_data.get("description"),
+            updated["description"],
+        )
 
         # Determine the new identity based on scope toggle
         new_tag = updated["tag"]
