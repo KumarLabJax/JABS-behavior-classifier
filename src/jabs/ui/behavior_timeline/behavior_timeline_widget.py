@@ -28,6 +28,7 @@ from jabs.behavior_search import (
 )
 from jabs.core.enums import ClassifierMode
 from jabs.core.pose_protocol import PoseLike
+from jabs.project.timeline_annotations import TimelineAnnotations
 
 from ..colors import (
     BACKGROUND_COLOR,
@@ -37,11 +38,13 @@ from ..colors import (
 )
 from .frame_ruler_widget import FrameRulerWidget
 from .track_widgets import LabelTrackWidget, PredictionTrackWidget
+from .track_widgets.annotation_marks import extract_annotation_marks
 from .track_widgets.label_detail_bar import LabelDetailBar
 from .track_widgets.label_overview_bar import LabelOverviewBar
 from .track_widgets.per_class_prediction_track_widget import (
     PerClassPredictionTrackWidget,
 )
+from .video_annotation_strip import VideoAnnotationStripWidget
 
 # Timeline bars that map a double-click to a frame to seek to.
 _SEEK_BARS = (LabelOverviewBar, LabelDetailBar)
@@ -200,6 +203,7 @@ class BehaviorTimelineWidget(QWidget):
 
     identity_selected = Signal(int)
     frame_seek_requested = Signal(int)
+    annotation_clicked = Signal(dict)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -223,6 +227,10 @@ class BehaviorTimelineWidget(QWidget):
         # (frame, time.monotonic()) under a press that made another animal active
         self._switch_press: tuple[int, float] | None = None
         self._identity_selector_widget: _IdentitySelectorWidget | None = None
+        self._timeline_annotations: TimelineAnnotations | None = None
+        self._video_annotation_strip = VideoAnnotationStripWidget(self)
+        self._video_annotation_strip.annotation_clicked.connect(self.annotation_clicked)
+        self._video_annotation_strip.hide()
         self._frame_labels = FrameRulerWidget(self)
         self._frame_labels.frame_seek_requested.connect(self._on_seek_requested)
         self._pose: PoseLike | None = None
@@ -252,6 +260,7 @@ class BehaviorTimelineWidget(QWidget):
         widget.num_frames = self.num_frames
         widget.framerate = self.framerate
         widget.frame_seek_requested.connect(self._on_seek_requested)
+        widget.annotation_clicked.connect(self.annotation_clicked)
         return widget
 
     def _prediction_overview_widget_factory(self, parent) -> PredictionTrackWidget:
@@ -464,6 +473,7 @@ class BehaviorTimelineWidget(QWidget):
             self._identity_selector_widget.setParent(None)
             self._identity_selector_widget.deleteLater()
             self._identity_selector_widget = None
+        self._layout.removeWidget(self._video_annotation_strip)
         self._layout.removeWidget(self._frame_labels)
         self._label_overview_widgets = []
         self._combined_prediction_widgets = []
@@ -584,7 +594,9 @@ class BehaviorTimelineWidget(QWidget):
             self._active_identity_index = None
         self._update_frame_border()
 
+        self._video_annotation_strip.set_num_frames(self._num_frames)
         self._frame_labels.set_num_frames(self._num_frames)
+        self._apply_timeline_annotations()
         self._layout.addWidget(self._frame_labels)
         if identity_display_names:
             self._identity_selector_widget = _IdentitySelectorWidget(
@@ -857,10 +869,17 @@ class BehaviorTimelineWidget(QWidget):
                 for pw in self._prediction_overview_widgets[idx]:
                     pw.compact = False
 
-        # Add FrameRulerWidget and clickable animal selector underneath the ethogram
+        # Add whole-video annotation strip (when present), FrameRulerWidget, and animal selector
+        ref_bar = self._first_visible_detail_bar()
+        self._video_annotation_strip.set_reference_bar(ref_bar)
+        if self._video_annotation_strip.has_annotations() and self._num_frames > 0:
+            self._layout.addWidget(self._video_annotation_strip)
+            self._video_annotation_strip.show()
+        else:
+            self._video_annotation_strip.hide()
         self._layout.addWidget(self._frame_labels)
         self._frame_labels.show()
-        self._frame_labels.set_reference_bar(self._first_visible_detail_bar())
+        self._frame_labels.set_reference_bar(ref_bar)
         if self._identity_selector_widget is not None:
             self._identity_selector_widget.set_active_identity(self._active_identity_index)
             self._layout.addWidget(self._identity_selector_widget)
@@ -961,6 +980,7 @@ class BehaviorTimelineWidget(QWidget):
                 combined_widget.set_current_frame(current_frame)
             for pw in pred_widgets:
                 pw.set_current_frame(current_frame)
+        self._video_annotation_strip.set_current_frame(current_frame)
         self._frame_labels.set_current_frame(current_frame)
 
     def set_labels(
@@ -1119,11 +1139,37 @@ class BehaviorTimelineWidget(QWidget):
             self._selection_ending_frame = None
             self._label_overview_widgets[self._active_identity_index].update_labels()
 
+    def set_timeline_annotations(self, annotations: TimelineAnnotations | None) -> None:
+        """Display per-animal and whole-video timeline annotations on the timeline.
+
+        Args:
+            annotations: Active video's ``TimelineAnnotations`` container, or ``None`` to clear.
+        """
+        was_strip_visible = self._video_annotation_strip.isVisibleTo(self)
+        self._timeline_annotations = annotations
+        self._apply_timeline_annotations()
+        should_show_strip = self._video_annotation_strip.has_annotations() and self._num_frames > 0
+        if was_strip_visible != should_show_strip:
+            self._update_widget_visibility()
+
+    def _apply_timeline_annotations(self) -> None:
+        """Distribute normalized annotation marks to animal tracks and the whole-video strip."""
+        for i, label_widget in enumerate(self._label_overview_widgets):
+            label_widget.set_annotations(
+                extract_annotation_marks(self._timeline_annotations, identity=i)
+            )
+        self._video_annotation_strip.set_annotations(
+            extract_annotation_marks(self._timeline_annotations, identity=None)
+        )
+
     def reset(self) -> None:
         """Reset all child widgets to their initial state.
 
         Clears all internal data and resets the state of label and prediction overview widgets.
         """
+        self._timeline_annotations = None
+        self._video_annotation_strip.reset()
+        self._video_annotation_strip.hide()
         for widget in self._label_overview_widgets:
             widget.reset()
         for combined_widget in self._combined_prediction_widgets:

@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 
 from jabs.behavior_search import SearchHit
 
+from .annotation_marks import AnnotationMark
 from .label_detail_bar import LabelDetailBar
 from .label_overview_bar import LabelOverviewBar
 
@@ -27,6 +28,7 @@ class LabelTrackWidget(QWidget):
     """
 
     frame_seek_requested = Signal(int)
+    annotation_clicked = Signal(dict)
 
     def __init__(self, *args, **kwargs) -> None:
         # need to strip "compact" out of kwargs before calling super
@@ -45,6 +47,7 @@ class LabelTrackWidget(QWidget):
         self._label_widget = self._label_widget_factory(self._container, compact)
         self._timeline_widget.frame_seek_requested.connect(self.frame_seek_requested)
         self._label_widget.frame_seek_requested.connect(self.frame_seek_requested)
+        self._label_widget.annotation_clicked.connect(self.annotation_clicked)
 
         self._set_layout()
 
@@ -209,6 +212,15 @@ class LabelTrackWidget(QWidget):
         """
         self._timeline_widget.set_search_results(search_results)
         self._label_widget.set_search_results(search_results)
+
+    def set_annotations(self, marks: list[AnnotationMark]) -> None:
+        """Set timeline annotation marks on both overview and detail label bars.
+
+        Args:
+            marks: Normalized :class:`AnnotationMark` entries for this track.
+        """
+        self._timeline_widget.set_annotations(marks)
+        self._label_widget.set_annotations(marks)
 
     @Slot(int)
     def set_current_frame(self, current_frame: int) -> None:

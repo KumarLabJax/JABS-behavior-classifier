@@ -1,7 +1,13 @@
-import logging
-from typing import TYPE_CHECKING
+from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, QTimer
+import html
+import logging
+import unicodedata
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, unquote
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QDialog,
@@ -15,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 from qt_material_icons import MaterialIcon
 
+from jabs.project.timeline_annotations import extract_hashtags, is_valid_tag, iter_hashtag_spans
 from jabs.ui.util import find_central_widget
 
 from .annotation_edit_dialog import AnnotationEditDialog
@@ -28,23 +35,101 @@ logger = logging.getLogger(__name__)
 SWATCH_SIZE = 20
 
 
+def _tag_link_html(tag: str, display_text: str) -> str:
+    """Return an escaped HTML anchor linking ``display_text`` to a JABS tag search."""
+    href = f"tag:{quote(tag, safe='')}"
+    return f'<a href="{href}">{html.escape(display_text)}</a>'
+
+
+def format_description_with_hashtag_links(description: str | None) -> str:
+    """Render plain description text as HTML with valid inline ``#hashtags`` linked.
+
+    Uses :func:`jabs.project.timeline_annotations.iter_hashtag_spans` as the single
+    source of truth for token boundaries and validation; all surrounding prose is
+    HTML-escaped.
+
+    Args:
+        description: Optional free-text annotation description.
+
+    Returns:
+        HTML string safe for ``QLabel`` rich-text display.
+    """
+    if not description:
+        return ""
+    normalized = unicodedata.normalize("NFC", description)
+    parts: list[str] = []
+    cursor = 0
+    for start, end, normalized_tag in iter_hashtag_spans(normalized):
+        parts.append(html.escape(normalized[cursor:start]))
+        parts.append(_tag_link_html(normalized_tag, normalized[start:end]))
+        cursor = end
+    parts.append(html.escape(normalized[cursor:]))
+    return "".join(parts).replace("\n", "<br>")
+
+
+def _collect_extra_tags(
+    annotation_data: Mapping[str, Any],
+    primary_tag: str,
+    description_text: str,
+) -> list[str]:
+    """Return valid clickable tags from ``hashtags``/``extras`` not in header or description."""
+    shown_tags = {primary_tag.lower()} if primary_tag else set()
+    shown_tags.update(extract_hashtags(description_text))
+
+    raw_sources: list[object] = []
+    top_hashtags = annotation_data.get("hashtags")
+    if isinstance(top_hashtags, list | tuple):
+        raw_sources.extend(top_hashtags)
+    extras = annotation_data.get("extras")
+    if isinstance(extras, Mapping):
+        extras_hashtags = extras.get("hashtags")
+        if isinstance(extras_hashtags, list | tuple):
+            raw_sources.extend(extras_hashtags)
+
+    extra_tags: list[str] = []
+    for raw_tag in raw_sources:
+        if isinstance(raw_tag, str):
+            cleaned = raw_tag.strip().lstrip("#").strip().lower()
+            if (
+                cleaned
+                and is_valid_tag(cleaned)
+                and cleaned not in shown_tags
+                and cleaned not in extra_tags
+            ):
+                extra_tags.append(cleaned)
+    return extra_tags
+
+
 class AnnotationInfoDialog(QDialog):
     """Dialog to display detailed information about an annotation.
+
+    Clicking the primary tag or any inline ``#hashtag`` launches a project-wide
+    timeline annotation search for that tag.
 
     Args:
         annotation_data (dict): Dictionary containing annotation details.
         parent (QWidget | None): Parent widget for the dialog.
     """
 
-    def __init__(self, annotation_data: dict, parent: QWidget | None = None) -> None:
+    #: Emitted with the clicked tag name (without leading ``#``) when a tag link is activated.
+    tag_search_requested = Signal(str)
+
+    def __init__(self, annotation_data: Mapping[str, Any], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Annotation Details")
         self.setMinimumWidth(400)
         layout = QVBoxLayout(self)
 
-        tag_label = QLabel(f"<b>{annotation_data.get('tag', '')}</b>")
+        primary_tag = str(annotation_data.get("tag") or "").strip()
+        tag_html = f"<b>{_tag_link_html(primary_tag, primary_tag)}</b>" if primary_tag else ""
+        tag_label = QLabel(tag_html)
+        tag_label.setTextFormat(Qt.TextFormat.RichText)
+        tag_label.setOpenExternalLinks(False)
         tag_label.setAlignment(Qt.AlignmentFlag.AlignHCenter)
         tag_label.setStyleSheet("font-size: 16pt;")
+        if primary_tag:
+            tag_label.setToolTip(f"Click to search project for #{primary_tag}")
+        tag_label.linkActivated.connect(self._on_tag_link_activated)
         layout.addWidget(tag_label)
 
         form = QFormLayout()
@@ -69,10 +154,27 @@ class AnnotationInfoDialog(QDialog):
         color_row_layout.addStretch(1)
         form.addRow("Color:", color_row_widget)
 
-        # description
-        description_label = QLabel(annotation_data.get("description", ""))
+        # description (with clickable inline #hashtags)
+        description_text = annotation_data.get("description") or ""
+        description_label = QLabel(format_description_with_hashtag_links(description_text))
+        description_label.setTextFormat(Qt.TextFormat.RichText)
+        description_label.setOpenExternalLinks(False)
+        description_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         description_label.setWordWrap(True)
+        description_label.linkActivated.connect(self._on_tag_link_activated)
         form.addRow("Description:", description_label)
+
+        extra_tags = _collect_extra_tags(annotation_data, primary_tag, description_text)
+        if extra_tags:
+            tags_html = " ".join(_tag_link_html(t, f"#{t}") for t in extra_tags)
+            tags_label = QLabel(tags_html)
+            tags_label.setTextFormat(Qt.TextFormat.RichText)
+            tags_label.setOpenExternalLinks(False)
+            tags_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+            tags_label.setWordWrap(True)
+            tags_label.linkActivated.connect(self._on_tag_link_activated)
+            form.addRow("Tags:", tags_label)
+
         layout.addLayout(form)
 
         # buttons
@@ -103,7 +205,20 @@ class AnnotationInfoDialog(QDialog):
         button_row.addWidget(close_button)
         layout.addLayout(button_row)
 
-    def _open_editor(self, data: dict) -> None:
+    def _on_tag_link_activated(self, href: str) -> None:
+        """Close the dialog and launch a timeline annotation search for the clicked tag."""
+        if not href.startswith("tag:"):
+            return
+        tag = unquote(href[4:]).strip()
+        if not tag:
+            return
+        central_widget: CentralWidget | None = find_central_widget(self)
+        self.accept()
+        self.tag_search_requested.emit(tag)
+        if central_widget is not None:
+            central_widget.search_timeline_annotation_tag(tag)
+
+    def _open_editor(self, data: Mapping[str, Any]) -> None:
         """Open the AnnotationDialog in editable mode with prefilled fields.
 
         End this dialog's modal session first, then open the editor to avoid

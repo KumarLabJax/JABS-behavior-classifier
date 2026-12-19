@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import numpy.typing as npt
-from PySide6.QtCore import QSize, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QSize, Qt, Signal, Slot
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -12,7 +12,7 @@ from PySide6.QtGui import (
     QPen,
     QResizeEvent,
 )
-from PySide6.QtWidgets import QSizePolicy, QWidget
+from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
 from jabs.behavior_search import SearchHit
 
@@ -21,6 +21,12 @@ from ...colors import (
     BINARY_LABEL_COLOR_LUT,
     POSITION_MARKER_COLOR,
     SELECTION_COLOR,
+)
+from .annotation_marks import (
+    AnnotationMark,
+    draw_detail_annotation_marks,
+    format_mark_tooltip,
+    hit_test_detail_marks,
 )
 from .timeline_util import (
     DETAIL_WINDOW_SIZE,
@@ -47,6 +53,8 @@ class LabelDetailBar(QWidget):
 
     #: Emitted with the target frame index when the user double-clicks the bar.
     frame_seek_requested = Signal(int)
+    #: Emitted with an annotation payload dict when the user clicks a comment mark.
+    annotation_clicked = Signal(dict)
 
     _BORDER_COLOR = QColor(212, 212, 212)
 
@@ -68,6 +76,7 @@ class LabelDetailBar(QWidget):
 
         # allow widget to expand horizontally but maintain fixed vertical size
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMouseTracking(True)
 
         # number of frames on each side of current frame to include in
         # sliding window
@@ -87,8 +96,9 @@ class LabelDetailBar(QWidget):
         self._labels: npt.NDArray[np.int16] | None = None
         self._identity_mask: npt.NDArray[np.int16] | None = None
 
-        # search results to render in the bar
+        # search results and timeline annotations to render in the bar
         self._search_results: list[SearchHit] = []
+        self._annotations: list[AnnotationMark] = []
 
         self._bar_height = self._BAR_HEIGHT_COMPACT if compact else self._BAR_HEIGHT
 
@@ -174,6 +184,59 @@ class LabelDetailBar(QWidget):
             x, self.width(), self._current_frame, self._window_size, self._num_frames
         )
 
+    def _hit_test_annotation(self, x: float, y: float) -> AnnotationMark | None:
+        """Return the annotation mark at widget coordinates ``(x, y)``, or ``None``."""
+        if not self._annotations or self._num_frames <= 0 or self._window_frames_total <= 0:
+            return None
+        widget_width = self.size().width()
+        if widget_width <= 0:
+            return None
+        frame_width = widget_width / self._window_frames_total
+        window_start = self._current_frame - self._window_size
+        hit_y_max = float(min(9, max(6, self._bar_height // 2)))
+        return hit_test_detail_marks(
+            x,
+            y,
+            self._annotations,
+            window_start,
+            self._window_frames_total,
+            frame_width,
+            hit_y_min=0.0,
+            hit_y_max=hit_y_max,
+        )
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        """Show a pointing cursor and hover tooltip when over an annotation mark."""
+        if self._annotations:
+            pos = event.position()
+            mark = self._hit_test_annotation(pos.x(), pos.y())
+            if mark is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                QToolTip.showText(
+                    event.globalPosition().toPoint(), format_mark_tooltip(mark), self
+                )
+            else:
+                self.unsetCursor()
+                QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        """Clear hover cursor and hide tooltip when the pointer leaves the bar."""
+        self.unsetCursor()
+        QToolTip.hideText()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Open annotation details when left-clicking a comment mark on the top edge."""
+        if event.button() == Qt.MouseButton.LeftButton and self._annotations:
+            pos = event.position()
+            mark = self._hit_test_annotation(pos.x(), pos.y())
+            if mark is not None:
+                self.annotation_clicked.emit(dict(mark.data))
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """Seek to the clicked frame when double-clicking with the left mouse button."""
         if event.button() == Qt.MouseButton.LeftButton:
@@ -238,6 +301,18 @@ class LabelDetailBar(QWidget):
             self._bar_height,
             self._window_frames_total,
         )
+
+        if self._annotations:
+            draw_detail_annotation_marks(
+                qp,
+                self._annotations,
+                geometry.start,
+                self._window_frames_total,
+                self._frame_width,
+                y=1.0,
+                height=3.0 if not self._compact else 2.0,
+                draw_start_pin=not self._compact,
+            )
 
         self._draw_position_marker(qp)
         self._draw_bounding_box(qp)
@@ -318,13 +393,14 @@ class LabelDetailBar(QWidget):
             return
 
         fw = self._frame_width
+        tick_y = self._bar_height - self._TICK_HEIGHT
         painter.setBrush(self._BORDER_COLOR)
         for i in range(start, end + 1):
             if i % self._framerate == 0:
                 win_i = i - start
                 x0 = frame_edge_x(win_i, fw)
                 x1 = frame_edge_x(win_i + 1, fw)
-                painter.drawRect(x0, 0, max(x1 - x0, 1), self._TICK_HEIGHT)
+                painter.drawRect(x0, tick_y, max(x1 - x0, 1), self._TICK_HEIGHT)
 
     def set_labels(self, labels: npt.NDArray[np.int16], mask: npt.NDArray[np.int16]) -> None:
         """Load and display the label track and identity mask.
@@ -368,6 +444,18 @@ class LabelDetailBar(QWidget):
             search_results (list[SearchHit]): List of SearchHit objects to display.
         """
         self._search_results = search_results
+
+    def set_annotations(self, marks: list[AnnotationMark]) -> None:
+        """Set timeline annotation marks to render along the bar's top edge.
+
+        Args:
+            marks: Normalized :class:`AnnotationMark` entries for this track.
+        """
+        self._annotations = list(marks)
+        if not self._annotations:
+            self.unsetCursor()
+            QToolTip.hideText()
+        self.update()
 
     @Slot(int)
     def set_current_frame(self, current_frame: int) -> None:
@@ -436,6 +524,9 @@ class LabelDetailBar(QWidget):
         self._identity_mask = None
         self._selection_start = None
         self._selection_end = None
+        self._annotations = []
         self._num_frames = 0
         self._color_lut = self.COLOR_LUT
+        self.unsetCursor()
+        QToolTip.hideText()
         self.update()

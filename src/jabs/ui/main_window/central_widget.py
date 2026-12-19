@@ -13,7 +13,11 @@ from PySide6.QtWidgets import QApplication, QDialog
 from shapely.geometry import Point
 
 import jabs.feature_extraction
-from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit
+from jabs.behavior_search import (
+    CustomBoutListSearchQuery,
+    SearchHit,
+    TimelineAnnotationSearchQuery,
+)
 from jabs.classifier import (
     Classifier,
     ClassifierFeatureVersionError,
@@ -38,7 +42,7 @@ from ..behavior_timeline import (
     binary_predictions_to_lut_indices,
 )
 from ..classification_thread import ClassifyThread
-from ..dialogs import AnnotationEditDialog, TrainingReportDialog
+from ..dialogs import AnnotationEditDialog, AnnotationInfoDialog, TrainingReportDialog
 from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
@@ -185,6 +189,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._jabs_timeline = BehaviorTimelineWidget(self)
         self._jabs_timeline.identity_selected.connect(self._select_identity_by_index)
         self._jabs_timeline.frame_seek_requested.connect(self.seek_to_frame_only)
+        self._jabs_timeline.annotation_clicked.connect(self._on_timeline_annotation_clicked)
 
         # video player
         self._player_widget = PlayerWidget(self)
@@ -301,6 +306,29 @@ class CentralWidget(QtWidgets.QWidget):
     def update_behavior_search_query(self, search_query) -> None:
         """Update the search query for the search bar widget"""
         self._search_bar_widget.update_search(search_query)
+
+    def search_timeline_annotation_tag(self, tag: str) -> None:
+        """Run a project-wide timeline annotation search for a single tag.
+
+        Args:
+            tag: Tag name (with or without leading ``#``) to search for.
+        """
+        cleaned = tag.strip().lstrip("#")
+        if not cleaned:
+            return
+        query = TimelineAnnotationSearchQuery(
+            tags=(cleaned,),
+            match_all=False,
+        )
+        self.update_behavior_search_query(query)
+
+    def _on_timeline_annotation_clicked(self, annotation_data: dict[str, Any]) -> None:
+        """Open the shared ``AnnotationInfoDialog`` when a timeline mark is clicked."""
+        dialog = AnnotationInfoDialog(annotation_data, self)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
 
     @property
     def loaded_video(self) -> Path | None:
@@ -521,6 +549,9 @@ class CentralWidget(QtWidgets.QWidget):
         self._controls.update_project_settings(project.settings)
         self._search_bar_widget.update_project(project)
         self._update_timeline_search_results()
+        self._jabs_timeline.set_timeline_annotations(
+            self._labels.timeline_annotations if self._labels is not None else None
+        )
 
     @staticmethod
     def _frame_count_mismatch_message(
@@ -625,6 +656,9 @@ class CentralWidget(QtWidgets.QWidget):
             )
             self._suppress_label_track_update = False
             self._set_label_track()
+            self._jabs_timeline.set_timeline_annotations(
+                self._labels.timeline_annotations if self._labels is not None else None
+            )
             self._update_label_button_color()
             self._update_select_button_state()
             self._update_timeline_search_results()
@@ -647,6 +681,9 @@ class CentralWidget(QtWidgets.QWidget):
             self._pose_est = None
             self._set_identities([])
             self._player_widget.reset()
+            self._jabs_timeline.set_timeline_annotations(
+                self._labels.timeline_annotations if self._labels is not None else None
+            )
             # the player has let go of both: the previous pose, and the new one if it opened
             _close_pose(previous_pose)
             if failed_pose is not previous_pose:
@@ -2747,6 +2784,9 @@ class CentralWidget(QtWidgets.QWidget):
             self._labels.add_annotation(annotation)
             self._project.save_annotations(self._labels, self._pose_est)
             self._label_button_common()
+            self._jabs_timeline.set_timeline_annotations(
+                self._labels.timeline_annotations if self._labels is not None else None
+            )
             self._player_widget.update()
 
     def on_annotation_edited(self, key: dict, updated: dict) -> None:
@@ -2848,7 +2888,10 @@ class CentralWidget(QtWidgets.QWidget):
         # make sure the changes are saved
         self._project.save_annotations(self._labels, self._pose_est)
 
-        # refresh video player to show updated annotation
+        # refresh timeline and video player to show updated annotation
+        self._jabs_timeline.set_timeline_annotations(
+            self._labels.timeline_annotations if self._labels is not None else None
+        )
         self._player_widget.update()
 
     def on_annotation_deleted(self, payload: dict) -> None:
@@ -2881,12 +2924,18 @@ class CentralWidget(QtWidgets.QWidget):
         # make sure the changes are saved
         self._project.save_annotations(self._labels, self._pose_est)
 
-        # refresh video player to show updated annotation
+        # refresh timeline and video player to show updated annotation
+        self._jabs_timeline.set_timeline_annotations(
+            self._labels.timeline_annotations if self._labels is not None else None
+        )
         self._player_widget.update()
 
     def _save_and_refresh_annotations(self) -> None:
         """Persist annotation changes and update UI widgets."""
         self._project.save_annotations(self._labels, self._pose_est)
+        self._jabs_timeline.set_timeline_annotations(
+            self._labels.timeline_annotations if self._labels is not None else None
+        )
         self._player_widget.update()
 
     # ========== BALE (Bout & Label Explorer) Navigation & Sync Helpers ==========
@@ -3094,6 +3143,9 @@ class CentralWidget(QtWidgets.QWidget):
             self._update_label_counts()
             self._set_label_track()
             self._player_widget.set_timeline_annotations(
+                self._labels.timeline_annotations if self._labels is not None else None
+            )
+            self._jabs_timeline.set_timeline_annotations(
                 self._labels.timeline_annotations if self._labels is not None else None
             )
             self._player_widget.update()
