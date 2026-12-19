@@ -3025,6 +3025,7 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
             set_timeline_annotations=lambda ann: set_annos_calls.append(ann),
             update=MagicMock(),
         ),
+        _jabs_timeline=SimpleNamespace(set_timeline_annotations=MagicMock()),
         labels_modified=_Sig(),
     )
     CentralWidget.sync_external_video_labels(cw_stub, "cage_00.mp4", updated_labels=new_labels)
