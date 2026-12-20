@@ -214,6 +214,17 @@ def test_without_config_header_is_empty(video_dir: Path, tmp_path: Path) -> None
     assert settings.stitch_gap is None
 
 
+def test_failed_behavior_writes_no_tables(video_dir: Path) -> None:
+    """Every behavior is checked before any table is written."""
+    prediction = video_dir / f"{_VIDEO}_behavior.h5"
+    _write_prediction(prediction, behavior="rearing", postprocessed=False)
+
+    with pytest.raises(click.ClickException, match="no postprocessed predictions"):
+        run_behavior_tables(prediction)
+
+    assert not list(video_dir.glob("*.csv"))
+
+
 def test_missing_postprocessed_predictions(
     tmp_path: Path, make_pose_file: PoseFileFactory
 ) -> None:
@@ -333,6 +344,32 @@ def test_missing_feature_cache(video_dir: Path, tmp_path: Path) -> None:
     """A feature directory without the video's cache is an error."""
     with pytest.raises(click.ClickException, match="No feature cache"):
         run_behavior_tables(video_dir / f"{_VIDEO}_behavior.h5", feature_dir=tmp_path)
+
+
+def test_pose_hash_feature_cache(video_dir: Path, tmp_path: Path) -> None:
+    """A cache written with compute-features --use-pose-hash is found."""
+    feature_dir = tmp_path / "features"
+    _compute_features(video_dir / f"{_VIDEO}_pose.h5", feature_dir, "--use-pose-hash")
+
+    run_behavior_tables(video_dir / f"{_VIDEO}_behavior.h5", feature_dir=feature_dir)
+
+    _, bouts = read_table(video_dir / f"{_VIDEO}_grooming_bouts.csv")
+    assert "distance" in bouts.columns
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_damaged_feature_cache(video_dir: Path, tmp_path: Path, damage: str) -> None:
+    """A cache whose per_frame.parquet is missing or corrupt is a clear error."""
+    feature_dir = tmp_path / "features"
+    _compute_features(video_dir / f"{_VIDEO}_pose.h5", feature_dir)
+    parquet = feature_dir / _VIDEO / "0" / "per_frame.parquet"
+    if damage == "missing":
+        parquet.unlink()
+    else:
+        parquet.write_bytes(b"not parquet")
+
+    with pytest.raises(click.ClickException, match="Cannot read the feature cache"):
+        run_behavior_tables(video_dir / f"{_VIDEO}_behavior.h5", feature_dir=feature_dir)
 
 
 # ---------------------------------------------------------------------------

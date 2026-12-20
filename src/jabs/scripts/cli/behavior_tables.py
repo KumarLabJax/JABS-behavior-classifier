@@ -35,6 +35,7 @@ import click
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import pyarrow as pa
 
 from jabs import io
 from jabs.behavior.tables import (
@@ -169,6 +170,10 @@ def read_frame_distances(
             cm although the pose has a scale, or covers another number of frames.
     """
     identity_dir = feature_dir / video_name / str(identity)
+    # compute-features --use-pose-hash adds the pose hash as a directory level
+    hashed_dir = feature_dir / video_name / pose.hash / str(identity)
+    if detect_cache_format(identity_dir) is None and hashed_dir.is_dir():
+        identity_dir = hashed_dir
     cache_format = detect_cache_format(identity_dir)
     if cache_format is None:
         raise click.ClickException(f"No feature cache for identity {identity} in {identity_dir}")
@@ -205,7 +210,13 @@ def read_frame_distances(
     def select(columns: list[str]) -> list[str]:
         return [c for c in (_CENTROID_SPEED_COLUMN, _SEGMENTATION_SPEED_COLUMN) if c in columns]
 
-    features, _frame_valid, columns = reader.read_per_frame_columns(identity_dir, select)
+    try:
+        features, _frame_valid, columns = reader.read_per_frame_columns(identity_dir, select)
+    except (OSError, pa.ArrowException) as exc:
+        raise click.ClickException(
+            f"Cannot read the feature cache in {identity_dir}: {exc}. Recompute it with "
+            "jabs-cli compute-features."
+        ) from exc
     if _CENTROID_SPEED_COLUMN not in columns:
         raise click.ClickException(
             f"The feature cache in {identity_dir} has no '{_CENTROID_SPEED_COLUMN}' column"
@@ -438,6 +449,16 @@ def run_behavior_tables(
     except PoseOpenError as exc:
         raise click.ClickException(str(exc)) from exc
     with pose:
+        # load and check every behavior before writing any table, so a failure
+        # leaves no tables behind
+        classes_by_behavior = {b: _load_prediction(prediction_file, b, raw) for b in behaviors}
+        for b, classes in classes_by_behavior.items():
+            if classes.shape != (pose.num_identities, pose.num_frames):
+                raise click.ClickException(
+                    f"Predictions for '{b}' have shape {classes.shape} (identities, frames), "
+                    f"but {pose_path.name} has {pose.num_identities} identities and "
+                    f"{pose.num_frames} frames"
+                )
         distances = (
             [
                 read_frame_distances(feature_dir, video.video_name, identity, pose)
@@ -448,14 +469,7 @@ def run_behavior_tables(
         )
         bin_size = max(1, round(bin_minutes * 60 * pose.fps))
         written: list[Path] = []
-        for b in behaviors:
-            classes = _load_prediction(prediction_file, b, raw)
-            if classes.shape != (pose.num_identities, pose.num_frames):
-                raise click.ClickException(
-                    f"Predictions for '{b}' have shape {classes.shape} (identities, frames), "
-                    f"but {pose_path.name} has {pose.num_identities} identities and "
-                    f"{pose.num_frames} frames"
-                )
+        for b, classes in classes_by_behavior.items():
             if raw:
                 settings = settings_from_stages(b, [])
             else:

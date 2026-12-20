@@ -43,6 +43,28 @@ def test_layout_matches_jabs_postprocess(tmp_path: Path) -> None:
     assert pd.read_csv(path, nrows=1)["Behavior"][0] == "grooming"
 
 
+def test_text_values_read_verbatim(tmp_path: Path) -> None:
+    """Text such as "NA", "None" or "" is not read as missing; empty numbers still are."""
+    path = tmp_path / "t.csv"
+    settings = TableSettings("None", 5, 300, 90)
+    data = pd.DataFrame(
+        {
+            "exp_prefix": ["NA", ""],
+            "video_name": ["null", "nan"],
+            "is_behavior": [1, 0],
+            "avg_bout_duration": [float("nan"), 2.0],
+        }
+    )
+
+    write_table(path, settings, data)
+    read_settings, read = read_table(path)
+
+    assert read_settings == settings
+    assert read["exp_prefix"].tolist() == ["NA", ""]
+    assert read["video_name"].tolist() == ["null", "nan"]
+    assert read["avg_bout_duration"].isna().tolist() == [True, False]
+
+
 def test_unknown_settings_are_empty(tmp_path: Path) -> None:
     """Unknown settings are written as empty cells and read back as None."""
     path = tmp_path / "t.csv"

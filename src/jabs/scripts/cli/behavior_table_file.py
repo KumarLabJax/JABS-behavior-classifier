@@ -32,6 +32,23 @@ _STITCH = "Stitch Gap"
 _MIN_BOUT = "Min Bout Length"
 HEADER_COLUMNS: tuple[str, ...] = (_BEHAVIOR, _INTERPOLATE, _STITCH, _MIN_BOUT)
 
+# text columns, read verbatim: a value such as "NA", "None" or "" is not missing
+_TEXT_COLUMNS: frozenset[str] = frozenset({_BEHAVIOR, "exp_prefix", "video_name", "time"})
+
+
+def _read_csv(path: Path, skiprows: int = 0, nrows: int | None = None) -> pd.DataFrame:
+    """Read a CSV table, keeping text columns verbatim and treating only empty cells as NA."""
+    columns = pd.read_csv(path, skiprows=skiprows, nrows=0).columns
+    text = [c for c in columns if c in _TEXT_COLUMNS]
+    return pd.read_csv(
+        path,
+        skiprows=skiprows,
+        nrows=nrows,
+        keep_default_na=False,
+        na_values={c: [""] for c in columns if c not in _TEXT_COLUMNS},
+        dtype=dict.fromkeys(text, str),
+    )
+
 
 class TableKind(enum.Enum):
     """The kind of a behavior table; the value is its file name suffix."""
@@ -138,7 +155,7 @@ def read_table(path: Path) -> tuple[TableSettings, pd.DataFrame]:
         OSError: If the file cannot be read.
     """
     try:
-        header = pd.read_csv(path, nrows=1, dtype={_BEHAVIOR: str})
+        header = _read_csv(path, nrows=1)
     except pd.errors.EmptyDataError as exc:
         raise ValueError(f"{path} is empty") from exc
     if tuple(header.columns) != HEADER_COLUMNS or len(header) != 1:
@@ -150,7 +167,7 @@ def read_table(path: Path) -> tuple[TableSettings, pd.DataFrame]:
         stitch_gap=_optional_int(row[_STITCH]),
         min_bout_length=_optional_int(row[_MIN_BOUT]),
     )
-    return settings, pd.read_csv(path, skiprows=2)
+    return settings, _read_csv(path, skiprows=2)
 
 
 def _optional_int(value: object) -> int | None:
