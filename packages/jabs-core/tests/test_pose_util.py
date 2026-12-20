@@ -1,6 +1,7 @@
 """Unit tests for jabs.core.utils.pose_util module."""
 
 from collections.abc import Callable
+from unittest import mock
 
 import numpy as np
 import numpy.typing as npt
@@ -9,6 +10,7 @@ from shapely.geometry import MultiPoint, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 
 from jabs.core.types import SegmentationWindow
+from jabs.core.utils import pose_util
 from jabs.core.utils.pose_util import (
     build_identity_mask,
     contours_center_of_mass,
@@ -354,6 +356,25 @@ def test_identity_anchor_at_falls_back_to_hull(
     """Without usable segmentation on the frame, the anchor is the hull centroid."""
     anchor = identity_anchor_at(poses_factory(square_hull), 0, 0)
     assert (anchor.x, anchor.y) == pytest.approx((0.5, 0.5))
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("corrupt block"), ValueError("reader is closed")], ids=["os", "value"]
+)
+def test_identity_anchor_at_unreadable_segmentation_falls_back_to_hull(
+    square_hull: BaseGeometry, error: Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed segmentation read anchors on the hull and warns only once."""
+    monkeypatch.setattr(pose_util, "_segmentation_read_failure_logged", False)
+    poses = _SegStubPose([[(_SQUARE_10, True)]], hulls=[square_hull])
+    poses.segmentation_window = mock.Mock(side_effect=error)
+    warning = mock.Mock()
+    monkeypatch.setattr(pose_util.logger, "warning", warning)
+
+    for _ in range(2):
+        anchor = identity_anchor_at(poses, 0, 0)
+        assert (anchor.x, anchor.y) == pytest.approx((0.5, 0.5))
+    warning.assert_called_once()
 
 
 @pytest.mark.parametrize("frame_index", [-1, 1], ids=["negative", "past-end"])

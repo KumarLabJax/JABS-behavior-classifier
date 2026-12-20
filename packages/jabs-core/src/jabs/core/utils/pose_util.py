@@ -1,5 +1,6 @@
 """Helpers deriving identity presence and simple geometry from pose estimation data."""
 
+import logging
 from collections.abc import Generator, Iterable
 
 import numpy as np
@@ -10,6 +11,12 @@ from shapely.geometry.base import BaseGeometry
 
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
+
+logger = logging.getLogger(__name__)
+
+# set once a failed segmentation read has been logged, so a repainting view does not
+# log the same failure on every frame
+_segmentation_read_failure_logged = False
 
 
 def build_identity_mask(
@@ -273,7 +280,8 @@ def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Poin
     the frame (or a point inside that blob when its center falls outside it, as for a
     curled animal), otherwise the centroid of its keypoint convex hull. A frame with
     segmentation but no hull (fewer than three valid body keypoints) still gets an
-    anchor.
+    anchor. A segmentation read that fails also falls back to the hull, with a warning
+    logged once.
 
     Args:
         poses: Pose estimation object to read the segmentation and convex hulls from.
@@ -292,7 +300,18 @@ def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Poin
     # limit, so this can cost hundreds of MB and the occasional stall while a block
     # loads. If that becomes a problem, add a user preference to anchor on the convex
     # hull centroid instead, which reads no segmentation.
-    contours, external = identity_contours_at(poses, identity, frame_index)
+    global _segmentation_read_failure_logged
+    try:
+        contours, external = identity_contours_at(poses, identity, frame_index)
+    except (OSError, ValueError, NotImplementedError):
+        # labels must still draw when the segmentation cannot be read
+        if not _segmentation_read_failure_logged:
+            _segmentation_read_failure_logged = True
+            logger.warning(
+                "Could not read segmentation; anchoring labels on the convex hull",
+                exc_info=True,
+            )
+        contours, external = [], np.zeros(0, dtype=bool)
     anchor = _largest_blob_anchor(contours, external)
     if anchor is not None:
         return anchor
