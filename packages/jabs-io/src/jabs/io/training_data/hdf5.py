@@ -180,7 +180,7 @@ def write_project_settings(
     """
     current_group = h5_file.require_group(node)
     for key, val in settings.items():
-        if type(val) is dict:
+        if isinstance(val, Mapping):
             write_project_settings(current_group, val, key)
         elif isinstance(val, list):
             dataset = current_group.create_dataset(key, data=json.dumps(val))
@@ -455,29 +455,29 @@ def _read_setting_value(node: h5py.Dataset) -> Any:
     return value
 
 
-def read_project_settings(h5_file: h5py.Group) -> dict:
-    """read dict of project settings
+def read_project_settings(h5_file: h5py.Group) -> dict[str, Any]:
+    """Read the project settings stored in a training file.
 
     Args:
-        h5_file: open h5 file to read settings from
+        h5_file: Open HDF5 group holding the settings, as written by
+            :func:`write_project_settings`.
 
     Returns:
-        dictionary of all project settings
+        The project settings, with sub-groups read back as nested dicts.
     """
-    all_settings = {}
+    all_settings: dict[str, Any] = {}
     root_len = len(h5_file.name) + 1
 
-    def _walk_project_settings(name, node) -> None:
-        """read dict of project settings walker
+    def _walk_project_settings(name: str, node: h5py.Group | h5py.Dataset) -> None:
+        """Add one settings node to ``all_settings``; a callback for h5py's ``visititems``.
+
+        ``visititems`` ignores the callback's return value (a non-None one stops the
+        walk), so this mutates the enclosing ``all_settings`` dict instead. Settings
+        nest at most one level deep.
 
         Args:
-            name: root where node is located
-            node: name of node currently visiting
-
-        meant to be used with h5py's visititems
-        this walk can't use return/yield, so we mutate the enclosing
-        ``all_settings`` dict on each visit instead of returning anything
-        settings can only be a max of 1 deep
+            name: Path of the node relative to the settings group.
+            node: The group or dataset being visited.
         """
         fullname = node.name[root_len:]
         if isinstance(node, h5py.Dataset):
@@ -657,7 +657,7 @@ def read_multiclass_training_data(
         features["class_names"] = class_names
         features["behavior_names"] = class_names[1:]
 
-        labels_by_behavior: dict[str, np.ndarray] = {}
+        labels_by_behavior: dict[str, npt.NDArray[np.generic]] = {}
         for i, name in enumerate(class_names):
             labels_by_behavior[name] = in_h5[f"labels/{i}"][:]
         features["labels_by_behavior"] = labels_by_behavior

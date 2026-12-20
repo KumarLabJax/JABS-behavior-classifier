@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import h5py
@@ -107,3 +108,9 @@ def test_tagged_setting_with_invalid_json_names_the_dataset(tmp_path: Path) -> N
 def test_list_element_types_round_trip(tmp_path: Path, value: list[Any]) -> None:
     """Lists of assorted JSON-compatible element types round-trip."""
     assert _round_trip(tmp_path, {"setting": value})["setting"] == value
+
+
+def test_nested_mapping_settings_round_trip(tmp_path: Path) -> None:
+    """A settings sub-group given as a non-dict mapping is written as a sub-group too."""
+    settings = {"static_objects": MappingProxyType({"lixit": True})}
+    assert _round_trip(tmp_path, settings) == {"static_objects": {"lixit": True}}
