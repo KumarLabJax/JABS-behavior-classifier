@@ -380,3 +380,53 @@ def test_non_integer_format_version_is_refused(tmp_path: Path, kind: str) -> Non
 
     with pytest.raises(TrainingFileFormatError, match="does not recognize"):
         read(out)
+
+
+def test_export_with_no_labeled_rows_reads_back(tmp_path: Path) -> None:
+    """A file with no rows (no labels yet) writes and reads back as empty."""
+    out = tmp_path / "t.h5"
+    write_training_data(
+        out,
+        behavior="Walk",
+        per_frame={},
+        window={},
+        labels=np.array([], dtype=np.int8),
+        groups=np.array([], dtype=np.int32),
+        group_mapping={},
+        settings={"window_size": 5},
+        capabilities=frozenset(),
+        classifier_type=ClassifierType.RANDOM_FOREST,
+        training_seed=_SEED,
+        feature_version=_FEATURE_VERSION,
+        app_version=_APP_VERSION,
+    )
+
+    features, group_mapping = read_training_data(out)
+
+    assert features["per_frame"] == {}
+    assert features["window"] == {}
+    assert features["labels"].size == 0
+    assert group_mapping == {}
+
+
+def test_training_seed_reads_back_as_int(tmp_path: Path) -> None:
+    """Both readers return the training seed as a Python int, not a NumPy scalar."""
+    binary, _ = read_training_data(
+        _write_binary(tmp_path / "b.h5", {0: {"video": "a.mp4", "identity": 0}})
+    )
+    multiclass, _ = read_multiclass_training_data(_write_multiclass(tmp_path / "m.h5"))
+
+    assert type(binary["training_seed"]) is int
+    assert type(multiclass["training_seed"]) is int
+
+
+def test_failed_write_leaves_existing_file_unchanged(tmp_path: Path) -> None:
+    """A write that fails partway leaves the earlier file in place and no temporary file."""
+    out = _write_binary(tmp_path / "t.h5", {0: {"video": "a.mp4", "identity": 0}})
+    before = out.read_bytes()
+
+    with pytest.raises(TypeError):
+        _write_binary(out, {0: {"video": "a.mp4", "identity": 0}}, settings={"bad": object()})
+
+    assert out.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [out]
