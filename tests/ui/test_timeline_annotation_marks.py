@@ -119,6 +119,34 @@ def _left_click(widget: QWidget, x: float, y: float) -> QMouseEvent:
     return event
 
 
+def _left_release(widget: QWidget, x: float, y: float) -> QMouseEvent:
+    pos = QPointF(x, y)
+    event = QMouseEvent(
+        QEvent.Type.MouseButtonRelease,
+        pos,
+        widget.mapToGlobal(pos),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    widget.mouseReleaseEvent(event)
+    return event
+
+
+def _left_double_click(widget: QWidget, x: float, y: float) -> QMouseEvent:
+    pos = QPointF(x, y)
+    event = QMouseEvent(
+        QEvent.Type.MouseButtonDblClick,
+        pos,
+        widget.mapToGlobal(pos),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    widget.mouseDoubleClickEvent(event)
+    return event
+
+
 class TestAnnotationMarksHelpers:
     """Unit tests for annotation mark extraction, geometry, and hit-testing."""
 
@@ -275,16 +303,37 @@ class TestLabelDetailBarTicksAndMarks:
 
             clicked: list[dict] = []
             bar.annotation_clicked.connect(clicked.append)
+            seeks: list[int] = []
+            bar.frame_seek_requested.connect(seeks.append)
 
-            # Click inside the top stripe -> emits and accepts event
-            ev_hit = _left_click(bar, 190.0, 3.0)
-            assert ev_hit.isAccepted()
+            # Single-click inside top stripe queues emission until double-click window elapses
+            _left_click(bar, 190.0, 3.0)
+            _left_release(bar, 190.0, 3.0)
+            assert bar._annotation_click_timer.isActive()
+            bar._emit_pending_annotation_click()
             assert len(clicked) == 1
             assert clicked[0]["tag"] == "shake"
             assert clicked[0]["id"] == "id-animal-0"
 
-            # Click below the top stripe -> does not emit annotation_clicked
+            # Double-clicking over the same mark cancels the pending annotation click and seeks
+            _left_click(bar, 190.0, 3.0)
+            _left_release(bar, 190.0, 3.0)
+            assert bar._annotation_click_timer.isActive()
+            _left_double_click(bar, 190.0, 3.0)
+            assert not bar._annotation_click_timer.isActive()
+            assert len(clicked) == 1
+            assert len(seeks) == 1
+
+            # Compact bar restricts hit band to painted top stripe (y <= 4)
+            bar.compact = True
+            assert bar._hit_test_annotation(190.0, 3.0) is not None
+            assert bar._hit_test_annotation(190.0, 6.0) is None
+            bar.compact = False
+
+            # Click below the top stripe -> does not queue annotation_clicked
             _left_click(bar, 190.0, 22.0)
+            _left_release(bar, 190.0, 22.0)
+            assert not bar._annotation_click_timer.isActive()
             assert len(clicked) == 1
 
             # Hovering sets pointing cursor; leaveEvent resets cursor cleanly
@@ -420,8 +469,10 @@ class TestVideoAnnotationStripAndTimelineIntegration:
         finally:
             strip.close()
 
-    def test_clicking_inactive_animal_mark_in_all_mode_does_not_switch_identity(self) -> None:
-        """Clicking a mark on an inactive animal row in ALL mode opens details without switching."""
+    def test_clicking_inactive_animal_mark_in_all_mode_keeps_row_activation_and_double_click_seek(
+        self,
+    ) -> None:
+        """Press on an inactive animal mark still lets ALL-mode activation and double-click seek work."""
         timeline = BehaviorTimelineWidget()
         try:
             timeline.resize(500, 300)
@@ -434,18 +485,29 @@ class TestVideoAnnotationStripAndTimelineIntegration:
             timeline.set_timeline_annotations(_sample_annotations())
             timeline.show()
 
-            selected_identities: list[int] = []
             clicked_marks: list[dict] = []
-            timeline.identity_selected.connect(selected_identities.append)
+            seeks: list[int] = []
             timeline.annotation_clicked.connect(clicked_marks.append)
+            timeline.frame_seek_requested.connect(seeks.append)
 
             bar1 = timeline._label_overview_widgets[1].detail_bar
             center_x = bar1.width() / 2.0
+            # Press is not consumed, allowing BehaviorTimelineWidget.eventFilter to activate the row
             ev = _left_click(bar1, center_x, 3.0)
-            assert ev.isAccepted()
+            assert not ev.isAccepted()
+            _left_release(bar1, center_x, 3.0)
+            assert bar1._annotation_click_timer.isActive()
+            bar1._emit_pending_annotation_click()
             assert len(clicked_marks) == 1
             assert clicked_marks[0]["tag"] == "point"
-            assert selected_identities == []
+
+            # Double-clicking over the mark cancels the annotation click and seeks instead
+            _left_click(bar1, center_x, 3.0)
+            _left_release(bar1, center_x, 3.0)
+            _left_double_click(bar1, center_x, 3.0)
+            assert not bar1._annotation_click_timer.isActive()
+            assert len(clicked_marks) == 1
+            assert len(seeks) == 1
         finally:
             timeline.close()
 
@@ -465,6 +527,29 @@ class TestAnnotationInfoDialogClickableTags:
         assert '<a href="tag:sick">#sick</a>-' in rendered
         assert '<a href="tag:ok_tag">#ok_tag</a>' in rendered
         assert "<br>" in rendered
+        # Non-string descriptions (e.g. externally written JSON numbers/lists) do not raise TypeError
+        assert format_description_with_hashtag_links(5) == "5"
+        assert format_description_with_hashtag_links(0) == "0"
+        assert format_description_with_hashtag_links(["a<b"]) == "[&#x27;a&lt;b&#x27;]"
+        assert format_description_with_hashtag_links(None) == ""
+
+    def test_annotation_info_dialog_handles_non_string_description(self) -> None:
+        """AnnotationInfoDialog opens cleanly when external JSON stores a non-string description."""
+        dialog = AnnotationInfoDialog(
+            {
+                "start": 10,
+                "end": 20,
+                "tag": "glare",
+                "color": "#0055ff",
+                "description": 5,
+                "identity": None,
+            }
+        )
+        try:
+            label_texts = [lbl.text() for lbl in dialog.findChildren(QLabel)]
+            assert "5" in label_texts
+        finally:
+            dialog.close()
 
     def test_clicking_tag_link_emits_signal_searches_and_closes(self) -> None:
         """Activating a tag link emits tag_search_requested, triggers search, and closes dialog."""

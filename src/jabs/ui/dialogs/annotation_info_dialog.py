@@ -41,12 +41,13 @@ def _tag_link_html(tag: str, display_text: str) -> str:
     return f'<a href="{href}">{html.escape(display_text)}</a>'
 
 
-def format_description_with_hashtag_links(description: str | None) -> str:
+def format_description_with_hashtag_links(description: object) -> str:
     """Render plain description text as HTML with valid inline ``#hashtags`` linked.
 
     Uses :func:`jabs.project.timeline_annotations.iter_hashtag_spans` as the single
     source of truth for token boundaries and validation; all surrounding prose is
-    HTML-escaped.
+    HTML-escaped. Non-string values (e.g. numbers from externally written JSON) are
+    safely coerced to escaped plain text.
 
     Args:
         description: Optional free-text annotation description.
@@ -54,8 +55,10 @@ def format_description_with_hashtag_links(description: str | None) -> str:
     Returns:
         HTML string safe for ``QLabel`` rich-text display.
     """
-    if not description:
+    if description is None or description == "":
         return ""
+    if not isinstance(description, str):
+        return html.escape(str(description))
     normalized = unicodedata.normalize("NFC", description)
     parts: list[str] = []
     cursor = 0
@@ -70,11 +73,12 @@ def format_description_with_hashtag_links(description: str | None) -> str:
 def _collect_extra_tags(
     annotation_data: Mapping[str, Any],
     primary_tag: str,
-    description_text: str,
+    description_text: object,
 ) -> list[str]:
     """Return valid clickable tags from ``hashtags``/``extras`` not in header or description."""
     shown_tags = {primary_tag.lower()} if primary_tag else set()
-    shown_tags.update(extract_hashtags(description_text))
+    if isinstance(description_text, str):
+        shown_tags.update(extract_hashtags(description_text))
 
     raw_sources: list[object] = []
     top_hashtags = annotation_data.get("hashtags")
@@ -155,8 +159,8 @@ class AnnotationInfoDialog(QDialog):
         form.addRow("Color:", color_row_widget)
 
         # description (with clickable inline #hashtags)
-        description_text = annotation_data.get("description") or ""
-        description_label = QLabel(format_description_with_hashtag_links(description_text))
+        raw_description = annotation_data.get("description")
+        description_label = QLabel(format_description_with_hashtag_links(raw_description))
         description_label.setTextFormat(Qt.TextFormat.RichText)
         description_label.setOpenExternalLinks(False)
         description_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -164,7 +168,7 @@ class AnnotationInfoDialog(QDialog):
         description_label.linkActivated.connect(self._on_tag_link_activated)
         form.addRow("Description:", description_label)
 
-        extra_tags = _collect_extra_tags(annotation_data, primary_tag, description_text)
+        extra_tags = _collect_extra_tags(annotation_data, primary_tag, raw_description)
         if extra_tags:
             tags_html = " ".join(_tag_link_html(t, f"#{t}") for t in extra_tags)
             tags_label = QLabel(tags_html)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import numpy.typing as npt
-from PySide6.QtCore import QEvent, QSize, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -12,7 +12,7 @@ from PySide6.QtGui import (
     QPen,
     QResizeEvent,
 )
-from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
+from PySide6.QtWidgets import QApplication, QSizePolicy, QToolTip, QWidget
 
 from jabs.behavior_search import SearchHit
 
@@ -99,6 +99,10 @@ class LabelDetailBar(QWidget):
         # search results and timeline annotations to render in the bar
         self._search_results: list[SearchHit] = []
         self._annotations: list[AnnotationMark] = []
+        self._pending_annotation_click: dict | None = None
+        self._annotation_click_timer = QTimer(self)
+        self._annotation_click_timer.setSingleShot(True)
+        self._annotation_click_timer.timeout.connect(self._emit_pending_annotation_click)
 
         self._bar_height = self._BAR_HEIGHT_COMPACT if compact else self._BAR_HEIGHT
 
@@ -185,7 +189,11 @@ class LabelDetailBar(QWidget):
         )
 
     def _hit_test_annotation(self, x: float, y: float) -> AnnotationMark | None:
-        """Return the annotation mark at widget coordinates ``(x, y)``, or ``None``."""
+        """Return the annotation mark at widget coordinates ``(x, y)``, or ``None``.
+
+        Restricts the hit band to the painted stripe (plus the start-edge pin in
+        non-compact mode) so the rest of the bar remains unobstructed.
+        """
         if not self._annotations or self._num_frames <= 0 or self._window_frames_total <= 0:
             return None
         widget_width = self.size().width()
@@ -193,7 +201,7 @@ class LabelDetailBar(QWidget):
             return None
         frame_width = widget_width / self._window_frames_total
         window_start = self._current_frame - self._window_size
-        hit_y_max = float(min(9, max(6, self._bar_height // 2)))
+        hit_y_max = 4.0 if self._compact else 7.0
         return hit_test_detail_marks(
             x,
             y,
@@ -204,6 +212,18 @@ class LabelDetailBar(QWidget):
             hit_y_min=0.0,
             hit_y_max=hit_y_max,
         )
+
+    def _cancel_pending_annotation_click(self) -> None:
+        """Cancel any queued single-click annotation emission."""
+        self._annotation_click_timer.stop()
+        self._pending_annotation_click = None
+
+    def _emit_pending_annotation_click(self) -> None:
+        """Emit the queued annotation click once the double-click window elapses."""
+        payload = self._pending_annotation_click
+        self._pending_annotation_click = None
+        if payload is not None:
+            self.annotation_clicked.emit(payload)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         """Show a pointing cursor and hover tooltip when over an annotation mark."""
@@ -227,18 +247,30 @@ class LabelDetailBar(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        """Open annotation details when left-clicking a comment mark on the top edge."""
+        """Queue an annotation click on press without blocking row activation or double-click seek."""
+        self._cancel_pending_annotation_click()
         if event.button() == Qt.MouseButton.LeftButton and self._annotations:
             pos = event.position()
             mark = self._hit_test_annotation(pos.x(), pos.y())
             if mark is not None:
-                self.annotation_clicked.emit(dict(mark.data))
-                event.accept()
-                return
+                self._pending_annotation_click = dict(mark.data)
         super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        """Start the single-click timer on release so a following double-click can cancel it."""
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._pending_annotation_click is not None
+        ):
+            if self.rect().contains(event.position().toPoint()):
+                self._annotation_click_timer.start(QApplication.doubleClickInterval())
+            else:
+                self._pending_annotation_click = None
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """Seek to the clicked frame when double-clicking with the left mouse button."""
+        self._cancel_pending_annotation_click()
         if event.button() == Qt.MouseButton.LeftButton:
             frame = self.frame_at_x(event.position().x())
             if frame is not None:
@@ -451,6 +483,7 @@ class LabelDetailBar(QWidget):
         Args:
             marks: Normalized :class:`AnnotationMark` entries for this track.
         """
+        self._cancel_pending_annotation_click()
         self._annotations = list(marks)
         if not self._annotations:
             self.unsetCursor()
@@ -520,6 +553,7 @@ class LabelDetailBar(QWidget):
 
         Clears all internal attributes such as labels and identity mask and then triggers a repaint.
         """
+        self._cancel_pending_annotation_click()
         self._labels = None
         self._identity_mask = None
         self._selection_start = None
