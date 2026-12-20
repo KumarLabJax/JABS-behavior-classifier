@@ -25,12 +25,17 @@ from ui_continuum_fixtures import (
 
 from jabs.bale.clustering_and_embedding import compute_clustering_and_embedding
 from jabs.bale.models import BaleReport, BoutRecord
-from jabs.bale.relabel_guard import BatchEditSnapshot, CVGroupImpact, UndoConflictError
+from jabs.bale.relabel_guard import (
+    BatchEditSnapshot,
+    CVGroupImpact,
+    UndoConflictError,
+    _binary_baseline,
+)
 from jabs.bale.tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
 from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort, ContinuumSelectionResult
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.project import Project
+from jabs.project import Project, VideoLabels
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -2173,3 +2178,153 @@ def test_relabel_controller_binary_old_beh_and_empty_batch_no_broadcast(
         assert broadcast_calls == 0
     finally:
         parent.close()
+
+
+def test_relabel_controller_invalidates_on_exclusion_and_behavior_change() -> None:
+    """Changing video exclusions or behavior list invalidates cached CV counts automatically."""
+    ensure_qapp()
+    calls = {"counts": 0}
+    state: dict[str, object] = {
+        "excluded": set(),
+        "behaviors": ["Walk"],
+    }
+
+    class _Sm:
+        classifier_mode = ClassifierMode.MULTICLASS
+        cv_grouping_strategy = None
+        cv_grouping_regex = None
+
+        @property
+        def behavior_names(self) -> list[str]:
+            """Return mutable behavior list."""
+            return list(cast(list[str], state["behaviors"]))
+
+        def is_video_excluded(self, vid: str) -> bool:
+            """Return whether ``vid`` is currently excluded."""
+            return vid in cast(set[str], state["excluded"])
+
+    class _Proj:
+        settings_manager = _Sm()
+        video_manager = SimpleNamespace(videos=["v1.mp4", "v2.mp4"])
+
+        def counts(self, beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+            """Return synthetic fragmented counts per behavior."""
+            calls["counts"] += 1
+            if beh == "Run":
+                return {"v1.mp4": {0: {"fragmented_frame_counts": (25, 0)}}}
+            return {
+                "v1.mp4": {0: {"fragmented_frame_counts": (10, 5)}},
+                "v2.mp4": {0: {"fragmented_frame_counts": (8, 4)}},
+            }
+
+    proj = _Proj()
+    ctrl = RelabelController(cast(Project, proj), target_behavior="Walk")
+
+    # Fill multi-class cache
+    mc1 = ctrl._get_mc_counts_cache()
+    assert mc1 is not None
+    assert set(mc1) == {MULTICLASS_NONE_BEHAVIOR, "Walk"}
+    assert "v2.mp4" in mc1["Walk"]
+    initial_calls = calls["counts"]
+
+    # Repeated call hits cache
+    assert ctrl._get_mc_counts_cache() is mc1
+    assert calls["counts"] == initial_calls
+
+    # Excluding v2.mp4 invalidates cache on next lookup
+    cast(set[str], state["excluded"]).add("v2.mp4")
+    mc2 = ctrl._get_mc_counts_cache()
+    assert mc2 is not None and mc2 is not mc1
+    assert "v2.mp4" not in mc2["Walk"]
+    calls_after_excl = calls["counts"]
+
+    # Re-including v2.mp4 invalidates cache and reloads v2.mp4
+    cast(set[str], state["excluded"]).discard("v2.mp4")
+    mc3 = ctrl._get_mc_counts_cache()
+    assert mc3 is not None and calls["counts"] > calls_after_excl
+    assert "v2.mp4" in mc3["Walk"]
+
+    # Adding a new behavior invalidates cache so it is loaded instead of counted as 0
+    cast(list[str], state["behaviors"]).append("Run")
+    mc4 = ctrl._get_mc_counts_cache()
+    assert mc4 is not None and "Run" in mc4
+    assert mc4["Run"]["v1.mp4"][0]["fragmented_frame_counts"] == (25, 0)
+
+    # _binary_baseline also filters out excluded videos from precomputed_track_counts
+    cast(set[str], state["excluded"]).add("v2.mp4")
+    bin_base = _binary_baseline(
+        cast(Project, proj),
+        "Walk",
+        {("v1.mp4", 0): (25, 25), ("v2.mp4", 0): (25, 25)},
+    )
+    assert ("v1.mp4", 0) in bin_base.track_counts
+    assert ("v2.mp4", 0) not in bin_base.track_counts
+    assert bin_base.groups == 1
+
+
+def test_bv_invalidates_cache_on_external_sync_but_ignores_own_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real CentralWidget.sync_external_video_labels invalidates BV caches except on self-sync."""
+    ensure_qapp()
+    proj = StubProject()
+
+    class _SyncCW(QtCore.QObject):
+        labels_modified = QtCore.Signal()
+        external_labels_synced = QtCore.Signal(str)
+
+        def __init__(self) -> None:
+            """Initialize minimal attributes used by CentralWidget.sync_external_video_labels."""
+            super().__init__()
+            self._project = proj
+            self._loaded_video = None
+            self._counts = None
+            self._none_counts = None
+
+        def set_train_button_enabled_state(self) -> None:
+            """No-op Train button update for offscreen test."""
+
+        def sync_external_video_labels(
+            self, video_name: str, updated_labels: object = None
+        ) -> None:
+            """Invoke the real CentralWidget.sync_external_video_labels implementation."""
+            CentralWidget.sync_external_video_labels(
+                cast("CentralWidget", self), video_name, cast("VideoLabels | None", updated_labels)
+            )
+
+    cohort, buffers = make_fake_cohort_and_buffers()
+    _patch_workers(monkeypatch, cohort, buffers)
+    cw = _SyncCW()
+    dlg = BoutContinuumDialog(cast(Project, proj), central_widget=cast("CentralWidget", cw))
+    cohort_invalidations = 0
+    orig_invalidate_cohort = dlg._coordinator.invalidate_cohort_cache
+
+    def _spy_invalidate_cohort(*, cancel_inflight: bool = True) -> None:
+        """Count coordinator cohort-cache invalidations."""
+        nonlocal cohort_invalidations
+        cohort_invalidations += 1
+        orig_invalidate_cohort(cancel_inflight=cancel_inflight)
+
+    monkeypatch.setattr(dlg._coordinator, "invalidate_cohort_cache", _spy_invalidate_cohort)
+    try:
+        QtWidgets.QApplication.processEvents()
+        # Seed both binary and multi-class caches
+        dlg._relabel_ctrl._binary_counts_cache["HTR"] = {("v1.mp4", 0): (10, 5)}
+        dlg._relabel_ctrl._mc_counts_cache = {"HTR": {}}
+        dlg._controls_bar.set_refresh_visible(False)
+
+        # BV's own _sync_central_video_labels suppresses self-echo
+        dlg._relabel_ctrl._sync_central_video_labels("v1.mp4", cast(object, SimpleNamespace()))
+        assert "HTR" in dlg._relabel_ctrl._binary_counts_cache
+        assert dlg._relabel_ctrl._mc_counts_cache is not None
+        assert cohort_invalidations == 0
+        assert dlg._controls_bar.is_refresh_visible() is False
+
+        # External save (e.g., BALE calling real sync_external_video_labels) invalidates all
+        cw.sync_external_video_labels("v1.mp4")
+        assert dlg._relabel_ctrl._binary_counts_cache == {}
+        assert dlg._relabel_ctrl._mc_counts_cache is None
+        assert cohort_invalidations == 1
+        assert dlg._controls_bar.is_refresh_visible() is True
+    finally:
+        dlg.close()

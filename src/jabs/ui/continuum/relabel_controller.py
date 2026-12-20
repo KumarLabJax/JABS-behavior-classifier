@@ -93,6 +93,9 @@ class RelabelController:
         self._deleted_bout_ids: set[int] = set()
         self._mc_counts_cache: MultiClassCounts | None = None
         self._binary_counts_cache: dict[str, dict[tuple[str, int], tuple[int, int]]] = {}
+        self._cv_cache_signature: (
+            tuple[tuple[str, ...], frozenset[str], frozenset[str], str, str] | None
+        ) = None
 
     @property
     def can_undo(self) -> bool:
@@ -113,16 +116,45 @@ class RelabelController:
         """Clear cached per-video CV group label counts."""
         self._mc_counts_cache = None
         self._binary_counts_cache.clear()
+        self._cv_cache_signature = None
+
+    def _project_cache_signature(
+        self,
+    ) -> tuple[tuple[str, ...], frozenset[str], frozenset[str], str, str]:
+        """Return a lightweight signature of project state that affects CV group counts."""
+        sm = getattr(self._project, "settings_manager", None)
+        vm = getattr(self._project, "video_manager", None)
+        videos_raw = getattr(vm, "videos", None) if vm is not None else None
+        videos = frozenset(str(v) for v in videos_raw) if videos_raw is not None else frozenset()
+        behaviors_raw = getattr(sm, "behavior_names", None) if sm is not None else None
+        behaviors = tuple(str(b) for b in behaviors_raw) if behaviors_raw is not None else ()
+        is_excluded_fn = getattr(sm, "is_video_excluded", None) if sm is not None else None
+        excluded = (
+            frozenset(v for v in videos if is_excluded_fn(v))
+            if callable(is_excluded_fn)
+            else frozenset()
+        )
+        strategy = str(getattr(sm, "cv_grouping_strategy", "") or "") if sm is not None else ""
+        regex = str(getattr(sm, "cv_grouping_regex", "") or "") if sm is not None else ""
+        return (behaviors, videos, excluded, strategy, regex)
+
+    def _ensure_cv_cache_fresh(self) -> None:
+        """Invalidate cached CV counts if behaviors, videos, exclusions, or CV grouping changed."""
+        sig = self._project_cache_signature()
+        if self._cv_cache_signature != sig:
+            self.invalidate_cv_counts_cache()
+            self._cv_cache_signature = sig
 
     def _get_mc_counts_cache(self) -> MultiClassCounts | None:
         """Lazily load and cache multi-class per-video counts once per session."""
+        self._ensure_cv_cache_fresh()
         if self._mc_counts_cache is not None:
             return self._mc_counts_cache
         if not callable(getattr(self._project, "counts", None)):
             return None
         try:
             self._mc_counts_cache = collect_multiclass_counts_by_behavior(self._project)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, KeyError, RuntimeError):
             logger.debug("Skipping multi-class CV count cache population", exc_info=True)
             return None
         return self._mc_counts_cache
@@ -131,13 +163,14 @@ class RelabelController:
         self, behavior: str
     ) -> dict[tuple[str, int], tuple[int, int]] | None:
         """Lazily load and cache binary per-track counts for ``behavior``."""
+        self._ensure_cv_cache_fresh()
         if behavior in self._binary_counts_cache:
             return self._binary_counts_cache[behavior]
         if not callable(getattr(self._project, "counts", None)):
             return None
         try:
             _, _, _, track_counts = count_dual_class_cv_groups(self._project, behavior)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, KeyError, RuntimeError):
             logger.debug("Skipping binary CV count cache population", exc_info=True)
             return None
         self._binary_counts_cache[behavior] = track_counts
@@ -340,14 +373,33 @@ class RelabelController:
             if self._suppress_self_signal is not None:
                 self._suppress_self_signal(False)
 
+    def _sync_central_video_labels(self, video_name: str, updated_labels: VideoLabels) -> None:
+        """Sync saved video labels into CentralWidget while suppressing our own signal echo."""
+        cw = self._central_widget
+        if cw is None:
+            return
+        if self._suppress_self_signal is not None:
+            self._suppress_self_signal(True)
+        try:
+            cw.sync_external_video_labels(video_name, updated_labels)
+        finally:
+            if self._suppress_self_signal is not None:
+                self._suppress_self_signal(False)
+
     def _emit_sync(self, video_name: str, updated_labels: VideoLabels) -> None:
         """Update cached CV counts, CentralWidget timeline, and companion windows."""
         self._refresh_cached_video_counts(video_name)
         cw = self._central_widget
         if cw is None:
             return
-        cw.sync_external_video_labels(video_name, updated_labels)
-        self._broadcast_labels_modified()
+        if self._suppress_self_signal is not None:
+            self._suppress_self_signal(True)
+        try:
+            cw.sync_external_video_labels(video_name, updated_labels)
+            cw.labels_modified.emit()
+        finally:
+            if self._suppress_self_signal is not None:
+                self._suppress_self_signal(False)
 
     def _confirm_cv_impact(
         self,
@@ -697,14 +749,12 @@ class RelabelController:
         ):
             return []
 
-        cw = self._central_widget
         written_videos: set[str] = set()
 
         def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
             """Refresh cached CV counts and sync CentralWidget before marking video written."""
             self._refresh_cached_video_counts(video_name)
-            if cw is not None:
-                cw.sync_external_video_labels(video_name, updated_labels)
+            self._sync_central_video_labels(video_name, updated_labels)
             written_videos.add(video_name)
 
         try:

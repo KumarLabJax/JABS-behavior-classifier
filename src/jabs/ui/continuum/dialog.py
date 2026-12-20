@@ -149,9 +149,15 @@ class BoutContinuumDialog(QtWidgets.QDialog):
         )
 
         self._labels_signal_connected = False
+        self._external_sync_signal_connected = False
         if self._central_widget is not None:
             self._central_widget.labels_modified.connect(self._on_external_labels_modified)
             self._labels_signal_connected = True
+            if hasattr(self._central_widget, "external_labels_synced"):
+                self._central_widget.external_labels_synced.connect(
+                    self._on_external_labels_synced
+                )
+                self._external_sync_signal_connected = True
 
         self._build_ui()
         self.setStyleSheet(continuum_stylesheet())
@@ -1204,6 +1210,10 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             self._coordinator.invalidate_cohort_cache()
             self._controls_bar.set_refresh_visible(True)
 
+    def _on_external_labels_synced(self, _video_name: str) -> None:
+        """Invalidate cache when a companion window saves labels via sync_external_video_labels."""
+        self._on_external_labels_modified()
+
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
         """Delegate playback, zoom, paging, undo/redo, blind calibration, and peek keys."""
         if not handle_continuum_key_press(self.focusWidget(), self._key_handlers, event):
@@ -1254,6 +1264,15 @@ class BoutContinuumDialog(QtWidgets.QDialog):
             except RuntimeError:
                 logger.debug("labels_modified already disconnected during close")
             self._labels_signal_connected = False
+
+        if self._external_sync_signal_connected and self._central_widget is not None:
+            try:
+                self._central_widget.external_labels_synced.disconnect(
+                    self._on_external_labels_synced
+                )
+            except RuntimeError:
+                logger.debug("external_labels_synced already disconnected during close")
+            self._external_sync_signal_connected = False
 
         self._buffers_by_slot.clear()
         self._ext_id_cache.clear()

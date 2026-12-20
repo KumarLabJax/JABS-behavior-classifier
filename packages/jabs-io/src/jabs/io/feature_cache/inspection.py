@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import numbers
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +61,8 @@ class IdentityCacheInfo:
         per_frame_present: Whether per-frame features are present. A cache
             missing them is incomplete and will be recomputed on next use.
         size_bytes: Total size on disk of all files in the cache directory.
+        converter_revision: Legacy pose converter revision recorded in cache
+            metadata, or ``None`` if absent or unified.
     """
 
     directory: Path
@@ -72,6 +75,7 @@ class IdentityCacheInfo:
     window_sizes: frozenset[int]
     per_frame_present: bool
     size_bytes: int
+    converter_revision: int | None = None
 
 
 def inspect_identity_cache(identity_dir: Path) -> IdentityCacheInfo | None:
@@ -134,6 +138,12 @@ def _inspect_hdf5_cache(identity_dir: Path) -> IdentityCacheInfo | None:
                         if suffix.isdigit():
                             window_sizes.add(int(suffix))
             scale = f.attrs.get("distance_scale_factor", None)
+            raw_rev = f.attrs.get("converter_revision", None)
+            conv_rev = (
+                int(raw_rev)
+                if isinstance(raw_rev, numbers.Integral) and not isinstance(raw_rev, bool)
+                else None
+            )
             return IdentityCacheInfo(
                 directory=identity_dir,
                 identity=int(f.attrs["identity"]),
@@ -145,6 +155,7 @@ def _inspect_hdf5_cache(identity_dir: Path) -> IdentityCacheInfo | None:
                 window_sizes=frozenset(window_sizes),
                 per_frame_present=_HDF5_PER_FRAME_GROUP in f,
                 size_bytes=_directory_size(identity_dir),
+                converter_revision=conv_rev,
             )
     except (OSError, KeyError, TypeError, ValueError):
         logger.debug("Could not inspect HDF5 feature cache at %s", path, exc_info=True)
@@ -170,6 +181,12 @@ def _inspect_parquet_cache(identity_dir: Path) -> IdentityCacheInfo | None:
             if (identity_dir / _PARQUET_WINDOW_FILENAME_TEMPLATE.format(size=size)).exists()
         }
         scale = raw["distance_scale_factor"]
+        raw_rev = raw.get("converter_revision")
+        conv_rev = (
+            int(raw_rev)
+            if isinstance(raw_rev, numbers.Integral) and not isinstance(raw_rev, bool)
+            else None
+        )
         return IdentityCacheInfo(
             directory=identity_dir,
             identity=int(raw["identity"]),
@@ -181,6 +198,7 @@ def _inspect_parquet_cache(identity_dir: Path) -> IdentityCacheInfo | None:
             window_sizes=frozenset(window_sizes),
             per_frame_present=(identity_dir / _PARQUET_PER_FRAME_FILENAME).exists(),
             size_bytes=_directory_size(identity_dir),
+            converter_revision=conv_rev,
         )
     except (OSError, KeyError, TypeError, ValueError):
         logger.debug("Could not inspect Parquet feature cache at %s", path, exc_info=True)

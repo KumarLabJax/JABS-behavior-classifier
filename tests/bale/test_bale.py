@@ -94,6 +94,7 @@ def _write_synthetic_parquet_cache(
     feature_version: int | None = None,
     pose_hash: str = "synth_pose_hash",
     distance_scale_factor: float | None = None,
+    converter_revision: int | None = None,
 ) -> None:
     """Write `per_frame.parquet` + matching `metadata.json` via `ParquetFeatureCacheWriter`."""
     from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
@@ -118,6 +119,7 @@ def _write_synthetic_parquet_cache(
         distance_scale_factor=distance_scale_factor,
         avg_wall_length=None,
         cached_window_sizes=frozenset(),
+        converter_revision=converter_revision,
     )
     ParquetFeatureCacheWriter().write_per_frame(
         identity_dir,
@@ -4972,10 +4974,10 @@ def test_extract_bout_feature_matrix_parallel_parquet_and_cancel(
     assert st_empty == "missing"
 
 
-def test_resolve_video_cache_params_batch_parallel_cache_and_sentinel(
+def test_resolve_video_cache_params_batch_cache_and_unreadable_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Parallel hashing matches open_pose_file, reuses LRU entries, and rejects unreadable poses."""
+    """Sequential hashing matches open_pose_file, reuses LRU entries, and falls back symmetrically."""
     be.clear_bout_extractor_cache()
     src_v4 = Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5"
     src_v6 = Path(__file__).parents[1] / "data" / "sample_pose_est_v6.h5"
@@ -4989,7 +4991,7 @@ def test_resolve_video_cache_params_batch_parallel_cache_and_sentinel(
     bad_path.write_bytes(b"not a valid hdf5 file")
     pose_paths["v_bad.mp4"] = bad_path
 
-    # Seed valid Parquet cache for v_bad to confirm unreadable sentinel rejects it
+    # Seed valid Parquet cache for v_bad with a non-None legacy converter_revision
     f_dir = tmp_path / "jabs" / "features"
     bad_hash = hash_file(bad_path)
     _write_synthetic_parquet_cache(
@@ -4999,6 +5001,7 @@ def test_resolve_video_cache_params_batch_parallel_cache_and_sentinel(
         feature_version=FEATURE_VERSION,
         pose_hash=bad_hash,
         distance_scale_factor=None,
+        converter_revision=1,
     )
 
     proj = SimpleNamespace(
@@ -5021,25 +5024,22 @@ def test_resolve_video_cache_params_batch_parallel_cache_and_sentinel(
     assert sc_v6 == pytest.approx(expected_v6.cm_per_pixel)
     assert rev_v6 is not None
 
-    # Unreadable pose returns sentinel with has_pose=True and rejects existing Parquet cache
-    h_bad, sc_bad, rev_bad, has_bad = params_cm["v_bad.mp4"]
-    assert h_bad == be._UNREADABLE_POSE_SENTINEL
-    assert sc_bad is None
-    assert rev_bad is not None
-    assert has_bad is True
-    loaded_bad, status_bad = be._load_track_per_frame_array_with_status(
+    # Corrupt HDF5 under cm_units=True falls back to cached metadata (preserving converter_revision)
+    h_bad_cm, sc_bad_cm, rev_bad_cm, has_bad_cm = params_cm["v_bad.mp4"]
+    assert (h_bad_cm, sc_bad_cm, rev_bad_cm, has_bad_cm) == (None, None, None, False)
+    loaded_bad_cm, status_bad_cm = be._load_track_per_frame_array_with_status(
         tmp_path,
         "v_bad.mp4",
         0,
         use_social=False,
         use_segmentation=False,
         feature_dir=f_dir,
-        expected_pose_hash=h_bad,
-        expected_converter_revision=rev_bad,
-        validate_pose_params=has_bad,
+        expected_pose_hash=h_bad_cm,
+        expected_converter_revision=rev_bad_cm,
+        validate_pose_params=has_bad_cm,
     )
-    assert loaded_bad is None
-    assert status_bad == "stale"
+    assert loaded_bad_cm is not None
+    assert status_bad_cm == "ok"
 
     # Repeat call hits stat-validated LRU cache without re-hashing readable files
     hash_calls: list[Path] = []
@@ -5052,11 +5052,43 @@ def test_resolve_video_cache_params_batch_parallel_cache_and_sentinel(
 
     monkeypatch.setattr(be, "hash_file", _spy_hash)
     params_nocm = be._resolve_video_cache_params_batch(
-        cast(Any, proj), ["v0.mp4", "v1.mp4"], {"cm_units": False}
+        cast(Any, proj), ["v0.mp4", "v1.mp4", "v_bad.mp4"], {"cm_units": False}
     )
     assert hash_calls == []
     assert params_nocm["v0.mp4"][1] is None
     assert params_nocm["v1.mp4"][0] == h_v6
+    # Same corrupt-bytes HDF5 file under cm_units=False behaves identically (no hash_file mock)
+    assert params_nocm["v_bad.mp4"] == (None, None, None, False)
+
+    # Fresh cold-cache run on corrupt-bytes HDF5 under cm_units=False also falls back symmetrically
+    be.clear_bout_extractor_cache()
+    monkeypatch.setattr(be, "hash_file", orig_hash)
+    params_nocm_cold = be._resolve_video_cache_params_batch(
+        cast(Any, proj), ["v_bad.mp4"], {"cm_units": False}
+    )
+    assert params_nocm_cold["v_bad.mp4"] == (None, None, None, False)
+    loaded_bad_nocm, status_bad_nocm = be._load_track_per_frame_array_with_status(
+        tmp_path,
+        "v_bad.mp4",
+        0,
+        use_social=False,
+        use_segmentation=False,
+        feature_dir=f_dir,
+        expected_pose_hash=params_nocm_cold["v_bad.mp4"][0],
+        expected_converter_revision=params_nocm_cold["v_bad.mp4"][2],
+        validate_pose_params=params_nocm_cold["v_bad.mp4"][3],
+    )
+    assert loaded_bad_nocm is not None
+    assert status_bad_nocm == "ok"
+
+
+def test_build_disk_cache_params_symmetric_when_hash_missing(tmp_path: Path) -> None:
+    """Missing pose hash yields identical fallback tuple for both cm_units=True and False."""
+    pose_path = tmp_path / "missing_pose_est_v6.h5"
+    res_true = be._build_disk_cache_params(pose_path, None, None, legacy=True, cm_units=True)
+    res_false = be._build_disk_cache_params(pose_path, None, None, legacy=True, cm_units=False)
+    assert res_true == (None, None, None, False)
+    assert res_false == (None, None, None, False)
 
 
 def test_extract_bout_feature_matrix_midflight_cancel(
