@@ -6,10 +6,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
-from jabs.core.exceptions import DistanceScaleException, FeatureVersionException
+from jabs.core.exceptions import DistanceScaleException, FeatureVersionException, PoseHashException
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheReader, HDF5FeatureCacheWriter
-from jabs.pose_estimation import PoseHashException
 
 # ---------------------------------------------------------------------------
 # Test constants
