@@ -633,8 +633,13 @@ declaration.
 - **Every point of a valid `polyline` or `polygon` object is real.** Such a component marks only
   whole objects missing: its missing policy is `none`, a `mask` whose axes stop before `point`, or
   a `length` that bounds an axis before `point` (`.points`' `length` → `.counts` bounds `object`).
-  `nan` is not allowed, since a NaN can fall on a single point. A `point` component may mark
-  single points missing, as it may without `geometry`, since nothing joins them.
+  `nan` is not allowed, since a NaN can fall on a single point. Every point of a valid object is
+  also a finite number, which `validate()` checks against the values, not only the declared
+  policy: a component can declare `none` and still hold a NaN. For `.points`, the valid objects
+  are the first `.counts` of each sample; the padding after them may hold anything. Unlike vertex
+  order, this is checked, since it is one cheap pass over the values and a non-finite vertex
+  breaks every consumer of the outline. A `point` component may mark single points missing, as it
+  may without `geometry`, since nothing joins them.
 - **Vertex order is the producer's obligation.** A `polygon`'s outline does not cross itself; its
   orientation, clockwise or counterclockwise, is unspecified. Neither is validated: checking that
   every outline is simple would cost a pass over every object.
@@ -1285,6 +1290,7 @@ question, not a requirement of this revision.
 | a component that declares `geometry` has `object`, `point`, `coord` as its last three axes | error |
 | a `polyline`'s `point` axis has length at least 2, and a `polygon`'s at least 3 | error |
 | a `polyline` or `polygon` component has a missing policy of `none`, a `mask` whose axes stop before `point`, or a `length` that bounds an axis before `point` | error |
+| every point of a valid `polyline` or `polygon` object is finite; for `.points`, the valid objects are the first `.counts` of each sample | error |
 | offset datasets are `uint64`, as the encoding text requires; a float offset cannot index an array, a signed one admits negatives, and a narrower unsigned one is not the declared type | error |
 | a `mask` reference is boolean, and a `length` reference is a non-negative integer no larger than the axis it bounds | error |
 | dense segmentation's `contour_count` is a non-negative integer no larger than the `contour` axis of `jabs.segmentation.contours` — it is not a `length` reference, so the row above does not cover it | error |
@@ -1430,8 +1436,8 @@ plausible converter goes wrong:
   dataset or a dynamic object's `points` dataset, which the converter copies as it reads
   `axis_order` beside it. The detection pipeline writes legacy files until it writes this format,
   and the attribute lets a multi-point object carry its geometry through conversion. An unknown
-  value, or too few points per object for it, makes the object malformed, like any other
-  malformed object.
+  value, too few points per object for it, or a non-finite point in a valid `polyline` or
+  `polygon` object, makes the object malformed, like any other malformed object.
 
 `jabs-io`'s conformance fixtures must include real legacy files of both kinds in the table above —
 aligned and unaligned, with and without segmentation — so a fourth reimplementation has something
