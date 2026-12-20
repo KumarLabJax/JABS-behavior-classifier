@@ -16,6 +16,7 @@ from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
 from jabs.scripts.cli.behavior_table_file import read_table
 from jabs.scripts.cli.behavior_tables import (
     VideoInfo,
+    parse_start_time,
     run_behavior_tables,
     settings_from_stages,
     summary_table,
@@ -183,6 +184,41 @@ def test_tables_from_postprocessed_predictions(video_dir: Path) -> None:
     assert len(summaries) == _IDENTITIES
     assert summaries["time_behavior"].tolist() == [30] * _IDENTITIES
     assert summaries["time_no_pred"].tolist() == [10] * _IDENTITIES
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("2026-12-11T19:51:59Z", datetime(2026, 12, 11, 19, 51, 59)),
+        ("2026-12-11T19:51:59+00:00", datetime(2026, 12, 11, 19, 51, 59)),
+        ("2026-12-11T14:51:59-05:00", datetime(2026, 12, 11, 19, 51, 59)),
+        ("2026-12-12T01:21:59.500+05:30", datetime(2026, 12, 11, 19, 51, 59, 500000)),
+    ],
+    ids=["z", "utc-offset", "negative-offset", "fractional-and-half-hour"],
+)
+def test_parse_start_time(value: str, expected: datetime) -> None:
+    """A start time with an offset is converted to UTC, without time zone."""
+    assert parse_start_time(value) == expected
+
+
+@pytest.mark.parametrize("value", ["2026-12-11T19:51:59", "not a time", ""], ids=str)
+def test_parse_start_time_rejects(value: str) -> None:
+    """A time without an offset, or not ISO 8601, is refused."""
+    with pytest.raises(ValueError):
+        parse_start_time(value)
+
+
+def test_start_time_overrides_video_name(video_dir: Path) -> None:
+    """--start-time replaces the name's start time in both tables; exp_prefix is unchanged."""
+    run_behavior_tables(
+        video_dir / f"{_VIDEO}_behavior.h5", start_time=datetime(2026, 12, 11, 19, 51, 59)
+    )
+
+    _, bouts = read_table(video_dir / f"{_VIDEO}_grooming_bouts.csv")
+    _, summaries = read_table(video_dir / f"{_VIDEO}_grooming_summaries.csv")
+    assert set(bouts["time"]) == {"2026-12-11 19:51:59"}
+    assert set(summaries["time"]) == {"2026-12-11 19:51:59"}
+    assert set(bouts["exp_prefix"]) == {"LL1_"}
 
 
 def test_summary_table_bins_and_times() -> None:
@@ -421,3 +457,37 @@ def test_command_rejects_config_with_raw(video_dir: Path, tmp_path: Path) -> Non
 
     assert result.exit_code != 0
     assert "cannot be used together" in result.output
+
+
+def test_command_start_time(video_dir: Path) -> None:
+    """--start-time on the command line reaches the tables in UTC."""
+    result = CliRunner().invoke(
+        cli,
+        [
+            "behavior-tables",
+            str(video_dir / f"{_VIDEO}_behavior.h5"),
+            "--start-time",
+            "2026-12-11T14:51:59-05:00",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    _, bouts = read_table(video_dir / f"{_VIDEO}_grooming_bouts.csv")
+    assert set(bouts["time"]) == {"2026-12-11 19:51:59"}
+
+
+def test_command_rejects_start_time_without_offset(video_dir: Path) -> None:
+    """A start time without an offset is a usage error, and no tables are written."""
+    result = CliRunner().invoke(
+        cli,
+        [
+            "behavior-tables",
+            str(video_dir / f"{_VIDEO}_behavior.h5"),
+            "--start-time",
+            "2026-12-11T19:51:59",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "--start-time" in result.output
+    assert not list(video_dir.glob("*.csv"))

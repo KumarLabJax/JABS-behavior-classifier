@@ -91,6 +91,29 @@ def test_merge_refuses_different_columns(tmp_path: Path) -> None:
         merge_tables(expand_table_paths([tmp_path]))
 
 
+def test_merge_accepts_different_start_times(tmp_path: Path) -> None:
+    """Videos recorded at different times merge: the start time is not in the header."""
+    write_table(
+        tmp_path / "a_grooming_bouts.csv",
+        _SETTINGS,
+        _bouts("a").assign(time="2026-12-11 19:51:59"),
+    )
+    write_table(
+        tmp_path / "b_grooming_bouts.csv",
+        _SETTINGS,
+        _bouts("b").assign(time="1970-01-01 00:00:00"),
+    )
+
+    merged = merge_tables(expand_table_paths([tmp_path]))
+
+    assert merged[("grooming", TableKind.BOUTS)][1]["time"].tolist() == [
+        "2026-12-11 19:51:59",
+        "2026-12-11 19:51:59",
+        "1970-01-01 00:00:00",
+        "1970-01-01 00:00:00",
+    ]
+
+
 def test_merge_rejects_non_table(tmp_path: Path) -> None:
     """A file that is not a behavior table is an error."""
     path = tmp_path / "x_bouts.csv"

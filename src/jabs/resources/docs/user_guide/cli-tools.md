@@ -804,6 +804,7 @@ jabs-cli behavior-tables PREDICTION_FILE \
     [--config CONFIG_FILE] \
     [--behavior BEHAVIOR] \
     [--bin-size MINUTES] \
+    [--start-time TIME] \
     [--out-dir OUT_DIR] \
     [--out-prefix PREFIX]
 ```
@@ -826,6 +827,9 @@ jabs-cli behavior-tables PREDICTION_FILE \
 - `--raw-predictions`: Use the classifier's predictions, not the postprocessed ones.
   Cannot be combined with `--config`.
 - `--bin-size MINUTES`: Length of the summary table's time bins (default 5).
+- `--start-time TIME`: The recording start time, in ISO 8601 with a UTC offset or
+  `Z`, such as `2026-12-11T19:51:59Z`. It is converted to UTC and overrides the
+  timestamp in the video name.
 - `--out-dir OUT_DIR`: Where to write the tables. By default, the prediction file's
   directory.
 - `--out-prefix PREFIX`: Table file name prefix. By default, the video name.
@@ -859,7 +863,9 @@ are unknown (no `--config`).
 The video name gives two columns, as in JABS-postprocess: a name holding a
 `YYYY-MM-DD_HH-MM-SS` recording time is split there, into `exp_prefix` (the part
 before it) and the start time; a name without one is its own `exp_prefix`, with a
-start time of 1970-01-01 00:00:00.
+start time of 1970-01-01 00:00:00. `--start-time` replaces the start time but not
+`exp_prefix`. A start time from `--start-time` is in UTC; one from the video name is
+in whatever clock the recorder used.
 
 ### Bout table columns
 

@@ -18,6 +18,10 @@ the Parquet feature cache jabs-cli compute-features writes there
 (<feature-dir>/<video>/<identity>/). Distances are in cm when the pose file
 has a pixel-to-cm scale, otherwise in pixels.
 
+The tables' time column counts from the recording start: --start-time when
+given (converted to UTC), else a YYYY-MM-DD_HH-MM-SS timestamp in the video
+name (in the recorder's clock), else 1970-01-01 00:00:00.
+
 Merge the tables of many videos with jabs-cli merge-behavior-tables.
 """
 
@@ -26,8 +30,8 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +122,29 @@ class VideoInfo:
         if match is None:
             return cls(video_name, video_name, _NO_TIMESTAMP)
         return cls(video_name, video_name[: match.start()], start_time)
+
+
+def parse_start_time(value: str) -> datetime:
+    """Parse an ISO 8601 recording start time with a UTC offset, as UTC.
+
+    Args:
+        value: Time such as ``2026-12-11T19:51:59Z`` or
+            ``2026-12-11T14:51:59-05:00``.
+
+    Returns:
+        The time in UTC, without time zone.
+
+    Raises:
+        ValueError: If ``value`` is not ISO 8601 or has no offset.
+    """
+    text = value.strip()
+    # datetime.fromisoformat accepts a "Z" suffix only from Python 3.11
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        raise ValueError(f"start time {value!r} has no UTC offset or 'Z'")
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def settings_from_stages(behavior: str, stages: Sequence[dict[str, Any]] | None) -> TableSettings:
@@ -376,6 +403,7 @@ def run_behavior_tables(
     behavior: str | None = None,
     raw: bool = False,
     bin_minutes: int = 5,
+    start_time: datetime | None = None,
     out_dir: Path | None = None,
     out_prefix: str | None = None,
     overwrite: bool = False,
@@ -395,6 +423,8 @@ def run_behavior_tables(
             ``config``, or else in ``prediction_file``.
         raw: Table the classifier's predictions, not the postprocessed ones.
         bin_minutes: Length of the summary table's bins, in minutes.
+        start_time: Recording start time, overriding the one in the video
+            name; None to use the video name's.
         out_dir: Directory to write to; by default ``prediction_file``'s.
         out_prefix: Table file name prefix; by default the video name.
         overwrite: Replace existing tables.
@@ -429,6 +459,8 @@ def run_behavior_tables(
 
     pose_path = _resolve_pose_file(prediction_file, pose_file)
     video = VideoInfo.from_video_name(pose_file_stem(pose_path))
+    if start_time is not None:
+        video = replace(video, start_time=start_time)
     out_dir = out_dir if out_dir is not None else prediction_file.parent
     prefix = out_prefix if out_prefix is not None else video.video_name
     paths = {
@@ -545,6 +577,14 @@ def run_behavior_tables(
     help="Length of the summary table's time bins, in minutes.",
 )
 @click.option(
+    "--start-time",
+    default=None,
+    help=(
+        "Recording start time, ISO 8601 with a UTC offset or Z (e.g. 2026-12-11T19:51:59Z). "
+        "Written in UTC; overrides the timestamp in the video name."
+    ),
+)
+@click.option(
     "--out-dir",
     type=click.Path(file_okay=False, path_type=Path),
     default=None,
@@ -564,11 +604,16 @@ def behavior_tables_command(
     behavior: str | None,
     raw_predictions: bool,
     bin_minutes: int,
+    start_time: str | None,
     out_dir: Path | None,
     out_prefix: str | None,
     overwrite: bool,
 ) -> None:
     """Write bout and binned summary tables of one video's behavior predictions."""
+    try:
+        start = parse_start_time(start_time) if start_time is not None else None
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--start-time") from exc
     config = load_config_file(config_file) if config_file is not None else None
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -580,6 +625,7 @@ def behavior_tables_command(
         behavior=behavior,
         raw=raw_predictions,
         bin_minutes=bin_minutes,
+        start_time=start,
         out_dir=out_dir,
         out_prefix=out_prefix,
         overwrite=overwrite,
