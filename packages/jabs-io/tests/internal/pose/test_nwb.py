@@ -1051,7 +1051,7 @@ def test_session_start_time_written_to_nwb(tmp_path, adapter):
     """session_start_time kwarg is written to NWBFile.session_start_time."""
     path = tmp_path / "pose_time.nwb"
     data = _make_pose_data()
-    session_time = datetime.datetime(2024, 3, 15, 10, 30, 0, tzinfo=datetime.timezone.utc)
+    session_time = datetime.datetime(2024, 3, 15, 10, 30, 0, tzinfo=datetime.UTC)
 
     adapter.write(data, path, multisubject=True, session_start_time=session_time)
 

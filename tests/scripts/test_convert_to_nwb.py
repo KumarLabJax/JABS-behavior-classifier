@@ -31,7 +31,7 @@ from jabs.scripts.cli.dandi_subject_metadata import validate_subjects
 def test_parse_utc_offset():
     """Test parsing a UTC offset datetime string."""
     dt = _parse_session_start_time("2024-03-15T10:30:00+00:00")
-    assert dt == datetime.datetime(2024, 3, 15, 10, 30, 0, tzinfo=datetime.timezone.utc)
+    assert dt == datetime.datetime(2024, 3, 15, 10, 30, 0, tzinfo=datetime.UTC)
 
 
 def test_parse_negative_offset():
@@ -44,7 +44,7 @@ def test_parse_negative_offset():
 def test_parse_z_suffix():
     """Test parsing a datetime string with 'Z' suffix (UTC)."""
     dt = _parse_session_start_time("2024-03-15T10:30:00Z")
-    assert dt.tzinfo == datetime.timezone.utc
+    assert dt.tzinfo == datetime.UTC
     assert dt.year == 2024 and dt.month == 3 and dt.day == 15
 
 
@@ -53,7 +53,7 @@ def test_parse_naive_assumes_utc(caplog):
     with caplog.at_level(logging.WARNING):
         dt = _parse_session_start_time("2024-03-15T10:30:00")
 
-    assert dt.tzinfo == datetime.timezone.utc
+    assert dt.tzinfo == datetime.UTC
     # the warning has to say both what is wrong and what was assumed
     assert "no timezone" in caplog.text.lower()
     assert "utc" in caplog.text.lower()

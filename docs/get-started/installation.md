@@ -79,7 +79,7 @@ jabs.venv\Scripts\activate.bat
 ```
 
 !!! note ""
-    JABS supports Python 3.10 through 3.14. Make sure to use a compatible Python version
+    JABS supports Python 3.11 through 3.14. Make sure to use a compatible Python version
     when creating the virtual environment.
 
 ### Install from Source

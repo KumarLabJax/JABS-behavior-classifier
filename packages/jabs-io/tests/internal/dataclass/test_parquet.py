@@ -1,7 +1,7 @@
 """Tests for DataclassParquetAdapter."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 import numpy as np
 import pytest
@@ -70,7 +70,7 @@ def test_normalize_value_datetime_to_utc():
     est = timezone(timedelta(hours=-5))
     dt = datetime(2024, 6, 1, 12, 0, 0, tzinfo=est)
     result = DataclassParquetAdapter._normalize_value(dt)
-    assert result.tzinfo == timezone.utc
+    assert result.tzinfo == UTC
     assert result.hour == 17  # 12 EST = 17 UTC
 
 
@@ -136,10 +136,10 @@ def test_to_record_normalizes_numpy(adapter):
 
 def test_to_record_normalizes_datetime(adapter):
     """_to_record normalizes datetimes to UTC."""
-    dt = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
     record = TimestampedRecord(label="x", created_at=dt)
     result = adapter._to_record(record)
-    assert result["created_at"].tzinfo == timezone.utc
+    assert result["created_at"].tzinfo == UTC
 
 
 # ---------------------------------------------------------------------------
@@ -164,12 +164,12 @@ def test_from_record_adds_utc_to_naive_datetime(adapter):
     """Parquet may strip timezone; _from_record should restore UTC for datetime fields."""
     naive_dt = datetime(2024, 6, 1, 12, 0, 0)
     result = adapter._from_record({"label": "e", "created_at": naive_dt}, TimestampedRecord)
-    assert result.created_at.tzinfo == timezone.utc
+    assert result.created_at.tzinfo == UTC
 
 
 def test_from_record_leaves_aware_datetime_alone(adapter):
     """_from_record does not modify already-aware datetime fields."""
-    aware_dt = datetime(2024, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    aware_dt = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC)
     result = adapter._from_record({"label": "e", "created_at": aware_dt}, TimestampedRecord)
     assert result.created_at is aware_dt
 
@@ -178,7 +178,7 @@ def test_from_record_optional_datetime_naive(adapter):
     """_from_record restores UTC for naive datetimes in Optional[datetime] fields."""
     naive_dt = datetime(2024, 1, 1)
     result = adapter._from_record({"label": "e", "created_at": naive_dt}, OptionalTimestampRecord)
-    assert result.created_at.tzinfo == timezone.utc
+    assert result.created_at.tzinfo == UTC
 
 
 def test_from_record_optional_datetime_none(adapter):
@@ -202,7 +202,7 @@ def test_roundtrip_simple(adapter):
 
 def test_roundtrip_with_datetime(adapter):
     """A datetime-bearing dataclass survives encode-then-decode."""
-    dt = datetime(2024, 6, 15, 8, 30, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 6, 15, 8, 30, 0, tzinfo=UTC)
     record = TimestampedRecord(label="ts", created_at=dt)
     table = adapter.encode(record)
     decoded = adapter.decode(table, TimestampedRecord)
@@ -249,7 +249,7 @@ def test_file_roundtrip_list(tmp_path, adapter):
 def test_file_roundtrip_datetime(tmp_path, adapter):
     """A datetime-bearing dataclass survives a file write-then-read round-trip."""
     path = tmp_path / "ts.parquet"
-    dt = datetime(2024, 3, 15, 10, 0, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 3, 15, 10, 0, 0, tzinfo=UTC)
     record = TimestampedRecord(label="ts", created_at=dt)
     adapter.write(record, path)
     loaded = adapter.read(path, TimestampedRecord)
@@ -259,7 +259,7 @@ def test_file_roundtrip_datetime(tmp_path, adapter):
 def test_file_roundtrip_optional_datetime_present(tmp_path, adapter):
     """An Optional[datetime] with a value survives a file round-trip."""
     path = tmp_path / "opt.parquet"
-    dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    dt = datetime(2025, 1, 1, tzinfo=UTC)
     record = OptionalTimestampRecord(label="opt", created_at=dt)
     adapter.write(record, path)
     loaded = adapter.read(path, OptionalTimestampRecord)
