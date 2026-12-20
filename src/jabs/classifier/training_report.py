@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -671,7 +671,7 @@ def generate_json_report(data: TrainingReportData) -> dict:
     Returns:
         Dictionary suitable for JSON serialization.
     """
-    timestamp_utc = data.timestamp.astimezone(timezone.utc)
+    timestamp_utc = data.timestamp.astimezone(UTC)
     timestamp_str = timestamp_utc.replace(tzinfo=None).isoformat() + "Z"
 
     return {

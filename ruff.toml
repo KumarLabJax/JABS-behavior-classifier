@@ -24,7 +24,7 @@ exclude = [
     "docs",
 ]
 
-target-version = "py310"
+target-version = "py311"
 line-length = 99
 
 [lint.pydocstyle]

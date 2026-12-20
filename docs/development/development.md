@@ -36,7 +36,7 @@ pytest
 
 ✅ **If all tests pass, you're ready to develop!**
 
-💡 **Recommended Python version**: 3.13 or 3.14 (though 3.10-3.14 are all supported)
+💡 **Recommended Python version**: 3.13 or 3.14 (though 3.11-3.14 are all supported)
 
 📖 For detailed explanations of each step, continue reading the full guide below.
 
@@ -139,7 +139,7 @@ git commit             # Try again
 
 ### Prerequisites
 
-- Python 3.10 or later (currently supports 3.10-3.14)
+- Python 3.11 or later (currently supports 3.11-3.14)
 - [uv](https://docs.astral.sh/uv/) - Modern Python package and project manager (recommended)
 - Git
 
@@ -1183,7 +1183,7 @@ JABS uses [Ruff](https://docs.astral.sh/ruff/) for both linting and formatting. 
 
 See `ruff.toml` for the complete configuration. Key settings:
 
-- **Python version target**: 3.10
+- **Python version target**: 3.11
 - **Line length**: 99 characters
 - **Enabled rules**:
   - `E`: pycodestyle errors
