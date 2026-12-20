@@ -95,7 +95,7 @@ class SessionTracker:
         if not self._tracking_enabled:
             return
 
-        timestamp = datetime.datetime.now(datetime.timezone.utc)
+        timestamp = datetime.datetime.now(datetime.UTC)
 
         self._session = {
             "session_start": timestamp.isoformat(),
@@ -118,7 +118,7 @@ class SessionTracker:
         if not self._tracking_enabled or self._session is None:
             return
 
-        self._session["session_end"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        self._session["session_end"] = datetime.datetime.now(datetime.UTC).isoformat()
 
         # get the ending counts for each behavior
         for behavior in self._session["starting_label_counts"]:
@@ -291,7 +291,7 @@ class SessionTracker:
             raise ValueError(f"activity fields may not override envelope keys: {sorted(reserved)}")
         self._session["activity_log"].append(
             {
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
                 "activity": activity_type.name,
                 **(fields or {}),
             }

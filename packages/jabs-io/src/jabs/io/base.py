@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from abc import ABC, abstractmethod
 from dataclasses import asdict, is_dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeVar
 
@@ -82,7 +82,7 @@ class JSONAdapter(Adapter):
         if isinstance(obj, np.generic):
             return obj.item()
         if isinstance(obj, datetime):
-            return obj.astimezone(timezone.utc).isoformat()
+            return obj.astimezone(UTC).isoformat()
         if is_dataclass(obj):
             return asdict(obj)
 

@@ -10,7 +10,7 @@ JABS (JAX Animal Behavior System) is a Python platform for mouse behavioral phen
 It provides an interactive PySide6 GUI for behavior annotation and classifier training,
 plus CLI tools for batch processing. Input data is video + HDF5 pose estimation files;
 the system extracts behavioral features, trains classifiers (XGBoost, RandomForest,
-CatBoost), and generates predictions. Supports Python 3.10-3.14.
+CatBoost), and generates predictions. Supports Python 3.11-3.14.
 
 For comprehensive developer documentation, see `docs/development/development.md`
 (architecture deep-dives, detailed feature extraction guide, GUI architecture, release
@@ -189,7 +189,7 @@ mismatch, pose hash, distance scale).
 ## Code Style
 
 - **Ruff** for linting and formatting (config in `ruff.toml`)
-- Line length: 99, target: Python 3.10
+- Line length: 99, target: Python 3.11
 - Google-style docstrings (pydocstyle convention)
 - Rules: pycodestyle, pyflakes, pydocstyle, isort, pyupgrade, flake8-bugbear,
   flake8-comprehensions, flake8-simplify, Ruff-specific

@@ -17,7 +17,7 @@ import logging
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import h5py
@@ -197,7 +197,7 @@ def convert_legacy(
             f"{source}: the destination {destination} is the source; refusing to overwrite it"
         )
     video = video or VideoOverrides()
-    stamp = created or datetime.now(timezone.utc).isoformat()
+    stamp = created or datetime.now(UTC).isoformat()
     version = importlib.metadata.version("jabs-io")
 
     layout = inspect_legacy(source, max_memory=max_memory, strict=strict)

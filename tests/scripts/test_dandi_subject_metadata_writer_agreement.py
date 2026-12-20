@@ -115,7 +115,7 @@ def test_blank_subject_id_falls_back_like_the_writer(tmp_path: Path, value: str 
 
 def test_datetime_date_of_birth_survives_the_writer() -> None:
     """The validator accepts a datetime, so the writer has to take one too."""
-    dob = datetime.datetime(2024, 1, 15, tzinfo=datetime.timezone.utc)
+    dob = datetime.datetime(2024, 1, 15, tzinfo=datetime.UTC)
     meta = {**VALID, "date_of_birth": dob}
 
     assert subject_metadata_problems(meta) == []

@@ -1,5 +1,5 @@
 from dataclasses import asdict, fields, is_dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 
@@ -33,7 +33,7 @@ class DataclassParquetAdapter(ParquetAdapter):
         if isinstance(obj, np.generic):
             return obj.item()
         if isinstance(obj, datetime):
-            return obj.astimezone(timezone.utc)
+            return obj.astimezone(UTC)
         return obj
 
     @classmethod
@@ -55,5 +55,5 @@ class DataclassParquetAdapter(ParquetAdapter):
         for f in fields(data_type):
             val = record.get(f.name)
             if is_datetime_type(f.type) and isinstance(val, datetime) and val.tzinfo is None:
-                record[f.name] = val.replace(tzinfo=timezone.utc)
+                record[f.name] = val.replace(tzinfo=UTC)
         return data_type(**record)

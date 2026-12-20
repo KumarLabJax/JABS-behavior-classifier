@@ -1,10 +1,9 @@
 """Tests for rendering the bundled user guide's Markdown."""
 
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
-
-import pytest
 
 from jabs.resources import DOCS_DIR
 from jabs.resources.user_guide import MARKDOWN_EXTENSIONS, render_markdown
@@ -17,7 +16,6 @@ CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
 
 def _site_markdown_extensions() -> dict[str, dict[str, Any]]:
     """Return the extensions the online docs render with, resolved the way Zensical does."""
-    tomllib = pytest.importorskip("tomllib")  # Python 3.11+
     config = tomllib.loads(ZENSICAL_TOML.read_text(encoding="utf-8"))
     declared = dict(config["project"]["markdown_extensions"])
     # Zensical lets pymdownx extension names omit their quotes, so TOML nests them.

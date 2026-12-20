@@ -58,7 +58,7 @@ CatBoost is a gradient boosting algorithm that can achieve excellent performance
 - ✅ **High accuracy** - Often achieves the best classification performance
 - ✅ **Handles missing data natively** - No imputation needed for NaN values
 - ✅ **Robust to overfitting** - Built-in regularization techniques
-- ✅ **No external dependencies** - Installs cleanly without additional libraries (on Python 3.10-3.14)
+- ✅ **No external dependencies** - Installs cleanly without additional libraries (on Python 3.11-3.14)
 
 **Cons:**
 
