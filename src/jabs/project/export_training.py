@@ -30,7 +30,15 @@ if TYPE_CHECKING:
 
 
 def _feature_columns(frame: "pd.DataFrame") -> dict[str, npt.NDArray[np.generic]]:
-    """Return a feature matrix as a mapping of feature name to its column."""
+    """Return a feature matrix as a mapping of feature name to its column.
+
+    Raises:
+        ValueError: If the matrix has duplicate column names, which a mapping would
+            silently collapse to the last one.
+    """
+    if not frame.columns.is_unique:
+        duplicates = sorted(set(frame.columns[frame.columns.duplicated()]))
+        raise ValueError(f"duplicate feature column names: {duplicates}")
     return {name: np.asarray(column) for name, column in frame.items()}
 
 
