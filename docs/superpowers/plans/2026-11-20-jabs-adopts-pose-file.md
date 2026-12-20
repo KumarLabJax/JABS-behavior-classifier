@@ -117,7 +117,7 @@ Mechanical. **Files:** every `src/`, `packages/*/src` and test module referencin
 
 ### Task 7: Discovery and the conversion cache
 
-**Files:** create `src/jabs/pose_estimation/discovery.py`, `src/jabs/pose_estimation/conversion_cache.py`; modify `packages/jabs-core/src/jabs/core/utils/utilities.py:69-80` (`pose_file_stem`); add `platformdirs` with `uv add platformdirs`; tests `tests/pose_estimation/test_discovery.py`, `test_conversion_cache.py`, `test_conformance.py`.
+**Files:** create `src/jabs/pose_estimation/discovery.py`, `src/jabs/pose_estimation/conversion_cache.py`; modify `packages/jabs-core/src/jabs/core/utils/utilities.py:69-80` (`pose_file_stem`); add `platformdirs` with `uv add platformdirs`; tests `tests/pose_estimation/test_discovery.py`, `test_conversion_cache.py`, `test_conformance.py`. (Amended by #714: `discovery.py` and `pose_file_stem` now live in `packages/jabs-core/src/jabs/core/utils/pose_files.py`, and their filename and lookup tests in `packages/jabs-core/tests/test_pose_files.py`; `tests/pose_estimation/test_discovery.py` keeps the `get_pose_path` and `open_pose_file` tests.)
 
 **Interfaces:**
 - `POSE_FILE_GLOBS = ("*_pose.h5", "*_pose_est_v*.h5")`; `is_pose_file(path) -> bool`; `find_pose_file(video_path, pose_dir=None) -> Path | None` (skips dotfiles).
