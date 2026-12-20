@@ -15,6 +15,7 @@ from jabs.io.training_data import (
     write_multiclass_training_data,
     write_training_data,
 )
+from jabs.io.training_data.hdf5 import FORMAT_VERSION
 
 _FEATURE_VERSION = 21
 _APP_VERSION = "1.2.3"
@@ -93,6 +94,9 @@ def test_binary_round_trip(tmp_path: Path) -> None:
     assert features["extended_features"] is None
     with h5py.File(out, "r") as h5:
         assert h5.attrs["app_version"] == _APP_VERSION
+        assert h5.attrs["format_version"] == FORMAT_VERSION
+        # despite its name, file_version holds the feature version
+        assert h5.attrs["file_version"] == _FEATURE_VERSION
 
 
 def test_read_training_data_decodes_group_mapping(tmp_path: Path) -> None:
@@ -288,6 +292,7 @@ def test_multiclass_round_trip(tmp_path: Path) -> None:
     assert group_mapping[0]["video"] == "vid_a.mp4"
     with h5py.File(out, "r") as h5:
         assert h5.attrs["classifier_mode"] == "multiclass"
+        assert h5.attrs["format_version"] == FORMAT_VERSION
         assert "behavior" not in h5.attrs
 
 
@@ -297,3 +302,37 @@ def test_read_multiclass_rejects_binary_file(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="not a multi-class training file"):
         read_multiclass_training_data(out)
+
+
+_KINDS = {
+    "binary": (
+        lambda path: _write_binary(path, {0: {"video": "vid_a.mp4", "identity": 0}}),
+        read_training_data,
+    ),
+    "multiclass": (_write_multiclass, read_multiclass_training_data),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_file_without_format_version_is_read(tmp_path: Path, kind: str) -> None:
+    """A file written before format_version existed reads as format 1."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        del h5.attrs["format_version"]
+
+    features, _ = read(out)
+
+    assert features["file_version"] == _FEATURE_VERSION
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_newer_format_version_is_refused(tmp_path: Path, kind: str) -> None:
+    """A file in a format newer than this reader knows is refused, not misread."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        h5.attrs["format_version"] = FORMAT_VERSION + 1
+
+    with pytest.raises(ValueError, match=f"training file format {FORMAT_VERSION + 1}"):
+        read(out)

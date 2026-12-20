@@ -202,7 +202,8 @@ class Classifier(BaseClassifier):
 
         Args:
             data: dict returned from train_test_split(). Data loaded from an
-                exported training file also carries its ``file_version``.
+                exported training file also carries its ``file_version``: the
+                ``FEATURE_VERSION`` it was exported with.
             random_seed: optional random seed for reproducibility.
 
         Raises:

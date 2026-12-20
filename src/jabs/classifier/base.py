@@ -117,7 +117,8 @@ def check_training_data_feature_version(file_version: int | None) -> int:
     """Refuse exported training data written with another feature version.
 
     Args:
-        file_version: The export's ``file_version`` attribute (None when absent).
+        file_version: The export's ``file_version`` attribute, which holds the
+            ``FEATURE_VERSION`` it was exported with (None when absent).
 
     Returns:
         The data's feature version, which equals this installation's.
