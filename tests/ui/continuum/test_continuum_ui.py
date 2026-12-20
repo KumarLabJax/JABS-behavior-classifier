@@ -49,6 +49,7 @@ try:
         format_selected_info,
         resolve_animal_id,
     )
+    from jabs.ui.continuum.workers import ContinuumCohortWorker
     from jabs.ui.main_window.central_widget import CentralWidget
     from jabs.ui.main_window.main_window import MainWindow
     from jabs.ui.main_window.menu_builder import MenuBuilder
@@ -1974,9 +1975,8 @@ def test_relabel_controller_caches_multiclass_cv_counts() -> None:
 def test_bv_cohort_progress_updates_busy_label_and_drops_stale_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cohort progress updates busy text and drops progress emitted for stale request IDs."""
-    from jabs.continuum.clip_cache import ClipBufferCache
-    from jabs.ui.continuum.worker_coordinator import ContinuumWorkerCoordinator
+    """Cohort progress relays through coordinator, drops stale/closing events, and cancels."""
+    import threading
 
     ensure_qapp()
     monkeypatch.setattr(
@@ -1985,22 +1985,116 @@ def test_bv_cohort_progress_updates_busy_label_and_drops_stale_request(
     )
     dlg = BoutContinuumDialog(cast(Project, StubProject()))
     try:
-        dlg._on_cohort_progress("poses", 40, 100)
+        active_req = dlg._coordinator.next_request_id()
+        dlg._coordinator._on_cohort_worker_progress(active_req - 1, "poses", 1, 10)
+        dlg._coordinator._on_cohort_worker_progress(active_req, "poses", 40, 100)
         assert "40/100" in dlg.controls_bar._busy_label.text()
-        dlg._on_cohort_progress("features", 80, 120)
+        dlg._coordinator._on_cohort_worker_progress(active_req, "features", 80, 120)
         assert "80/120" in dlg.controls_bar._busy_label.text()
-        dlg._on_cohort_progress("diagnostics", 0, 1)
+        dlg._coordinator._on_cohort_worker_progress(active_req, "diagnostics", 0, 1)
         assert "diagnostics" in dlg.controls_bar._busy_label.text().lower()
+
+        dlg._is_closing = True
+        dlg._on_cohort_progress("poses", 99, 100)
+        assert "99/100" not in dlg.controls_bar._busy_label.text()
+        dlg._is_closing = False
     finally:
         dlg.close()
 
-    coord = ContinuumWorkerCoordinator(cast(Project, StubProject()), ClipBufferCache())
-    seen: list[tuple[str, int, int]] = []
-    coord.cohort_progress.connect(lambda stage, done, total: seen.append((stage, done, total)))
-    active_req = coord.next_request_id()
-    coord._on_cohort_worker_progress(active_req - 1, "poses", 1, 10)
-    coord._on_cohort_worker_progress(active_req, "features", 5, 10)
-    assert seen == [("features", 5, 10)]
+    # Mid-flight cancelled ContinuumCohortWorker emits cancelled (never finished)
+    cancel_ev = threading.Event()
+    finished_ids: list[int] = []
+    cancelled_ids: list[int] = []
+
+    def _fake_load(
+        _proj: object,
+        *,
+        scope: str,
+        behavior: str | None,
+        cancel_check: object,
+        on_progress: object,
+    ) -> object:
+        if callable(on_progress):
+            on_progress("features", 1, 4)
+        cancel_ev.set()
+        return object()
+
+    monkeypatch.setattr("jabs.ui.continuum.workers.load_cohort_bundle", _fake_load)
+    worker = ContinuumCohortWorker(
+        7, cast(Project, StubProject()), "labeled_only", None, cancel_ev
+    )
+    worker.signals.finished.connect(lambda rid, _b: finished_ids.append(rid))
+    worker.signals.cancelled.connect(lambda rid: cancelled_ids.append(rid))
+    worker.run()
+    assert finished_ids == []
+    assert cancelled_ids == [7]
+
+
+def test_relabel_controller_binary_cv_counts_cache_refresh_and_invalidation() -> None:
+    """Binary CV count cache refreshes one video, drops excluded videos, and clears on errors."""
+    ensure_qapp()
+    calls = {"counts": 0, "load_counts": 0}
+    state = {"excluded": False, "mode": "ok"}
+
+    class _BinSm:
+        classifier_mode = ClassifierMode.BINARY
+        behavior_names = ("HTR",)
+        cv_grouping_strategy = None
+        cv_grouping_regex = None
+
+        def is_video_excluded(self, _v: str) -> bool:
+            return state["excluded"]
+
+    class _BinProj:
+        settings_manager = _BinSm()
+
+        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+            calls["counts"] += 1
+            return {
+                "v1.mp4": {0: {"fragmented_frame_counts": (10, 5)}},
+                "v2.mp4": {0: {"fragmented_frame_counts": (8, 4)}},
+            }
+
+        def load_counts(self, _vid: str, _beh: str) -> object:
+            calls["load_counts"] += 1
+            if state["mode"] == "error":
+                raise OSError("disk read failed")
+            if state["mode"] == "bad_type":
+                return ["not", "a", "dict"]
+            return {0: {"fragmented_frame_counts": (12, 6)}}
+
+    ctrl = RelabelController(cast(Project, _BinProj()), target_behavior="HTR")
+    c1 = ctrl._get_binary_counts_cache("HTR")
+    assert c1 is not None and calls["counts"] == 1
+    assert c1[("v1.mp4", 0)] == (10, 5)
+    assert ctrl._get_binary_counts_cache("HTR") is c1
+    assert calls["counts"] == 1
+
+    # Single-video refresh updates only v1.mp4
+    ctrl._refresh_cached_video_counts("v1.mp4")
+    assert calls["load_counts"] == 1
+    assert c1[("v1.mp4", 0)] == (12, 6)
+    assert c1[("v2.mp4", 0)] == (8, 4)
+
+    # Excluded video is removed without calling load_counts
+    state["excluded"] = True
+    ctrl._refresh_cached_video_counts("v1.mp4")
+    assert calls["load_counts"] == 1
+    assert ("v1.mp4", 0) not in c1
+    assert ("v2.mp4", 0) in c1
+
+    # IO error invalidates cache for that behavior without mutating v2 prematurely
+    state["excluded"] = False
+    state["mode"] = "error"
+    ctrl._refresh_cached_video_counts("v2.mp4")
+    assert "HTR" not in ctrl._binary_counts_cache
+
+    # Non-dict load_counts invalidates cache cleanly
+    c2 = ctrl._get_binary_counts_cache("HTR")
+    assert c2 is not None and calls["counts"] == 2
+    state["mode"] = "bad_type"
+    ctrl._refresh_cached_video_counts("v2.mp4")
+    assert "HTR" not in ctrl._binary_counts_cache
 
 
 def test_relabel_controller_binary_old_beh_and_empty_batch_no_broadcast(
@@ -2048,6 +2142,15 @@ def test_relabel_controller_binary_old_beh_and_empty_batch_no_broadcast(
     try:
         assert ctrl.apply_relabel(0, rec, "Not-HTR", parent) is True
         assert seen_cv_behaviors == ["HTR"]
+
+        empty_proj = SimpleNamespace(
+            settings_manager=SimpleNamespace(
+                classifier_mode=ClassifierMode.BINARY,
+                behavior_names=[],
+            )
+        )
+        empty_ctrl = RelabelController(cast(Project, empty_proj))
+        assert empty_ctrl.apply_relabel(0, rec, "Not-HTR", parent) is False
 
         broadcast_calls = 0
 

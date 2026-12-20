@@ -564,10 +564,33 @@ def test_parquet_read_per_frame_columns_empty_without_frame_valid(
     assert columns == []
 
 
+def test_parquet_read_per_frame_columns_empty_with_frame_valid(
+    tmp_path, reader: ParquetFeatureCacheReader
+) -> None:
+    """Selecting no columns with _jabs_frame_valid present still returns the mask and row count."""
+    identity_dir = tmp_path / "identity_0"
+    identity_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "_jabs_frame_valid": pa.array([1, 0, 1], type=pa.uint8()),
+                "mod feat_0": [1.0, 2.0, 3.0],
+            }
+        ),
+        identity_dir / "per_frame.parquet",
+    )
+
+    features, frame_valid, columns = reader.read_per_frame_columns(identity_dir, lambda cols: [])
+
+    assert features.shape == (3, 0)
+    np.testing.assert_array_equal(frame_valid, [True, False, True])
+    assert columns == []
+
+
 def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
     tmp_path, monkeypatch: pytest.MonkeyPatch, reader: ParquetFeatureCacheReader
 ) -> None:
-    """Duplicate requested columns are read once and use_threads defaults to False."""
+    """Duplicate requested columns are read once and use_threads is forwarded faithfully."""
     identity_dir = tmp_path / "identity_0"
     identity_dir.mkdir()
     pq.write_table(
@@ -584,7 +607,14 @@ def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
     seen_calls: list[tuple[list[str], bool]] = []
     orig_read = pq.ParquetFile.read
 
-    def _spy_read(self, *args, columns=None, use_threads=True, **kwargs):
+    def _spy_read(
+        self: pq.ParquetFile,
+        *args: object,
+        columns: list[str] | None = None,
+        use_threads: bool = True,
+        **kwargs: object,
+    ) -> pa.Table:
+        """Record columns and use_threads forwarded to ParquetFile.read."""
         seen_calls.append((list(columns or []), bool(use_threads)))
         return orig_read(self, *args, columns=columns, use_threads=use_threads, **kwargs)
 
@@ -602,6 +632,9 @@ def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
     np.testing.assert_array_equal(features[:, 2], [1.0, 2.0, 3.0])
     np.testing.assert_array_equal(frame_valid, [True, False, True])
     assert seen_calls == [(["_jabs_frame_valid", "mod feat_0"], False)]
+
+    reader.read_per_frame_columns(identity_dir, lambda cols: ["mod feat_1"], use_threads=True)
+    assert seen_calls[-1] == (["_jabs_frame_valid", "mod feat_1"], True)
 
 
 def test_parquet_read_per_frame_columns_does_not_delete_on_error(

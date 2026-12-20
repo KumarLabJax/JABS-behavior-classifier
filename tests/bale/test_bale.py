@@ -8,6 +8,7 @@ import shutil
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import h5py
@@ -18,6 +19,8 @@ import pytest
 from scipy.spatial.distance import mahalanobis
 from sklearn.decomposition import PCA
 
+import jabs.bale.bout_extractor as be
+import jabs.bale.trajectory_and_export as tae
 from jabs.bale import (
     BALE_MPL_RC,
     DEFAULT_TAG_COLOR,
@@ -67,6 +70,8 @@ from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_det
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.core.utils.utilities import hash_file
+from jabs.feature_extraction import FEATURE_VERSION
 from jabs.io.annotations import LocalAnnotationStore
 from jabs.io.internal.pose_file import (
     Component,
@@ -77,6 +82,7 @@ from jabs.io.internal.pose_file import (
     write_pose_file,
 )
 from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
+from jabs.pose_estimation import open_pose_file
 from jabs.project import Project, TrackLabels, VideoLabels
 
 
@@ -4692,14 +4698,6 @@ def test_expected_cache_params_lightweight_parity_and_invalidation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify lightweight pose metadata matches full Pose without calling load_pose_cached."""
-    from typing import Any, cast
-
-    import jabs.bale.bout_extractor as be
-    import jabs.bale.trajectory_and_export as tae
-    from jabs.core.utils.utilities import hash_file
-    from jabs.feature_extraction import FEATURE_VERSION
-    from jabs.pose_estimation import open_pose_file
-
     be.clear_bout_extractor_cache()
 
     legacy_h5 = tmp_path / "legacy_pose_est_v4.h5"
@@ -4844,12 +4842,6 @@ def test_extract_bout_feature_matrix_parallel_parquet_and_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify parallel Parquet extraction matches sequential order and respects cancel_check."""
-    from typing import Any, cast
-
-    import jabs.bale.bout_extractor as be
-    from jabs.bale.models import BoutRecord
-    from jabs.feature_extraction import FEATURE_VERSION
-
     be.clear_bout_extractor_cache()
     f_dir = tmp_path / "jabs" / "features"
     records: list[BoutRecord] = []
@@ -4978,3 +4970,154 @@ def test_extract_bout_feature_matrix_parallel_parquet_and_cancel(
     )
     assert res_empty is None
     assert st_empty == "missing"
+
+
+def test_resolve_video_cache_params_batch_parallel_cache_and_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parallel hashing matches open_pose_file, reuses LRU entries, and rejects unreadable poses."""
+    be.clear_bout_extractor_cache()
+    src_v4 = Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5"
+    src_v6 = Path(__file__).parents[1] / "data" / "sample_pose_est_v6.h5"
+    pose_paths: dict[str, Path] = {}
+    for idx, src in enumerate((src_v4, src_v6, src_v4, src_v6, src_v4)):
+        dest = tmp_path / f"v{idx}_pose_est_{'v4' if idx % 2 == 0 else 'v6'}.h5"
+        shutil.copyfile(src, dest)
+        pose_paths[f"v{idx}.mp4"] = dest
+
+    bad_path = tmp_path / "v_bad_pose_est_v6.h5"
+    bad_path.write_bytes(b"not a valid hdf5 file")
+    pose_paths["v_bad.mp4"] = bad_path
+
+    # Seed valid Parquet cache for v_bad to confirm unreadable sentinel rejects it
+    f_dir = tmp_path / "jabs" / "features"
+    bad_hash = hash_file(bad_path)
+    _write_synthetic_parquet_cache(
+        f_dir / "v_bad" / "0",
+        pd.DataFrame({"nose_speed": np.ones(12, dtype=np.float32)}),
+        identity=0,
+        feature_version=FEATURE_VERSION,
+        pose_hash=bad_hash,
+        distance_scale_factor=None,
+    )
+
+    proj = SimpleNamespace(
+        video_manager=SimpleNamespace(get_cached_pose_path=lambda v: pose_paths[v])
+    )
+    vnames = list(pose_paths)
+    progress: list[tuple[str, int, int]] = []
+    params_cm = be._resolve_video_cache_params_batch(
+        cast(Any, proj),
+        vnames,
+        {"cm_units": True},
+        on_progress=lambda stage, done, total: progress.append((stage, done, total)),
+    )
+    assert progress and progress[-1] == ("poses", len(vnames), len(vnames))
+
+    expected_v6 = open_pose_file(pose_paths["v1.mp4"])
+    h_v6, sc_v6, rev_v6, has_v6 = params_cm["v1.mp4"]
+    assert has_v6 is True
+    assert h_v6 == hash_file(pose_paths["v1.mp4"])
+    assert sc_v6 == pytest.approx(expected_v6.cm_per_pixel)
+    assert rev_v6 is not None
+
+    # Unreadable pose returns sentinel with has_pose=True and rejects existing Parquet cache
+    h_bad, sc_bad, rev_bad, has_bad = params_cm["v_bad.mp4"]
+    assert h_bad == be._UNREADABLE_POSE_SENTINEL
+    assert sc_bad is None
+    assert rev_bad is not None
+    assert has_bad is True
+    loaded_bad, status_bad = be._load_track_per_frame_array_with_status(
+        tmp_path,
+        "v_bad.mp4",
+        0,
+        use_social=False,
+        use_segmentation=False,
+        feature_dir=f_dir,
+        expected_pose_hash=h_bad,
+        expected_converter_revision=rev_bad,
+        validate_pose_params=has_bad,
+    )
+    assert loaded_bad is None
+    assert status_bad == "stale"
+
+    # Repeat call hits stat-validated LRU cache without re-hashing readable files
+    hash_calls: list[Path] = []
+    orig_hash = be.hash_file
+
+    def _spy_hash(p: Path) -> str:
+        """Count actual file hash computations."""
+        hash_calls.append(p)
+        return orig_hash(p)
+
+    monkeypatch.setattr(be, "hash_file", _spy_hash)
+    params_nocm = be._resolve_video_cache_params_batch(
+        cast(Any, proj), ["v0.mp4", "v1.mp4"], {"cm_units": False}
+    )
+    assert hash_calls == []
+    assert params_nocm["v0.mp4"][1] is None
+    assert params_nocm["v1.mp4"][0] == h_v6
+
+
+def test_extract_bout_feature_matrix_midflight_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-flight cancellation after the first progress update returns an empty feature matrix."""
+    be.clear_bout_extractor_cache()
+    f_dir = tmp_path / "jabs" / "features"
+    records: list[BoutRecord] = []
+    for idx in range(8):
+        _write_synthetic_parquet_cache(
+            f_dir / f"c_{idx}" / "0",
+            pd.DataFrame({"nose_speed": np.full(10, float(idx + 1), dtype=np.float32)}),
+            identity=0,
+            feature_version=FEATURE_VERSION,
+            pose_hash=f"ch_{idx}",
+            distance_scale_factor=None,
+        )
+        records.append(
+            BoutRecord(idx, "labeled", f"c_{idx}.mp4", 0, "Shake", "Shake", True, 1, 8, 8)
+        )
+
+    fake_proj = SimpleNamespace(
+        project_paths=SimpleNamespace(project_dir=tmp_path, feature_dir=f_dir),
+        dir=tmp_path,
+        settings_manager=SimpleNamespace(
+            behavior_names=["Shake"],
+            project_settings={"defaults": {"social": False, "segmentation": False}},
+            get_behavior=lambda _b: {"social": False, "segmentation": False},
+        ),
+        video_manager=SimpleNamespace(
+            videos=[r.video for r in records],
+            get_cached_pose_path=lambda _v: (_ for _ in ()).throw(FileNotFoundError()),
+        ),
+    )
+    monkeypatch.setattr(
+        be,
+        "expected_cache_params_for_video",
+        lambda _p, v, _s=None: (
+            f"ch_{v.removeprefix('c_').removesuffix('.mp4')}",
+            None,
+            None,
+            True,
+        ),
+    )
+    monkeypatch.setattr(be, "_PROGRESS_EMIT_STEP", 1)
+
+    cancelled = {"flag": False}
+
+    def _on_progress(stage: str, done: int, _total: int) -> None:
+        """Trigger cancellation after the first completed feature track."""
+        if stage == "features" and done >= 1:
+            cancelled["flag"] = True
+
+    fm = be.extract_bout_feature_matrix(
+        cast(Any, fake_proj),
+        records,
+        behavior="Shake",
+        cancel_check=lambda: cancelled["flag"],
+        on_progress=_on_progress,
+    )
+    assert cancelled["flag"] is True
+    assert len(fm.records) == 0
+    assert fm.X_bout.shape == (0, 0)

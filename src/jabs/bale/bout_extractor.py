@@ -13,13 +13,14 @@ import logging
 import re
 import threading
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar
 
 import h5py
 import numpy as np
+import numpy.typing as npt
 import pyarrow as pa
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
@@ -91,7 +92,17 @@ _TRACK_CACHE_BYTES = 0
 _VIDEO_NAME_INDEX_CACHE: dict[int, tuple[tuple[int, str, str], set[str], dict[str, str]]] = {}
 
 # Bounded stat-validated LRU caches for lightweight pose validation metadata
-_PoseStatKey = tuple[str, int, int, int, int]
+_PoseStatKey: TypeAlias = tuple[str, int, int, int, int]
+_VideoCacheParams: TypeAlias = tuple[str | None, float | None, int | None, bool]
+_TrackArray: TypeAlias = tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], list[str]]
+_LoadStatus: TypeAlias = Literal["ok", "missing", "stale"]
+_TrackLoadResult: TypeAlias = tuple[_TrackArray | None, _LoadStatus]
+_BoutExtractTuple: TypeAlias = tuple[
+    npt.NDArray[np.float32], float, npt.NDArray[np.float32] | None
+]
+_TrackItem: TypeAlias = tuple[tuple[str, int], list[int]]
+_ItemT = TypeVar("_ItemT")
+_ResultT = TypeVar("_ResultT")
 _POSE_PARAMS_LOCK = threading.Lock()
 _MAX_CACHED_POSE_PARAMS = 8192
 _POSE_HASH_CACHE: OrderedDict[_PoseStatKey, str] = OrderedDict()
@@ -489,27 +500,118 @@ def _read_pose_cm_per_pixel_cached(
     return scale_val, True
 
 
+def _build_disk_cache_params(
+    pose_path: Path,
+    pose_hash: str | None,
+    stat_key: _PoseStatKey | None,
+    *,
+    legacy: bool,
+    cm_units: bool,
+) -> _VideoCacheParams:
+    """Build `(pose_hash, distance_scale_factor, converter_revision, has_pose)` for disk poses."""
+    exp_rev = int(_pose_convert.CONVERTER_REVISION) if legacy else None
+    if pose_hash is None or stat_key is None:
+        return _UNREADABLE_POSE_SENTINEL, None, exp_rev, True
+    if cm_units:
+        exp_scale, ok = _read_pose_cm_per_pixel_cached(pose_path, stat_key, is_legacy=legacy)
+        if not ok:
+            return _UNREADABLE_POSE_SENTINEL, None, exp_rev, True
+    else:
+        exp_scale = None
+    return pose_hash, exp_scale, exp_rev, True
+
+
+def _run_bounded_io_pool(
+    items: Sequence[_ItemT],
+    worker_fn: Callable[[_ItemT], _ResultT],
+    *,
+    on_item_done: Callable[[_ItemT, _ResultT], None],
+    stage: str,
+    total: int,
+    initial_done: int = 0,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> bool:
+    """Process `items` with bounded concurrency, cancellation polling, and progress updates.
+
+    Returns:
+        ``True`` if all items completed without cancellation, ``False`` if cancelled early.
+    """
+    done = initial_done
+
+    def _emit_step() -> None:
+        """Emit progress at `_PROGRESS_EMIT_STEP` intervals and on completion."""
+        if on_progress is not None and (done % _PROGRESS_EMIT_STEP == 0 or done == total):
+            on_progress(stage, done, total)
+
+    if len(items) < _PARALLEL_IO_WORKERS:
+        for item in items:
+            if cancel_check is not None and cancel_check():
+                return False
+            on_item_done(item, worker_fn(item))
+            done += 1
+            _emit_step()
+        return True
+
+    it = iter(items)
+    in_flight: dict[Future[_ResultT], _ItemT] = {}
+    pool = ThreadPoolExecutor(max_workers=_PARALLEL_IO_WORKERS)
+    aborted = False
+    try:
+        for _ in range(min(_PARALLEL_IO_INFLIGHT, len(items))):
+            if cancel_check is not None and cancel_check():
+                aborted = True
+                return False
+            item = next(it)
+            in_flight[pool.submit(worker_fn, item)] = item
+        while in_flight:
+            if cancel_check is not None and cancel_check():
+                aborted = True
+                return False
+            completed, _ = wait(
+                in_flight, timeout=_WAIT_CANCEL_POLL_SEC, return_when=FIRST_COMPLETED
+            )
+            if not completed:
+                continue
+            for fut in completed:
+                if cancel_check is not None and cancel_check():
+                    aborted = True
+                    return False
+                item = in_flight.pop(fut)
+                on_item_done(item, fut.result())
+                done += 1
+                _emit_step()
+                nxt = next(it, None)
+                if nxt is not None:
+                    if cancel_check is not None and cancel_check():
+                        aborted = True
+                        return False
+                    in_flight[pool.submit(worker_fn, nxt)] = nxt
+    except BaseException:
+        aborted = True
+        raise
+    finally:
+        pool.shutdown(wait=not aborted, cancel_futures=aborted)
+    return True
+
+
 def expected_cache_params_for_video(
     project: Project,
     video_name: str,
     beh_settings: dict[str, Any] | None = None,
-) -> tuple[str | None, float | None, int | None, bool]:
+) -> _VideoCacheParams:
     """Resolve `(pose_hash, distance_scale_factor, converter_revision, has_pose)` for `video_name`."""
     cm_units = bool((beh_settings or {}).get("cm_units", False))
     pose_path = _resolve_pose_file_on_disk(project, video_name)
     if pose_path is not None:
         pose_hash, stat_key = _hash_pose_path_cached(pose_path)
-        if pose_hash is None or stat_key is None:
-            return _UNREADABLE_POSE_SENTINEL, None, None, True
-        legacy = is_legacy_pose_file(pose_path)
-        exp_rev = int(_pose_convert.CONVERTER_REVISION) if legacy else None
-        if cm_units:
-            exp_scale, ok = _read_pose_cm_per_pixel_cached(pose_path, stat_key, is_legacy=legacy)
-            if not ok:
-                return _UNREADABLE_POSE_SENTINEL, None, exp_rev, True
-        else:
-            exp_scale = None
-        return pose_hash, exp_scale, exp_rev, True
+        return _build_disk_cache_params(
+            pose_path,
+            pose_hash,
+            stat_key,
+            legacy=is_legacy_pose_file(pose_path),
+            cm_units=cm_units,
+        )
 
     try:
         from jabs.bale.trajectory_and_export import load_pose_cached
@@ -543,10 +645,10 @@ def _resolve_video_cache_params_batch(
     *,
     cancel_check: Callable[[], bool] | None = None,
     on_progress: Callable[[str, int, int], None] | None = None,
-) -> dict[str, tuple[str | None, float | None, int | None, bool]]:
-    """Resolve expected feature-cache validation params across videos with bounded parallel hashing."""
+) -> dict[str, _VideoCacheParams]:
+    """Resolve expected feature-cache validation params across videos with parallel hashing."""
     cm_units = bool((beh_settings or {}).get("cm_units", False))
-    params_by_video: dict[str, tuple[str | None, float | None, int | None, bool]] = {}
+    params_by_video: dict[str, _VideoCacheParams] = {}
     disk_entries: list[tuple[str, Path, bool]] = []
     to_hash: list[tuple[str, Path]] = []
     hashed_by_video: dict[str, tuple[str | None, _PoseStatKey | None]] = {}
@@ -575,69 +677,35 @@ def _resolve_video_cache_params_batch(
         else:
             to_hash.append((video_name, pose_path))
 
-    done = len(params_by_video) + len(hashed_by_video)
+    initial_done = len(params_by_video) + len(hashed_by_video)
     if on_progress is not None and to_hash:
-        on_progress("poses", done, total_videos)
+        on_progress("poses", initial_done, total_videos)
 
-    if len(to_hash) >= _PARALLEL_IO_WORKERS:
-        it = iter(to_hash)
-        in_flight: dict[Future[tuple[str | None, _PoseStatKey | None]], str] = {}
-        pool = ThreadPoolExecutor(max_workers=_PARALLEL_IO_WORKERS)
-        cancelled = False
-        try:
-            for _ in range(min(_PARALLEL_IO_INFLIGHT, len(to_hash))):
-                v_name, p_path = next(it)
-                in_flight[pool.submit(_hash_pose_path_cached, p_path)] = v_name
-            while in_flight:
-                if cancel_check is not None and cancel_check():
-                    cancelled = True
-                    return params_by_video
-                completed, _ = wait(
-                    in_flight, timeout=_WAIT_CANCEL_POLL_SEC, return_when=FIRST_COMPLETED
-                )
-                if not completed:
-                    continue
-                for fut in completed:
-                    v_name = in_flight.pop(fut)
-                    hashed_by_video[v_name] = fut.result()
-                    done += 1
-                    if on_progress is not None and (
-                        done % _PROGRESS_EMIT_STEP == 0 or done == total_videos
-                    ):
-                        on_progress("poses", done, total_videos)
-                    nxt = next(it, None)
-                    if nxt is not None and not (cancel_check is not None and cancel_check()):
-                        nv_name, np_path = nxt
-                        in_flight[pool.submit(_hash_pose_path_cached, np_path)] = nv_name
-        finally:
-            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
-    else:
-        for v_name, p_path in to_hash:
-            if cancel_check is not None and cancel_check():
-                return params_by_video
-            hashed_by_video[v_name] = _hash_pose_path_cached(p_path)
-            done += 1
-            if on_progress is not None and (
-                done % _PROGRESS_EMIT_STEP == 0 or done == total_videos
-            ):
-                on_progress("poses", done, total_videos)
+    def _store_hash(
+        entry: tuple[str, Path], result: tuple[str | None, _PoseStatKey | None]
+    ) -> None:
+        """Record hashed `(digest, stat_key)` for one video."""
+        hashed_by_video[entry[0]] = result
+
+    if not _run_bounded_io_pool(
+        to_hash,
+        lambda entry: _hash_pose_path_cached(entry[1]),
+        on_item_done=_store_hash,
+        stage="poses",
+        total=total_videos,
+        initial_done=initial_done,
+        cancel_check=cancel_check,
+        on_progress=on_progress,
+    ):
+        return params_by_video
 
     for video_name, pose_path, legacy in disk_entries:
         if cancel_check is not None and cancel_check():
             return params_by_video
         pose_hash, stat_key = hashed_by_video.get(video_name, (None, None))
-        exp_rev = int(_pose_convert.CONVERTER_REVISION) if legacy else None
-        if pose_hash is None or stat_key is None:
-            params_by_video[video_name] = (_UNREADABLE_POSE_SENTINEL, None, exp_rev, True)
-            continue
-        if cm_units:
-            exp_scale, ok = _read_pose_cm_per_pixel_cached(pose_path, stat_key, is_legacy=legacy)
-            if not ok:
-                params_by_video[video_name] = (_UNREADABLE_POSE_SENTINEL, None, exp_rev, True)
-                continue
-        else:
-            exp_scale = None
-        params_by_video[video_name] = (pose_hash, exp_scale, exp_rev, True)
+        params_by_video[video_name] = _build_disk_cache_params(
+            pose_path, pose_hash, stat_key, legacy=legacy, cm_units=cm_units
+        )
     return params_by_video
 
 
@@ -655,7 +723,8 @@ def _load_track_per_frame_array_with_status(
     expected_distance_scale_factor: float | None = None,
     expected_converter_revision: int | None = None,
     validate_pose_params: bool = False,
-) -> tuple[tuple[np.ndarray, np.ndarray, list[str]] | None, Literal["ok", "missing", "stale"]]:
+    expected_format: CacheFormat | None = None,
+) -> _TrackLoadResult:
     """Load `(X_track, valid_mask, feature_names)` and status (`'ok'`, `'missing'`, or `'stale'`)."""
     eff_feature_dir = (
         Path(feature_dir) if feature_dir is not None else (project_dir / "jabs" / "features")
@@ -665,7 +734,7 @@ def _load_track_per_frame_array_with_status(
     if not identity_dir.is_dir():
         return None, "missing"
 
-    fmt = detect_cache_format(identity_dir)
+    fmt = expected_format if expected_format is not None else detect_cache_format(identity_dir)
     parquet_path = identity_dir / "per_frame.parquet"
     meta_path = identity_dir / "metadata.json"
     h5_path = identity_dir / "features.h5"
@@ -721,8 +790,6 @@ def _load_track_per_frame_array_with_status(
             OSError,
             ValueError,
             KeyError,
-            TypeError,
-            AssertionError,
         ):
             logger.warning(
                 "Parquet feature cache validation failed for %s; treating as missing cache",
@@ -805,6 +872,8 @@ def _load_track_per_frame_array_with_status(
             raw_features = pf_data.features
             valid_mask = np.asarray(pf_data.frame_valid, dtype=np.uint8) > 0
         except (
+            # HDF5FeatureCacheReader raises KeyError/TypeError/AssertionError on corrupt attrs
+            # or mismatched dataset lengths (hdf5.py).
             FeatureVersionException,
             PoseHashException,
             DistanceScaleException,
@@ -1069,13 +1138,13 @@ def _empty_bout_feature_matrix() -> BoutFeatureMatrix:
 
 
 def _consume_loaded_track(
-    loaded: tuple[np.ndarray, np.ndarray, list[str]],
+    loaded: _TrackArray,
     records: list[BoutRecord],
     rec_indices: list[int],
     base_feature_names: list[str] | None,
     *,
     retain_frame_features: bool,
-    extracted_by_idx: dict[int, tuple[np.ndarray, float, np.ndarray | None]],
+    extracted_by_idx: dict[int, _BoutExtractTuple],
 ) -> list[str]:
     """Align one loaded track to `base_feature_names` and extract bout quantiles."""
     X_track, valid_mask, feat_cols = loaded
@@ -1105,183 +1174,36 @@ def _consume_loaded_track(
     return base_feature_names
 
 
-def extract_bout_feature_matrix(
-    project: Project,
-    records: list[BoutRecord],
-    behavior: str | None = None,
+def _partition_tracks_by_format(
+    track_items: Sequence[_TrackItem],
+    feature_dir: Path,
     *,
-    retain_frame_features: bool = True,
     cancel_check: Callable[[], bool] | None = None,
-    on_progress: Callable[[str, int, int], None] | None = None,
-) -> BoutFeatureMatrix:
-    """Extract the bout-level summary feature matrix `(N_bouts, D_stats)` for `records`.
-
-    Groups `records` by `(video, identity)` so each `per_frame.parquet` is opened at most once.
-    """
-    if cancel_check is not None and cancel_check():
-        return _empty_bout_feature_matrix()
-    pp = getattr(project, "project_paths", None)
-    project_dir = Path(pp.project_dir) if pp is not None else Path(project.dir)
-    raw_feat_dir = getattr(pp, "feature_dir", None) if pp is not None else None
-    feature_dir = (
-        Path(raw_feat_dir)
-        if isinstance(raw_feat_dir, str | Path)
-        else (project_dir / "jabs" / "features")
-    )
-    beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = bool(beh_settings.get("social", True))
-    use_segmentation = bool(beh_settings.get("segmentation", True))
-    disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
-
-    # Group bout indices by (video, identity) for single-open I/O
-    by_track: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for idx, rec in enumerate(records):
-        by_track[(rec.video, rec.identity)].append(idx)
-
-    unique_videos = list(dict.fromkeys(v for v, _ in by_track))
-    video_cache_params = _resolve_video_cache_params_batch(
-        project,
-        unique_videos,
-        beh_settings,
-        cancel_check=cancel_check,
-        on_progress=on_progress,
-    )
-    if cancel_check is not None and cancel_check():
-        return _empty_bout_feature_matrix()
-
-    base_feature_names: list[str] | None = None
-    valid_records: list[BoutRecord] = []
-    bout_vectors: list[np.ndarray] = []
-    frame_features_by_bout: dict[int, np.ndarray] = {}
-    extracted_by_idx: dict[int, tuple[np.ndarray, float, np.ndarray | None]] = {}
-
-    skipped_stale = 0
-    skipped_missing = 0
-    track_items = list(by_track.items())
-    total_tracks = len(track_items)
-    done_tracks = 0
-
-    def _load_one(
-        video_name: str, identity: int
-    ) -> tuple[tuple[np.ndarray, np.ndarray, list[str]] | None, Literal["ok", "missing", "stale"]]:
-        exp_pose_hash, exp_scale, exp_conv_rev, has_pose = video_cache_params[video_name]
-        return _load_track_per_frame_array_with_status(
-            project_dir,
-            video_name,
-            identity,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
-            disabled_landmark_prefixes=disabled_landmarks,
-            feature_dir=feature_dir,
-            expected_feature_version=FEATURE_VERSION,
-            expected_pose_hash=exp_pose_hash,
-            expected_distance_scale_factor=exp_scale,
-            expected_converter_revision=exp_conv_rev,
-            validate_pose_params=has_pose,
-        )
-
-    def _record_result(
-        loaded: tuple[np.ndarray, np.ndarray, list[str]] | None,
-        load_status: Literal["ok", "missing", "stale"],
-        rec_indices: list[int],
-    ) -> None:
-        nonlocal base_feature_names, skipped_stale, skipped_missing, done_tracks
-        done_tracks += 1
-        if loaded is None:
-            if load_status == "stale":
-                skipped_stale += 1
-            else:
-                skipped_missing += 1
-        else:
-            base_feature_names = _consume_loaded_track(
-                loaded,
-                records,
-                rec_indices,
-                base_feature_names,
-                retain_frame_features=retain_frame_features,
-                extracted_by_idx=extracted_by_idx,
-            )
-        if on_progress is not None and (
-            done_tracks % _PROGRESS_EMIT_STEP == 0 or done_tracks == total_tracks
-        ):
-            on_progress("features", done_tracks, total_tracks)
-
-    # Establish deterministic `base_feature_names` from the first successful track.
-    split_idx = 0
-    for idx_pos, ((video_name, identity), rec_indices) in enumerate(track_items, start=1):
-        split_idx = idx_pos
+) -> tuple[list[_TrackItem], list[_TrackItem]] | None:
+    """Split track items into Parquet (parallel-safe) and non-Parquet (sequential) lists."""
+    parquet_tracks: list[_TrackItem] = []
+    other_tracks: list[_TrackItem] = []
+    for item in track_items:
         if cancel_check is not None and cancel_check():
-            return _empty_bout_feature_matrix()
-        loaded, load_status = _load_one(video_name, identity)
-        _record_result(loaded, load_status, rec_indices)
-        if base_feature_names is not None:
-            break
-
-    remaining = track_items[split_idx:]
-    parquet_tracks: list[tuple[tuple[str, int], list[int]]] = []
-    other_tracks: list[tuple[tuple[str, int], list[int]]] = []
-    for item in remaining:
+            return None
         (video_name, identity), _ = item
         id_dir = feature_dir / _resolve_cache_stem(video_name) / str(identity)
         if id_dir.is_dir() and detect_cache_format(id_dir) == CacheFormat.PARQUET:
             parquet_tracks.append(item)
         else:
             other_tracks.append(item)
+    return parquet_tracks, other_tracks
 
-    # Non-Parquet (HDF5 / missing / stale) tracks stay sequential to avoid concurrent h5py.
-    for (video_name, identity), rec_indices in other_tracks:
-        if cancel_check is not None and cancel_check():
-            return _empty_bout_feature_matrix()
-        loaded, load_status = _load_one(video_name, identity)
-        _record_result(loaded, load_status, rec_indices)
 
-    # Parquet tracks use a bounded sliding-window pool with `use_threads=False` inside PyArrow.
-    if len(parquet_tracks) >= _PARALLEL_IO_WORKERS:
-        it = iter(parquet_tracks)
-        in_flight: dict[
-            Future[
-                tuple[
-                    tuple[np.ndarray, np.ndarray, list[str]] | None,
-                    Literal["ok", "missing", "stale"],
-                ]
-            ],
-            list[int],
-        ] = {}
-        pool = ThreadPoolExecutor(max_workers=_PARALLEL_IO_WORKERS)
-        cancelled = False
-        try:
-            for _ in range(min(_PARALLEL_IO_INFLIGHT, len(parquet_tracks))):
-                (v_name, ident), r_idxs = next(it)
-                in_flight[pool.submit(_load_one, v_name, ident)] = r_idxs
-            while in_flight:
-                if cancel_check is not None and cancel_check():
-                    cancelled = True
-                    return _empty_bout_feature_matrix()
-                completed, _ = wait(
-                    in_flight, timeout=_WAIT_CANCEL_POLL_SEC, return_when=FIRST_COMPLETED
-                )
-                if not completed:
-                    continue
-                for fut in completed:
-                    r_idxs = in_flight.pop(fut)
-                    loaded, load_status = fut.result()
-                    _record_result(loaded, load_status, r_idxs)
-                    nxt = next(it, None)
-                    if nxt is not None and not (cancel_check is not None and cancel_check()):
-                        (nv_name, n_ident), nr_idxs = nxt
-                        in_flight[pool.submit(_load_one, nv_name, n_ident)] = nr_idxs
-        finally:
-            pool.shutdown(wait=not cancelled, cancel_futures=cancelled)
-    else:
-        for (video_name, identity), rec_indices in parquet_tracks:
-            if cancel_check is not None and cancel_check():
-                return _empty_bout_feature_matrix()
-            loaded, load_status = _load_one(video_name, identity)
-            _record_result(loaded, load_status, rec_indices)
-
-    if base_feature_names is None:
-        base_feature_names = []
-
+def _assemble_bout_feature_matrix(
+    records: list[BoutRecord],
+    extracted_by_idx: dict[int, _BoutExtractTuple],
+    base_feature_names: list[str],
+    *,
+    skipped_stale: int,
+    skipped_missing: int,
+) -> BoutFeatureMatrix:
+    """Build the final `BoutFeatureMatrix` from extracted per-bout quantile tuples."""
     stat_names: list[str] = []
     stat_to_base_idx_list: list[int] = []
     for suffix in STAT_SUFFIXES:
@@ -1291,6 +1213,9 @@ def extract_bout_feature_matrix(
     stat_names.extend(["bout_log2_duration", "bout_valid_pose_fraction"])
     stat_to_base_idx_list.extend([-1, -1])
 
+    valid_records: list[BoutRecord] = []
+    bout_vectors: list[npt.NDArray[np.float32]] = []
+    frame_features_by_bout: dict[int, npt.NDArray[np.float32]] = {}
     new_bout_id = 0
     for r_idx, rec in enumerate(records):
         if r_idx not in extracted_by_idx:
@@ -1318,4 +1243,165 @@ def extract_bout_feature_matrix(
         frame_features_by_bout=frame_features_by_bout,
         skipped_stale_cache_tracks=skipped_stale,
         skipped_missing_cache_tracks=skipped_missing,
+    )
+
+
+def extract_bout_feature_matrix(
+    project: Project,
+    records: list[BoutRecord],
+    behavior: str | None = None,
+    *,
+    retain_frame_features: bool = True,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> BoutFeatureMatrix:
+    """Extract the bout-level summary feature matrix `(N_bouts, D_stats)` for `records`.
+
+    Groups `records` by `(video, identity)` so each `per_frame.parquet` is opened at most once.
+    Parquet tracks load through a bounded worker pool with `use_threads=False` inside PyArrow;
+    HDF5 and metadata reads stay sequential.
+
+    Args:
+        project: Active JABS `Project`.
+        records: Bout records to extract features for.
+        behavior: Optional behavior name used to resolve feature flags and `cm_units`.
+        retain_frame_features: When `True`, keep per-bout frame slices in memory.
+        cancel_check: Optional zero-argument callable returning `True` to abort early.
+        on_progress: Optional callback receiving `(stage, done, total)` updates.
+
+    Returns:
+        Populated `BoutFeatureMatrix` (or an empty matrix if cancelled early).
+    """
+    if cancel_check is not None and cancel_check():
+        return _empty_bout_feature_matrix()
+    pp = getattr(project, "project_paths", None)
+    project_dir = Path(pp.project_dir) if pp is not None else Path(project.dir)
+    raw_feat_dir = getattr(pp, "feature_dir", None) if pp is not None else None
+    feature_dir = (
+        Path(raw_feat_dir)
+        if isinstance(raw_feat_dir, str | Path)
+        else (project_dir / "jabs" / "features")
+    )
+    beh_settings = resolve_behavior_settings(project, behavior)
+    use_social = bool(beh_settings.get("social", True))
+    use_segmentation = bool(beh_settings.get("segmentation", True))
+    disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
+
+    by_track: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        by_track[(rec.video, rec.identity)].append(idx)
+
+    unique_videos = list(dict.fromkeys(v for v, _ in by_track))
+    video_cache_params = _resolve_video_cache_params_batch(
+        project,
+        unique_videos,
+        beh_settings,
+        cancel_check=cancel_check,
+        on_progress=on_progress,
+    )
+    if cancel_check is not None and cancel_check():
+        return _empty_bout_feature_matrix()
+
+    base_feature_names: list[str] | None = None
+    extracted_by_idx: dict[int, _BoutExtractTuple] = {}
+    skipped_stale = 0
+    skipped_missing = 0
+    track_items: list[_TrackItem] = list(by_track.items())
+    total_tracks = len(track_items)
+    done_tracks = 0
+
+    def _load_one(
+        video_name: str,
+        identity: int,
+        *,
+        expected_format: CacheFormat | None = None,
+    ) -> _TrackLoadResult:
+        """Load one track's validated per-frame feature array."""
+        exp_pose_hash, exp_scale, exp_conv_rev, has_pose = video_cache_params[video_name]
+        return _load_track_per_frame_array_with_status(
+            project_dir,
+            video_name,
+            identity,
+            use_social=use_social,
+            use_segmentation=use_segmentation,
+            disabled_landmark_prefixes=disabled_landmarks,
+            feature_dir=feature_dir,
+            expected_feature_version=FEATURE_VERSION,
+            expected_pose_hash=exp_pose_hash,
+            expected_distance_scale_factor=exp_scale,
+            expected_converter_revision=exp_conv_rev,
+            validate_pose_params=has_pose,
+            expected_format=expected_format,
+        )
+
+    def _record_result(result: _TrackLoadResult, rec_indices: list[int]) -> None:
+        """Update skip counts, align columns, and extract bout statistics for one track."""
+        nonlocal base_feature_names, skipped_stale, skipped_missing, done_tracks
+        loaded, load_status = result
+        done_tracks += 1
+        if loaded is None:
+            if load_status == "stale":
+                skipped_stale += 1
+            else:
+                skipped_missing += 1
+        else:
+            base_feature_names = _consume_loaded_track(
+                loaded,
+                records,
+                rec_indices,
+                base_feature_names,
+                retain_frame_features=retain_frame_features,
+                extracted_by_idx=extracted_by_idx,
+            )
+
+    # Establish deterministic `base_feature_names` from the first successful track.
+    split_idx = 0
+    for idx_pos, ((video_name, identity), rec_indices) in enumerate(track_items, start=1):
+        split_idx = idx_pos
+        if cancel_check is not None and cancel_check():
+            return _empty_bout_feature_matrix()
+        _record_result(_load_one(video_name, identity), rec_indices)
+        if on_progress is not None and (
+            done_tracks % _PROGRESS_EMIT_STEP == 0 or done_tracks == total_tracks
+        ):
+            on_progress("features", done_tracks, total_tracks)
+        if base_feature_names is not None:
+            break
+
+    partitioned = _partition_tracks_by_format(
+        track_items[split_idx:], feature_dir, cancel_check=cancel_check
+    )
+    if partitioned is None:
+        return _empty_bout_feature_matrix()
+    parquet_tracks, other_tracks = partitioned
+
+    # Non-Parquet (HDF5 / missing / stale) tracks stay sequential to avoid concurrent h5py.
+    for (video_name, identity), rec_indices in other_tracks:
+        if cancel_check is not None and cancel_check():
+            return _empty_bout_feature_matrix()
+        _record_result(_load_one(video_name, identity), rec_indices)
+        if on_progress is not None and (
+            done_tracks % _PROGRESS_EMIT_STEP == 0 or done_tracks == total_tracks
+        ):
+            on_progress("features", done_tracks, total_tracks)
+
+    # Pin `expected_format=CacheFormat.PARQUET` so pool workers can never open HDF5 concurrently.
+    if not _run_bounded_io_pool(
+        parquet_tracks,
+        lambda item: _load_one(item[0][0], item[0][1], expected_format=CacheFormat.PARQUET),
+        on_item_done=lambda item, res: _record_result(res, item[1]),
+        stage="features",
+        total=total_tracks,
+        initial_done=done_tracks,
+        cancel_check=cancel_check,
+        on_progress=on_progress,
+    ):
+        return _empty_bout_feature_matrix()
+
+    return _assemble_bout_feature_matrix(
+        records,
+        extracted_by_idx,
+        base_feature_names or [],
+        skipped_stale=skipped_stale,
+        skipped_missing=skipped_missing,
     )

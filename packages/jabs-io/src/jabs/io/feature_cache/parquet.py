@@ -442,22 +442,22 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             pyarrow.ArrowException: If it cannot be parsed.
         """
         parquet_path = identity_dir / _PER_FRAME_FILENAME
-        pf = pq.ParquetFile(parquet_path)
-        all_cols = pf.schema_arrow.names
-        feat_cols = select_columns(all_cols)
-        has_valid_col = _COL_FRAME_VALID in all_cols
-        read_cols = (
-            list(dict.fromkeys([_COL_FRAME_VALID, *feat_cols]))
-            if has_valid_col
-            else list(dict.fromkeys(feat_cols))
-        )
+        with pq.ParquetFile(parquet_path) as pf:
+            all_cols = pf.schema_arrow.names
+            feat_cols = select_columns(all_cols)
+            has_valid_col = _COL_FRAME_VALID in all_cols
+            read_cols = (
+                list(dict.fromkeys([_COL_FRAME_VALID, *feat_cols]))
+                if has_valid_col
+                else list(dict.fromkeys(feat_cols))
+            )
 
-        if read_cols:
-            table = pf.read(columns=read_cols, use_threads=use_threads)
-            n_rows = table.num_rows
-        else:
-            table = None
-            n_rows = pf.metadata.num_rows
+            if read_cols:
+                table = pf.read(columns=read_cols, use_threads=use_threads)
+                n_rows = table.num_rows
+            else:
+                table = None
+                n_rows = pf.metadata.num_rows
 
         if has_valid_col and table is not None:
             valid_arr = table.column(_COL_FRAME_VALID).to_numpy(zero_copy_only=False)

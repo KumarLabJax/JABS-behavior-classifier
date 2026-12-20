@@ -122,7 +122,7 @@ class RelabelController:
             return None
         try:
             self._mc_counts_cache = collect_multiclass_counts_by_behavior(self._project)
-        except (OSError, ValueError, RuntimeError, AttributeError):
+        except (OSError, ValueError, RuntimeError):
             logger.debug("Skipping multi-class CV count cache population", exc_info=True)
             return None
         return self._mc_counts_cache
@@ -137,7 +137,7 @@ class RelabelController:
             return None
         try:
             _, _, _, track_counts = count_dual_class_cv_groups(self._project, behavior)
-        except (OSError, ValueError, RuntimeError, AttributeError):
+        except (OSError, ValueError, RuntimeError):
             logger.debug("Skipping binary CV count cache population", exc_info=True)
             return None
         self._binary_counts_cache[behavior] = track_counts
@@ -162,13 +162,23 @@ class RelabelController:
         excluded = sm.is_video_excluded(vid)
         for beh in list(self._binary_counts_cache):
             track_counts = self._binary_counts_cache[beh]
-            for key in [k for k in track_counts if k[0] == vid]:
-                track_counts.pop(key, None)
             if excluded:
+                for key in [k for k in track_counts if k[0] == vid]:
+                    track_counts.pop(key, None)
                 continue
             try:
                 vid_counts = load_counts_fn(vid, beh)
-            except (OSError, ValueError, RuntimeError, AttributeError):
+                if not isinstance(vid_counts, dict):
+                    self._binary_counts_cache.pop(beh, None)
+                    continue
+                new_entries: dict[tuple[str, int], tuple[int, int]] = {}
+                for ident, cdict in vid_counts.items():
+                    if not isinstance(cdict, dict):
+                        continue
+                    pos_f, neg_f = cdict.get("fragmented_frame_counts", (0, 0))
+                    if pos_f > 0 or neg_f > 0:
+                        new_entries[(vid, int(ident))] = (int(pos_f), int(neg_f))
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
                 logger.warning(
                     "Failed to reload binary counts for video=%s behavior=%s; invalidating cache",
                     vid,
@@ -177,15 +187,9 @@ class RelabelController:
                 )
                 self._binary_counts_cache.pop(beh, None)
                 continue
-            if not isinstance(vid_counts, dict):
-                self._binary_counts_cache.pop(beh, None)
-                continue
-            for ident, cdict in vid_counts.items():
-                if not isinstance(cdict, dict):
-                    continue
-                pos_f, neg_f = cdict.get("fragmented_frame_counts", (0, 0))
-                if pos_f > 0 or neg_f > 0:
-                    track_counts[(vid, int(ident))] = (int(pos_f), int(neg_f))
+            for key in [k for k in track_counts if k[0] == vid]:
+                track_counts.pop(key, None)
+            track_counts.update(new_entries)
 
     def clear_history(self) -> None:
         """Clear session-scoped bout ID and undo/redo state cleanly."""
@@ -408,21 +412,20 @@ class RelabelController:
         sm = self._project.settings_manager
         is_multiclass = sm.classifier_mode == ClassifierMode.MULTICLASS
         default_beh = self._default_behavior()
-        old_beh = (
-            rec.behavior
-            if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
-            else default_beh
-        )
-        if not old_beh:
-            return False
-
         if is_multiclass:
+            old_beh = (
+                rec.behavior
+                if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+                else default_beh
+            )
             target_is_pos = target_class != MULTICLASS_NONE_BEHAVIOR
             target_beh = target_class if target_is_pos else old_beh
         else:
             old_beh = default_beh
             target_is_pos = not target_class.startswith("Not-")
             target_beh = default_beh
+        if not old_beh:
+            return False
 
         action: EditAction = "promote_prediction" if not is_manual else "flip"
         old_source = rec.source
@@ -742,8 +745,7 @@ class RelabelController:
             if not batch_snap.videos_written:
                 return []
             committed_videos = set(batch_snap.videos_written)
-        self._broadcast_labels_modified()
-        return self._commit_in_memory_batch(
+        edited = self._commit_in_memory_batch(
             actionable,
             written_videos=committed_videos,
             batch_action=batch_action,
@@ -751,6 +753,8 @@ class RelabelController:
             is_positive=is_positive,
             default_beh=default_beh,
         )
+        self._broadcast_labels_modified()
+        return edited
 
     def apply_batch_relabel(
         self,
