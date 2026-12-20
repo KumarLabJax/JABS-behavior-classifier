@@ -645,7 +645,7 @@ declaration.
   every outline is simple would cost a pass over every object.
 
 Of the objects this revision defines, `corners`, `lixit` and `fecal_boli` are `point` objects,
-and `food_hopper` is one `geometry` cannot describe (`jabs.static_objects`).
+and `food_hopper` is a `polygon` (`jabs.static_objects`).
 
 ### Rendering
 
@@ -915,17 +915,22 @@ two datasets existed to record disappears.
 
 `jabs.static_objects.<name>` at `/jabs/static_objects/<name>`, axes `object, point, coord`, shape
 O×P×2, `float32`, `pixel`, `coord_order: "xy"`. Names defined by this revision: `corners`
-(O=4, P=1), `lixit` (P=1 or 3), `food_hopper` (O=4, P=1). Others may be added without a schema
+(O=4, P=1), `lixit` (P=1 or 3), `food_hopper` (O=1, P=4). Others may be added without a schema
 change.
 
 The uniform `object, point, coord` shape replaces today's per-object shapes and per-object
-coordinate orders. `corners` carries no ordering guarantee; `food_hopper` corners are ordered to
-form a valid polygon — both stated in the component's `description`.
+coordinate orders. `corners` carries no ordering guarantee, stated in the component's
+`description`.
 
 A static object may declare `geometry` (Object geometry). `corners` and `lixit` are separate
-points, so their geometry is `point`, declared or omitted. `food_hopper`'s outline runs across its
-four one-point objects rather than along the `point` axis, which `geometry` does not describe, so
-it declares none.
+points, so their geometry is `point`, declared or omitted. `food_hopper` is one object whose four
+points are the hopper's corners in boundary order, and it declares `geometry: "polygon"`.
+
+Legacy files store the hopper as four one-point objects, with its outline running across the
+`object` axis, which `geometry` does not describe; the converter folds them into one object
+(Conversion). Changing the layout of a `jabs.*` component breaks design goal 4 once files are
+released. None has been, so this revision fixes the hopper's layout now rather than leave it the
+one outline a reader knows only by name.
 
 #### `jabs.dynamic_objects`
 
@@ -1431,8 +1436,10 @@ plausible converter goes wrong:
   `slot_occupied` false.
 - **`point_valid`** is true where confidence is above 0.3. **`NaN`** is written only where confidence
   is 0 or the source coordinate is already `NaN` (`jabs.pose`). Raw confidences are always kept.
-- **Object geometry** cannot be stated by a legacy file, so none is written, except from an
-  optional `geometry` attribute (`"point"`, `"polyline"` or `"polygon"`) on a static object's
+- **`food_hopper`**'s four one-point objects become one four-point object, in their legacy
+  order, with `geometry: "polygon"` (`jabs.static_objects`).
+- **Object geometry** cannot otherwise be stated by a legacy file, so none is written, except from
+  an optional `geometry` attribute (`"point"`, `"polyline"` or `"polygon"`) on a static object's
   dataset or a dynamic object's `points` dataset, which the converter copies as it reads
   `axis_order` beside it. The detection pipeline writes legacy files until it writes this format,
   and the attribute lets a multi-point object carry its geometry through conversion. An unknown
