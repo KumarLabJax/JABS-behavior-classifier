@@ -1073,7 +1073,14 @@ class CentralWidget(QtWidgets.QWidget):
             start,
             end,
         )
-        self._get_label_track().clear_labels(start, end)
+        central_widget_mode.clear_behavior_label(
+            self._labels,
+            self._project.settings_manager.classifier_mode,
+            str(identity_index),
+            self._controls.current_behavior,
+            start,
+            end,
+        )
         self._record_last_edit(identity_index, self._controls.current_behavior, start, end)
         self._label_button_common()
 

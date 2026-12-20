@@ -39,6 +39,7 @@ def _safe_emit(signal: QtCore.SignalInstance, *args: object) -> None:
 class ContinuumCohortSignals(QtCore.QObject):
     """Signals emitted by :class:`ContinuumCohortWorker`."""
 
+    progress = QtCore.Signal(int, str, int, int)
     finished = QtCore.Signal(int, object)
     error = QtCore.Signal(int, str)
     cancelled = QtCore.Signal(int)
@@ -89,6 +90,12 @@ class ContinuumCohortWorker(QtCore.QRunnable):
         """Whether ``run()`` has begun executing on a worker thread."""
         return self._started.is_set()
 
+    def _emit_progress(self, stage: str, done: int, total: int) -> None:
+        """Forward cohort load stage progress unless cancellation has fired."""
+        if self._cancel_event.is_set():
+            return
+        _safe_emit(self.signals.progress, self.request_id, stage, int(done), int(total))
+
     def run(self) -> None:
         """Execute cohort bundle construction and emit ``finished``, ``cancelled``, or ``error``."""
         self._started.set()
@@ -100,6 +107,8 @@ class ContinuumCohortWorker(QtCore.QRunnable):
                 self._project,
                 scope=self._scope,
                 behavior=self._behavior,
+                cancel_check=self._cancel_event.is_set,
+                on_progress=self._emit_progress,
             )
         except Exception as exc:
             logger.exception("Bout-Visualizer cohort load failed for request %s", self.request_id)

@@ -105,6 +105,34 @@ def apply_not_behavior_label(
     return current_behavior, False
 
 
+def clear_behavior_label(
+    labels: VideoLabels,
+    mode: ClassifierMode,
+    identity_str: str,
+    current_behavior: str,
+    start: int,
+    end: int,
+) -> None:
+    """Clear labels across ``[start, end]`` for the active mode.
+
+    In multi-class mode, every class track (including ``None``) is cleared on
+    ``[start, end]``. In binary mode, only ``current_behavior`` is cleared.
+
+    Args:
+        labels: Open ``VideoLabels`` instance being edited.
+        mode: Active ``ClassifierMode``.
+        identity_str: Stringified zero-based identity index.
+        current_behavior: Active behavior track name for binary mode.
+        start: Inclusive start frame.
+        end: Inclusive end frame.
+    """
+    if mode == ClassifierMode.MULTICLASS:
+        for _behavior, track in labels.iter_behavior_labels(identity_str):
+            track.clear_labels(start, end)
+        return
+    labels.get_track_labels(identity_str, current_behavior).clear_labels(start, end)
+
+
 def build_timeline_label_arrays(
     labels: VideoLabels,
     mode: ClassifierMode,

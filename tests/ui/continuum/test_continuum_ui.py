@@ -1925,3 +1925,148 @@ def test_invalidate_cohort_cache_supersedes_inflight_cohort_worker_only(
     coord.invalidate_cohort_cache()
     assert coord.request_id == clip_req
     assert clip_cancel is not None and not clip_cancel.is_set()
+
+
+def test_relabel_controller_caches_multiclass_cv_counts() -> None:
+    """RelabelController scans project.counts once per class and refreshes only edited videos."""
+    ensure_qapp()
+    calls = {"counts": 0, "load_counts": 0}
+
+    class _CountingSm:
+        classifier_mode = ClassifierMode.MULTICLASS
+        behavior_names = ("BodyTwitch", "Head_Axial_Shake")
+        cv_grouping_strategy = None
+        cv_grouping_regex = None
+
+        def is_video_excluded(self, _v: str) -> bool:
+            return False
+
+    class _CountingProj:
+        settings_manager = _CountingSm()
+
+        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+            calls["counts"] += 1
+            return {"v1.mp4": {0: {"fragmented_frame_counts": (20, 0)}}}
+
+        def load_counts(self, _vid: str, _beh: str) -> dict[int, dict[str, tuple[int, int]]]:
+            calls["load_counts"] += 1
+            return {0: {"fragmented_frame_counts": (25, 0)}}
+
+    ctrl = RelabelController(cast(Project, _CountingProj()))
+    c1 = ctrl._get_mc_counts_cache()
+    assert c1 is not None
+    # 3 classes: None, BodyTwitch, Head_Axial_Shake
+    assert calls["counts"] == 3
+
+    c2 = ctrl._get_mc_counts_cache()
+    assert c2 is c1
+    assert calls["counts"] == 3
+
+    ctrl._refresh_cached_video_counts("v1.mp4")
+    assert calls["load_counts"] == 3
+    assert c1["BodyTwitch"]["v1.mp4"][0]["fragmented_frame_counts"] == (25, 0)
+
+    ctrl.invalidate_cv_counts_cache()
+    ctrl._get_mc_counts_cache()
+    assert calls["counts"] == 6
+
+
+def test_bv_cohort_progress_updates_busy_label_and_drops_stale_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cohort progress updates busy text and drops progress emitted for stale request IDs."""
+    from jabs.continuum.clip_cache import ClipBufferCache
+    from jabs.ui.continuum.worker_coordinator import ContinuumWorkerCoordinator
+
+    ensure_qapp()
+    monkeypatch.setattr(
+        "jabs.ui.continuum.worker_coordinator.ContinuumWorkerCoordinator.start_cohort_load",
+        lambda *_a, **_kw: False,
+    )
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    try:
+        dlg._on_cohort_progress("poses", 40, 100)
+        assert "40/100" in dlg.controls_bar._busy_label.text()
+        dlg._on_cohort_progress("features", 80, 120)
+        assert "80/120" in dlg.controls_bar._busy_label.text()
+        dlg._on_cohort_progress("diagnostics", 0, 1)
+        assert "diagnostics" in dlg.controls_bar._busy_label.text().lower()
+    finally:
+        dlg.close()
+
+    coord = ContinuumWorkerCoordinator(cast(Project, StubProject()), ClipBufferCache())
+    seen: list[tuple[str, int, int]] = []
+    coord.cohort_progress.connect(lambda stage, done, total: seen.append((stage, done, total)))
+    active_req = coord.next_request_id()
+    coord._on_cohort_worker_progress(active_req - 1, "poses", 1, 10)
+    coord._on_cohort_worker_progress(active_req, "features", 5, 10)
+    assert seen == [("features", 5, 10)]
+
+
+def test_relabel_controller_binary_old_beh_and_empty_batch_no_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binary relabel uses default_beh for CV checks; empty batch skips labels_modified."""
+    ensure_qapp()
+    seen_cv_behaviors: list[str] = []
+
+    def _spy_cv_impact(
+        _proj: object,
+        behavior: str,
+        *_args: object,
+        **_kwargs: object,
+    ) -> CVGroupImpact:
+        seen_cv_behaviors.append(behavior)
+        return CVGroupImpact(5, 5, True, True, True, True, True, None)
+
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
+        _spy_cv_impact,
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_bout_edit",
+        lambda *_a, **_kw: object(),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_batch_bout_edits",
+        lambda *_a, **_kw: BatchEditSnapshot(description="noop", snapshots=[], videos_written=[]),
+    )
+
+    cw = StubCentralWidget()
+    parent = QtWidgets.QWidget()
+    proj = StubBinaryProject()
+    ctrl = RelabelController(
+        cast(Project, proj),
+        central_widget=cast("CentralWidget", cw),
+        target_behavior="HTR",
+    )
+    rec = BoutRecord(0, "labeled", "v1.mp4", 0, "Other", "Other", True, 5, 10, 6)
+    try:
+        assert ctrl.apply_relabel(0, rec, "Not-HTR", parent) is True
+        assert seen_cv_behaviors == ["HTR"]
+
+        broadcast_calls = 0
+
+        def _count_broadcast() -> None:
+            nonlocal broadcast_calls
+            broadcast_calls += 1
+
+        monkeypatch.setattr(ctrl, "_broadcast_labels_modified", _count_broadcast)
+        assert (
+            ctrl._run_batch_edit(
+                [(0, rec)],
+                batch_action="set_behavior",
+                target_behavior="HTR",
+                is_positive=True,
+                parent=parent,
+                failure_title="Batch Relabel Failed",
+            )
+            == []
+        )
+        assert broadcast_calls == 0
+    finally:
+        parent.close()

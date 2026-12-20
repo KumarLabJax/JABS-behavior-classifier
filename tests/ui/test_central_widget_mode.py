@@ -192,6 +192,55 @@ def test_apply_not_behavior_label_multiclass_returns_none_key_true() -> None:
 
 
 # ---------------------------------------------------------------------------
+# clear_behavior_label
+# ---------------------------------------------------------------------------
+
+
+def test_clear_behavior_label_binary_clears_current_behavior_only() -> None:
+    """Binary mode clears only the active behavior track inside [start, end]."""
+    labels = VideoLabels("t.avi", _NUM_FRAMES)
+    labels.get_track_labels("0", "Walk").label_behavior(0, 20)
+    labels.get_track_labels("0", "Run").label_behavior(0, 20)
+
+    central_widget_mode.clear_behavior_label(
+        labels,
+        ClassifierMode.BINARY,
+        identity_str="0",
+        current_behavior="Walk",
+        start=5,
+        end=10,
+    )
+
+    np.testing.assert_array_equal(
+        _track(labels, "Walk"), _runs((0, 4, _BEHAVIOR), (11, 20, _BEHAVIOR))
+    )
+    np.testing.assert_array_equal(_track(labels, "Run"), _runs((0, 20, _BEHAVIOR)))
+
+
+def test_clear_behavior_label_multiclass_clears_all_tracks() -> None:
+    """Multi-class mode clears competing classes and None inside [start, end]."""
+    labels = VideoLabels("t.avi", _NUM_FRAMES)
+    labels.get_track_labels("0", "Walk").label_behavior(0, 10)
+    labels.get_track_labels("0", "Run").label_behavior(11, 20)
+    labels.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).label_behavior(21, 29)
+
+    central_widget_mode.clear_behavior_label(
+        labels,
+        ClassifierMode.MULTICLASS,
+        identity_str="0",
+        current_behavior="Walk",
+        start=5,
+        end=25,
+    )
+
+    np.testing.assert_array_equal(_track(labels, "Walk"), _runs((0, 4, _BEHAVIOR)))
+    np.testing.assert_array_equal(_track(labels, "Run"), _runs())
+    np.testing.assert_array_equal(
+        _track(labels, MULTICLASS_NONE_BEHAVIOR), _runs((26, 29, _BEHAVIOR))
+    )
+
+
+# ---------------------------------------------------------------------------
 # build_timeline_label_arrays
 # ---------------------------------------------------------------------------
 
