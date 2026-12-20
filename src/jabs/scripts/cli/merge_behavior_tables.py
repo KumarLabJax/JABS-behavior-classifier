@@ -9,7 +9,8 @@ kind, and writes one table per group:
 
 A directory given as TABLES stands for the *_bouts.csv and *_summaries.csv
 tables in it. The tables of a group must have the same header and columns, so
-tables made with different postprocessing settings are never mixed. Rows keep
+tables made with different postprocessing settings or distance units are never
+mixed. Rows keep
 the order of their tables, sorted by path.
 """
 
@@ -78,7 +79,7 @@ def merge_tables(
             raise click.ClickException(
                 f"{path} and {first_path} have different headers ({settings} vs "
                 f"{first_settings}); tables of the same behavior must be made with the "
-                "same postprocessing settings."
+                "same postprocessing settings and distance unit."
             )
         if list(data.columns) != list(frames[0].columns):
             raise click.ClickException(

@@ -495,6 +495,10 @@ def run_behavior_tables(
             if feature_dir is not None
             else None
         )
+        # read_frame_distances refuses a cache not in cm when the pose has a scale
+        distance_unit = (
+            None if distances is None else "cm" if pose.cm_per_pixel is not None else "pixel"
+        )
         bin_size = max(1, round(bin_minutes * 60 * pose.fps))
         written: list[Path] = []
         for b, classes in classes_by_behavior.items():
@@ -504,6 +508,7 @@ def run_behavior_tables(
                 settings = settings_from_stages(
                     b, stage_configs[b] if stage_configs is not None else None
                 )
+            settings = replace(settings, distance_unit=distance_unit)
             bouts_path, summaries_path = paths[b]
             write_table(bouts_path, settings, bout_table(classes, video, distances), overwrite)
             write_table(

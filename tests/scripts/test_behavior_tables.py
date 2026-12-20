@@ -162,6 +162,8 @@ def test_tables_from_postprocessed_predictions(video_dir: Path) -> None:
         30,
     )
     assert settings.min_bout_length == 9
+    # no --feature-dir, so no distances and no unit
+    assert settings.distance_unit is None
     assert list(bouts.columns) == [
         "exp_prefix",
         "video_name",
@@ -351,8 +353,10 @@ def test_distance_columns(video_dir: Path, tmp_path: Path) -> None:
 
     run_behavior_tables(video_dir / f"{_VIDEO}_behavior.h5", feature_dir=feature_dir)
 
-    _, bouts = read_table(video_dir / f"{_VIDEO}_grooming_bouts.csv")
-    _, summaries = read_table(video_dir / f"{_VIDEO}_grooming_summaries.csv")
+    settings, bouts = read_table(video_dir / f"{_VIDEO}_grooming_bouts.csv")
+    summary_settings, summaries = read_table(video_dir / f"{_VIDEO}_grooming_summaries.csv")
+    # the pose has a pixel-to-cm scale
+    assert settings.distance_unit == summary_settings.distance_unit == "cm"
     assert {"distance", "distance_threshold", "distance_seg"} <= set(bouts.columns)
     assert (bouts["distance"] >= bouts["distance_threshold"]).all()
     # the pose has no segmentation

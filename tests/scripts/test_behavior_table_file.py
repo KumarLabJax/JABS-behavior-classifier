@@ -35,8 +35,8 @@ def test_layout_matches_jabs_postprocess(tmp_path: Path) -> None:
     write_table(path, _SETTINGS, pd.DataFrame({"is_behavior": [1]}))
 
     assert path.read_text().splitlines() == [
-        "Behavior,Interpolate Size,Stitch Gap,Min Bout Length",
-        "grooming,5,300,90",
+        "Behavior,Interpolate Size,Stitch Gap,Min Bout Length,Distance Unit",
+        "grooming,5,300,90,",
         "is_behavior",
         "1",
     ]
@@ -72,7 +72,7 @@ def test_unknown_settings_are_empty(tmp_path: Path) -> None:
 
     write_table(path, settings, pd.DataFrame({"is_behavior": [1]}))
 
-    assert path.read_text().splitlines()[1] == "grooming,,,"
+    assert path.read_text().splitlines()[1] == "grooming,,,,"
     assert read_table(path)[0] == settings
 
 
@@ -110,3 +110,27 @@ def test_table_path(tmp_path: Path) -> None:
     assert table_path(tmp_path, "vid", "grooming", TableKind.SUMMARIES) == (
         tmp_path / "vid_grooming_summaries.csv"
     )
+
+
+def test_distance_unit_round_trip(tmp_path: Path) -> None:
+    """The distance unit is written to the header and read back."""
+    path = tmp_path / "t.csv"
+    settings = TableSettings("grooming", 5, 300, 90, distance_unit="cm")
+
+    write_table(path, settings, pd.DataFrame({"is_behavior": [1]}))
+
+    assert path.read_text().splitlines()[1] == "grooming,5,300,90,cm"
+    assert read_table(path)[0] == settings
+
+
+def test_header_without_distance_unit(tmp_path: Path) -> None:
+    """A table written before the unit was recorded reads with the unit unknown."""
+    path = tmp_path / "t.csv"
+    path.write_text(
+        "Behavior,Interpolate Size,Stitch Gap,Min Bout Length\ngrooming,5,300,90\nis_behavior\n1\n"
+    )
+
+    settings, data = read_table(path)
+
+    assert settings == TableSettings("grooming", 5, 300, 90, distance_unit=None)
+    assert data["is_behavior"].tolist() == [1]

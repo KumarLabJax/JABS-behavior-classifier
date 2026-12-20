@@ -1,11 +1,11 @@
 """Read and write behavior table CSV files in the layout JABS-postprocess used.
 
 A table file is two CSV tables, one after the other. The first is a one-row
-header that records the behavior and how its predictions were postprocessed;
-the second is the table itself::
+header that records the behavior, how its predictions were postprocessed and
+the unit of its distances; the second is the table itself::
 
-    Behavior,Interpolate Size,Stitch Gap,Min Bout Length
-    grooming,5,300,90
+    Behavior,Interpolate Size,Stitch Gap,Min Bout Length,Distance Unit
+    grooming,5,300,90,cm
     exp_prefix,video_name,time,animal_idx,...
     ...
 
@@ -30,10 +30,15 @@ _BEHAVIOR = "Behavior"
 _INTERPOLATE = "Interpolate Size"
 _STITCH = "Stitch Gap"
 _MIN_BOUT = "Min Bout Length"
-HEADER_COLUMNS: tuple[str, ...] = (_BEHAVIOR, _INTERPOLATE, _STITCH, _MIN_BOUT)
+_DISTANCE_UNIT = "Distance Unit"
+HEADER_COLUMNS: tuple[str, ...] = (_BEHAVIOR, _INTERPOLATE, _STITCH, _MIN_BOUT, _DISTANCE_UNIT)
+# the header of a table written before the distance unit was recorded
+_HEADER_COLUMNS_WITHOUT_UNIT: tuple[str, ...] = HEADER_COLUMNS[:-1]
 
 # text columns, read verbatim: a value such as "NA", "None" or "" is not missing
-_TEXT_COLUMNS: frozenset[str] = frozenset({_BEHAVIOR, "exp_prefix", "video_name", "time"})
+_TEXT_COLUMNS: frozenset[str] = frozenset(
+    {_BEHAVIOR, _DISTANCE_UNIT, "exp_prefix", "video_name", "time"}
+)
 
 
 def _read_csv(path: Path, skiprows: int = 0, nrows: int | None = None) -> pd.DataFrame:
@@ -69,12 +74,15 @@ class TableSettings:
             frames; 0 when none was; None when unknown.
         min_bout_length: Shortest behavior bout kept, in frames; 0 when none
             was removed; None when unknown.
+        distance_unit: Unit of the table's distances, ``"cm"`` or
+            ``"pixel"``; None when the table has no distances.
     """
 
     behavior: str
     interpolate_size: int | None
     stitch_gap: int | None
     min_bout_length: int | None
+    distance_unit: str | None = None
 
 
 def table_path(out_dir: Path, prefix: str, behavior: str, kind: TableKind) -> Path:
@@ -133,6 +141,7 @@ def write_table(
             _INTERPOLATE: [settings.interpolate_size],
             _STITCH: [settings.stitch_gap],
             _MIN_BOUT: [settings.min_bout_length],
+            _DISTANCE_UNIT: [settings.distance_unit],
         }
     )
     with path.open("w", encoding="utf-8", newline="") as f:
@@ -158,7 +167,8 @@ def read_table(path: Path) -> tuple[TableSettings, pd.DataFrame]:
         header = _read_csv(path, nrows=1)
     except pd.errors.EmptyDataError as exc:
         raise ValueError(f"{path} is empty") from exc
-    if tuple(header.columns) != HEADER_COLUMNS or len(header) != 1:
+    columns = tuple(header.columns)
+    if columns not in (HEADER_COLUMNS, _HEADER_COLUMNS_WITHOUT_UNIT) or len(header) != 1:
         raise ValueError(f"{path} does not start with a behavior table header")
     row = header.iloc[0]
     settings = TableSettings(
@@ -166,6 +176,7 @@ def read_table(path: Path) -> tuple[TableSettings, pd.DataFrame]:
         interpolate_size=_optional_int(row[_INTERPOLATE]),
         stitch_gap=_optional_int(row[_STITCH]),
         min_bout_length=_optional_int(row[_MIN_BOUT]),
+        distance_unit=row.get(_DISTANCE_UNIT) or None,
     )
     return settings, _read_csv(path, skiprows=2)
 

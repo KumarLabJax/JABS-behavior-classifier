@@ -80,6 +80,24 @@ def test_merge_refuses_different_settings(tmp_path: Path) -> None:
         merge_tables(expand_table_paths([tmp_path]))
 
 
+def test_merge_refuses_different_distance_units(tmp_path: Path) -> None:
+    """Tables with distances in cm and in pixels are not mixed."""
+    distances = _bouts("a").assign(distance=[1.0, 2.0])
+    write_table(
+        tmp_path / "a_grooming_bouts.csv",
+        TableSettings("grooming", 5, 300, 90, distance_unit="cm"),
+        distances,
+    )
+    write_table(
+        tmp_path / "b_grooming_bouts.csv",
+        TableSettings("grooming", 5, 300, 90, distance_unit="pixel"),
+        distances.assign(video_name="b"),
+    )
+
+    with pytest.raises(click.ClickException, match="distance unit"):
+        merge_tables(expand_table_paths([tmp_path]))
+
+
 def test_merge_refuses_different_columns(tmp_path: Path) -> None:
     """Tables with and without distance columns are not mixed."""
     write_table(tmp_path / "a_grooming_bouts.csv", _SETTINGS, _bouts("a"))

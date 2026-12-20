@@ -847,18 +847,19 @@ jabs-cli behavior-tables LL1_2023-05-01_08-00-00_behavior.h5 \
 
 ### Table file layout
 
-Each file starts with a one-row header recording the behavior and the
-postprocessing settings, followed by the table, so `pandas.read_csv(path, skiprows=2)`
+Each file starts with a one-row header recording the behavior, the
+postprocessing settings and the distance unit, followed by the table, so `pandas.read_csv(path, skiprows=2)`
 reads the table:
 
 ```text
-Behavior,Interpolate Size,Stitch Gap,Min Bout Length
-grooming,5,300,90
+Behavior,Interpolate Size,Stitch Gap,Min Bout Length,Distance Unit
+grooming,5,300,90,cm
 exp_prefix,video_name,time,animal_idx,longterm_idx,start,duration,is_behavior,...
 ```
 
 A header setting is 0 when its stage was not used, and empty when the settings
-are unknown (no `--config`).
+are unknown (no `--config`). `Distance Unit` is `cm` or `pixel`, and empty without
+`--feature-dir`.
 
 The video name gives two columns, as in JABS-postprocess: a name holding a
 `YYYY-MM-DD_HH-MM-SS` recording time is split there, into `exp_prefix` (the part
@@ -922,8 +923,8 @@ jabs-cli merge-behavior-tables TABLES... [--out-dir OUT_DIR] [--out-prefix PREFI
 - `--overwrite`: Replace existing tables.
 
 The tables of one behavior must have the same header and columns, so tables made
-with different postprocessing settings, or some with `--feature-dir` and some
-without, are never mixed. Rows keep the order of their tables, sorted by path.
+with different postprocessing settings, with distances in different units (cm and
+pixels), or some with `--feature-dir` and some without, are never mixed. Rows keep the order of their tables, sorted by path.
 
 ## jabs-cli convert-parquet
 
