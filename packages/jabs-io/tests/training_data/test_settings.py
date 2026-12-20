@@ -1,4 +1,4 @@
-"""Tests for project settings serialization in exported training files."""
+"""Tests for project settings serialization in training data files."""
 
 import json
 from pathlib import Path
@@ -7,8 +7,11 @@ from typing import Any
 import h5py
 import pytest
 
-from jabs.project.export_training import JSON_ENCODED_SETTING_ATTR, write_project_settings
-from jabs.project.read_training import read_project_settings
+from jabs.io.training_data.hdf5 import (
+    JSON_ENCODED_SETTING_ATTR,
+    read_project_settings,
+    write_project_settings,
+)
 
 
 def _round_trip(tmp_path: Path, settings: dict[str, Any]) -> dict[str, Any]:
