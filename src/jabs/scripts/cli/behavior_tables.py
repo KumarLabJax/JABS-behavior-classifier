@@ -31,7 +31,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -137,14 +137,10 @@ def parse_start_time(value: str) -> datetime:
     Raises:
         ValueError: If ``value`` is not ISO 8601 or has no offset.
     """
-    text = value.strip()
-    # datetime.fromisoformat accepts a "Z" suffix only from Python 3.11
-    if text[-1:] in ("Z", "z"):
-        text = text[:-1] + "+00:00"
-    parsed = datetime.fromisoformat(text)
+    parsed = datetime.fromisoformat(value.strip())
     if parsed.tzinfo is None:
         raise ValueError(f"start time {value!r} has no UTC offset or 'Z'")
-    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed.astimezone(UTC).replace(tzinfo=None)
 
 
 def settings_from_stages(behavior: str, stages: Sequence[dict[str, Any]] | None) -> TableSettings:

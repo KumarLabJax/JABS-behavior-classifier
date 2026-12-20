@@ -192,7 +192,7 @@ def test_tables_from_postprocessed_predictions(video_dir: Path) -> None:
         ("2026-12-11T19:51:59Z", datetime(2026, 12, 11, 19, 51, 59)),
         ("2026-12-11T19:51:59+00:00", datetime(2026, 12, 11, 19, 51, 59)),
         ("2026-12-11T14:51:59-05:00", datetime(2026, 12, 11, 19, 51, 59)),
-        ("2026-12-12T01:21:59.500+05:30", datetime(2026, 12, 11, 19, 51, 59, 500000)),
+        ("2026-12-12T01:21:59.5+05:30", datetime(2026, 12, 11, 19, 51, 59, 500000)),
     ],
     ids=["z", "utc-offset", "negative-offset", "fractional-and-half-hour"],
 )
