@@ -153,7 +153,7 @@ def test_training_on_current_exported_data_records_its_version() -> None:
 
 
 def _export(tmp_path: Path, file_version: int) -> Path:
-    """Export binary training data and stamp ``file_version`` on it."""
+    """Export binary training data and stamp ``file_version`` as its feature version."""
     rows = 2 * Classifier.LABEL_THRESHOLD
     features = {
         "per_frame": pd.DataFrame({"feat_a": np.arange(rows, dtype=np.float32)}),
@@ -171,6 +171,7 @@ def _export(tmp_path: Path, file_version: int) -> Path:
     project.settings_manager = SimpleNamespace(get_behavior=lambda _: settings)
     out = export_training_data(project, "Walk", frozenset(), ClassifierType.RANDOM_FOREST)
     with h5py.File(out, "r+") as h5:
+        h5.attrs["feature_version"] = file_version
         h5.attrs["file_version"] = file_version
     return out
 

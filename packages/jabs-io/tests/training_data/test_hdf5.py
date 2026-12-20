@@ -95,7 +95,8 @@ def test_binary_round_trip(tmp_path: Path) -> None:
     with h5py.File(out, "r") as h5:
         assert h5.attrs["app_version"] == _APP_VERSION
         assert h5.attrs["format_version"] == FORMAT_VERSION
-        # despite its name, file_version holds the feature version
+        assert h5.attrs["feature_version"] == _FEATURE_VERSION
+        # the deprecated duplicate, for releases that read only it
         assert h5.attrs["file_version"] == _FEATURE_VERSION
 
 
@@ -270,6 +271,18 @@ def test_read_training_data_returns_file_version(tmp_path: Path) -> None:
 
     assert features["file_version"] == 19
     assert type(features["file_version"]) is int
+
+
+def test_read_training_data_falls_back_to_legacy_file_version(tmp_path: Path) -> None:
+    """A file from an older release, with only ``file_version``, reads its feature version."""
+    out = _write_binary(tmp_path / "t.h5", {0: {"video": "vid_a.mp4", "identity": 0}})
+    with h5py.File(out, "r+") as h5:
+        del h5.attrs["feature_version"]
+        h5.attrs["file_version"] = 19
+
+    features, _ = read_training_data(out)
+
+    assert features["file_version"] == 19
 
 
 def test_multiclass_round_trip(tmp_path: Path) -> None:
