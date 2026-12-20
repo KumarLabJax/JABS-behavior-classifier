@@ -40,7 +40,9 @@ def test_v3_identity_to_track_from_cache_is_int32(tmp_path: Path) -> None:
     [
         ("video_pose_est_v2.h5", "pose_est_v2"),
         ("a_b_pose_est_v8.h5", "pose_est_v8"),
+        ("video_pose_est_v12.h5", "pose_est_v12"),
         ("video_pose.h5", "jabs.pose-file"),
+        ("._video_pose.h5", "jabs.pose-file"),
         ("video.h5", None),
     ],
 )

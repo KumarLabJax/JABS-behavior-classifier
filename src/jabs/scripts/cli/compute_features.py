@@ -7,9 +7,9 @@ import click
 from rich.console import Console
 
 from jabs.core.enums import CacheFormat, ProjectDistanceUnit
+from jabs.core.utils import is_pose_file
 from jabs.feature_extraction.features import IdentityFeatures
 from jabs.pose_estimation import PoseOpenError, open_pose_file
-from jabs.pose_estimation.discovery import is_pose_file
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)

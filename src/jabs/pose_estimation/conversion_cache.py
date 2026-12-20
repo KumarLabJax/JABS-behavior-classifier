@@ -33,12 +33,17 @@ from pathlib import Path
 
 from platformdirs import user_cache_dir
 
-from jabs.core.utils import hash_file, pose_file_stem
+from jabs.core.utils import (
+    POSE_FILE_GLOBS,
+    hash_file,
+    is_legacy_pose_file,
+    is_unified_pose_file,
+    pose_file_stem,
+)
 from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.internal.pose_file import convert as _convert
 from jabs.io.internal.pose_file.convert import LegacyConversionError, convert_legacy
 
-from .discovery import POSE_FILE_GLOBS, is_legacy_pose_file, is_unified_pose_file
 from .errors import PoseOpenError
 from .pose import Pose
 

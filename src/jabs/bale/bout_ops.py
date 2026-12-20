@@ -15,9 +15,9 @@ import numpy as np
 
 from jabs.core.constants import DEFAULT_FPS, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.pose_protocol import PoseLike
+from jabs.core.utils import is_unified_pose_file
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file.convert import LegacyConversionError
-from jabs.pose_estimation.discovery import is_unified_pose_file
 from jabs.pose_estimation.errors import PoseOpenError
 from jabs.pose_estimation.metadata import read_external_identities
 from jabs.video_reader.utilities import get_fps_and_nframes
