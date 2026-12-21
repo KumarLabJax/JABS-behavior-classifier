@@ -3026,9 +3026,11 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
             update=MagicMock(),
         ),
         labels_modified=_Sig(),
+        external_labels_synced=MagicMock(),
     )
     CentralWidget.sync_external_video_labels(cw_stub, "cage_00.mp4", updated_labels=new_labels)
     assert set_annos_calls == [new_annos]
+    cw_stub.external_labels_synced.emit.assert_called_once_with("cage_00.mp4")
 
     cw_stub._labels = SimpleNamespace(
         timeline_annotations=SimpleNamespace(
