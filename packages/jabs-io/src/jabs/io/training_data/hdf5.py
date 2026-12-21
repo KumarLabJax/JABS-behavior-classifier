@@ -422,6 +422,7 @@ def _read_feature_columns(
     """
 
     def _columns(kind: str) -> dict[str, npt.NDArray[np.generic]]:
+        """Read the ``features/<kind>`` group as feature name to column."""
         return {name: dataset[:] for name, dataset in in_h5[f"features/{kind}"].items()}
 
     return _columns("per_frame"), _columns("window")

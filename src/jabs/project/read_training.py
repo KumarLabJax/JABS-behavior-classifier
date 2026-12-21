@@ -5,12 +5,15 @@ matrix as a mapping of feature name to column. The classifiers train on
 DataFrames, so these loaders turn the two matrices into DataFrames.
 """
 
+import logging
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from jabs.io.training_data import read_multiclass_training_data, read_training_data
+
+logger = logging.getLogger(__name__)
 
 
 def _feature_frames(features: dict[str, Any]) -> dict[str, Any]:

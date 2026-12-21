@@ -4,6 +4,7 @@ The file's layout belongs to :mod:`jabs.io.training_data`; these exporters
 collect the features, labels and settings from the project and write them.
 """
 
+import logging
 from collections.abc import Set as AbstractSet
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
 
     from jabs.core.enums import ClassifierType
     from jabs.project import Project
+
+logger = logging.getLogger(__name__)
 
 
 def _feature_columns(frame: "pd.DataFrame") -> dict[str, npt.NDArray[np.generic]]:
