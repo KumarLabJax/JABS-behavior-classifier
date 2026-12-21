@@ -10,13 +10,18 @@ and `valid_pose_fraction` using vectorized C-level `np.sort` order statistics.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from collections import OrderedDict, defaultdict
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
+import h5py
 import numpy as np
+import numpy.typing as npt
+import pyarrow as pa
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CacheFormat, ClassifierMode
@@ -26,7 +31,12 @@ from jabs.core.exceptions import (
     FeatureVersionException,
     PoseHashException,
 )
-from jabs.core.utils.utilities import pose_file_stem
+from jabs.core.utils.pose_files import (
+    is_legacy_pose_file,
+    is_unified_pose_file,
+    pose_file_stem,
+)
+from jabs.core.utils.utilities import hash_file
 from jabs.core.utils.video_files import VIDEO_FILE_EXTENSIONS
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.feature_extraction.landmark_features.landmark_group import LandmarkFeatureGroup
@@ -36,6 +46,9 @@ from jabs.feature_extraction.social_features.social_group import SocialFeatureGr
 from jabs.io.feature_cache import detect_cache_format, inspect_identity_cache
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheReader
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader
+from jabs.io.internal.pose_file import ComponentReader, PoseFileError
+from jabs.io.internal.pose_file import convert as _pose_convert
+from jabs.io.internal.pose_file.convert.provenance import legacy_scale
 
 from .models import BoutFeatureMatrix, BoutRecord
 
@@ -81,6 +94,22 @@ _TRACK_CACHE_BYTES = 0
 
 # O(1) per-Project video-name resolver cache (eliminates O(V^2) resolution scans)
 _VIDEO_NAME_INDEX_CACHE: dict[int, tuple[tuple[int, str, str], set[str], dict[str, str]]] = {}
+
+# Bounded stat-validated LRU caches for lightweight pose validation metadata
+_PoseStatKey: TypeAlias = tuple[str, int, int, int, int]
+_VideoCacheParams: TypeAlias = tuple[str | None, float | None, int | None, bool]
+_TrackArray: TypeAlias = tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], list[str]]
+_LoadStatus: TypeAlias = Literal["ok", "missing", "stale"]
+_TrackLoadResult: TypeAlias = tuple[_TrackArray | None, _LoadStatus]
+_BoutExtractTuple: TypeAlias = tuple[
+    npt.NDArray[np.float32], float, npt.NDArray[np.float32] | None
+]
+_TrackItem: TypeAlias = tuple[tuple[str, int], list[int]]
+_POSE_PARAMS_LOCK = threading.Lock()
+_MAX_CACHED_POSE_PARAMS = 8192
+_POSE_HASH_CACHE: OrderedDict[_PoseStatKey, str] = OrderedDict()
+_POSE_SCALE_CACHE: OrderedDict[_PoseStatKey, float | None] = OrderedDict()
+_PROGRESS_EMIT_STEP = 40
 
 
 # The video extensions the project scan recognizes, so a name is only treated as a
@@ -167,12 +196,15 @@ def _disabled_landmark_prefixes(static_objects: dict[str, Any] | None) -> tuple[
 
 
 def clear_bout_extractor_cache() -> None:
-    """Clear the in-memory track feature array cache and video-name index."""
+    """Clear the in-memory track feature array cache, pose metadata caches, and video index."""
     global _TRACK_CACHE_BYTES
     with _TRACK_CACHE_LOCK:
         _TRACK_ARRAY_CACHE.clear()
         _TRACK_CACHE_BYTES = 0
         _VIDEO_NAME_INDEX_CACHE.clear()
+    with _POSE_PARAMS_LOCK:
+        _POSE_HASH_CACHE.clear()
+        _POSE_SCALE_CACHE.clear()
 
 
 def invalidate_track_cache(
@@ -363,12 +395,153 @@ def _cache_put_track_array(
             _TRACK_CACHE_BYTES += entry_bytes
 
 
+def _pose_stat_key(pose_path: Path) -> _PoseStatKey | None:
+    """Return `(resolved_path, st_ino, st_mtime_ns, st_ctime_ns, st_size)` for `pose_path`."""
+    try:
+        resolved = pose_path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (
+        str(resolved),
+        int(st.st_ino),
+        int(st.st_mtime_ns),
+        int(st.st_ctime_ns),
+        int(st.st_size),
+    )
+
+
+def _resolve_pose_file_on_disk(project: Project, video_name: str) -> Path | None:
+    """Return existing legacy or unified pose path on disk, or None to fall back to Pose API."""
+    try:
+        raw_path = project.video_manager.get_cached_pose_path(video_name)
+    except (OSError, KeyError, ValueError, AttributeError, RuntimeError):
+        logger.debug(
+            "Could not resolve cached pose path for %s; falling back to Pose API",
+            video_name,
+            exc_info=True,
+        )
+        return None
+    if not isinstance(raw_path, str | Path):
+        return None
+    path = Path(raw_path)
+    try:
+        if not path.is_file():
+            return None
+    except OSError:
+        return None
+    if is_legacy_pose_file(path) or is_unified_pose_file(path):
+        return path
+    return None
+
+
+def _hash_pose_path_cached(pose_path: Path) -> tuple[str | None, _PoseStatKey | None]:
+    """Return `(blake2b_hex, stat_key)` using a bounded stat-validated LRU cache."""
+    stat_key = _pose_stat_key(pose_path)
+    if stat_key is None:
+        return None, None
+    with _POSE_PARAMS_LOCK:
+        cached = _POSE_HASH_CACHE.get(stat_key)
+        if cached is not None:
+            _POSE_HASH_CACHE.move_to_end(stat_key)
+            return cached, stat_key
+    try:
+        digest = hash_file(pose_path)
+    except OSError:
+        logger.debug("Could not hash pose file %s", pose_path, exc_info=True)
+        return None, None
+    if not isinstance(digest, str) or not digest:
+        return None, None
+    with _POSE_PARAMS_LOCK:
+        _POSE_HASH_CACHE[stat_key] = digest
+        _POSE_HASH_CACHE.move_to_end(stat_key)
+        while len(_POSE_HASH_CACHE) > _MAX_CACHED_POSE_PARAMS:
+            _POSE_HASH_CACHE.popitem(last=False)
+    return digest, stat_key
+
+
+def _read_pose_cm_per_pixel_cached(
+    pose_path: Path,
+    stat_key: _PoseStatKey,
+    *,
+    is_legacy: bool,
+) -> tuple[float | None, bool]:
+    """Read `cm_per_pixel` without loading keypoint arrays.
+
+    Safe to call from several threads: h5py serializes every HDF5 call behind its
+    global lock, and the result cache is guarded by ``_POSE_PARAMS_LOCK``. Concurrent
+    calls for the same uncached file may each read it, and store the same value.
+    """
+    with _POSE_PARAMS_LOCK:
+        if stat_key in _POSE_SCALE_CACHE:
+            _POSE_SCALE_CACHE.move_to_end(stat_key)
+            return _POSE_SCALE_CACHE[stat_key], True
+    try:
+        if is_legacy:
+            with h5py.File(pose_path, "r") as h5:
+                raw_scale, _, _ = legacy_scale(h5["poseest"].attrs)
+        else:
+            with ComponentReader(pose_path) as reader:
+                raw_scale = reader.manifest["video"].get("cm_per_pixel")
+    except (OSError, KeyError, ValueError, PoseFileError, LookupError):
+        logger.debug("Could not read cm_per_pixel metadata for %s", pose_path, exc_info=True)
+        return None, False
+    scale_val: float | None = None
+    if isinstance(raw_scale, int | float) and not isinstance(raw_scale, bool):
+        cand = float(raw_scale)
+        if math.isfinite(cand) and cand > 0.0:
+            scale_val = cand
+    with _POSE_PARAMS_LOCK:
+        _POSE_SCALE_CACHE[stat_key] = scale_val
+        _POSE_SCALE_CACHE.move_to_end(stat_key)
+        while len(_POSE_SCALE_CACHE) > _MAX_CACHED_POSE_PARAMS:
+            _POSE_SCALE_CACHE.popitem(last=False)
+    return scale_val, True
+
+
+def _build_disk_cache_params(
+    pose_path: Path,
+    pose_hash: str | None,
+    stat_key: _PoseStatKey | None,
+    *,
+    legacy: bool,
+    cm_units: bool,
+) -> _VideoCacheParams:
+    """Build `(pose_hash, distance_scale_factor, converter_revision, has_pose)` for disk poses.
+
+    Unreadable pose files fall back to cached metadata (`validate_pose_params=False`)
+    identically whether ``cm_units`` is enabled or disabled.
+    """
+    exp_rev = int(_pose_convert.CONVERTER_REVISION) if legacy else None
+    if pose_hash is None or stat_key is None:
+        return None, None, None, False
+    # Always probe pose header metadata (LRU-cached by stat key) so corrupt HDF5
+    # payloads fall back identically whether cm_units is enabled or disabled.
+    raw_scale, ok = _read_pose_cm_per_pixel_cached(pose_path, stat_key, is_legacy=legacy)
+    if not ok:
+        return None, None, None, False
+    exp_scale = raw_scale if cm_units else None
+    return pose_hash, exp_scale, exp_rev, True
+
+
 def expected_cache_params_for_video(
     project: Project,
     video_name: str,
     beh_settings: dict[str, Any] | None = None,
-) -> tuple[str | None, float | None, int | None, bool]:
+) -> _VideoCacheParams:
     """Resolve `(pose_hash, distance_scale_factor, converter_revision, has_pose)` for `video_name`."""
+    cm_units = bool((beh_settings or {}).get("cm_units", False))
+    pose_path = _resolve_pose_file_on_disk(project, video_name)
+    if pose_path is not None:
+        pose_hash, stat_key = _hash_pose_path_cached(pose_path)
+        return _build_disk_cache_params(
+            pose_path,
+            pose_hash,
+            stat_key,
+            legacy=is_legacy_pose_file(pose_path),
+            cm_units=cm_units,
+        )
+
     try:
         from jabs.bale.trajectory_and_export import load_pose_cached
 
@@ -385,14 +558,47 @@ def expected_cache_params_for_video(
     if not isinstance(raw_hash, str) or not raw_hash:
         return None, None, None, False
 
-    cm_units = bool((beh_settings or {}).get("cm_units", False))
     raw_cm = getattr(pose, "cm_per_pixel", None) if cm_units else None
-    exp_scale = (
-        float(raw_cm) if isinstance(raw_cm, int | float) and not isinstance(raw_cm, bool) else None
-    )
+    exp_scale: float | None = None
+    if isinstance(raw_cm, int | float) and not isinstance(raw_cm, bool):
+        cand = float(raw_cm)
+        if math.isfinite(cand) and cand > 0.0:
+            exp_scale = cand
     raw_rev = getattr(pose, "converter_revision", None)
     exp_rev = int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else None
     return raw_hash, exp_scale, exp_rev, True
+
+
+def _resolve_video_cache_params_batch(
+    project: Project,
+    video_names: list[str],
+    beh_settings: dict[str, Any] | None,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> dict[str, _VideoCacheParams]:
+    """Resolve expected feature-cache validation params sequentially with LRU caching."""
+    cm_units = bool((beh_settings or {}).get("cm_units", False))
+    params_by_video: dict[str, _VideoCacheParams] = {}
+    total_videos = len(video_names)
+
+    for done, video_name in enumerate(video_names, start=1):
+        if cancel_check is not None and cancel_check():
+            return params_by_video
+        pose_path = _resolve_pose_file_on_disk(project, video_name)
+        if pose_path is None:
+            params_by_video[video_name] = expected_cache_params_for_video(
+                project, video_name, beh_settings
+            )
+        else:
+            legacy = is_legacy_pose_file(pose_path)
+            pose_hash, stat_key = _hash_pose_path_cached(pose_path)
+            params_by_video[video_name] = _build_disk_cache_params(
+                pose_path, pose_hash, stat_key, legacy=legacy, cm_units=cm_units
+            )
+        if on_progress is not None and (done % _PROGRESS_EMIT_STEP == 0 or done == total_videos):
+            on_progress("poses", done, total_videos)
+    return params_by_video
 
 
 def _load_track_per_frame_array_with_status(
@@ -409,7 +615,7 @@ def _load_track_per_frame_array_with_status(
     expected_distance_scale_factor: float | None = None,
     expected_converter_revision: int | None = None,
     validate_pose_params: bool = False,
-) -> tuple[tuple[np.ndarray, np.ndarray, list[str]] | None, Literal["ok", "missing", "stale"]]:
+) -> _TrackLoadResult:
     """Load `(X_track, valid_mask, feature_names)` and status (`'ok'`, `'missing'`, or `'stale'`)."""
     eff_feature_dir = (
         Path(feature_dir) if feature_dir is not None else (project_dir / "jabs" / "features")
@@ -433,29 +639,29 @@ def _load_track_per_frame_array_with_status(
             return None, "stale"
         return None, "missing"
 
-    info = inspect_identity_cache(identity_dir)
-    if info is None:
-        logger.warning(
-            "Missing or unreadable feature cache metadata for %s; skipping unvalidated cache",
-            identity_dir,
+    if validate_pose_params:
+        eff_pose_hash = expected_pose_hash
+        eff_scale = expected_distance_scale_factor
+        eff_conv_rev = expected_converter_revision
+    else:
+        info = inspect_identity_cache(identity_dir)
+        if info is None:
+            logger.warning(
+                "Missing or unreadable feature cache metadata for %s; skipping unvalidated cache",
+                identity_dir,
+            )
+            return None, "stale"
+        eff_pose_hash = expected_pose_hash if expected_pose_hash is not None else info.pose_hash
+        eff_scale = (
+            expected_distance_scale_factor
+            if expected_distance_scale_factor is not None
+            else info.distance_scale_factor
         )
-        return None, "stale"
-
-    eff_pose_hash = (
-        expected_pose_hash
-        if (validate_pose_params or expected_pose_hash is not None)
-        else info.pose_hash
-    )
-    eff_scale = (
-        expected_distance_scale_factor
-        if (validate_pose_params or expected_distance_scale_factor is not None)
-        else info.distance_scale_factor
-    )
-    eff_conv_rev = (
-        expected_converter_revision
-        if (validate_pose_params or expected_converter_revision is not None)
-        else getattr(info, "converter_revision", None)
-    )
+        eff_conv_rev = (
+            expected_converter_revision
+            if expected_converter_revision is not None
+            else getattr(info, "converter_revision", None)
+        )
 
     if fmt == CacheFormat.PARQUET:
         if not parquet_path.is_file():
@@ -474,6 +680,7 @@ def _load_track_per_frame_array_with_status(
             DistanceScaleException,
             OSError,
             ValueError,
+            KeyError,
         ):
             logger.warning(
                 "Parquet feature cache validation failed for %s; treating as missing cache",
@@ -499,15 +706,26 @@ def _load_track_per_frame_array_with_status(
         if cached is not None:
             return cached, "ok"
 
-        X_track, valid_mask, feat_cols = reader.read_per_frame_columns(
-            identity_dir,
-            lambda all_cols: _select_active_feature_columns(
-                all_cols,
-                use_social=use_social,
-                use_segmentation=use_segmentation,
-                disabled_landmark_prefixes=disabled_landmark_prefixes,
-            ),
-        )
+        try:
+            X_track, valid_mask, feat_cols = reader.read_per_frame_columns(
+                identity_dir,
+                lambda all_cols: _select_active_feature_columns(
+                    all_cols,
+                    use_social=use_social,
+                    use_segmentation=use_segmentation,
+                    disabled_landmark_prefixes=disabled_landmark_prefixes,
+                ),
+                use_threads=True,
+            )
+        except (OSError, ValueError, pa.ArrowException):
+            logger.warning(
+                "Parquet feature cache read failed for %s; treating as stale cache",
+                identity_dir,
+                exc_info=True,
+            )
+            return None, "stale"
+        if not feat_cols:
+            return None, "missing"
         np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
         result = (X_track, valid_mask, feat_cols)
@@ -545,11 +763,16 @@ def _load_track_per_frame_array_with_status(
             raw_features = pf_data.features
             valid_mask = np.asarray(pf_data.frame_valid, dtype=np.uint8) > 0
         except (
+            # HDF5FeatureCacheReader raises KeyError/TypeError/AssertionError on corrupt attrs
+            # or mismatched dataset lengths (hdf5.py).
             FeatureVersionException,
             PoseHashException,
             DistanceScaleException,
             OSError,
             ValueError,
+            KeyError,
+            TypeError,
+            AssertionError,
         ):
             logger.warning(
                 "HDF5FeatureCacheReader validation failed for %s; treating as missing cache",
@@ -791,104 +1014,66 @@ def collect_labeled_bout_records(
     return records
 
 
-def extract_bout_feature_matrix(
-    project: Project,
-    records: list[BoutRecord],
-    behavior: str | None = None,
-    *,
-    retain_frame_features: bool = True,
-) -> BoutFeatureMatrix:
-    """Extract the bout-level summary feature matrix `(N_bouts, D_stats)` for `records`.
-
-    Groups `records` by `(video, identity)` so each `per_frame.parquet` is opened at most once.
-    """
-    pp = getattr(project, "project_paths", None)
-    project_dir = Path(pp.project_dir) if pp is not None else Path(project.dir)
-    raw_feat_dir = getattr(pp, "feature_dir", None) if pp is not None else None
-    feature_dir = (
-        Path(raw_feat_dir)
-        if isinstance(raw_feat_dir, str | Path)
-        else (project_dir / "jabs" / "features")
+def _empty_bout_feature_matrix() -> BoutFeatureMatrix:
+    """Return an empty `BoutFeatureMatrix` (used on early cancellation)."""
+    return BoutFeatureMatrix(
+        records=[],
+        X_bout=np.zeros((0, 0), dtype=np.float32),
+        stat_names=[],
+        base_feature_names=[],
+        stat_to_base_idx=np.zeros(0, dtype=np.int32),
+        frame_features_by_bout={},
+        skipped_stale_cache_tracks=0,
+        skipped_missing_cache_tracks=0,
     )
-    beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = bool(beh_settings.get("social", True))
-    use_segmentation = bool(beh_settings.get("segmentation", True))
-    disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
 
-    # Group bout indices by (video, identity) for single-open I/O
-    by_track: dict[tuple[str, int], list[int]] = defaultdict(list)
-    for idx, rec in enumerate(records):
-        by_track[(rec.video, rec.identity)].append(idx)
 
-    base_feature_names: list[str] | None = None
-    valid_records: list[BoutRecord] = []
-    bout_vectors: list[np.ndarray] = []
-    frame_features_by_bout: dict[int, np.ndarray] = {}
-
-    # Temporary map from original record index to extracted data so we preserve record order
-    extracted_by_idx: dict[int, tuple[np.ndarray, float, np.ndarray | None]] = {}
-
-    # PyArrow's `pq.read_table(..., use_threads=True)` already parallelizes column decoding in C++
-    # without spawning Python threads that collide with PySide6 Shiboken's lazy import hook.
-
-    skipped_stale = 0
-    skipped_missing = 0
-    video_cache_params: dict[str, tuple[str | None, float | None, int | None, bool]] = {}
-    for (video_name, identity), rec_indices in by_track.items():
-        if video_name not in video_cache_params:
-            video_cache_params[video_name] = expected_cache_params_for_video(
-                project, video_name, beh_settings
-            )
-        exp_pose_hash, exp_scale, exp_conv_rev, has_pose = video_cache_params[video_name]
-        loaded, load_status = _load_track_per_frame_array_with_status(
-            project_dir,
-            video_name,
-            identity,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
-            disabled_landmark_prefixes=disabled_landmarks,
-            feature_dir=feature_dir,
-            expected_feature_version=FEATURE_VERSION,
-            expected_pose_hash=exp_pose_hash,
-            expected_distance_scale_factor=exp_scale,
-            expected_converter_revision=exp_conv_rev,
-            validate_pose_params=has_pose,
-        )
-        if loaded is None:
-            if load_status == "stale":
-                skipped_stale += 1
-            else:
-                skipped_missing += 1
-            continue
-        X_track, valid_mask, feat_cols = loaded
-        if base_feature_names is None:
-            base_feature_names = feat_cols
-        elif feat_cols != base_feature_names:
-            # Align columns if a video has a slightly different column subset
-            col_to_idx = {c: i for i, c in enumerate(feat_cols)}
-            aligned = np.zeros((X_track.shape[0], len(base_feature_names)), dtype=np.float32)
-            for j, c_name in enumerate(base_feature_names):
-                if c_name in col_to_idx:
-                    aligned[:, j] = X_track[:, col_to_idx[c_name]]
-            X_track = aligned
-
-        n_frames_track = X_track.shape[0]
-        for r_idx in rec_indices:
-            rec = records[r_idx]
-            s = max(0, min(rec.start_frame, n_frames_track - 1))
-            e = max(s, min(rec.end_frame, n_frames_track - 1))
-            X_slice = X_track[s : e + 1]
-            v_slice = valid_mask[s : e + 1]
-            vec, valid_frac = compute_fast_bout_quantiles(X_slice, v_slice)
-            extracted_by_idx[r_idx] = (
-                vec,
-                valid_frac,
-                X_slice if retain_frame_features else None,
-            )
-
+def _consume_loaded_track(
+    loaded: _TrackArray,
+    records: list[BoutRecord],
+    rec_indices: list[int],
+    base_feature_names: list[str] | None,
+    *,
+    retain_frame_features: bool,
+    extracted_by_idx: dict[int, _BoutExtractTuple],
+) -> list[str]:
+    """Align one loaded track to `base_feature_names` and extract bout quantiles."""
+    X_track, valid_mask, feat_cols = loaded
     if base_feature_names is None:
-        base_feature_names = []
+        base_feature_names = feat_cols
+    elif feat_cols != base_feature_names:
+        col_to_idx = {c: i for i, c in enumerate(feat_cols)}
+        aligned = np.zeros((X_track.shape[0], len(base_feature_names)), dtype=np.float32)
+        for j, c_name in enumerate(base_feature_names):
+            if c_name in col_to_idx:
+                aligned[:, j] = X_track[:, col_to_idx[c_name]]
+        X_track = aligned
 
+    n_frames_track = X_track.shape[0]
+    for r_idx in rec_indices:
+        rec = records[r_idx]
+        s = max(0, min(rec.start_frame, n_frames_track - 1))
+        e = max(s, min(rec.end_frame, n_frames_track - 1))
+        X_slice = X_track[s : e + 1]
+        v_slice = valid_mask[s : e + 1]
+        vec, valid_frac = compute_fast_bout_quantiles(X_slice, v_slice)
+        extracted_by_idx[r_idx] = (
+            vec,
+            valid_frac,
+            X_slice if retain_frame_features else None,
+        )
+    return base_feature_names
+
+
+def _assemble_bout_feature_matrix(
+    records: list[BoutRecord],
+    extracted_by_idx: dict[int, _BoutExtractTuple],
+    base_feature_names: list[str],
+    *,
+    skipped_stale: int,
+    skipped_missing: int,
+) -> BoutFeatureMatrix:
+    """Build the final `BoutFeatureMatrix` from extracted per-bout quantile tuples."""
     stat_names: list[str] = []
     stat_to_base_idx_list: list[int] = []
     for suffix in STAT_SUFFIXES:
@@ -898,6 +1083,9 @@ def extract_bout_feature_matrix(
     stat_names.extend(["bout_log2_duration", "bout_valid_pose_fraction"])
     stat_to_base_idx_list.extend([-1, -1])
 
+    valid_records: list[BoutRecord] = []
+    bout_vectors: list[npt.NDArray[np.float32]] = []
+    frame_features_by_bout: dict[int, npt.NDArray[np.float32]] = {}
     new_bout_id = 0
     for r_idx, rec in enumerate(records):
         if r_idx not in extracted_by_idx:
@@ -925,4 +1113,126 @@ def extract_bout_feature_matrix(
         frame_features_by_bout=frame_features_by_bout,
         skipped_stale_cache_tracks=skipped_stale,
         skipped_missing_cache_tracks=skipped_missing,
+    )
+
+
+def extract_bout_feature_matrix(
+    project: Project,
+    records: list[BoutRecord],
+    behavior: str | None = None,
+    *,
+    retain_frame_features: bool = True,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> BoutFeatureMatrix:
+    """Extract the bout-level summary feature matrix `(N_bouts, D_stats)` for `records`.
+
+    Groups `records` by `(video, identity)` so each `per_frame.parquet` is opened at most once.
+    Uses PyArrow's internal C++ `use_threads=True` decoding without spawning Python threads
+    that could collide with PySide6 Shiboken's lazy import hook.
+
+    Args:
+        project: Active JABS `Project`.
+        records: Bout records to extract features for.
+        behavior: Optional behavior name used to resolve feature flags and `cm_units`.
+        retain_frame_features: When `True`, keep per-bout frame slices in memory.
+        cancel_check: Optional zero-argument callable returning `True` to abort early.
+        on_progress: Optional callback receiving `(stage, done, total)` updates.
+
+    Returns:
+        Populated `BoutFeatureMatrix` (or an empty matrix if cancelled early).
+    """
+    if cancel_check is not None and cancel_check():
+        return _empty_bout_feature_matrix()
+    pp = getattr(project, "project_paths", None)
+    project_dir = Path(pp.project_dir) if pp is not None else Path(project.dir)
+    raw_feat_dir = getattr(pp, "feature_dir", None) if pp is not None else None
+    feature_dir = (
+        Path(raw_feat_dir)
+        if isinstance(raw_feat_dir, str | Path)
+        else (project_dir / "jabs" / "features")
+    )
+    beh_settings = resolve_behavior_settings(project, behavior)
+    use_social = bool(beh_settings.get("social", True))
+    use_segmentation = bool(beh_settings.get("segmentation", True))
+    disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
+
+    by_track: dict[tuple[str, int], list[int]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        by_track[(rec.video, rec.identity)].append(idx)
+
+    unique_videos = list(dict.fromkeys(v for v, _ in by_track))
+    video_cache_params = _resolve_video_cache_params_batch(
+        project,
+        unique_videos,
+        beh_settings,
+        cancel_check=cancel_check,
+        on_progress=on_progress,
+    )
+    if cancel_check is not None and cancel_check():
+        return _empty_bout_feature_matrix()
+
+    base_feature_names: list[str] | None = None
+    extracted_by_idx: dict[int, _BoutExtractTuple] = {}
+    skipped_stale = 0
+    skipped_missing = 0
+    track_items: list[_TrackItem] = list(by_track.items())
+    total_tracks = len(track_items)
+    done_tracks = 0
+
+    def _load_one(video_name: str, identity: int) -> _TrackLoadResult:
+        """Load one track's validated per-frame feature array."""
+        exp_pose_hash, exp_scale, exp_conv_rev, has_pose = video_cache_params[video_name]
+        return _load_track_per_frame_array_with_status(
+            project_dir,
+            video_name,
+            identity,
+            use_social=use_social,
+            use_segmentation=use_segmentation,
+            disabled_landmark_prefixes=disabled_landmarks,
+            feature_dir=feature_dir,
+            expected_feature_version=FEATURE_VERSION,
+            expected_pose_hash=exp_pose_hash,
+            expected_distance_scale_factor=exp_scale,
+            expected_converter_revision=exp_conv_rev,
+            validate_pose_params=has_pose,
+        )
+
+    def _record_result(result: _TrackLoadResult, rec_indices: list[int]) -> None:
+        """Update skip counts, align columns, and extract bout statistics for one track."""
+        nonlocal base_feature_names, skipped_stale, skipped_missing, done_tracks
+        loaded, load_status = result
+        done_tracks += 1
+        if loaded is None:
+            if load_status == "stale":
+                skipped_stale += 1
+            else:
+                skipped_missing += 1
+        else:
+            base_feature_names = _consume_loaded_track(
+                loaded,
+                records,
+                rec_indices,
+                base_feature_names,
+                retain_frame_features=retain_frame_features,
+                extracted_by_idx=extracted_by_idx,
+            )
+
+    # PyArrow's `use_threads=True` already parallelizes column decoding in C++
+    # without spawning Python threads that collide with PySide6 Shiboken's lazy import hook.
+    for (video_name, identity), rec_indices in track_items:
+        if cancel_check is not None and cancel_check():
+            return _empty_bout_feature_matrix()
+        _record_result(_load_one(video_name, identity), rec_indices)
+        if on_progress is not None and (
+            done_tracks % _PROGRESS_EMIT_STEP == 0 or done_tracks == total_tracks
+        ):
+            on_progress("features", done_tracks, total_tracks)
+
+    return _assemble_bout_feature_matrix(
+        records,
+        extracted_by_idx,
+        base_feature_names or [],
+        skipped_stale=skipped_stale,
+        skipped_missing=skipped_missing,
     )

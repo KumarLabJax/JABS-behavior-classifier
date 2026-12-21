@@ -30,13 +30,13 @@ from jabs.core.enums import (
     filename_group_key,
 )
 from jabs.core.pose_protocol import PoseLike
+from jabs.core.utils import is_legacy_pose_file
 from jabs.io.annotations import AnnotationStore, LocalAnnotationStore
 from jabs.pose_estimation import (
     PoseOpenError,
     get_pose_path,
     open_pose_file,
 )
-from jabs.pose_estimation.discovery import is_legacy_pose_file
 
 from . import pose_attribute_cache
 from .feature_cache_status import (

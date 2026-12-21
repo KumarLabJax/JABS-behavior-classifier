@@ -58,6 +58,7 @@ site_url = "https://kumarlabjax.github.io/JABS-behavior-classifier/"
              "api-reference/jabs-behavior/index.md",
              {"Postprocessing" = "api-reference/jabs-behavior/postprocessing.md"},
              {"Events" = "api-reference/jabs-behavior/events.md"},
+             {"Tables" = "api-reference/jabs-behavior/tables.md"},
          ]}
      ]},
  ]

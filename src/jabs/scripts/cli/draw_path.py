@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 
+from jabs.core.utils import is_pose_file
 from jabs.path_image import (
     HULL_CENTROID,
     BGRColor,
@@ -25,8 +26,9 @@ from jabs.path_image import (
     tracked_positions,
 )
 from jabs.pose_estimation import PoseOpenError, open_pose_file
-from jabs.pose_estimation.discovery import is_pose_file
 from jabs.video_reader import VideoReader
+
+from .pose_cache_options import pose_cache_dir_option
 
 logger = logging.getLogger(__name__)
 
@@ -114,8 +116,9 @@ def _write_png(path: Path, image: npt.NDArray[np.uint8]) -> None:
     show_default=True,
     help=(
         "path: the line each identity took, a color per identity. heatmap: where the "
-        "time was spent, dark to bright for the most on a log scale, and clear where "
-        "none was; without --per-identity every identity's time is pooled into one map."
+        "time was spent, dark to bright for the most on a square-root scale, and clear "
+        "where none was; without --per-identity every identity's time is pooled into "
+        "one map."
     ),
 )
 @click.option(
@@ -129,16 +132,7 @@ def _write_png(path: Path, image: npt.NDArray[np.uint8]) -> None:
     is_flag=True,
     help="Overwrite output files that already exist.",
 )
-@click.option(
-    "--cache-dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help=(
-        "Directory to keep conversions of legacy *_pose_est_v<N>.h5 pose files in, so "
-        "later runs reuse them. By default a legacy file is converted into a temporary "
-        "directory removed when the command finishes."
-    ),
-)
+@pose_cache_dir_option
 def draw_path_command(
     pose_file: Path,
     video_path: Path,

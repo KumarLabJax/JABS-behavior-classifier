@@ -1,9 +1,9 @@
 [project]
 name = "jabs-io"
-version = "0.53.0"
+version = "0.55.0.dev1"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.10,<3.15"
+requires-python = ">=3.11,<3.15"
 license = "MIT"
 
 authors = [

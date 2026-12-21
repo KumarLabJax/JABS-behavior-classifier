@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from jabs.bale.live_label_sync import (
+    ALL_BEHAVIORS_EDIT_MARKER,
     CLEARED_IN_JABS_NOTE,
     LiveLabel,
     annotation_signature,
@@ -283,6 +284,19 @@ def test_external_edit_matches_bout(kw: dict[str, Any], expected: bool) -> None:
     assert _matches(**kw) is expected
 
 
+def test_behavior_named_like_the_marker_is_not_an_all_behaviors_edit() -> None:
+    """A real behavior named ``*`` matches only its own bouts, not every behavior's."""
+    assert ALL_BEHAVIORS_EDIT_MARKER != "*"
+    assert (
+        _matches(
+            edited=(0, "*", 15, 30),
+            is_multiclass=True,
+            behavior_names=["Grooming", "*"],
+        )
+        is False
+    )
+
+
 def test_external_edit_matches_multiclass_behavior() -> None:
     """In a multi-class project the edit must be a valid behavior matching the bout's."""
     assert _matches(is_multiclass=True) is True
@@ -293,4 +307,43 @@ def test_external_edit_matches_multiclass_behavior() -> None:
     assert (
         _matches(rec, edited=(0, "Rearing", 15, 30), is_multiclass=True, report_behavior="")
         is True
+    )
+    # ALL_BEHAVIORS_EDIT_MARKER matches any multi-class bout (competing behavior or None)
+    # on overlapping frames, but does not bypass binary behavior matching or frame overlap.
+    run_rec = _bout(behavior="Rearing", origin_behavior="Rearing", class_name="Rearing")
+    assert (
+        _matches(
+            run_rec,
+            edited=(0, ALL_BEHAVIORS_EDIT_MARKER, 5, 25),
+            is_multiclass=True,
+            report_behavior="Grooming",
+        )
+        is True
+    )
+    assert (
+        _matches(
+            rec,
+            edited=(0, ALL_BEHAVIORS_EDIT_MARKER, 5, 25),
+            is_multiclass=True,
+            report_behavior="Grooming",
+        )
+        is True
+    )
+    assert (
+        _matches(
+            run_rec,
+            edited=(0, ALL_BEHAVIORS_EDIT_MARKER, 30, 40),
+            is_multiclass=True,
+            report_behavior="Grooming",
+        )
+        is False
+    )
+    assert (
+        _matches(
+            run_rec,
+            edited=(0, ALL_BEHAVIORS_EDIT_MARKER, 5, 25),
+            is_multiclass=False,
+            report_behavior="Grooming",
+        )
+        is False
     )

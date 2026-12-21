@@ -1,7 +1,6 @@
 from pathlib import Path
 
-from jabs.core.utils import find_video_files
-from jabs.pose_estimation.discovery import POSE_FILE_GLOBS, is_pose_file
+from jabs.core.utils import POSE_FILE_GLOBS, find_video_files, is_pose_file
 
 
 class ProjectPaths:

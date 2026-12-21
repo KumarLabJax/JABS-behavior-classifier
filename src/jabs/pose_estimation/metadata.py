@@ -16,6 +16,7 @@ import h5py
 
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import parse_model_metadata
+from jabs.core.utils import POSE_FILE_GLOBS, is_legacy_pose_file, is_unified_pose_file
 from jabs.core.utils.static_objects import lixit_keypoint_count
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file.convert import (
@@ -26,7 +27,6 @@ from jabs.io.internal.pose_file.convert import (
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
 
 from .conversion_cache import strict_conversion
-from .discovery import POSE_FILE_GLOBS, is_legacy_pose_file, is_unified_pose_file
 from .errors import PoseOpenError
 from .pose import (
     BBOX_COMPONENT,

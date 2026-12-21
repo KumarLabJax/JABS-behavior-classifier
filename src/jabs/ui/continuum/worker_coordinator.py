@@ -35,6 +35,7 @@ _DRAINING_WORKERS: set[QtCore.QRunnable] = set()
 class ContinuumWorkerCoordinator(QtCore.QObject):
     """Own QThreadPool workers, request IDs, scope bundles, and metric caches."""
 
+    cohort_progress = QtCore.Signal(str, int, int)
     cohort_ready = QtCore.Signal(object)
     clips_progress = QtCore.Signal(int, int, object)
     clips_ready = QtCore.Signal(list)
@@ -143,6 +144,7 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
 
         assert self._cancel_event is not None
         worker = ContinuumCohortWorker(req_id, self._project, scope, behavior, self._cancel_event)
+        worker.signals.progress.connect(self._on_cohort_worker_progress)
         worker.signals.finished.connect(self._on_cohort_worker_finished)
         worker.signals.error.connect(self._on_worker_error)
         worker.signals.cancelled.connect(self._on_worker_cancelled)
@@ -265,6 +267,14 @@ class ContinuumWorkerCoordinator(QtCore.QObject):
             self._active_workers.clear()
         self.invalidate_cohort_cache(cancel_inflight=False)
         return finished
+
+    def _on_cohort_worker_progress(
+        self, request_id: int, stage: str, done: int, total: int
+    ) -> None:
+        """Relay cohort loading progress only when ``request_id`` is still active."""
+        if self._is_closing or request_id != self._request_id:
+            return
+        self.cohort_progress.emit(stage, done, total)
 
     def _on_cohort_worker_finished(self, request_id: int, bundle_obj: object) -> None:
         """Cache loaded cohort bundle and emit ``cohort_ready`` when request matches."""

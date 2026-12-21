@@ -195,23 +195,25 @@ Options:
   --help     Show this message and exit.
 
 Commands:
-  compute-features      Compute and cache JABS features for a pose file.
-  convert-parquet       Convert a parquet pose file to JABS HDF5 pose format.
-  postprocess           Apply a postprocessing pipeline to a JABS prediction HDF5 file.
-  convert-to-nwb        Convert a JABS pose HDF5 file to NWB format.
-  cross-validation      Run leave-one-group-out cross-validation for a JABS project.
-  draw-path             Draw where each identity went in a video over its first frame.
-  evaluate              Evaluate a trained JABS classifier against a densely labeled project.
-  export-training       Export training data for a specified behavior and JABS project directory.
-  export-video          Export a copy of a video with the JABS pose overlay drawn on every frame.
-  link-nwb-video        Link JABS pose NWB files to their source videos.
-  merge                 Merge one JABS project into another.
-  prune                 Prune unused videos from a JABS project directory.
-  rename-behavior       Rename a behavior in a JABS project.
-  sample-frames         Sample PNG frames from a JABS project filtered by a behavior label.
-  sample-pose-intervals Sample contiguous intervals from a batch of JABS pose and video files.
-  update-pose           Update a JABS project to use updated pose files while remapping labels.
-  update-labels         Replace a JABS project's labels with labels imported from another project.
+  behavior-tables        Write bout and binned summary tables of one video's behavior predictions.
+  compute-features       Compute and cache JABS features for a pose file.
+  convert-parquet        Convert a parquet pose file to JABS HDF5 pose format.
+  convert-to-nwb         Convert a JABS pose estimation file to NWB format.
+  cross-validation       Run leave-one-group-out cross-validation for a JABS project.
+  draw-path              Draw where each identity went in a video over its first frame.
+  evaluate               Evaluate a trained JABS classifier against a densely labeled JABS project.
+  export-training        Export training data for a JABS project directory.
+  export-video           Export a copy of a video with the JABS pose overlay drawn on every frame.
+  link-nwb-video         Link JABS pose NWB files to their source videos.
+  merge                  Merge one JABS project into another.
+  merge-behavior-tables  Merge the behavior tables of many videos into one table per behavior.
+  postprocess            Apply a postprocessing pipeline to an existing JABS prediction HDF5 file.
+  prune                  Prune unused videos from a JABS project directory.
+  rename-behavior        Rename a behavior in a JABS project.
+  sample-frames          Sample frames from a JABS project filtered by a behavior label.
+  sample-pose-intervals  Sample contiguous intervals from a batch of JABS pose and video files.
+  update-labels          Update a JABS project in place to replace labels with labels remapped from another project.
+  update-pose            Update a JABS project in place to use an updated pose set while remapping labels.
 ```
 
 For full documentation of the `convert-to-nwb` command, including output modes, subjects
@@ -373,23 +375,28 @@ of jumping across the gap.
 
 A heat map counts the frames the traced point spent on each pixel, blurs the counts
 so that the area around where the animal was shows as warm, not just the exact
-pixels it crossed, and colors the result on a log scale. A log scale is used
-because animals rest: in a long session, the spot where a mouse sleeps can hold
-more time than the rest of the arena put together, so a linear scale would show that
-one spot bright and everything else the same dark color. The colors are relative to the
-image's own most-visited spot, so they cannot be compared between images. Frames
+pixels it crossed, and colors the result on a square-root scale. The top of the scale
+is the 99th percentile of the visited area's time, not its single most-visited spot,
+because animals rest: in a long session, the spot where a mouse sleeps can hold more
+time than the rest of the arena put together, so a scale topped at that spot would
+show it bright and everything else the same dark color. Instead the top 1% of the
+visited area, usually where the animal rested, saturates at the brightest color, and
+the square root spreads the rest over the scale. (A log scale compresses too much:
+after an hour of exploring, nearly the whole floor ends up near its top.) The colors
+are relative to the image's own visited area, so they cannot be compared between
+images. Frames
 where the traced point is missing add no time. Without `--per-identity`, every
 identity's time is pooled into one heat map.
 
-The overlay fades to clear where the time spent drops below 1/100 of the
-most-visited spot, and is fully clear where no time was spent. The fade gives the
+The overlay fades to clear where the time spent drops below 1/100 of the top of the
+scale, and is fully clear where no time was spent. The fade gives the
 edge of the visited area a soft boundary; below 1/100, the faintest colors are
 partly tinted by the video beneath. Anything the animals never went near, such as the area
 outside the arena or the bedding in a part of the cage they avoided, stays visible
 as it is in the video.
 
 A heat map image has a legend below the video frame: a color bar from "no time" to
-"most time", captioned "time spent (log scale)". The bar's "no time" end fades onto a
+"most time", captioned "time spent (square-root scale)". The bar's "no time" end fades onto a
 checkerboard, the usual sign for transparency. The image is therefore taller than
 the video; the frame itself is unchanged in size.
 
@@ -774,6 +781,150 @@ Each stage entry has the following fields:
 Stages are applied in the order they appear in the list. A typical pipeline runs
 `GapInterpolationStage` or `BoutStitchingStage` before `BoutDurationFilterStage` so
 that short gaps are merged prior to duration filtering.
+
+## jabs-cli behavior-tables
+
+The `jabs-cli behavior-tables` command turns one video's behavior predictions into
+two CSV tables per behavior, in the layout the JABS-postprocess package's
+`generate-tables` command wrote:
+
+- `<prefix>_<behavior>_bouts.csv`: one row per bout per animal.
+- `<prefix>_<behavior>_summaries.csv`: statistics per animal in fixed-size time bins.
+
+The tables use the postprocessed predictions that [`jabs-cli postprocess`](#jabs-cli-postprocess)
+writes, so run it first, or pass `--raw-predictions` to use the classifier's
+predictions as they are. Only binary predictions are supported.
+
+**Usage:**
+
+```bash
+jabs-cli behavior-tables PREDICTION_FILE \
+    [--pose-file POSE_FILE] \
+    [--feature-dir FEATURE_DIR] \
+    [--config CONFIG_FILE] \
+    [--behavior BEHAVIOR] \
+    [--bin-size MINUTES] \
+    [--start-time TIME] \
+    [--out-dir OUT_DIR] \
+    [--out-prefix PREFIX]
+```
+
+- `PREDICTION_FILE`: The JABS prediction file, `<video>_behavior.h5`.
+- `--pose-file POSE_FILE`: The pose file the predictions came from, unified
+  `*_pose.h5` or legacy `*_pose_est_v<N>.h5`. By default, the one beside the
+  prediction file for the same video. Its frame rate times the bins.
+- `--feature-dir FEATURE_DIR`: The `--feature-dir` given to
+  [`jabs-cli compute-features`](#jabs-cli-compute-features). Adds the distance
+  each animal traveled to both tables, from the Parquet feature cache in
+  `<feature-dir>/<video>/<identity>/`. Distances are in cm when the pose file has a
+  pixel-to-cm scale, otherwise in pixels; the cache must have been computed from
+  this pose file with this version of JABS.
+- `--config CONFIG_FILE`: The config given to `jabs-cli postprocess`. Its settings
+  are recorded in each table's header, which is otherwise left empty. Without
+  `--behavior`, the behaviors in the config are the ones tabled.
+- `--behavior BEHAVIOR`: Write tables for this behavior only. By default, every
+  behavior in `--config`, or else in the prediction file.
+- `--raw-predictions`: Use the classifier's predictions, not the postprocessed ones.
+  Cannot be combined with `--config`.
+- `--bin-size MINUTES`: Length of the summary table's time bins (default 5).
+- `--start-time TIME`: The recording start time, in ISO 8601 with a UTC offset or
+  `Z`, such as `2026-12-11T19:51:59Z`. It is converted to UTC and overrides the
+  timestamp in the video name.
+- `--out-dir OUT_DIR`: Where to write the tables. By default, the prediction file's
+  directory.
+- `--out-prefix PREFIX`: Table file name prefix. By default, the video name.
+- `--overwrite`: Replace existing tables.
+
+**Example:**
+
+```bash
+jabs-cli postprocess LL1_2023-05-01_08-00-00_behavior.h5 --config postprocess.yaml
+jabs-cli behavior-tables LL1_2023-05-01_08-00-00_behavior.h5 \
+    --config postprocess.yaml \
+    --feature-dir features \
+    --out-dir tables
+```
+
+### Table file layout
+
+Each file starts with a one-row header recording the behavior, the
+postprocessing settings and the distance unit, followed by the table, so `pandas.read_csv(path, skiprows=2)`
+reads the table:
+
+```text
+Behavior,Interpolate Size,Stitch Gap,Min Bout Length,Distance Unit
+grooming,5,300,90,cm
+exp_prefix,video_name,time,animal_idx,longterm_idx,start,duration,is_behavior,...
+```
+
+A header setting is 0 when its stage was not used, and empty when the settings
+are unknown (no `--config`). `Distance Unit` is `cm` or `pixel`, and empty without
+`--feature-dir`.
+
+The video name gives two columns, as in JABS-postprocess: a name holding a
+`YYYY-MM-DD_HH-MM-SS` recording time is split there, into `exp_prefix` (the part
+before it) and the start time; a name without one is its own `exp_prefix`, with a
+start time of 1970-01-01 00:00:00. `--start-time` replaces the start time but not
+`exp_prefix`. A start time from `--start-time` is in UTC; one from the video name is
+in whatever clock the recorder used.
+
+### Bout table columns
+
+| Column | Description |
+|---|---|
+| `exp_prefix`, `video_name` | The video. |
+| `time` | The video's recording start time. |
+| `animal_idx` | Identity index in the pose file. |
+| `longterm_idx` | `animal_idx + 1`. |
+| `start`, `duration` | First frame and length of the bout, in frames. |
+| `is_behavior` | 1 behavior, 0 not behavior, -1 no prediction. Every frame is in one bout. |
+| `distance` | Distance traveled during the bout, from the centroid speed (with `--feature-dir`). |
+| `distance_threshold` | Like `distance`, counting only frames faster than 5 distance units per second. |
+| `distance_seg` | Distance from the segmentation centroid speed; empty without segmentation. |
+
+### Summary table columns
+
+Bins start at the first frame of the video; the last bin ends with the video. A
+bout that crosses a bin boundary is split between the bins, and each part counts
+as the fraction of the bout it holds.
+
+| Column | Description |
+|---|---|
+| `exp_prefix` | The video. |
+| `longterm_idx` | Identity index in the pose file plus 1. |
+| `time` | Start of the bin: the recording start time plus the bin's offset. |
+| `time_no_pred`, `time_not_behavior`, `time_behavior` | Frames in the bin without a prediction, not behavior, and behavior. |
+| `bout_behavior` | Behavior bouts in the bin, counting a split bout by its fraction. |
+| `_stats_sample_count` | Behavior bouts and parts of bouts in the bin. |
+| `avg_bout_duration`, `bout_duration_std`, `bout_duration_var` | Statistics of the behavior bout durations in frames, each bout weighted by its fraction in the bin. The deviation and variance need two bouts. |
+| `latency_to_first_prediction`, `latency_to_last_prediction` | First behavior frame in the bin, and the frame after the last, counted from the start of the video. |
+| `not_behavior_dist`, `behavior_dist` | Distance traveled in the bin's not behavior and behavior frames (with `--feature-dir`). |
+| `behavior_dist_threshold`, `behavior_dist_seg` | `distance_threshold` and `distance_seg` in the bin's behavior frames. |
+
+## jabs-cli merge-behavior-tables
+
+The `jabs-cli merge-behavior-tables` command merges the tables
+`jabs-cli behavior-tables` wrote for many videos into one table per behavior and
+kind, like JABS-postprocess's `merge-multiple-tables`:
+
+- `<prefix>_<behavior>_bouts_merged.csv`
+- `<prefix>_<behavior>_summaries_merged.csv`
+
+**Usage:**
+
+```bash
+jabs-cli merge-behavior-tables TABLES... [--out-dir OUT_DIR] [--out-prefix PREFIX] [--overwrite]
+```
+
+- `TABLES`: Table files, or directories standing for the `*_bouts.csv` and
+  `*_summaries.csv` tables in them.
+- `--out-dir OUT_DIR`: Where to write the merged tables (default: the current directory).
+- `--out-prefix PREFIX`: Merged table file name prefix (default `merged`).
+- `--overwrite`: Replace existing tables.
+
+The tables of one behavior must have the same header and columns, so tables made
+with different postprocessing settings, with distances in different units (cm and
+pixels), or some with `--feature-dir` and some without, are never mixed. Rows keep the order of their tables, sorted by path.
 
 ## jabs-cli convert-parquet
 

@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from jabs.core.exceptions import DistanceScaleException, FeatureVersionException
+from jabs.core.exceptions import DistanceScaleException, FeatureVersionException, PoseHashException
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
 from jabs.io.feature_cache import detect_cache_format
 from jabs.io.feature_cache.parquet import (
@@ -18,7 +18,6 @@ from jabs.io.feature_cache.parquet import (
     ParquetFeatureCacheReader,
     ParquetFeatureCacheWriter,
 )
-from jabs.pose_estimation import PoseHashException
 
 # ---------------------------------------------------------------------------
 # Test constants
@@ -546,6 +545,95 @@ def test_parquet_read_per_frame_columns_without_frame_valid(
 
     np.testing.assert_array_equal(features[:, 0], [1.0, 2.0, 3.0])
     np.testing.assert_array_equal(frame_valid, [True, True, True])
+
+
+def test_parquet_read_per_frame_columns_empty_without_frame_valid(
+    tmp_path, reader: ParquetFeatureCacheReader
+) -> None:
+    """Selecting no columns without _jabs_frame_valid still returns exact row count."""
+    identity_dir = tmp_path / "identity_0"
+    identity_dir.mkdir()
+    pq.write_table(pa.table({"mod feat_0": [1.0, 2.0, 3.0]}), identity_dir / "per_frame.parquet")
+
+    features, frame_valid, columns = reader.read_per_frame_columns(identity_dir, lambda cols: [])
+
+    assert features.shape == (3, 0)
+    assert frame_valid.shape == (3,)
+    assert np.all(frame_valid)
+    assert columns == []
+
+
+def test_parquet_read_per_frame_columns_empty_with_frame_valid(
+    tmp_path, reader: ParquetFeatureCacheReader
+) -> None:
+    """Selecting no columns with _jabs_frame_valid present still returns the mask and row count."""
+    identity_dir = tmp_path / "identity_0"
+    identity_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "_jabs_frame_valid": pa.array([1, 0, 1], type=pa.uint8()),
+                "mod feat_0": [1.0, 2.0, 3.0],
+            }
+        ),
+        identity_dir / "per_frame.parquet",
+    )
+
+    features, frame_valid, columns = reader.read_per_frame_columns(identity_dir, lambda cols: [])
+
+    assert features.shape == (3, 0)
+    np.testing.assert_array_equal(frame_valid, [True, False, True])
+    assert columns == []
+
+
+def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, reader: ParquetFeatureCacheReader
+) -> None:
+    """Duplicate requested columns are read once and use_threads is forwarded faithfully."""
+    identity_dir = tmp_path / "identity_0"
+    identity_dir.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "_jabs_frame_valid": pa.array([1, 0, 1], type=pa.uint8()),
+                "mod feat_0": [1.0, 2.0, 3.0],
+                "mod feat_1": [4.0, 5.0, 6.0],
+            }
+        ),
+        identity_dir / "per_frame.parquet",
+    )
+
+    seen_calls: list[tuple[list[str], bool]] = []
+    orig_read = pq.ParquetFile.read
+
+    def _spy_read(
+        self: pq.ParquetFile,
+        *args: object,
+        columns: list[str] | None = None,
+        use_threads: bool = True,
+        **kwargs: object,
+    ) -> pa.Table:
+        """Record columns and use_threads forwarded to ParquetFile.read."""
+        seen_calls.append((list(columns or []), bool(use_threads)))
+        return orig_read(self, *args, columns=columns, use_threads=use_threads, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", _spy_read)
+
+    features, frame_valid, columns = reader.read_per_frame_columns(
+        identity_dir,
+        lambda cols: ["mod feat_0", "_jabs_frame_valid", "mod feat_0"],
+    )
+
+    assert columns == ["mod feat_0", "_jabs_frame_valid", "mod feat_0"]
+    assert features.shape == (3, 3)
+    np.testing.assert_array_equal(features[:, 0], [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(features[:, 1], [1.0, 0.0, 1.0])
+    np.testing.assert_array_equal(features[:, 2], [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(frame_valid, [True, False, True])
+    assert seen_calls == [(["_jabs_frame_valid", "mod feat_0"], True)]
+
+    reader.read_per_frame_columns(identity_dir, lambda cols: ["mod feat_1"], use_threads=False)
+    assert seen_calls[-1] == (["_jabs_frame_valid", "mod feat_1"], False)
 
 
 def test_parquet_read_per_frame_columns_does_not_delete_on_error(

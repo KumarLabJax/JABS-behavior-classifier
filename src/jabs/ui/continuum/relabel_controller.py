@@ -18,11 +18,15 @@ from jabs.bale.relabel_guard import (
     BatchEditAction,
     BatchEditSnapshot,
     EditAction,
+    MultiClassCounts,
     UndoConflictError,
     apply_batch_bout_edits,
     apply_bout_edit,
+    collect_multiclass_counts_by_behavior,
+    count_dual_class_cv_groups,
     evaluate_batch_cv_group_impact,
     evaluate_cv_group_impact,
+    refresh_multiclass_video_counts,
 )
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
@@ -87,6 +91,11 @@ class RelabelController:
         self._undo_entries: list[list[ContinuumUndoEntry]] = []
         self._redo_entries: list[list[ContinuumUndoEntry]] = []
         self._deleted_bout_ids: set[int] = set()
+        self._mc_counts_cache: MultiClassCounts | None = None
+        self._binary_counts_cache: dict[str, dict[tuple[str, int], tuple[int, int]]] = {}
+        self._cv_cache_signature: (
+            tuple[tuple[str, ...], frozenset[str], frozenset[str], str, str] | None
+        ) = None
 
     @property
     def can_undo(self) -> bool:
@@ -103,12 +112,125 @@ class RelabelController:
         """Set of manual bout IDs deleted from disk in this session."""
         return frozenset(self._deleted_bout_ids)
 
+    def invalidate_cv_counts_cache(self) -> None:
+        """Clear cached per-video CV group label counts."""
+        self._mc_counts_cache = None
+        self._binary_counts_cache.clear()
+        self._cv_cache_signature = None
+
+    def _project_cache_signature(
+        self,
+    ) -> tuple[tuple[str, ...], frozenset[str], frozenset[str], str, str]:
+        """Return a lightweight signature of project state that affects CV group counts."""
+        sm = getattr(self._project, "settings_manager", None)
+        vm = getattr(self._project, "video_manager", None)
+        videos_raw = getattr(vm, "videos", None) if vm is not None else None
+        videos = frozenset(str(v) for v in videos_raw) if videos_raw is not None else frozenset()
+        behaviors_raw = getattr(sm, "behavior_names", None) if sm is not None else None
+        behaviors = tuple(str(b) for b in behaviors_raw) if behaviors_raw is not None else ()
+        is_excluded_fn = getattr(sm, "is_video_excluded", None) if sm is not None else None
+        excluded = (
+            frozenset(v for v in videos if is_excluded_fn(v))
+            if callable(is_excluded_fn)
+            else frozenset()
+        )
+        strategy = str(getattr(sm, "cv_grouping_strategy", "") or "") if sm is not None else ""
+        regex = str(getattr(sm, "cv_grouping_regex", "") or "") if sm is not None else ""
+        return (behaviors, videos, excluded, strategy, regex)
+
+    def _ensure_cv_cache_fresh(self) -> None:
+        """Invalidate cached CV counts if behaviors, videos, exclusions, or CV grouping changed."""
+        sig = self._project_cache_signature()
+        if self._cv_cache_signature != sig:
+            self.invalidate_cv_counts_cache()
+            self._cv_cache_signature = sig
+
+    def _get_mc_counts_cache(self) -> MultiClassCounts | None:
+        """Lazily load and cache multi-class per-video counts once per session."""
+        self._ensure_cv_cache_fresh()
+        if self._mc_counts_cache is not None:
+            return self._mc_counts_cache
+        if not callable(getattr(self._project, "counts", None)):
+            return None
+        try:
+            self._mc_counts_cache = collect_multiclass_counts_by_behavior(self._project)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            logger.debug("Skipping multi-class CV count cache population", exc_info=True)
+            return None
+        return self._mc_counts_cache
+
+    def _get_binary_counts_cache(
+        self, behavior: str
+    ) -> dict[tuple[str, int], tuple[int, int]] | None:
+        """Lazily load and cache binary per-track counts for ``behavior``."""
+        self._ensure_cv_cache_fresh()
+        if behavior in self._binary_counts_cache:
+            return self._binary_counts_cache[behavior]
+        if not callable(getattr(self._project, "counts", None)):
+            return None
+        try:
+            _, _, _, track_counts = count_dual_class_cv_groups(self._project, behavior)
+        except (OSError, ValueError, KeyError, RuntimeError):
+            logger.debug("Skipping binary CV count cache population", exc_info=True)
+            return None
+        self._binary_counts_cache[behavior] = track_counts
+        return track_counts
+
+    def _refresh_cached_video_counts(self, video_name: str) -> None:
+        """Refresh cached CV counts for only ``video_name`` after a saved edit."""
+        vid = Path(str(video_name)).name
+        if not vid:
+            return
+        if self._mc_counts_cache is not None and not refresh_multiclass_video_counts(
+            self._project, self._mc_counts_cache, [vid]
+        ):
+            self._mc_counts_cache = None
+        if not self._binary_counts_cache:
+            return
+        load_counts_fn = getattr(self._project, "load_counts", None)
+        if not callable(load_counts_fn):
+            self._binary_counts_cache.clear()
+            return
+        sm = self._project.settings_manager
+        excluded = sm.is_video_excluded(vid)
+        for beh in list(self._binary_counts_cache):
+            track_counts = self._binary_counts_cache[beh]
+            if excluded:
+                for key in [k for k in track_counts if k[0] == vid]:
+                    track_counts.pop(key, None)
+                continue
+            try:
+                vid_counts = load_counts_fn(vid, beh)
+                if not isinstance(vid_counts, dict):
+                    self._binary_counts_cache.pop(beh, None)
+                    continue
+                new_entries: dict[tuple[str, int], tuple[int, int]] = {}
+                for ident, cdict in vid_counts.items():
+                    if not isinstance(cdict, dict):
+                        continue
+                    pos_f, neg_f = cdict.get("fragmented_frame_counts", (0, 0))
+                    if pos_f > 0 or neg_f > 0:
+                        new_entries[(vid, int(ident))] = (int(pos_f), int(neg_f))
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                logger.warning(
+                    "Failed to reload binary counts for video=%s behavior=%s; invalidating cache",
+                    vid,
+                    beh,
+                    exc_info=True,
+                )
+                self._binary_counts_cache.pop(beh, None)
+                continue
+            for key in [k for k in track_counts if k[0] == vid]:
+                track_counts.pop(key, None)
+            track_counts.update(new_entries)
+
     def clear_history(self) -> None:
         """Clear session-scoped bout ID and undo/redo state cleanly."""
         self._deleted_bout_ids.clear()
         self._undo_entries.clear()
         self._redo_entries.clear()
         self._undo_stack = BaleUndoStack(max_depth=200, verify_expected_spans=True)
+        self.invalidate_cv_counts_cache()
 
     def reset_for_reloaded_cohort(self) -> None:
         """Clear session-scoped bout ID and undo state when the cohort is invalidated."""
@@ -117,6 +239,7 @@ class RelabelController:
     def rebind_for_cohort(self, records: Sequence[BoutRecord]) -> None:
         """Preserve disk Undo/Redo across cohort reloads and remap in-memory records."""
         self._deleted_bout_ids.clear()
+        self.invalidate_cv_counts_cache()
         if not self._undo_entries and not self._redo_entries:
             return
         by_span: dict[tuple[str, int, int, int], list[tuple[int, BoutRecord]]] = {}
@@ -250,13 +373,33 @@ class RelabelController:
             if self._suppress_self_signal is not None:
                 self._suppress_self_signal(False)
 
-    def _emit_sync(self, video_name: str, updated_labels: VideoLabels) -> None:
-        """Update CentralWidget counts/timeline and notify open companion windows."""
+    def _sync_central_video_labels(self, video_name: str, updated_labels: VideoLabels) -> None:
+        """Sync saved video labels into CentralWidget while suppressing our own signal echo."""
         cw = self._central_widget
         if cw is None:
             return
-        cw.sync_external_video_labels(video_name, updated_labels)
-        self._broadcast_labels_modified()
+        if self._suppress_self_signal is not None:
+            self._suppress_self_signal(True)
+        try:
+            cw.sync_external_video_labels(video_name, updated_labels)
+        finally:
+            if self._suppress_self_signal is not None:
+                self._suppress_self_signal(False)
+
+    def _emit_sync(self, video_name: str, updated_labels: VideoLabels) -> None:
+        """Update cached CV counts, CentralWidget timeline, and companion windows."""
+        self._refresh_cached_video_counts(video_name)
+        cw = self._central_widget
+        if cw is None:
+            return
+        if self._suppress_self_signal is not None:
+            self._suppress_self_signal(True)
+        try:
+            cw.sync_external_video_labels(video_name, updated_labels)
+            cw.labels_modified.emit()
+        finally:
+            if self._suppress_self_signal is not None:
+                self._suppress_self_signal(False)
 
     def _confirm_cv_impact(
         self,
@@ -270,6 +413,7 @@ class RelabelController:
         source_is_predicted: bool,
     ) -> bool:
         """Check Dual-Class CV impact and ask user confirmation only if invariants drop."""
+        is_mc = self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
         impact = evaluate_cv_group_impact(
             self._project,
             behavior,
@@ -282,6 +426,8 @@ class RelabelController:
             target_is_positive=target_is_positive,
             target_behavior=target_behavior,
             source_is_predicted=source_is_predicted,
+            precomputed_mc_counts_by_behavior=(self._get_mc_counts_cache() if is_mc else None),
+            precomputed_track_counts=(None if is_mc else self._get_binary_counts_cache(behavior)),
             find_pairing_candidate=False,
         )
         if impact.safe_to_apply or not impact.warning_message:
@@ -318,20 +464,20 @@ class RelabelController:
         sm = self._project.settings_manager
         is_multiclass = sm.classifier_mode == ClassifierMode.MULTICLASS
         default_beh = self._default_behavior()
-        old_beh = (
-            rec.behavior
-            if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
-            else default_beh
-        )
-        if not old_beh:
-            return False
-
         if is_multiclass:
+            old_beh = (
+                rec.behavior
+                if rec.behavior and rec.behavior != MULTICLASS_NONE_BEHAVIOR
+                else default_beh
+            )
             target_is_pos = target_class != MULTICLASS_NONE_BEHAVIOR
             target_beh = target_class if target_is_pos else old_beh
         else:
+            old_beh = default_beh
             target_is_pos = not target_class.startswith("Not-")
             target_beh = default_beh
+        if not old_beh:
+            return False
 
         action: EditAction = "promote_prediction" if not is_manual else "flip"
         old_source = rec.source
@@ -488,12 +634,17 @@ class RelabelController:
         target_behavior: str | None,
     ) -> bool:
         """Validate Dual-Class CV impact across a batch and confirm with user if needed."""
+        is_mc = self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
         impact = evaluate_batch_cv_group_impact(
             self._project,
             default_beh,
             items,
             batch_action=batch_action,
             target_behavior=target_behavior,
+            precomputed_mc_counts_by_behavior=(self._get_mc_counts_cache() if is_mc else None),
+            precomputed_track_counts=(
+                None if is_mc else self._get_binary_counts_cache(default_beh)
+            ),
         )
         if impact.safe_to_apply or not impact.warning_message:
             return True
@@ -598,13 +749,12 @@ class RelabelController:
         ):
             return []
 
-        cw = self._central_widget
         written_videos: set[str] = set()
 
         def _on_saved(video_name: str, updated_labels: VideoLabels) -> None:
-            """Propagate label edits to CentralWidget before marking video written."""
-            if cw is not None:
-                cw.sync_external_video_labels(video_name, updated_labels)
+            """Refresh cached CV counts and sync CentralWidget before marking video written."""
+            self._refresh_cached_video_counts(video_name)
+            self._sync_central_video_labels(video_name, updated_labels)
             written_videos.add(video_name)
 
         try:
@@ -640,13 +790,12 @@ class RelabelController:
             MessageDialog.warning(parent, title=failure_title, message=msg)
             return partial_edited
 
-        self._broadcast_labels_modified()
         committed_videos: set[str] | None = None
         if isinstance(batch_snap, BatchEditSnapshot):
             if not batch_snap.videos_written:
                 return []
             committed_videos = set(batch_snap.videos_written)
-        return self._commit_in_memory_batch(
+        edited = self._commit_in_memory_batch(
             actionable,
             written_videos=committed_videos,
             batch_action=batch_action,
@@ -654,6 +803,8 @@ class RelabelController:
             is_positive=is_positive,
             default_beh=default_beh,
         )
+        self._broadcast_labels_modified()
+        return edited
 
     def apply_batch_relabel(
         self,

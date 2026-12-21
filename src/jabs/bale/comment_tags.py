@@ -15,7 +15,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from jabs.project.timeline_annotations import MAX_TAG_LEN
+from jabs.project.timeline_annotations import extract_hashtags
 
 from .bout_extractor import resolve_project_video_name
 
@@ -37,9 +37,6 @@ _SYSTEM_ANNOTATION_TAGS: frozenset[str] = frozenset(
     }
 )
 
-_HASHTAG_TOKEN_RE = re.compile(
-    rf"(?:^|(?<=\s)|(?<=[(\[{{,;]))#(?=[0-9_-]*[A-Za-z])([A-Za-z0-9_-]{{1,{MAX_TAG_LEN}}})\b"
-)
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
@@ -159,7 +156,7 @@ def extract_comment_annotations_from_doc(
                 if ht:
                     explicit_tags.append(ht)
         if description:
-            for m in _HASHTAG_TOKEN_RE.findall(description):
+            for m in extract_hashtags(description):
                 ht = normalize_comment_tag(m)
                 if ht:
                     explicit_tags.append(ht)

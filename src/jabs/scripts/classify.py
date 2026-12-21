@@ -27,6 +27,7 @@ from jabs.feature_extraction import (
     PoseCapabilityError,
     require_pose_capabilities,
 )
+from jabs.io.training_data import TrainingFileFormatError
 from jabs.pose_estimation import PoseOpenError, is_pose_file, open_pose_file
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
 from jabs.scripts.n_jobs_option import ALL_CORES, add_n_jobs_argument
@@ -114,7 +115,8 @@ def train_multiclass(
         Trained ``MultiClassClassifier`` instance.
 
     Raises:
-        SystemExit: If the training file was exported with another feature version.
+        SystemExit: If the training file was exported with another feature version,
+            or is in a newer training file format than this JABS reads.
     """
     console = Console()
     with console.status("Training multi-class classifier...", spinner="dots"):
@@ -122,7 +124,7 @@ def train_multiclass(
             classifier = MultiClassClassifier.from_training_file(
                 training_file, classifier_type=classifier_type, n_jobs=n_jobs
             )
-        except ClassifierFeatureVersionError as e:
+        except (ClassifierFeatureVersionError, TrainingFileFormatError) as e:
             sys.exit(f"Unable to train from {training_file}: {e}")
     classifier_settings = classifier.project_settings
 
@@ -333,7 +335,8 @@ def train(
         Trained ``Classifier`` instance.
 
     Raises:
-        SystemExit: If the training file was exported with another feature version.
+        SystemExit: If the training file was exported with another feature version,
+            or is in a newer training file format than this JABS reads.
     """
     console = Console()
     with console.status("Training classifier...", spinner="dots"):
@@ -341,7 +344,7 @@ def train(
             classifier = Classifier.from_training_file(
                 training_file, classifier_type=classifier_type, n_jobs=n_jobs
             )
-        except ClassifierFeatureVersionError as e:
+        except (ClassifierFeatureVersionError, TrainingFileFormatError) as e:
             sys.exit(f"Unable to train from {training_file}: {e}")
     classifier_settings = classifier.project_settings
 

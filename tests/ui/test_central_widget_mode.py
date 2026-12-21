@@ -1,18 +1,21 @@
 """Tests for the central_widget_mode per-mode dispatch helpers."""
 
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import numpy as np
 import numpy.typing as npt
 import pytest
 
+from jabs.bale.live_label_sync import ALL_BEHAVIORS_EDIT_MARKER, external_edit_matches_bout
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.project import TrackLabels, VideoLabels
 
 try:
     from jabs.ui.main_window import central_widget_mode
+    from jabs.ui.main_window.central_widget import CentralWidget
 
     SKIP_UI_TESTS = False
     SKIP_REASON = None
@@ -189,6 +192,127 @@ def test_apply_not_behavior_label_multiclass_returns_none_key_true() -> None:
     )
     np.testing.assert_array_equal(_track(labels, "Walk"), _runs((0, 4, _BEHAVIOR)))
     np.testing.assert_array_equal(_track(labels, "Run"), _runs((16, 29, _BEHAVIOR)))
+
+
+# ---------------------------------------------------------------------------
+# clear_behavior_label
+# ---------------------------------------------------------------------------
+
+
+def test_clear_behavior_label_binary_clears_current_behavior_only() -> None:
+    """Binary mode clears only the active behavior track inside [start, end]."""
+    labels = VideoLabels("t.avi", _NUM_FRAMES)
+    labels.get_track_labels("0", "Walk").label_behavior(0, 20)
+    labels.get_track_labels("0", "Run").label_behavior(0, 20)
+
+    cleared = central_widget_mode.clear_behavior_label(
+        labels,
+        ClassifierMode.BINARY,
+        identity_str="0",
+        current_behavior="Walk",
+        start=5,
+        end=10,
+    )
+
+    assert cleared == ["Walk"]
+    np.testing.assert_array_equal(
+        _track(labels, "Walk"), _runs((0, 4, _BEHAVIOR), (11, 20, _BEHAVIOR))
+    )
+    np.testing.assert_array_equal(_track(labels, "Run"), _runs((0, 20, _BEHAVIOR)))
+
+
+def test_clear_behavior_label_multiclass_clears_all_tracks() -> None:
+    """Multi-class mode clears competing classes and None inside [start, end]."""
+    labels = VideoLabels("t.avi", _NUM_FRAMES)
+    labels.get_track_labels("0", "Walk").label_behavior(0, 10)
+    labels.get_track_labels("0", "Run").label_behavior(11, 20)
+    labels.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).label_behavior(21, 29)
+
+    cleared = central_widget_mode.clear_behavior_label(
+        labels,
+        ClassifierMode.MULTICLASS,
+        identity_str="0",
+        current_behavior="Walk",
+        start=5,
+        end=25,
+    )
+
+    assert set(cleared) == {"Walk", "Run", MULTICLASS_NONE_BEHAVIOR}
+    np.testing.assert_array_equal(_track(labels, "Walk"), _runs((0, 4, _BEHAVIOR)))
+    np.testing.assert_array_equal(_track(labels, "Run"), _runs())
+    np.testing.assert_array_equal(
+        _track(labels, MULTICLASS_NONE_BEHAVIOR), _runs((26, 29, _BEHAVIOR))
+    )
+
+
+def test_central_widget_clear_multiclass_logs_cleared_tracks_and_marks_all() -> None:
+    """Multi-class Clear logs only tracks cleared in range and records wildcard marker."""
+    labels = VideoLabels("t.avi", _NUM_FRAMES)
+    labels.get_track_labels("0", "Run").label_behavior(11, 20)
+    labels.get_track_labels("0", MULTICLASS_NONE_BEHAVIOR).label_behavior(21, 24)
+    # Walk has no labels in [5, 25]
+    labels.get_track_labels("0", "Walk").label_behavior(0, 3)
+
+    deleted_calls: list[tuple[object, int, str, int, int]] = []
+    recorded_edits: list[tuple[int, str, int, int]] = []
+    common_called = False
+
+    def _record_delete(video: object, ident: int, behavior: str, start: int, end: int) -> None:
+        """Capture session_tracker.label_deleted arguments."""
+        deleted_calls.append((video, ident, behavior, start, end))
+
+    def _record_edit(ident: int, behavior: str, start: int, end: int) -> None:
+        """Capture _record_last_edit arguments."""
+        recorded_edits.append((ident, behavior, start, end))
+
+    def _common() -> None:
+        """Capture _label_button_common invocation."""
+        nonlocal common_called
+        common_called = True
+
+    fake_cw = SimpleNamespace(
+        _selection_start=25,
+        _curr_selection_end=5,
+        _controls=SimpleNamespace(current_identity_index=0, current_behavior="Walk"),
+        _labels=labels,
+        _loaded_video="t.avi",
+        _project=SimpleNamespace(
+            settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.MULTICLASS),
+            session_tracker=SimpleNamespace(label_deleted=_record_delete),
+        ),
+        _record_last_edit=_record_edit,
+        _label_button_common=_common,
+    )
+
+    CentralWidget._clear_behavior_label(cast(Any, fake_cw))
+
+    assert common_called is True
+    assert {c[2] for c in deleted_calls} == {"Run", MULTICLASS_NONE_BEHAVIOR}
+    assert all(c[3] == 5 and c[4] == 25 and c[1] == 0 for c in deleted_calls)
+    assert recorded_edits == [(0, ALL_BEHAVIORS_EDIT_MARKER, 5, 25)]
+
+    run_bout = SimpleNamespace(
+        video="t.avi",
+        identity=0,
+        behavior="Run",
+        origin_behavior="Run",
+        start_frame=11,
+        end_frame=20,
+    )
+    assert (
+        external_edit_matches_bout(
+            cast(Any, run_bout),
+            recorded_edits[0],
+            loaded_name="t.avi",
+            edit_seq=2,
+            consumed_seq=1,
+            consumed_range=None,
+            is_multiclass=True,
+            behavior_names=("Walk", "Run"),
+            report_behavior="Walk",
+        )
+        is True
+    )
 
 
 # ---------------------------------------------------------------------------

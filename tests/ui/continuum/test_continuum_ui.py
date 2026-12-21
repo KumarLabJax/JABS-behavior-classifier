@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,12 +26,17 @@ from ui_continuum_fixtures import (
 
 from jabs.bale.clustering_and_embedding import compute_clustering_and_embedding
 from jabs.bale.models import BaleReport, BoutRecord
-from jabs.bale.relabel_guard import BatchEditSnapshot, CVGroupImpact, UndoConflictError
+from jabs.bale.relabel_guard import (
+    BatchEditSnapshot,
+    CVGroupImpact,
+    UndoConflictError,
+    _binary_baseline,
+)
 from jabs.bale.tsv import DEFAULT_BOUTS_TSV_HEADER, format_bout_tsv_row, format_bouts_tsv
 from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort, ContinuumSelectionResult
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.project import Project
+from jabs.project import Project, VideoLabels
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -49,6 +55,7 @@ try:
         format_selected_info,
         resolve_animal_id,
     )
+    from jabs.ui.continuum.workers import ContinuumCohortWorker
     from jabs.ui.main_window.central_widget import CentralWidget
     from jabs.ui.main_window.main_window import MainWindow
     from jabs.ui.main_window.menu_builder import MenuBuilder
@@ -1466,8 +1473,6 @@ def test_bv_workers_handle_pose_open_error_and_skip_unstarted_drain_leak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PoseOpenError emits worker error cleanly and shutdown does not leak unstarted runnables."""
-    import threading
-
     from jabs.continuum.clip_cache import ClipBufferCache
     from jabs.pose_estimation.errors import PoseOpenError
     from jabs.ui.continuum.worker_coordinator import _DRAINING_WORKERS, ContinuumWorkerCoordinator
@@ -1925,3 +1930,398 @@ def test_invalidate_cohort_cache_supersedes_inflight_cohort_worker_only(
     coord.invalidate_cohort_cache()
     assert coord.request_id == clip_req
     assert clip_cancel is not None and not clip_cancel.is_set()
+
+
+def test_relabel_controller_caches_multiclass_cv_counts() -> None:
+    """RelabelController scans project.counts once per class and refreshes only edited videos."""
+    ensure_qapp()
+    calls = {"counts": 0, "load_counts": 0}
+
+    class _CountingSm:
+        classifier_mode = ClassifierMode.MULTICLASS
+        behavior_names = ("BodyTwitch", "Head_Axial_Shake")
+        cv_grouping_strategy = None
+        cv_grouping_regex = None
+
+        def is_video_excluded(self, _v: str) -> bool:
+            return False
+
+    class _CountingProj:
+        settings_manager = _CountingSm()
+
+        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+            calls["counts"] += 1
+            return {"v1.mp4": {0: {"fragmented_frame_counts": (20, 0)}}}
+
+        def load_counts(self, _vid: str, _beh: str) -> dict[int, dict[str, tuple[int, int]]]:
+            calls["load_counts"] += 1
+            return {0: {"fragmented_frame_counts": (25, 0)}}
+
+    ctrl = RelabelController(cast(Project, _CountingProj()))
+    c1 = ctrl._get_mc_counts_cache()
+    assert c1 is not None
+    # 3 classes: None, BodyTwitch, Head_Axial_Shake
+    assert calls["counts"] == 3
+
+    c2 = ctrl._get_mc_counts_cache()
+    assert c2 is c1
+    assert calls["counts"] == 3
+
+    ctrl._refresh_cached_video_counts("v1.mp4")
+    assert calls["load_counts"] == 3
+    assert c1["BodyTwitch"]["v1.mp4"][0]["fragmented_frame_counts"] == (25, 0)
+
+    ctrl.invalidate_cv_counts_cache()
+    ctrl._get_mc_counts_cache()
+    assert calls["counts"] == 6
+
+
+def test_bv_cohort_progress_updates_busy_label_and_drops_stale_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cohort progress relays through coordinator, drops stale/closing events, and cancels."""
+    ensure_qapp()
+    monkeypatch.setattr(
+        "jabs.ui.continuum.worker_coordinator.ContinuumWorkerCoordinator.start_cohort_load",
+        lambda *_a, **_kw: False,
+    )
+    dlg = BoutContinuumDialog(cast(Project, StubProject()))
+    try:
+        active_req = dlg._coordinator.next_request_id()
+        dlg._coordinator._on_cohort_worker_progress(active_req - 1, "poses", 1, 10)
+        dlg._coordinator._on_cohort_worker_progress(active_req, "poses", 40, 100)
+        assert "40/100" in dlg.controls_bar._busy_label.text()
+        dlg._coordinator._on_cohort_worker_progress(active_req, "features", 80, 120)
+        assert "80/120" in dlg.controls_bar._busy_label.text()
+        dlg._coordinator._on_cohort_worker_progress(active_req, "diagnostics", 0, 1)
+        assert "diagnostics" in dlg.controls_bar._busy_label.text().lower()
+
+        dlg._is_closing = True
+        dlg._on_cohort_progress("poses", 99, 100)
+        assert "99/100" not in dlg.controls_bar._busy_label.text()
+        dlg._is_closing = False
+    finally:
+        dlg.close()
+
+    # Mid-flight cancelled ContinuumCohortWorker emits cancelled (never finished)
+    cancel_ev = threading.Event()
+    finished_ids: list[int] = []
+    cancelled_ids: list[int] = []
+
+    def _fake_load(
+        _proj: object,
+        *,
+        scope: str,
+        behavior: str | None,
+        cancel_check: object,
+        on_progress: object,
+    ) -> object:
+        if callable(on_progress):
+            on_progress("features", 1, 4)
+        cancel_ev.set()
+        return object()
+
+    monkeypatch.setattr("jabs.ui.continuum.workers.load_cohort_bundle", _fake_load)
+    worker = ContinuumCohortWorker(
+        7, cast(Project, StubProject()), "labeled_only", None, cancel_ev
+    )
+    worker.signals.finished.connect(lambda rid, _b: finished_ids.append(rid))
+    worker.signals.cancelled.connect(lambda rid: cancelled_ids.append(rid))
+    worker.run()
+    assert finished_ids == []
+    assert cancelled_ids == [7]
+
+
+def test_relabel_controller_binary_cv_counts_cache_refresh_and_invalidation() -> None:
+    """Binary CV count cache refreshes one video, drops excluded videos, and clears on errors."""
+    ensure_qapp()
+    calls = {"counts": 0, "load_counts": 0}
+    state = {"excluded": False, "mode": "ok"}
+
+    class _BinSm:
+        classifier_mode = ClassifierMode.BINARY
+        behavior_names = ("HTR",)
+        cv_grouping_strategy = None
+        cv_grouping_regex = None
+
+        def is_video_excluded(self, _v: str) -> bool:
+            return state["excluded"]
+
+    class _BinProj:
+        settings_manager = _BinSm()
+
+        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+            calls["counts"] += 1
+            return {
+                "v1.mp4": {0: {"fragmented_frame_counts": (10, 5)}},
+                "v2.mp4": {0: {"fragmented_frame_counts": (8, 4)}},
+            }
+
+        def load_counts(self, _vid: str, _beh: str) -> object:
+            calls["load_counts"] += 1
+            if state["mode"] == "error":
+                raise OSError("disk read failed")
+            if state["mode"] == "bad_type":
+                return ["not", "a", "dict"]
+            return {0: {"fragmented_frame_counts": (12, 6)}}
+
+    ctrl = RelabelController(cast(Project, _BinProj()), target_behavior="HTR")
+    c1 = ctrl._get_binary_counts_cache("HTR")
+    assert c1 is not None and calls["counts"] == 1
+    assert c1[("v1.mp4", 0)] == (10, 5)
+    assert ctrl._get_binary_counts_cache("HTR") is c1
+    assert calls["counts"] == 1
+
+    # Single-video refresh updates only v1.mp4
+    ctrl._refresh_cached_video_counts("v1.mp4")
+    assert calls["load_counts"] == 1
+    assert c1[("v1.mp4", 0)] == (12, 6)
+    assert c1[("v2.mp4", 0)] == (8, 4)
+
+    # Excluded video is removed without calling load_counts
+    state["excluded"] = True
+    ctrl._refresh_cached_video_counts("v1.mp4")
+    assert calls["load_counts"] == 1
+    assert ("v1.mp4", 0) not in c1
+    assert ("v2.mp4", 0) in c1
+
+    # IO error invalidates cache for that behavior without mutating v2 prematurely
+    state["excluded"] = False
+    state["mode"] = "error"
+    ctrl._refresh_cached_video_counts("v2.mp4")
+    assert "HTR" not in ctrl._binary_counts_cache
+
+    # Non-dict load_counts invalidates cache cleanly
+    c2 = ctrl._get_binary_counts_cache("HTR")
+    assert c2 is not None and calls["counts"] == 2
+    state["mode"] = "bad_type"
+    ctrl._refresh_cached_video_counts("v2.mp4")
+    assert "HTR" not in ctrl._binary_counts_cache
+
+
+def test_relabel_controller_binary_old_beh_and_empty_batch_no_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Binary relabel uses default_beh for CV checks; empty batch skips labels_modified."""
+    ensure_qapp()
+    seen_cv_behaviors: list[str] = []
+
+    def _spy_cv_impact(
+        _proj: object,
+        behavior: str,
+        *_args: object,
+        **_kwargs: object,
+    ) -> CVGroupImpact:
+        seen_cv_behaviors.append(behavior)
+        return CVGroupImpact(5, 5, True, True, True, True, True, None)
+
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_cv_group_impact",
+        _spy_cv_impact,
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_bout_edit",
+        lambda *_a, **_kw: object(),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.evaluate_batch_cv_group_impact",
+        lambda *_a, **_kw: CVGroupImpact(5, 5, True, True, True, True, True, None),
+    )
+    monkeypatch.setattr(
+        "jabs.ui.continuum.relabel_controller.apply_batch_bout_edits",
+        lambda *_a, **_kw: BatchEditSnapshot(description="noop", snapshots=[], videos_written=[]),
+    )
+
+    cw = StubCentralWidget()
+    parent = QtWidgets.QWidget()
+    proj = StubBinaryProject()
+    ctrl = RelabelController(
+        cast(Project, proj),
+        central_widget=cast("CentralWidget", cw),
+        target_behavior="HTR",
+    )
+    rec = BoutRecord(0, "labeled", "v1.mp4", 0, "Other", "Other", True, 5, 10, 6)
+    try:
+        assert ctrl.apply_relabel(0, rec, "Not-HTR", parent) is True
+        assert seen_cv_behaviors == ["HTR"]
+
+        empty_proj = SimpleNamespace(
+            settings_manager=SimpleNamespace(
+                classifier_mode=ClassifierMode.BINARY,
+                behavior_names=[],
+            )
+        )
+        empty_ctrl = RelabelController(cast(Project, empty_proj))
+        assert empty_ctrl.apply_relabel(0, rec, "Not-HTR", parent) is False
+
+        broadcast_calls = 0
+
+        def _count_broadcast() -> None:
+            nonlocal broadcast_calls
+            broadcast_calls += 1
+
+        monkeypatch.setattr(ctrl, "_broadcast_labels_modified", _count_broadcast)
+        assert (
+            ctrl._run_batch_edit(
+                [(0, rec)],
+                batch_action="set_behavior",
+                target_behavior="HTR",
+                is_positive=True,
+                parent=parent,
+                failure_title="Batch Relabel Failed",
+            )
+            == []
+        )
+        assert broadcast_calls == 0
+    finally:
+        parent.close()
+
+
+def test_relabel_controller_invalidates_on_exclusion_and_behavior_change() -> None:
+    """Changing video exclusions or behavior list invalidates cached CV counts automatically."""
+    ensure_qapp()
+    calls = {"counts": 0}
+    state: dict[str, object] = {
+        "excluded": set(),
+        "behaviors": ["Walk"],
+    }
+
+    class _Sm:
+        classifier_mode = ClassifierMode.MULTICLASS
+        cv_grouping_strategy = None
+        cv_grouping_regex = None
+
+        @property
+        def behavior_names(self) -> list[str]:
+            """Return mutable behavior list."""
+            return list(cast(list[str], state["behaviors"]))
+
+        def is_video_excluded(self, vid: str) -> bool:
+            """Return whether ``vid`` is currently excluded."""
+            return vid in cast(set[str], state["excluded"])
+
+    class _Proj:
+        settings_manager = _Sm()
+        video_manager = SimpleNamespace(videos=["v1.mp4", "v2.mp4"])
+
+        def counts(self, beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+            """Return synthetic fragmented counts per behavior."""
+            calls["counts"] += 1
+            if beh == "Run":
+                return {"v1.mp4": {0: {"fragmented_frame_counts": (25, 0)}}}
+            return {
+                "v1.mp4": {0: {"fragmented_frame_counts": (10, 5)}},
+                "v2.mp4": {0: {"fragmented_frame_counts": (8, 4)}},
+            }
+
+    proj = _Proj()
+    ctrl = RelabelController(cast(Project, proj), target_behavior="Walk")
+
+    # Fill multi-class cache
+    mc1 = ctrl._get_mc_counts_cache()
+    assert mc1 is not None
+    assert set(mc1) == {MULTICLASS_NONE_BEHAVIOR, "Walk"}
+    assert "v2.mp4" in mc1["Walk"]
+    initial_calls = calls["counts"]
+
+    # Repeated call hits cache
+    assert ctrl._get_mc_counts_cache() is mc1
+    assert calls["counts"] == initial_calls
+
+    # Excluding v2.mp4 invalidates cache on next lookup
+    cast(set[str], state["excluded"]).add("v2.mp4")
+    mc2 = ctrl._get_mc_counts_cache()
+    assert mc2 is not None and mc2 is not mc1
+    assert "v2.mp4" not in mc2["Walk"]
+    calls_after_excl = calls["counts"]
+
+    # Re-including v2.mp4 invalidates cache and reloads v2.mp4
+    cast(set[str], state["excluded"]).discard("v2.mp4")
+    mc3 = ctrl._get_mc_counts_cache()
+    assert mc3 is not None and calls["counts"] > calls_after_excl
+    assert "v2.mp4" in mc3["Walk"]
+
+    # Adding a new behavior invalidates cache so it is loaded instead of counted as 0
+    cast(list[str], state["behaviors"]).append("Run")
+    mc4 = ctrl._get_mc_counts_cache()
+    assert mc4 is not None and "Run" in mc4
+    assert mc4["Run"]["v1.mp4"][0]["fragmented_frame_counts"] == (25, 0)
+
+    # _binary_baseline also filters out excluded videos from precomputed_track_counts
+    cast(set[str], state["excluded"]).add("v2.mp4")
+    bin_base = _binary_baseline(
+        cast(Project, proj),
+        "Walk",
+        {("v1.mp4", 0): (25, 25), ("v2.mp4", 0): (25, 25)},
+    )
+    assert ("v1.mp4", 0) in bin_base.track_counts
+    assert ("v2.mp4", 0) not in bin_base.track_counts
+    assert bin_base.groups == 1
+
+
+def test_bv_invalidates_cache_on_external_sync_but_ignores_own_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real CentralWidget.sync_external_video_labels invalidates BV caches except on self-sync."""
+    ensure_qapp()
+    proj = StubProject()
+
+    class _SyncCW(QtCore.QObject):
+        labels_modified = QtCore.Signal()
+        external_labels_synced = QtCore.Signal(str)
+
+        def __init__(self) -> None:
+            """Initialize minimal attributes used by CentralWidget.sync_external_video_labels."""
+            super().__init__()
+            self._project = proj
+            self._loaded_video = None
+            self._counts = None
+            self._none_counts = None
+
+        def set_train_button_enabled_state(self) -> None:
+            """No-op Train button update for offscreen test."""
+
+        def sync_external_video_labels(
+            self, video_name: str, updated_labels: object = None
+        ) -> None:
+            """Invoke the real CentralWidget.sync_external_video_labels implementation."""
+            CentralWidget.sync_external_video_labels(
+                cast("CentralWidget", self), video_name, cast("VideoLabels | None", updated_labels)
+            )
+
+    cohort, buffers = make_fake_cohort_and_buffers()
+    _patch_workers(monkeypatch, cohort, buffers)
+    cw = _SyncCW()
+    dlg = BoutContinuumDialog(cast(Project, proj), central_widget=cast("CentralWidget", cw))
+    cohort_invalidations = 0
+    orig_invalidate_cohort = dlg._coordinator.invalidate_cohort_cache
+
+    def _spy_invalidate_cohort(*, cancel_inflight: bool = True) -> None:
+        """Count coordinator cohort-cache invalidations."""
+        nonlocal cohort_invalidations
+        cohort_invalidations += 1
+        orig_invalidate_cohort(cancel_inflight=cancel_inflight)
+
+    monkeypatch.setattr(dlg._coordinator, "invalidate_cohort_cache", _spy_invalidate_cohort)
+    try:
+        QtWidgets.QApplication.processEvents()
+        # Seed both binary and multi-class caches
+        dlg._relabel_ctrl._binary_counts_cache["HTR"] = {("v1.mp4", 0): (10, 5)}
+        dlg._relabel_ctrl._mc_counts_cache = {"HTR": {}}
+        dlg._controls_bar.set_refresh_visible(False)
+
+        # BV's own _sync_central_video_labels suppresses self-echo
+        dlg._relabel_ctrl._sync_central_video_labels("v1.mp4", cast(object, SimpleNamespace()))
+        assert "HTR" in dlg._relabel_ctrl._binary_counts_cache
+        assert dlg._relabel_ctrl._mc_counts_cache is not None
+        assert cohort_invalidations == 0
+        assert dlg._controls_bar.is_refresh_visible() is False
+
+        # External save (e.g., BALE calling real sync_external_video_labels) invalidates all
+        cw.sync_external_video_labels("v1.mp4")
+        assert dlg._relabel_ctrl._binary_counts_cache == {}
+        assert dlg._relabel_ctrl._mc_counts_cache is None
+        assert cohort_invalidations == 1
+        assert dlg._controls_bar.is_refresh_visible() is True
+    finally:
+        dlg.close()
