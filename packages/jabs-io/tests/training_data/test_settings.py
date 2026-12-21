@@ -1,14 +1,18 @@
-"""Tests for project settings serialization in exported training files."""
+"""Tests for project settings serialization in training data files."""
 
 import json
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import h5py
 import pytest
 
-from jabs.project.export_training import JSON_ENCODED_SETTING_ATTR, write_project_settings
-from jabs.project.read_training import read_project_settings
+from jabs.io.training_data.hdf5 import (
+    JSON_ENCODED_SETTING_ATTR,
+    read_project_settings,
+    write_project_settings,
+)
 
 
 def _round_trip(tmp_path: Path, settings: dict[str, Any]) -> dict[str, Any]:
@@ -104,3 +108,9 @@ def test_tagged_setting_with_invalid_json_names_the_dataset(tmp_path: Path) -> N
 def test_list_element_types_round_trip(tmp_path: Path, value: list[Any]) -> None:
     """Lists of assorted JSON-compatible element types round-trip."""
     assert _round_trip(tmp_path, {"setting": value})["setting"] == value
+
+
+def test_nested_mapping_settings_round_trip(tmp_path: Path) -> None:
+    """A settings sub-group given as a non-dict mapping is written as a sub-group too."""
+    settings = {"static_objects": MappingProxyType({"lixit": True})}
+    assert _round_trip(tmp_path, settings) == {"static_objects": {"lixit": True}}
