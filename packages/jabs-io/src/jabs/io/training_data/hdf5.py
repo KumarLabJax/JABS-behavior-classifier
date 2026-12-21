@@ -242,14 +242,25 @@ def write_project_settings(
     are stored as a JSON string tagged with the ``JSON_ENCODED_SETTING_ATTR`` attribute.
     :func:`read_project_settings` uses that tag to decode the value back into a list.
 
+    Settings may nest at most one level deep, which is as deep as
+    :func:`read_project_settings` reads.
+
     Args:
         h5_file: Open HDF5 file or group to write to.
         settings: Project settings.
         node: Name of the group to write them into.
+
+    Raises:
+        ValueError: If a setting nests more than one level deep.
     """
     current_group = h5_file.require_group(node)
     for key, val in settings.items():
         if isinstance(val, Mapping):
+            if any(isinstance(v, Mapping) for v in val.values()):
+                raise ValueError(
+                    f"setting '{key}' nests more than one level deep, "
+                    "but training files store settings at most one level deep"
+                )
             write_project_settings(current_group, val, key)
         elif isinstance(val, list):
             dataset = current_group.create_dataset(key, data=json.dumps(val))
