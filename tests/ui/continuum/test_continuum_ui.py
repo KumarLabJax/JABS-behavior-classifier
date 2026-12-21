@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1472,8 +1473,6 @@ def test_bv_workers_handle_pose_open_error_and_skip_unstarted_drain_leak(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PoseOpenError emits worker error cleanly and shutdown does not leak unstarted runnables."""
-    import threading
-
     from jabs.continuum.clip_cache import ClipBufferCache
     from jabs.pose_estimation.errors import PoseOpenError
     from jabs.ui.continuum.worker_coordinator import _DRAINING_WORKERS, ContinuumWorkerCoordinator
@@ -1981,8 +1980,6 @@ def test_bv_cohort_progress_updates_busy_label_and_drops_stale_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cohort progress relays through coordinator, drops stale/closing events, and cancels."""
-    import threading
-
     ensure_qapp()
     monkeypatch.setattr(
         "jabs.ui.continuum.worker_coordinator.ContinuumWorkerCoordinator.start_cohort_load",

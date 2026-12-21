@@ -4840,10 +4840,10 @@ def test_expected_cache_params_lightweight_parity_and_invalidation(
     )
 
 
-def test_extract_bout_feature_matrix_parallel_parquet_and_cancel(
+def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify parallel Parquet extraction matches sequential order and respects cancel_check."""
+    """Verify Parquet tracks load in record order and that cancel_check stops the run."""
     be.clear_bout_extractor_cache()
     f_dir = tmp_path / "jabs" / "features"
     records: list[BoutRecord] = []
@@ -4899,20 +4899,20 @@ def test_extract_bout_feature_matrix_parallel_parquet_and_cancel(
     )
 
     progress_events: list[tuple[str, int, int]] = []
-    fm_par = be.extract_bout_feature_matrix(
+    fm = be.extract_bout_feature_matrix(
         cast(Any, fake_proj),
         records,
         behavior="Shake",
         on_progress=lambda stage, done, total: progress_events.append((stage, done, total)),
     )
-    assert len(fm_par.records) == 8
-    assert fm_par.skipped_stale_cache_tracks == 0
-    assert fm_par.skipped_missing_cache_tracks == 0
+    assert len(fm.records) == 8
+    assert fm.skipped_stale_cache_tracks == 0
+    assert fm.skipped_missing_cache_tracks == 0
     assert progress_events and progress_events[-1] == ("features", 8, 8)
-    # Record order and values must be preserved exactly despite parallel completion order
-    speed_idx = fm_par.stat_names.index("nose_speed_median")
+    # Record order and values must be preserved exactly
+    speed_idx = fm.stat_names.index("nose_speed_median")
     np.testing.assert_allclose(
-        fm_par.X_bout[:, speed_idx],
+        fm.X_bout[:, speed_idx],
         np.arange(1, 9, dtype=np.float32),
     )
 
