@@ -28,6 +28,8 @@ from jabs.path_image import (
 from jabs.pose_estimation import PoseOpenError, open_pose_file
 from jabs.video_reader import VideoReader
 
+from .pose_cache_options import pose_cache_dir_option
+
 logger = logging.getLogger(__name__)
 
 
@@ -130,16 +132,7 @@ def _write_png(path: Path, image: npt.NDArray[np.uint8]) -> None:
     is_flag=True,
     help="Overwrite output files that already exist.",
 )
-@click.option(
-    "--cache-dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help=(
-        "Directory to keep conversions of legacy *_pose_est_v<N>.h5 pose files in, so "
-        "later runs reuse them. By default a legacy file is converted into a temporary "
-        "directory removed when the command finishes."
-    ),
-)
+@pose_cache_dir_option
 def draw_path_command(
     pose_file: Path,
     video_path: Path,

@@ -12,6 +12,8 @@ from jabs.feature_extraction.features import IdentityFeatures
 from jabs.pose_estimation import PoseOpenError, open_pose_file
 from jabs.project import Project
 
+from .pose_cache_options import pose_cache_dir_option
+
 logger = logging.getLogger(__name__)
 
 
@@ -74,16 +76,7 @@ logger = logging.getLogger(__name__)
     default=False,
     help="Recompute features and overwrite the cache even when a valid cache exists.",
 )
-@click.option(
-    "--cache-dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help=(
-        "Directory to keep conversions of legacy *_pose_est_v<N>.h5 pose files in, so "
-        "later runs reuse them. By default a legacy file is converted into a temporary "
-        "directory removed when the command finishes."
-    ),
-)
+@pose_cache_dir_option
 def compute_features_command(
     pose_file: Path,
     feature_dir: Path,

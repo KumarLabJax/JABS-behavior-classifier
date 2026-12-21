@@ -37,6 +37,7 @@ from .link_nwb_video import link_nwb_video_command
 from .merge_behavior_tables import merge_behavior_tables_command
 from .merge_projects import merge_projects_command
 from .optional_extras import missing_extra_error
+from .pose_cache_options import pose_cache_dir_option
 from .postprocessing import apply_postprocessing_command
 from .sample_frames import sample_frames_command
 from .sample_pose_intervals import sample_pose_intervals_command
@@ -616,16 +617,7 @@ def cross_validation(
         "v6+. Files without it convert the same either way."
     ),
 )
-@click.option(
-    "--cache-dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help=(
-        "Directory to keep conversions of legacy *_pose_est_v<N>.h5 pose files in, so "
-        "later runs reuse them. By default a legacy file is converted into a temporary "
-        "directory removed when the command finishes."
-    ),
-)
+@pose_cache_dir_option
 @click.pass_context
 def convert_to_nwb(
     ctx: click.Context,

@@ -17,6 +17,8 @@ from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, Ti
 
 from jabs.pose_estimation import get_pose_path, open_pose_file
 
+from .pose_cache_options import pose_cache_dir_option
+
 
 @click.command(
     name="export-video",
@@ -65,16 +67,7 @@ from jabs.pose_estimation import get_pose_path, open_pose_file
     is_flag=True,
     help="Overwrite the output file if it already exists.",
 )
-@click.option(
-    "--cache-dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help=(
-        "Directory to keep conversions of legacy *_pose_est_v<N>.h5 pose files in, so "
-        "later runs reuse them. By default a legacy file is converted into a temporary "
-        "directory removed when the command finishes."
-    ),
-)
+@pose_cache_dir_option
 def export_video_command(
     video_path: Path,
     output_path: Path | None,
