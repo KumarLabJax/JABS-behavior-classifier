@@ -42,8 +42,9 @@ Files from older releases may record ``min_pose_version`` instead of
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -119,6 +120,32 @@ def _write_pose_capabilities(out_h5: h5py.File, capabilities: AbstractSet[PoseCa
         data=sorted(PoseCapability(c).value for c in capabilities),
         dtype=h5py.string_dtype(),
     )
+
+
+@contextmanager
+def _delete_on_failure(path: Path) -> Iterator[h5py.File]:
+    """Open ``path`` for writing, deleting the partial file if writing fails.
+
+    The file is overwritten in place, so an existing file keeps its owner, group,
+    permissions and links, and one that cannot be opened for writing (such as a
+    read-only file) is refused and left as it was. If writing fails after the
+    file is opened, the partial file is deleted rather than left behind as a
+    corrupt export; its earlier contents are lost either way. Through a symlink,
+    the file it points to is the one written and deleted.
+
+    Args:
+        path: File to write.
+
+    Yields:
+        The open file to write into.
+    """
+    out_h5 = h5py.File(path, "w")
+    try:
+        with out_h5:
+            yield out_h5
+    except BaseException:
+        Path(path).resolve().unlink(missing_ok=True)
+        raise
 
 
 def _write_common_attributes(
@@ -214,14 +241,25 @@ def write_project_settings(
     are stored as a JSON string tagged with the ``JSON_ENCODED_SETTING_ATTR`` attribute.
     :func:`read_project_settings` uses that tag to decode the value back into a list.
 
+    Settings may nest at most one level deep, which is as deep as
+    :func:`read_project_settings` reads.
+
     Args:
         h5_file: Open HDF5 file or group to write to.
         settings: Project settings.
         node: Name of the group to write them into.
+
+    Raises:
+        ValueError: If a setting nests more than one level deep.
     """
     current_group = h5_file.require_group(node)
     for key, val in settings.items():
         if isinstance(val, Mapping):
+            if any(isinstance(v, Mapping) for v in val.values()):
+                raise ValueError(
+                    f"setting '{key}' nests more than one level deep, "
+                    "but training files store settings at most one level deep"
+                )
             write_project_settings(current_group, val, key)
         elif isinstance(val, list):
             dataset = current_group.create_dataset(key, data=json.dumps(val))
@@ -248,6 +286,9 @@ def write_training_data(
 ) -> None:
     """Write a binary training data file, replacing any file at ``path``.
 
+    If writing fails partway, the partial file is deleted, so no corrupt file is
+    left at ``path``. A file that cannot be opened for writing is left as it was.
+
     Args:
         path: File to write.
         behavior: Name of the behavior the labels are for.
@@ -268,7 +309,7 @@ def write_training_data(
         OSError: If the file cannot be created or written.
     """
     logger.debug("Writing binary training data for %s to %s", behavior, path)
-    with h5py.File(path, "w") as out_h5:
+    with _delete_on_failure(path) as out_h5:
         _write_common_attributes(
             out_h5, capabilities, classifier_type, training_seed, feature_version, app_version
         )
@@ -301,6 +342,9 @@ def write_multiclass_training_data(
 ) -> None:
     """Write a multi-class training data file, replacing any file at ``path``.
 
+    If writing fails partway, the partial file is deleted, so no corrupt file is
+    left at ``path``. A file that cannot be opened for writing is left as it was.
+
     Label arrays are stored by class index (``labels/<i>``), so class names are
     never used as HDF5 paths.
 
@@ -325,7 +369,7 @@ def write_multiclass_training_data(
     """
     logger.debug("Writing multi-class training data to %s", path)
     string_type = h5py.special_dtype(vlen=str)
-    with h5py.File(path, "w") as out_h5:
+    with _delete_on_failure(path) as out_h5:
         _write_common_attributes(
             out_h5, capabilities, classifier_type, training_seed, feature_version, app_version
         )
@@ -468,7 +512,8 @@ def _read_group_mapping(in_h5: h5py.File) -> dict[int, dict[str, Any]]:
         label rather than a single video filename.
     """
     group_mapping: dict[int, dict[str, Any]] = {}
-    for name, val in in_h5["group_mapping"].items():
+    # a file exported with no labeled rows has no group_mapping group
+    for name, val in in_h5.get("group_mapping", {}).items():
         identity = int(val["identity"][0])
         group_mapping[int(name)] = {
             "identity": None if identity == NO_IDENTITY_SENTINEL else identity,
@@ -496,7 +541,9 @@ def _read_feature_columns(
 
     def _columns(kind: str) -> dict[str, npt.NDArray[np.generic]]:
         """Read the ``features/<kind>`` group as feature name to column."""
-        return {name: dataset[:] for name, dataset in in_h5[f"features/{kind}"].items()}
+        # a file exported with no labeled rows has no per_frame or window group
+        group = in_h5.get(f"features/{kind}", {})
+        return {name: dataset[:] for name, dataset in group.items()}
 
     return _columns("per_frame"), _columns("window")
 
@@ -647,7 +694,7 @@ def read_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
         features["feature_version"] = _read_feature_version(in_h5)
         features["behavior"] = in_h5.attrs["behavior"]
         features["settings"] = read_project_settings(in_h5["settings"])
-        features["training_seed"] = in_h5.attrs["training_seed"]
+        features["training_seed"] = int(in_h5.attrs["training_seed"])
 
         # Handle classifier_type - support both old integer format and new string format
         classifier_type_value = in_h5.attrs["classifier_type"]
@@ -733,7 +780,7 @@ def read_multiclass_training_data(
 
         features["pose_capabilities"] = _read_pose_capabilities(in_h5)
         features["feature_version"] = _read_feature_version(in_h5)
-        features["training_seed"] = in_h5.attrs["training_seed"]
+        features["training_seed"] = int(in_h5.attrs["training_seed"])
         features["classifier_type"] = ClassifierType(in_h5.attrs["classifier_type"])
         features["settings"] = read_project_settings(in_h5["settings"])
 

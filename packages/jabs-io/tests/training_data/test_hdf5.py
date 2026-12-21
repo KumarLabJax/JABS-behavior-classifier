@@ -1,5 +1,7 @@
 """Tests for writing and reading training data files."""
 
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -380,3 +382,95 @@ def test_non_integer_format_version_is_refused(tmp_path: Path, kind: str) -> Non
 
     with pytest.raises(TrainingFileFormatError, match="does not recognize"):
         read(out)
+
+
+def test_export_with_no_labeled_rows_reads_back(tmp_path: Path) -> None:
+    """A file with no rows (no labels yet) writes and reads back as empty."""
+    out = tmp_path / "t.h5"
+    write_training_data(
+        out,
+        behavior="Walk",
+        per_frame={},
+        window={},
+        labels=np.array([], dtype=np.int8),
+        groups=np.array([], dtype=np.int32),
+        group_mapping={},
+        settings={"window_size": 5},
+        capabilities=frozenset(),
+        classifier_type=ClassifierType.RANDOM_FOREST,
+        training_seed=_SEED,
+        feature_version=_FEATURE_VERSION,
+        app_version=_APP_VERSION,
+    )
+
+    features, group_mapping = read_training_data(out)
+
+    assert features["per_frame"] == {}
+    assert features["window"] == {}
+    assert features["labels"].size == 0
+    assert group_mapping == {}
+
+
+def test_training_seed_reads_back_as_int(tmp_path: Path) -> None:
+    """Both readers return the training seed as a Python int, not a NumPy scalar."""
+    binary, _ = read_training_data(
+        _write_binary(tmp_path / "b.h5", {0: {"video": "a.mp4", "identity": 0}})
+    )
+    multiclass, _ = read_multiclass_training_data(_write_multiclass(tmp_path / "m.h5"))
+
+    assert type(binary["training_seed"]) is int
+    assert type(multiclass["training_seed"]) is int
+
+
+def test_failed_write_deletes_the_partial_file(tmp_path: Path) -> None:
+    """A write that fails partway deletes the partial file instead of leaving it behind."""
+    out = _write_binary(tmp_path / "t.h5", {0: {"video": "a.mp4", "identity": 0}})
+
+    with pytest.raises(TypeError):
+        _write_binary(out, {0: {"video": "a.mp4", "identity": 0}}, settings={"bad": object()})
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_overwrite_keeps_the_existing_file(tmp_path: Path) -> None:
+    """An existing file is overwritten in place, keeping its inode and so its owner and links."""
+    out = _write_binary(tmp_path / "t.h5", {0: {"video": "a.mp4", "identity": 0}})
+    inode = out.stat().st_ino
+
+    _write_binary(
+        out, {0: {"video": "a.mp4", "identity": 0}, 1: {"video": "b.mp4", "identity": 1}}
+    )
+
+    assert out.stat().st_ino == inode
+    assert len(read_training_data(out)[1]) == 2
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs file permission checks"
+)
+def test_read_only_file_is_refused_and_kept(tmp_path: Path) -> None:
+    """A read-only file is not overwritten or deleted."""
+    out = _write_binary(tmp_path / "t.h5", {0: {"video": "a.mp4", "identity": 0}})
+    before = out.read_bytes()
+    out.chmod(0o444)
+
+    with pytest.raises(OSError):
+        _write_binary(out, {0: {"video": "b.mp4", "identity": 1}})
+
+    assert out.read_bytes() == before
+
+
+def test_overwrite_follows_symlink_and_keeps_mode(tmp_path: Path) -> None:
+    """Overwriting through a symlink replaces its target and keeps the target's mode."""
+    target = _write_binary(tmp_path / "target.h5", {0: {"video": "a.mp4", "identity": 0}})
+    target.chmod(0o640)
+    link = tmp_path / "link.h5"
+    link.symlink_to(target)
+
+    _write_binary(
+        link, {0: {"video": "a.mp4", "identity": 0}, 1: {"video": "b.mp4", "identity": 1}}
+    )
+
+    assert link.is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert len(read_training_data(target)[1]) == 2

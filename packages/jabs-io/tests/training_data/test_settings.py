@@ -114,3 +114,12 @@ def test_nested_mapping_settings_round_trip(tmp_path: Path) -> None:
     """A settings sub-group given as a non-dict mapping is written as a sub-group too."""
     settings = {"static_objects": MappingProxyType({"lixit": True})}
     assert _round_trip(tmp_path, settings) == {"static_objects": {"lixit": True}}
+
+
+def test_settings_nested_two_levels_deep_are_rejected(tmp_path: Path) -> None:
+    """Settings nested deeper than the reader reads raise instead of writing an unreadable file."""
+    with (
+        h5py.File(tmp_path / "training.h5", "w") as out_h5,
+        pytest.raises(ValueError, match="'outer' nests more than one level deep"),
+    ):
+        write_project_settings(out_h5, {"outer": {"inner": {"x": 1}}}, "settings")
