@@ -284,6 +284,19 @@ def test_external_edit_matches_bout(kw: dict[str, Any], expected: bool) -> None:
     assert _matches(**kw) is expected
 
 
+def test_behavior_named_like_the_marker_is_not_an_all_behaviors_edit() -> None:
+    """A real behavior named ``*`` matches only its own bouts, not every behavior's."""
+    assert ALL_BEHAVIORS_EDIT_MARKER != "*"
+    assert (
+        _matches(
+            edited=(0, "*", 15, 30),
+            is_multiclass=True,
+            behavior_names=["Grooming", "*"],
+        )
+        is False
+    )
+
+
 def test_external_edit_matches_multiclass_behavior() -> None:
     """In a multi-class project the edit must be a valid behavior matching the bout's."""
     assert _matches(is_multiclass=True) is True
