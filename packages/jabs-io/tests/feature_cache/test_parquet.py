@@ -630,10 +630,10 @@ def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
     np.testing.assert_array_equal(features[:, 1], [1.0, 0.0, 1.0])
     np.testing.assert_array_equal(features[:, 2], [1.0, 2.0, 3.0])
     np.testing.assert_array_equal(frame_valid, [True, False, True])
-    assert seen_calls == [(["_jabs_frame_valid", "mod feat_0"], False)]
+    assert seen_calls == [(["_jabs_frame_valid", "mod feat_0"], True)]
 
-    reader.read_per_frame_columns(identity_dir, lambda cols: ["mod feat_1"], use_threads=True)
-    assert seen_calls[-1] == (["_jabs_frame_valid", "mod feat_1"], True)
+    reader.read_per_frame_columns(identity_dir, lambda cols: ["mod feat_1"], use_threads=False)
+    assert seen_calls[-1] == (["_jabs_frame_valid", "mod feat_1"], False)
 
 
 def test_parquet_read_per_frame_columns_does_not_delete_on_error(

@@ -414,7 +414,7 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         identity_dir: Path,
         select_columns: Callable[[list[str]], list[str]],
         *,
-        use_threads: bool = False,
+        use_threads: bool = True,
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], list[str]]:
         """Read only some feature columns of ``per_frame.parquet``, plus the frame-valid mask.
 
@@ -428,8 +428,8 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             select_columns: Given every column name in the file, returns the
                 feature columns to load, in order.
             use_threads: Whether PyArrow should decode columns using its internal
-                thread pool. Defaults to ``False`` so outer bounded pools avoid
-                thread oversubscription.
+                thread pool. Callers that already read from several threads can
+                pass ``False`` to avoid oversubscribing the CPU.
 
         Returns:
             ``(features, frame_valid, columns)``: a float32 array of shape
