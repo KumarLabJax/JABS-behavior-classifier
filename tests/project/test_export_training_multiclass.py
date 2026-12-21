@@ -184,7 +184,7 @@ def test_load_multiclass_training_data_roundtrip(tmp_path: Path) -> None:
     assert loaded["classifier_type"] == ClassifierType.RANDOM_FOREST
     assert loaded["training_seed"] == FINAL_TRAIN_SEED
     assert loaded["pose_capabilities"] == _CAPS
-    assert loaded["file_version"] == FEATURE_VERSION
+    assert loaded["feature_version"] == FEATURE_VERSION
     assert isinstance(loaded["per_frame"], pd.DataFrame)
     assert isinstance(loaded["window"], pd.DataFrame)
     assert loaded["per_frame"].shape[0] == loaded["window"].shape[0]

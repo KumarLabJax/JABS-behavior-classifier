@@ -8,7 +8,7 @@ import h5py
 import pytest
 
 from jabs.classifier import ClassifierFeatureVersionError, MultiClassClassifier
-from jabs.io.training_data.hdf5 import FORMAT_VERSION
+from jabs.io.training_data import FORMAT_VERSION
 from jabs.pose_estimation import conversion_cache
 from jabs.scripts import classify
 from jabs.scripts.classify import _require_pose_file_name
@@ -116,7 +116,7 @@ def test_training_on_a_newer_format_exits_with_the_reason(
         trainer(training_file)
 
     message = str(raised.value.code)
-    assert str(training_file) in message
+    assert message.count(str(training_file)) == 1
     assert "Upgrade JABS" in message
 
 

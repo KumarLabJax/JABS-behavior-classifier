@@ -405,23 +405,30 @@ def _read_pose_capabilities(in_h5: h5py.File) -> frozenset[PoseCapability]:
     return _capabilities_for_legacy_pose_version(int(in_h5.attrs["min_pose_version"]))
 
 
-def _check_format_version(in_h5: h5py.File, training_file: Path) -> None:
+def _check_format_version(in_h5: h5py.File) -> None:
     """Refuse a training file written in a newer format than this reader knows.
 
     A file without a ``format_version`` attribute predates it and is format 1.
+    The error message leaves out the file's path; callers add it.
 
     Args:
         in_h5: Open training HDF5 file.
-        training_file: Path of the file, for the error message.
 
     Raises:
         TrainingFileFormatError: If the file's format version is newer than
-            :data:`FORMAT_VERSION`.
+            :data:`FORMAT_VERSION`, or is not an integer.
     """
-    version = int(in_h5.attrs.get(FORMAT_VERSION_ATTR, 1))
+    stored = in_h5.attrs.get(FORMAT_VERSION_ATTR, 1)
+    try:
+        version = int(stored)
+    except (TypeError, ValueError) as e:
+        raise TrainingFileFormatError(
+            f"The file records training file format {stored!r}, which this JABS does not "
+            f"recognize. Upgrade JABS to read it."
+        ) from e
     if version > FORMAT_VERSION:
         raise TrainingFileFormatError(
-            f"{training_file} uses training file format {version}, but this JABS reads "
+            f"The file uses training file format {version}, but this JABS reads "
             f"formats up to {FORMAT_VERSION}. Upgrade JABS to read it."
         )
 
@@ -611,10 +618,10 @@ def read_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
             - ``settings``: dict of project settings
             - ``pose_capabilities``: frozenset of PoseCapability the features were
               computed with (mapped from ``min_pose_version`` for older exports)
-            - ``file_version``: int ``FEATURE_VERSION`` the features were computed
-              with (the file's ``feature_version`` attribute, or ``file_version``
-              in older files; not its format version), or None when the file
-              does not record one
+            - ``feature_version``: int ``FEATURE_VERSION`` the features were
+              computed with (the file's ``feature_version`` attribute, or the
+              deprecated ``file_version`` one in older files), or None when the
+              file does not record one
             - ``extended_features``: feature group name to its list of feature
               names, read from the file's ``extended_features`` group. ``None``
               when the file has no such group, which is the case for every file
@@ -635,9 +642,9 @@ def read_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
     features: dict[str, Any] = {}
 
     with h5py.File(training_file, "r") as in_h5:
-        _check_format_version(in_h5, training_file)
+        _check_format_version(in_h5)
         features["pose_capabilities"] = _read_pose_capabilities(in_h5)
-        features["file_version"] = _read_feature_version(in_h5)
+        features["feature_version"] = _read_feature_version(in_h5)
         features["behavior"] = in_h5.attrs["behavior"]
         features["settings"] = read_project_settings(in_h5["settings"])
         features["training_seed"] = in_h5.attrs["training_seed"]
@@ -700,10 +707,10 @@ def read_multiclass_training_data(
             - ``settings``: dict of project settings
             - ``pose_capabilities``: frozenset of PoseCapability the features were
               computed with (mapped from ``min_pose_version`` for older exports)
-            - ``file_version``: int ``FEATURE_VERSION`` the features were computed
-              with (the file's ``feature_version`` attribute, or ``file_version``
-              in older files; not its format version), or None when the file
-              does not record one
+            - ``feature_version``: int ``FEATURE_VERSION`` the features were
+              computed with (the file's ``feature_version`` attribute, or the
+              deprecated ``file_version`` one in older files), or None when the
+              file does not record one
 
         ``group_mapping`` maps group ID → ``{"identity": int | None, "video": str}``.
 
@@ -716,7 +723,7 @@ def read_multiclass_training_data(
     features: dict[str, Any] = {}
 
     with h5py.File(training_file, "r") as in_h5:
-        _check_format_version(in_h5, training_file)
+        _check_format_version(in_h5)
         classifier_mode = in_h5.attrs.get("classifier_mode", "")
         if classifier_mode != "multiclass":
             raise ValueError(
@@ -725,7 +732,7 @@ def read_multiclass_training_data(
             )
 
         features["pose_capabilities"] = _read_pose_capabilities(in_h5)
-        features["file_version"] = _read_feature_version(in_h5)
+        features["feature_version"] = _read_feature_version(in_h5)
         features["training_seed"] = in_h5.attrs["training_seed"]
         features["classifier_type"] = ClassifierType(in_h5.attrs["classifier_type"])
         features["settings"] = read_project_settings(in_h5["settings"])

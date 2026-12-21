@@ -46,11 +46,11 @@ def test_load_training_data_returns_feature_frames(tmp_path: Path) -> None:
     pd.testing.assert_frame_equal(features["window"], exported["window"])
 
 
-def test_load_training_data_file_version_is_current_for_new_exports(tmp_path: Path) -> None:
+def test_load_training_data_feature_version_is_current_for_new_exports(tmp_path: Path) -> None:
     """A fresh export records the current FEATURE_VERSION."""
     project = _make_binary_project(tmp_path, {0: {"video": "vid_a.mp4", "identity": 0}})
     out = export_training_data(project, "Walk", frozenset(), ClassifierType.RANDOM_FOREST)
 
     features, _ = load_training_data(out)
 
-    assert features["file_version"] == FEATURE_VERSION
+    assert features["feature_version"] == FEATURE_VERSION
