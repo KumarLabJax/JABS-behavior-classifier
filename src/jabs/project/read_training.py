@@ -37,8 +37,9 @@ def load_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
         one column per feature.
 
     Raises:
-        ValueError: If the file is in a newer training file format than this JABS
-            reads, or records a classifier type that is not recognized.
+        TrainingFileFormatError: If the file is in a newer training file format
+            than this JABS reads.
+        ValueError: If the file records a classifier type that is not recognized.
     """
     features, group_mapping = read_training_data(training_file)
     return _feature_frames(features), group_mapping
@@ -60,8 +61,9 @@ def load_multiclass_training_data(
         one column per feature.
 
     Raises:
-        ValueError: If the file is in a newer training file format than this JABS
-            reads, or does not contain a multi-class training export.
+        TrainingFileFormatError: If the file is in a newer training file format
+            than this JABS reads.
+        ValueError: If the file does not contain a multi-class training export.
     """
     features, group_mapping = read_multiclass_training_data(training_file)
     return _feature_frames(features), group_mapping

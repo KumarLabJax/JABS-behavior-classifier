@@ -100,6 +100,10 @@ _LEGACY_POSE_VERSION_CAPABILITIES: tuple[tuple[int, PoseCapability], ...] = (
 )
 
 
+class TrainingFileFormatError(ValueError):
+    """A training data file is in a newer format than this reader supports."""
+
+
 def _write_pose_capabilities(out_h5: h5py.File, capabilities: AbstractSet[PoseCapability]) -> None:
     """Store the pose capabilities as a sorted array of their string values.
 
@@ -411,11 +415,12 @@ def _check_format_version(in_h5: h5py.File, training_file: Path) -> None:
         training_file: Path of the file, for the error message.
 
     Raises:
-        ValueError: If the file's format version is newer than :data:`FORMAT_VERSION`.
+        TrainingFileFormatError: If the file's format version is newer than
+            :data:`FORMAT_VERSION`.
     """
     version = int(in_h5.attrs.get(FORMAT_VERSION_ATTR, 1))
     if version > FORMAT_VERSION:
-        raise ValueError(
+        raise TrainingFileFormatError(
             f"{training_file} uses training file format {version}, but this JABS reads "
             f"formats up to {FORMAT_VERSION}. Upgrade JABS to read it."
         )
@@ -622,8 +627,9 @@ def read_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
         respectively.
 
     Raises:
-        ValueError: If the file is in a newer format than :data:`FORMAT_VERSION`,
-            or records a classifier type that is not recognized.
+        TrainingFileFormatError: If the file is in a newer format than
+            :data:`FORMAT_VERSION`.
+        ValueError: If the file records a classifier type that is not recognized.
     """
     logger.debug("Reading binary training data from %s", training_file)
     features: dict[str, Any] = {}
@@ -702,8 +708,9 @@ def read_multiclass_training_data(
         ``group_mapping`` maps group ID → ``{"identity": int | None, "video": str}``.
 
     Raises:
-        ValueError: If the file is in a newer format than :data:`FORMAT_VERSION`,
-            or does not contain a multi-class training export.
+        TrainingFileFormatError: If the file is in a newer format than
+            :data:`FORMAT_VERSION`.
+        ValueError: If the file does not contain a multi-class training export.
     """
     logger.debug("Reading multi-class training data from %s", training_file)
     features: dict[str, Any] = {}

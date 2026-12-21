@@ -4,9 +4,11 @@ import shutil
 from pathlib import Path
 from unittest import mock
 
+import h5py
 import pytest
 
 from jabs.classifier import ClassifierFeatureVersionError, MultiClassClassifier
+from jabs.io.training_data.hdf5 import FORMAT_VERSION
 from jabs.pose_estimation import conversion_cache
 from jabs.scripts import classify
 from jabs.scripts.classify import _require_pose_file_name
@@ -98,6 +100,24 @@ def test_training_on_an_old_export_exits_with_the_reason(
         trainer(tmp_path / "old_training.h5")
 
     assert "retrain" in str(raised.value.code)
+
+
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multi"])
+def test_training_on_a_newer_format_exits_with_the_reason(
+    tmp_path: Path, multiclass: bool
+) -> None:
+    """A training file in a newer format ends the command with a message, not a traceback."""
+    training_file = tmp_path / "newer_training.h5"
+    with h5py.File(training_file, "w") as h5:
+        h5.attrs["format_version"] = FORMAT_VERSION + 1
+    trainer = classify.train_multiclass if multiclass else classify.train
+
+    with pytest.raises(SystemExit) as raised:
+        trainer(training_file)
+
+    message = str(raised.value.code)
+    assert str(training_file) in message
+    assert "Upgrade JABS" in message
 
 
 def test_classify_reports_an_unopenable_pose_file_without_a_traceback(

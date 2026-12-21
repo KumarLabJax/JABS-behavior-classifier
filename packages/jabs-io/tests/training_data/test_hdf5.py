@@ -10,6 +10,7 @@ import pytest
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierType, PoseCapability, ProjectDistanceUnit
 from jabs.io.training_data import (
+    TrainingFileFormatError,
     read_multiclass_training_data,
     read_training_data,
     write_multiclass_training_data,
@@ -347,5 +348,7 @@ def test_newer_format_version_is_refused(tmp_path: Path, kind: str) -> None:
     with h5py.File(out, "r+") as h5:
         h5.attrs["format_version"] = FORMAT_VERSION + 1
 
-    with pytest.raises(ValueError, match=f"training file format {FORMAT_VERSION + 1}"):
+    with pytest.raises(
+        TrainingFileFormatError, match=f"training file format {FORMAT_VERSION + 1}"
+    ):
         read(out)
