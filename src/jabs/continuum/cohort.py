@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -377,12 +377,35 @@ def _collect_scope_records(
     return records
 
 
+def _empty_cohort_bundle(scope: CohortScope, is_multiclass: bool) -> ContinuumCohortBundle:
+    """Build an empty `ContinuumCohortBundle` (used for empty scopes or cancellation)."""
+    empty_fm = BoutFeatureMatrix(
+        records=[],
+        X_bout=np.zeros((0, 0), dtype=np.float32),
+        stat_names=[],
+        base_feature_names=[],
+        stat_to_base_idx=np.zeros(0, dtype=np.int32),
+    )
+    empty_diag = compute_confusion_and_outliers(empty_fm)
+    return ContinuumCohortBundle(
+        scope=scope,
+        feature_matrix=empty_fm,
+        diagnostics=empty_diag,
+        available_classes=(),
+        is_multiclass=is_multiclass,
+        has_supervised_model=False,
+        skipped_stale_cache_count=0,
+    )
+
+
 def load_cohort_bundle(
     project: Project,
     *,
     scope: CohortScope = "labeled_only",
     behavior: str | None = None,
     max_predicted_bouts: int = 1000,
+    cancel_check: Callable[[], bool] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> ContinuumCohortBundle:
     """Extract bout features and BALE diagnostics once per source scope.
 
@@ -393,11 +416,15 @@ def load_cohort_bundle(
         behavior: Optional target behavior name for binary projects or feature settings.
         max_predicted_bouts: Maximum number of predicted bouts sampled when predictions
             are included.
+        cancel_check: Optional zero-argument callable returning ``True`` to abort early.
+        on_progress: Optional callback receiving ``(stage, done, total)`` updates.
 
     Returns:
         Cached :class:`ContinuumCohortBundle` ready for instant metric/lens switching.
     """
     is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+    if cancel_check is not None and cancel_check():
+        return _empty_cohort_bundle(scope, is_multiclass)
     behavior_names = list(project.settings_manager.behavior_names)
     eff_behavior = behavior or (behavior_names[0] if behavior_names else None)
 
@@ -408,24 +435,10 @@ def load_cohort_bundle(
         is_multiclass=is_multiclass,
         max_predicted_bouts=max_predicted_bouts,
     )
+    if cancel_check is not None and cancel_check():
+        return _empty_cohort_bundle(scope, is_multiclass)
     if not records:
-        empty_fm = BoutFeatureMatrix(
-            records=[],
-            X_bout=np.zeros((0, 0), dtype=np.float32),
-            stat_names=[],
-            base_feature_names=[],
-            stat_to_base_idx=np.zeros(0, dtype=np.int32),
-        )
-        empty_diag = compute_confusion_and_outliers(empty_fm)
-        return ContinuumCohortBundle(
-            scope=scope,
-            feature_matrix=empty_fm,
-            diagnostics=empty_diag,
-            available_classes=(),
-            is_multiclass=is_multiclass,
-            has_supervised_model=False,
-            skipped_stale_cache_count=0,
-        )
+        return _empty_cohort_bundle(scope, is_multiclass)
 
     retain_frames = scope not in ("preds_only", "bookmarks")
     feat_matrix = extract_bout_feature_matrix(
@@ -433,11 +446,19 @@ def load_cohort_bundle(
         records,
         behavior=eff_behavior,
         retain_frame_features=retain_frames,
+        cancel_check=cancel_check,
+        on_progress=on_progress,
     )
+    if cancel_check is not None and cancel_check():
+        return _empty_cohort_bundle(scope, is_multiclass)
+    if on_progress is not None:
+        on_progress("diagnostics", 0, 1)
     diagnostics = compute_confusion_and_outliers(feat_matrix)
     # Free transient frame-level arrays immediately once OOF/RF diagnostics complete.
     feat_matrix.frame_features_by_bout.clear()
 
+    if cancel_check is not None and cancel_check():
+        return _empty_cohort_bundle(scope, is_multiclass)
     available_classes = tuple(_sort_class_names(list(feat_matrix.records), is_multiclass))
     has_sup = diagnostics.rf_proximity_matrix is not None
     comment_tags, comment_summaries = extract_bout_comments(project, feat_matrix.records)

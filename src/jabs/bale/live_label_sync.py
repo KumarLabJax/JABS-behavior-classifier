@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import ALL_BEHAVIORS_EDIT_MARKER, MULTICLASS_NONE_BEHAVIOR
 from jabs.project.track_labels import TrackLabels
 
 if TYPE_CHECKING:
@@ -305,9 +305,10 @@ def external_edit_matches_bout(
         report_behavior: The report's behavior.
 
     Returns:
-        True when the edit is new, on the bout's video and animal, of the bout's
-        behavior (any valid one when the bout has none, in a multi-class project),
-        and overlaps its frames.
+        True when the edit is new, on the bout's video and animal, matches the
+        bout's behavior (or uses ``ALL_BEHAVIORS_EDIT_MARKER`` in a multi-class
+        project, or any valid behavior when the bout has none), and overlaps its
+        frames.
     """
     if Path(rec.video).name != loaded_name:
         return False
@@ -322,17 +323,18 @@ def external_edit_matches_bout(
     if int(ed_ident) != int(rec.identity):
         return False
     if is_multiclass:
-        valid_behaviors = {
-            MULTICLASS_NONE_BEHAVIOR,
-            *list(behavior_names),
-        }
-        expected_beh = rec.behavior or getattr(rec, "origin_behavior", "") or report_behavior
-        if (
-            not ed_behavior
-            or ed_behavior not in valid_behaviors
-            or (expected_beh and ed_behavior != expected_beh)
-        ):
-            return False
+        if ed_behavior != ALL_BEHAVIORS_EDIT_MARKER:
+            valid_behaviors = {
+                MULTICLASS_NONE_BEHAVIOR,
+                *list(behavior_names),
+            }
+            expected_beh = rec.behavior or getattr(rec, "origin_behavior", "") or report_behavior
+            if (
+                not ed_behavior
+                or ed_behavior not in valid_behaviors
+                or (expected_beh and ed_behavior != expected_beh)
+            ):
+                return False
     else:
         expected_beh = report_behavior or rec.behavior
         if not ed_behavior or ed_behavior != expected_beh:

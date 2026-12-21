@@ -1118,7 +1118,10 @@ def _binary_baseline(
     """Return baseline binary CV counts and summary flags for a single/batch edit check."""
     strategy, regex = _project_cv_grouping(project)
     if precomputed_track_counts is not None:
-        track_counts = precomputed_track_counts
+        sm = project.settings_manager
+        track_counts = {
+            k: v for k, v in precomputed_track_counts.items() if not sm.is_video_excluded(k[0])
+        }
         groups, jabs_met, adr_met = summarize_cv_track_counts(
             track_counts,
             cv_grouping_strategy=strategy,

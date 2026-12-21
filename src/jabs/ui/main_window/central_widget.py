@@ -21,7 +21,7 @@ from jabs.classifier import (
     UnsupportedClassifierError,
     factories,
 )
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import ALL_BEHAVIORS_EDIT_MARKER, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import (
     ClassifierMode,
     ClassifierType,
@@ -161,6 +161,10 @@ class CentralWidget(QtWidgets.QWidget):
 
     # Emitted whenever manual labels are saved via the main labeling controls.
     labels_modified = QtCore.Signal()
+
+    # Emitted when a companion window (such as BALE) pushes saved labels via
+    # sync_external_video_labels without triggering labels_modified.
+    external_labels_synced = QtCore.Signal(str)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -1066,15 +1070,34 @@ class CentralWidget(QtWidgets.QWidget):
         """clear all behavior/not behavior labels from current selection"""
         start, end = sorted([self._selection_start, self._curr_selection_end])
         identity_index = self._controls.current_identity_index
-        self._project.session_tracker.label_deleted(
-            self._loaded_video,
-            identity_index,
+        mode = self._project.settings_manager.classifier_mode
+        cleared_behaviors = central_widget_mode.clear_behavior_label(
+            self._labels,
+            mode,
+            str(identity_index),
             self._controls.current_behavior,
             start,
             end,
         )
-        self._get_label_track().clear_labels(start, end)
-        self._record_last_edit(identity_index, self._controls.current_behavior, start, end)
+        if mode == ClassifierMode.MULTICLASS:
+            for behavior in cleared_behaviors:
+                self._project.session_tracker.label_deleted(
+                    self._loaded_video,
+                    identity_index,
+                    behavior,
+                    start,
+                    end,
+                )
+            self._record_last_edit(identity_index, ALL_BEHAVIORS_EDIT_MARKER, start, end)
+        else:
+            self._project.session_tracker.label_deleted(
+                self._loaded_video,
+                identity_index,
+                self._controls.current_behavior,
+                start,
+                end,
+            )
+            self._record_last_edit(identity_index, self._controls.current_behavior, start, end)
         self._label_button_common()
 
     def _label_button_common(self) -> None:
@@ -3108,6 +3131,7 @@ class CentralWidget(QtWidgets.QWidget):
                 self._update_label_counts()
 
         self.set_train_button_enabled_state()
+        self.external_labels_synced.emit(target_name)
 
     def load_custom_search_queue(
         self, hits: list[SearchHit], description: str = "BALE Review Queue"

@@ -8,6 +8,7 @@ import shutil
 from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import MagicMock
 
 import h5py
@@ -18,6 +19,8 @@ import pytest
 from scipy.spatial.distance import mahalanobis
 from sklearn.decomposition import PCA
 
+import jabs.bale.bout_extractor as be
+import jabs.bale.trajectory_and_export as tae
 from jabs.bale import (
     BALE_MPL_RC,
     DEFAULT_TAG_COLOR,
@@ -67,6 +70,8 @@ from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_det
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.core.utils.utilities import hash_file
+from jabs.feature_extraction import FEATURE_VERSION
 from jabs.io.annotations import LocalAnnotationStore
 from jabs.io.internal.pose_file import (
     Component,
@@ -77,6 +82,7 @@ from jabs.io.internal.pose_file import (
     write_pose_file,
 )
 from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
+from jabs.pose_estimation import open_pose_file
 from jabs.project import Project, TrackLabels, VideoLabels
 
 
@@ -88,6 +94,7 @@ def _write_synthetic_parquet_cache(
     feature_version: int | None = None,
     pose_hash: str = "synth_pose_hash",
     distance_scale_factor: float | None = None,
+    converter_revision: int | None = None,
 ) -> None:
     """Write `per_frame.parquet` + matching `metadata.json` via `ParquetFeatureCacheWriter`."""
     from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
@@ -112,6 +119,7 @@ def _write_synthetic_parquet_cache(
         distance_scale_factor=distance_scale_factor,
         avg_wall_length=None,
         cached_window_sizes=frozenset(),
+        converter_revision=converter_revision,
     )
     ParquetFeatureCacheWriter().write_per_frame(
         identity_dir,
@@ -4686,3 +4694,462 @@ def test_bale_undo_stack_verify_expected_spans_blocks_external_overwrites(tmp_pa
     # Disk still holds blocks_before (present=False on 320..360), not blocks_after -> conflict!
     with pytest.raises(UndoConflictError, match="changed in another window"):
         stack3.undo(proj)
+
+
+def test_expected_cache_params_lightweight_parity_and_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify lightweight pose metadata matches full Pose without calling load_pose_cached."""
+    be.clear_bout_extractor_cache()
+
+    legacy_h5 = tmp_path / "legacy_pose_est_v4.h5"
+    shutil.copyfile(Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5", legacy_h5)
+
+    unified_h5 = tmp_path / "unified_pose.h5"
+    pts = np.zeros((4, 1, 12, 2), dtype=np.float32)
+    valid = np.ones((4, 1, 12), dtype=bool)
+    pf = PoseFile(
+        dimensions={"frame": 4, "slot": 1, "identity": 1},
+        video=VideoInfo(frame_count=4, fps=30.0, cm_per_pixel=0.125),
+        skeletons={JABS_MOUSE12: jabs_mouse12()},
+        components=(
+            Component(
+                id="jabs.pose.points",
+                axes=("frame", "slot", "keypoint", "coord"),
+                data=pts,
+                missing={"policy": "nan"},
+                units="pixel",
+                coord_order="xy",
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.point_valid",
+                axes=("frame", "slot", "keypoint"),
+                data=valid,
+                missing={"policy": "none"},
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.slot_occupied",
+                axes=("frame", "slot"),
+                data=np.ones((4, 1), dtype=bool),
+                missing={"policy": "none"},
+            ),
+        ),
+    )
+    write_pose_file(pf, unified_h5, created="2026-12-20T00:00:00Z")
+
+    pose_map = {"legacy.mp4": legacy_h5, "unified.mp4": unified_h5}
+    fake_proj = SimpleNamespace(
+        video_manager=SimpleNamespace(get_cached_pose_path=lambda name: pose_map[name])
+    )
+
+    def _forbid_full_load(*_a: object, **_kw: object) -> object:
+        raise AssertionError("load_pose_cached must not be called for real pose files")
+
+    monkeypatch.setattr(tae, "load_pose_cached", _forbid_full_load)
+
+    for vname, ppath in pose_map.items():
+        with open_pose_file(ppath, cache_dir=tmp_path / "cache") as full_pose:
+            for cm_units in (False, True):
+                got_hash, got_scale, got_rev, has_pose = be.expected_cache_params_for_video(
+                    cast(Any, fake_proj), vname, {"cm_units": cm_units}
+                )
+                assert has_pose is True
+                assert got_hash == full_pose.hash
+                assert got_rev == full_pose.converter_revision
+                if cm_units:
+                    assert got_scale == pytest.approx(full_pose.cm_per_pixel)
+                else:
+                    assert got_scale is None
+
+    # Mutating the unified pose file invalidates the stat cache and rejects stale Parquet cache
+    orig_hash = hash_file(unified_h5)
+    f_dir = tmp_path / "jabs" / "features"
+    _write_synthetic_parquet_cache(
+        f_dir / "unified" / "0",
+        pd.DataFrame({"nose_speed": np.ones(10, dtype=np.float32)}),
+        identity=0,
+        feature_version=FEATURE_VERSION,
+        pose_hash=orig_hash,
+        distance_scale_factor=None,
+    )
+    assert (
+        be.load_track_per_frame_array(
+            tmp_path,
+            "unified.mp4",
+            0,
+            use_social=False,
+            use_segmentation=False,
+            feature_dir=f_dir,
+            expected_pose_hash=orig_hash,
+            validate_pose_params=True,
+        )
+        is not None
+    )
+
+    pts_mod = pts.copy()
+    pts_mod[0, 0, 0, 0] = 5.0
+    pf_mod = PoseFile(
+        dimensions={"frame": 4, "slot": 1, "identity": 1},
+        video=VideoInfo(frame_count=4, fps=30.0, cm_per_pixel=0.125),
+        skeletons={JABS_MOUSE12: jabs_mouse12()},
+        components=(
+            Component(
+                id="jabs.pose.points",
+                axes=("frame", "slot", "keypoint", "coord"),
+                data=pts_mod,
+                missing={"policy": "nan"},
+                units="pixel",
+                coord_order="xy",
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.point_valid",
+                axes=("frame", "slot", "keypoint"),
+                data=valid,
+                missing={"policy": "none"},
+                skeleton=JABS_MOUSE12,
+            ),
+            Component(
+                id="jabs.pose.slot_occupied",
+                axes=("frame", "slot"),
+                data=np.ones((4, 1), dtype=bool),
+                missing={"policy": "none"},
+            ),
+        ),
+    )
+    write_pose_file(pf_mod, unified_h5, created="2026-12-20T00:00:01Z")
+    new_hash, _, _, has_pose_new = be.expected_cache_params_for_video(
+        cast(Any, fake_proj), "unified.mp4", {"cm_units": False}
+    )
+    assert has_pose_new is True
+    assert new_hash != orig_hash
+    assert (
+        be.load_track_per_frame_array(
+            tmp_path,
+            "unified.mp4",
+            0,
+            use_social=False,
+            use_segmentation=False,
+            feature_dir=f_dir,
+            expected_pose_hash=new_hash,
+            validate_pose_params=True,
+        )
+        is None
+    )
+
+
+def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Parquet tracks load in record order and that cancel_check stops the run."""
+    be.clear_bout_extractor_cache()
+    f_dir = tmp_path / "jabs" / "features"
+    records: list[BoutRecord] = []
+    for idx in range(8):
+        vname = f"vid_{idx}.mp4"
+        vals = np.full(12, float(idx + 1), dtype=np.float32)
+        _write_synthetic_parquet_cache(
+            f_dir / f"vid_{idx}" / "0",
+            pd.DataFrame({"nose_speed": vals, "body_angle": vals * 2.0}),
+            identity=0,
+            feature_version=FEATURE_VERSION,
+            pose_hash=f"hash_{idx}",
+            distance_scale_factor=None,
+        )
+        records.append(
+            BoutRecord(
+                bout_id=idx,
+                source="labeled",
+                video=vname,
+                identity=0,
+                behavior="Shake",
+                class_name="Shake",
+                is_positive=True,
+                start_frame=1,
+                end_frame=8,
+                duration_frames=8,
+            )
+        )
+
+    fake_proj = SimpleNamespace(
+        project_paths=SimpleNamespace(project_dir=tmp_path, feature_dir=f_dir),
+        dir=tmp_path,
+        settings_manager=SimpleNamespace(
+            behavior_names=["Shake"],
+            project_settings={"defaults": {"social": False, "segmentation": False}},
+            get_behavior=lambda _b: {"social": False, "segmentation": False},
+        ),
+        video_manager=SimpleNamespace(
+            videos=[r.video for r in records],
+            get_cached_pose_path=lambda _v: (_ for _ in ()).throw(FileNotFoundError()),
+        ),
+    )
+
+    monkeypatch.setattr(
+        be,
+        "expected_cache_params_for_video",
+        lambda _p, v, _s=None: (
+            f"hash_{v.removeprefix('vid_').removesuffix('.mp4')}",
+            None,
+            None,
+            True,
+        ),
+    )
+
+    progress_events: list[tuple[str, int, int]] = []
+    fm = be.extract_bout_feature_matrix(
+        cast(Any, fake_proj),
+        records,
+        behavior="Shake",
+        on_progress=lambda stage, done, total: progress_events.append((stage, done, total)),
+    )
+    assert len(fm.records) == 8
+    assert fm.skipped_stale_cache_tracks == 0
+    assert fm.skipped_missing_cache_tracks == 0
+    assert progress_events and progress_events[-1] == ("features", 8, 8)
+    # Record order and values must be preserved exactly
+    speed_idx = fm.stat_names.index("nose_speed_median")
+    np.testing.assert_allclose(
+        fm.X_bout[:, speed_idx],
+        np.arange(1, 9, dtype=np.float32),
+    )
+
+    # Pre-cancelled run returns empty matrix immediately
+    fm_cancel = be.extract_bout_feature_matrix(
+        cast(Any, fake_proj),
+        records,
+        behavior="Shake",
+        cancel_check=lambda: True,
+    )
+    assert len(fm_cancel.records) == 0
+    assert fm_cancel.X_bout.shape == (0, 0)
+
+    # Corrupt per_frame.parquet with intact metadata.json skips as "stale" without crashing
+    corrupt_dir = f_dir / "vid_corrupt" / "0"
+    _write_synthetic_parquet_cache(
+        corrupt_dir,
+        pd.DataFrame({"nose_speed": np.ones(12, dtype=np.float32)}),
+        identity=0,
+        feature_version=FEATURE_VERSION,
+        pose_hash="hash_corrupt",
+        distance_scale_factor=None,
+    )
+    (corrupt_dir / "per_frame.parquet").write_bytes(b"corrupt")
+    res_corrupt, st_corrupt = be._load_track_per_frame_array_with_status(
+        tmp_path,
+        "vid_corrupt.mp4",
+        0,
+        use_social=False,
+        use_segmentation=False,
+        feature_dir=f_dir,
+        expected_pose_hash="hash_corrupt",
+        validate_pose_params=True,
+    )
+    assert res_corrupt is None
+    assert st_corrupt == "stale"
+
+    # Empty active feature selection returns "missing" instead of caching an empty matrix
+    empty_sel_dir = f_dir / "vid_only_meta" / "0"
+    _write_synthetic_parquet_cache(
+        empty_sel_dir,
+        pd.DataFrame({"point_mask_0": np.ones(12, dtype=np.float32)}),
+        identity=0,
+        feature_version=FEATURE_VERSION,
+        pose_hash="hash_meta",
+        distance_scale_factor=None,
+    )
+    res_empty, st_empty = be._load_track_per_frame_array_with_status(
+        tmp_path,
+        "vid_only_meta.mp4",
+        0,
+        use_social=False,
+        use_segmentation=False,
+        feature_dir=f_dir,
+        expected_pose_hash="hash_meta",
+        validate_pose_params=True,
+    )
+    assert res_empty is None
+    assert st_empty == "missing"
+
+
+def test_resolve_video_cache_params_batch_cache_and_unreadable_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sequential hashing matches open_pose_file, reuses LRU entries, and falls back symmetrically."""
+    be.clear_bout_extractor_cache()
+    src_v4 = Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5"
+    src_v6 = Path(__file__).parents[1] / "data" / "sample_pose_est_v6.h5"
+    pose_paths: dict[str, Path] = {}
+    for idx, src in enumerate((src_v4, src_v6, src_v4, src_v6, src_v4)):
+        dest = tmp_path / f"v{idx}_pose_est_{'v4' if idx % 2 == 0 else 'v6'}.h5"
+        shutil.copyfile(src, dest)
+        pose_paths[f"v{idx}.mp4"] = dest
+
+    bad_path = tmp_path / "v_bad_pose_est_v6.h5"
+    bad_path.write_bytes(b"not a valid hdf5 file")
+    pose_paths["v_bad.mp4"] = bad_path
+
+    # Seed valid Parquet cache for v_bad with a non-None legacy converter_revision
+    f_dir = tmp_path / "jabs" / "features"
+    bad_hash = hash_file(bad_path)
+    _write_synthetic_parquet_cache(
+        f_dir / "v_bad" / "0",
+        pd.DataFrame({"nose_speed": np.ones(12, dtype=np.float32)}),
+        identity=0,
+        feature_version=FEATURE_VERSION,
+        pose_hash=bad_hash,
+        distance_scale_factor=None,
+        converter_revision=1,
+    )
+
+    proj = SimpleNamespace(
+        video_manager=SimpleNamespace(get_cached_pose_path=lambda v: pose_paths[v])
+    )
+    vnames = list(pose_paths)
+    progress: list[tuple[str, int, int]] = []
+    params_cm = be._resolve_video_cache_params_batch(
+        cast(Any, proj),
+        vnames,
+        {"cm_units": True},
+        on_progress=lambda stage, done, total: progress.append((stage, done, total)),
+    )
+    assert progress and progress[-1] == ("poses", len(vnames), len(vnames))
+
+    expected_v6 = open_pose_file(pose_paths["v1.mp4"])
+    h_v6, sc_v6, rev_v6, has_v6 = params_cm["v1.mp4"]
+    assert has_v6 is True
+    assert h_v6 == hash_file(pose_paths["v1.mp4"])
+    assert sc_v6 == pytest.approx(expected_v6.cm_per_pixel)
+    assert rev_v6 is not None
+
+    # Corrupt HDF5 under cm_units=True falls back to cached metadata (preserving converter_revision)
+    h_bad_cm, sc_bad_cm, rev_bad_cm, has_bad_cm = params_cm["v_bad.mp4"]
+    assert (h_bad_cm, sc_bad_cm, rev_bad_cm, has_bad_cm) == (None, None, None, False)
+    loaded_bad_cm, status_bad_cm = be._load_track_per_frame_array_with_status(
+        tmp_path,
+        "v_bad.mp4",
+        0,
+        use_social=False,
+        use_segmentation=False,
+        feature_dir=f_dir,
+        expected_pose_hash=h_bad_cm,
+        expected_converter_revision=rev_bad_cm,
+        validate_pose_params=has_bad_cm,
+    )
+    assert loaded_bad_cm is not None
+    assert status_bad_cm == "ok"
+
+    # Repeat call hits stat-validated LRU cache without re-hashing readable files
+    hash_calls: list[Path] = []
+    orig_hash = be.hash_file
+
+    def _spy_hash(p: Path) -> str:
+        """Count actual file hash computations."""
+        hash_calls.append(p)
+        return orig_hash(p)
+
+    monkeypatch.setattr(be, "hash_file", _spy_hash)
+    params_nocm = be._resolve_video_cache_params_batch(
+        cast(Any, proj), ["v0.mp4", "v1.mp4", "v_bad.mp4"], {"cm_units": False}
+    )
+    assert hash_calls == []
+    assert params_nocm["v0.mp4"][1] is None
+    assert params_nocm["v1.mp4"][0] == h_v6
+    # Same corrupt-bytes HDF5 file under cm_units=False behaves identically (no hash_file mock)
+    assert params_nocm["v_bad.mp4"] == (None, None, None, False)
+
+    # Fresh cold-cache run on corrupt-bytes HDF5 under cm_units=False also falls back symmetrically
+    be.clear_bout_extractor_cache()
+    monkeypatch.setattr(be, "hash_file", orig_hash)
+    params_nocm_cold = be._resolve_video_cache_params_batch(
+        cast(Any, proj), ["v_bad.mp4"], {"cm_units": False}
+    )
+    assert params_nocm_cold["v_bad.mp4"] == (None, None, None, False)
+    loaded_bad_nocm, status_bad_nocm = be._load_track_per_frame_array_with_status(
+        tmp_path,
+        "v_bad.mp4",
+        0,
+        use_social=False,
+        use_segmentation=False,
+        feature_dir=f_dir,
+        expected_pose_hash=params_nocm_cold["v_bad.mp4"][0],
+        expected_converter_revision=params_nocm_cold["v_bad.mp4"][2],
+        validate_pose_params=params_nocm_cold["v_bad.mp4"][3],
+    )
+    assert loaded_bad_nocm is not None
+    assert status_bad_nocm == "ok"
+
+
+def test_build_disk_cache_params_symmetric_when_hash_missing(tmp_path: Path) -> None:
+    """Missing pose hash yields identical fallback tuple for both cm_units=True and False."""
+    pose_path = tmp_path / "missing_pose_est_v6.h5"
+    res_true = be._build_disk_cache_params(pose_path, None, None, legacy=True, cm_units=True)
+    res_false = be._build_disk_cache_params(pose_path, None, None, legacy=True, cm_units=False)
+    assert res_true == (None, None, None, False)
+    assert res_false == (None, None, None, False)
+
+
+def test_extract_bout_feature_matrix_midflight_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-flight cancellation after the first progress update returns an empty feature matrix."""
+    be.clear_bout_extractor_cache()
+    f_dir = tmp_path / "jabs" / "features"
+    records: list[BoutRecord] = []
+    for idx in range(8):
+        _write_synthetic_parquet_cache(
+            f_dir / f"c_{idx}" / "0",
+            pd.DataFrame({"nose_speed": np.full(10, float(idx + 1), dtype=np.float32)}),
+            identity=0,
+            feature_version=FEATURE_VERSION,
+            pose_hash=f"ch_{idx}",
+            distance_scale_factor=None,
+        )
+        records.append(
+            BoutRecord(idx, "labeled", f"c_{idx}.mp4", 0, "Shake", "Shake", True, 1, 8, 8)
+        )
+
+    fake_proj = SimpleNamespace(
+        project_paths=SimpleNamespace(project_dir=tmp_path, feature_dir=f_dir),
+        dir=tmp_path,
+        settings_manager=SimpleNamespace(
+            behavior_names=["Shake"],
+            project_settings={"defaults": {"social": False, "segmentation": False}},
+            get_behavior=lambda _b: {"social": False, "segmentation": False},
+        ),
+        video_manager=SimpleNamespace(
+            videos=[r.video for r in records],
+            get_cached_pose_path=lambda _v: (_ for _ in ()).throw(FileNotFoundError()),
+        ),
+    )
+    monkeypatch.setattr(
+        be,
+        "expected_cache_params_for_video",
+        lambda _p, v, _s=None: (
+            f"ch_{v.removeprefix('c_').removesuffix('.mp4')}",
+            None,
+            None,
+            True,
+        ),
+    )
+    monkeypatch.setattr(be, "_PROGRESS_EMIT_STEP", 1)
+
+    cancelled = {"flag": False}
+
+    def _on_progress(stage: str, done: int, _total: int) -> None:
+        """Trigger cancellation after the first completed feature track."""
+        if stage == "features" and done >= 1:
+            cancelled["flag"] = True
+
+    fm = be.extract_bout_feature_matrix(
+        cast(Any, fake_proj),
+        records,
+        behavior="Shake",
+        cancel_check=lambda: cancelled["flag"],
+        on_progress=_on_progress,
+    )
+    assert cancelled["flag"] is True
+    assert len(fm.records) == 0
+    assert fm.X_bout.shape == (0, 0)

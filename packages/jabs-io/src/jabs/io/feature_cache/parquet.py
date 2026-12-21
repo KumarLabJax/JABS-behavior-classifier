@@ -413,6 +413,8 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         self,
         identity_dir: Path,
         select_columns: Callable[[list[str]], list[str]],
+        *,
+        use_threads: bool = True,
     ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], list[str]]:
         """Read only some feature columns of ``per_frame.parquet``, plus the frame-valid mask.
 
@@ -425,6 +427,9 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             identity_dir: Directory for this identity's cache.
             select_columns: Given every column name in the file, returns the
                 feature columns to load, in order.
+            use_threads: Whether PyArrow should decode columns using its internal
+                thread pool. Callers that already read from several threads can
+                pass ``False`` to avoid oversubscribing the CPU.
 
         Returns:
             ``(features, frame_valid, columns)``: a float32 array of shape
@@ -437,22 +442,31 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             pyarrow.ArrowException: If it cannot be parsed.
         """
         parquet_path = identity_dir / _PER_FRAME_FILENAME
-        all_cols = pq.read_schema(parquet_path).names
-        feat_cols = select_columns(all_cols)
-        has_valid_col = _COL_FRAME_VALID in all_cols
-        read_cols = [_COL_FRAME_VALID, *feat_cols] if has_valid_col else list(feat_cols)
+        with pq.ParquetFile(parquet_path) as pf:
+            all_cols = pf.schema_arrow.names
+            feat_cols = select_columns(all_cols)
+            has_valid_col = _COL_FRAME_VALID in all_cols
+            read_cols = (
+                list(dict.fromkeys([_COL_FRAME_VALID, *feat_cols]))
+                if has_valid_col
+                else list(dict.fromkeys(feat_cols))
+            )
 
-        table = pq.read_table(parquet_path, columns=read_cols, use_threads=True)
-        n_rows = table.num_rows
+            if read_cols:
+                table = pf.read(columns=read_cols, use_threads=use_threads)
+                n_rows = table.num_rows
+            else:
+                table = None
+                n_rows = pf.metadata.num_rows
 
-        if has_valid_col:
+        if has_valid_col and table is not None:
             valid_arr = table.column(_COL_FRAME_VALID).to_numpy(zero_copy_only=False)
             frame_valid = np.asarray(valid_arr, dtype=np.uint8) > 0
         else:
             frame_valid = np.ones(n_rows, dtype=bool)
 
         features = np.zeros((n_rows, len(feat_cols)), dtype=np.float32)
-        if feat_cols and n_rows > 0:
+        if feat_cols and n_rows > 0 and table is not None:
             for j, c_name in enumerate(feat_cols):
                 col_np = table.column(c_name).to_numpy(zero_copy_only=False)
                 features[:, j] = np.asarray(col_np, dtype=np.float32)

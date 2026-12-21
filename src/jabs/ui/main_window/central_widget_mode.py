@@ -14,6 +14,7 @@ import numpy.typing as npt
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.project.track_labels import TrackLabels
 
 from ..behavior_timeline import track_labels_to_lut_indices
 
@@ -103,6 +104,57 @@ def apply_not_behavior_label(
         return MULTICLASS_NONE_BEHAVIOR, True
     labels.get_track_labels(identity_str, current_behavior).label_not_behavior(start, end)
     return current_behavior, False
+
+
+def _track_has_labels_in_range(track: TrackLabels, start: int, end: int) -> bool:
+    """Return True when ``track`` has at least one non-NONE label inside ``[start, end]``."""
+    arr = track.get_labels()
+    if len(arr) == 0:
+        return False
+    lo = max(0, int(start))
+    hi = min(len(arr), int(end) + 1)
+    if lo >= hi:
+        return False
+    return bool(np.any(arr[lo:hi] != TrackLabels.Label.NONE))
+
+
+def clear_behavior_label(
+    labels: VideoLabels,
+    mode: ClassifierMode,
+    identity_str: str,
+    current_behavior: str,
+    start: int,
+    end: int,
+) -> list[str]:
+    """Clear labels across ``[start, end]`` for the active mode.
+
+    In multi-class mode, every class track (including ``None``) is cleared on
+    ``[start, end]``. In binary mode, only ``current_behavior`` is cleared.
+
+    Args:
+        labels: Open ``VideoLabels`` instance being edited.
+        mode: Active ``ClassifierMode``.
+        identity_str: Stringified zero-based identity index.
+        current_behavior: Active behavior track name for binary mode.
+        start: Inclusive start frame.
+        end: Inclusive end frame.
+
+    Returns:
+        Ordered list of behavior names that actually had labels in ``[start, end]``
+        before clearing.
+    """
+    cleared: list[str] = []
+    if mode == ClassifierMode.MULTICLASS:
+        for behavior, track in labels.iter_behavior_labels(identity_str):
+            if _track_has_labels_in_range(track, start, end):
+                cleared.append(behavior)
+            track.clear_labels(start, end)
+        return cleared
+    track = labels.get_track_labels(identity_str, current_behavior)
+    if _track_has_labels_in_range(track, start, end):
+        cleared.append(current_behavior)
+    track.clear_labels(start, end)
+    return cleared
 
 
 def build_timeline_label_arrays(
