@@ -1050,11 +1050,18 @@ jabs-init /path/to/project
 # Generate features for a pose file without requiring a JABS project (for batch processing)
 jabs-cli compute-features --pose-file /path/to/pose_file.h5 --feature-dir /path/to/features
 
-# Run batch classification
-jabs-classify --classifier my_classifier.pkl /path/to/pose_file.h5
+# Train a classifier from a training file exported by JABS
+jabs-classify train /path/to/training.h5 my_classifier.pkl
 
-# View statistics
-jabs-stats /path/to/project
+# Run batch classification
+jabs-classify classify --classifier my_classifier.pkl --input-pose /path/to/pose_file.h5 \
+    --out-dir /path/to/output
+
+# Cross-validation report for a JABS project (the same report as the GUI's)
+jabs-cli cross-validation /path/to/project
+
+# View a video or pose file without a JABS project
+jabs-viewer /path/to/video.mp4
 
 # Access unified CLI
 jabs-cli --help
