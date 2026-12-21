@@ -533,7 +533,7 @@ def test_from_training_file_trains_with_n_jobs(
         "per_frame": per_frame,
         "window": window,
         "labels_by_behavior": two_behavior_labels,
-        "file_version": FEATURE_VERSION,
+        "feature_version": FEATURE_VERSION,
         "training_seed": 42,
     }
     with (

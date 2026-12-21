@@ -105,7 +105,7 @@ def test_read_video_link_info_rejects_file_without_pose(tmp_path: Path) -> None:
     nwbfile = NWBFile(
         session_description="no pose here",
         identifier="plain",
-        session_start_time=datetime.datetime.now(datetime.timezone.utc),
+        session_start_time=datetime.datetime.now(datetime.UTC),
     )
     with NWBHDF5IO(str(path), "w") as io:
         io.write(nwbfile)

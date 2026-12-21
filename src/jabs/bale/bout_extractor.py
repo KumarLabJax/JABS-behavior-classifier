@@ -31,7 +31,8 @@ from jabs.core.exceptions import (
     FeatureVersionException,
     PoseHashException,
 )
-from jabs.core.utils.utilities import hash_file, pose_file_stem
+from jabs.core.utils.pose_files import pose_file_stem
+from jabs.core.utils.utilities import hash_file
 from jabs.core.utils.video_files import VIDEO_FILE_EXTENSIONS
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.feature_extraction.landmark_features.landmark_group import LandmarkFeatureGroup

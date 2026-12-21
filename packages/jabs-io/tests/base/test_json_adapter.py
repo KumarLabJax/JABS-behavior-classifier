@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -84,7 +84,7 @@ def test_json_default_numpy(input_val, expected):
 
 def test_json_default_datetime():
     """_json_default converts aware datetimes to UTC ISO strings."""
-    dt = datetime(2024, 1, 15, 12, 0, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
     result = JSONAdapter._json_default(dt)
     assert result == "2024-01-15T12:00:00+00:00"
 

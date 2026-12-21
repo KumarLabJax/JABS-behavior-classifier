@@ -36,7 +36,7 @@ pytest
 
 ✅ **If all tests pass, you're ready to develop!**
 
-💡 **Recommended Python version**: 3.13 or 3.14 (though 3.10-3.14 are all supported)
+💡 **Recommended Python version**: 3.13 or 3.14 (though 3.11-3.14 are all supported)
 
 📖 For detailed explanations of each step, continue reading the full guide below.
 
@@ -139,7 +139,7 @@ git commit             # Try again
 
 ### Prerequisites
 
-- Python 3.10 or later (currently supports 3.10-3.14)
+- Python 3.11 or later (currently supports 3.11-3.14)
 - [uv](https://docs.astral.sh/uv/) - Modern Python package and project manager (recommended)
 - Git
 
@@ -745,7 +745,10 @@ FEATURE_VERSION = N + 1
    `FEATURE_VERSION` it was trained on (`_feature_version`), and `load()`/`from_pickle()` raise
    `ClassifierFeatureVersionError` (a `ValueError`, in `jabs.classifier`) when the recorded
    version is missing or differs. Training from an exported training file likewise refuses an
-   export whose `file_version` differs. The user has to retrain (and re-export training data).
+   export whose `feature_version` attribute differs (older exports record it only in the
+   deprecated `file_version` attribute, which holds the same value and is not a file format
+   version; the format version is `format_version`). The user has to retrain (and re-export
+   training data).
 
 **Additional cache invalidation mechanisms:**
 
@@ -1047,11 +1050,18 @@ jabs-init /path/to/project
 # Generate features for a pose file without requiring a JABS project (for batch processing)
 jabs-cli compute-features --pose-file /path/to/pose_file.h5 --feature-dir /path/to/features
 
-# Run batch classification
-jabs-classify --classifier my_classifier.pkl /path/to/pose_file.h5
+# Train a classifier from a training file exported by JABS
+jabs-classify train /path/to/training.h5 my_classifier.pkl
 
-# View statistics
-jabs-stats /path/to/project
+# Run batch classification
+jabs-classify classify --classifier my_classifier.pkl --input-pose /path/to/pose_file.h5 \
+    --out-dir /path/to/output
+
+# Cross-validation report for a JABS project (the same report as the GUI's)
+jabs-cli cross-validation /path/to/project
+
+# View a video or pose file without a JABS project
+jabs-viewer /path/to/video.mp4
 
 # Access unified CLI
 jabs-cli --help
@@ -1183,7 +1193,7 @@ JABS uses [Ruff](https://docs.astral.sh/ruff/) for both linting and formatting. 
 
 See `ruff.toml` for the complete configuration. Key settings:
 
-- **Python version target**: 3.10
+- **Python version target**: 3.11
 - **Line length**: 99 characters
 - **Enabled rules**:
   - `E`: pycodestyle errors

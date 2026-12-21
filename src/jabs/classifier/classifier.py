@@ -89,7 +89,7 @@ class Classifier(BaseClassifier):
             {
                 "training_data": training_features,
                 "training_labels": loaded_training_data["labels"],
-                "file_version": loaded_training_data["file_version"],
+                "feature_version": loaded_training_data["feature_version"],
             },
             random_seed=loaded_training_data["training_seed"],
         )
@@ -202,7 +202,8 @@ class Classifier(BaseClassifier):
 
         Args:
             data: dict returned from train_test_split(). Data loaded from an
-                exported training file also carries its ``file_version``.
+                exported training file also carries its ``feature_version``: the
+                ``FEATURE_VERSION`` it was exported with.
             random_seed: optional random seed for reproducibility.
 
         Raises:

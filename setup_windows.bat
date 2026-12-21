@@ -33,10 +33,10 @@ if "!SKIP_VERSION_CHECK!"=="0" (
     set OK=0
 
     REM Supported versions of Python
-    if "!VER:~7,4!"=="3.10" set OK=1
     if "!VER:~7,4!"=="3.11" set OK=1
     if "!VER:~7,4!"=="3.12" set OK=1
     if "!VER:~7,4!"=="3.13" set OK=1
+    if "!VER:~7,4!"=="3.14" set OK=1
 
     if "!OK!"=="1" (
         echo Found !VER!

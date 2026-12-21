@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 
+from jabs.core.utils import is_pose_file
 from jabs.path_image import (
     HULL_CENTROID,
     BGRColor,
@@ -25,7 +26,6 @@ from jabs.path_image import (
     tracked_positions,
 )
 from jabs.pose_estimation import PoseOpenError, open_pose_file
-from jabs.pose_estimation.discovery import is_pose_file
 from jabs.video_reader import VideoReader
 
 logger = logging.getLogger(__name__)

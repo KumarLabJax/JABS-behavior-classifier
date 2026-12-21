@@ -304,6 +304,48 @@ def _multiclass_behaviors(prediction_path: Path, behaviors: Iterable[str]) -> li
         raise click.ClickException(f"Cannot open prediction file: {exc}") from exc
 
 
+def resolve_behavior_configs(
+    config: list[dict[str, Any]] | _BehaviorConfigMap,
+    behavior_name: str | None,
+) -> _BehaviorConfigMap:
+    """Map each behavior a pipeline config applies to onto its stage configs.
+
+    Args:
+        config: Pipeline config, either a list of stage dicts (single-behavior)
+            or a dict mapping behavior names to lists of stage dicts.
+        behavior_name: If provided, restrict the map to this behavior.
+            Required when *config* is a list.
+
+    Returns:
+        The stage configs of each behavior.
+
+    Raises:
+        click.ClickException: If *config* is a list and *behavior_name* is
+            None, *behavior_name* is not in a dict config, or *config* is
+            neither a list nor a dict.
+    """
+    if isinstance(config, list):
+        if behavior_name is None:
+            raise click.ClickException(
+                "The config file contains a list of stages (single-behavior format). "
+                "Use --behavior to specify which behavior to apply the pipeline to."
+            )
+        return {behavior_name: config}
+    if isinstance(config, dict):
+        if behavior_name is None:
+            return config
+        if behavior_name not in config:
+            available = ", ".join(f"'{b}'" for b in config)
+            raise click.ClickException(
+                f"Behavior '{behavior_name}' not found in config file. "
+                f"Available behaviors in config: {available}"
+            )
+        return {behavior_name: config[behavior_name]}
+    raise click.ClickException(
+        "Config file must contain a JSON/YAML list or object at the top level."
+    )
+
+
 def run_apply_postprocessing(
     prediction_file: Path,
     config: list[dict[str, Any]] | _BehaviorConfigMap,
@@ -334,29 +376,7 @@ def run_apply_postprocessing(
         click.ClickException: On invalid config, missing behaviors, or I/O
             errors.
     """
-    # --- Resolve per-behavior pipeline config map ----------------------------
-    if isinstance(config, list):
-        if behavior_name is None:
-            raise click.ClickException(
-                "The config file contains a list of stages (single-behavior format). "
-                "Use --behavior to specify which behavior to apply the pipeline to."
-            )
-        behavior_configs: _BehaviorConfigMap = {behavior_name: config}
-    elif isinstance(config, dict):
-        if behavior_name is not None:
-            if behavior_name not in config:
-                available = ", ".join(f"'{b}'" for b in config)
-                raise click.ClickException(
-                    f"Behavior '{behavior_name}' not found in config file. "
-                    f"Available behaviors in config: {available}"
-                )
-            behavior_configs = {behavior_name: config[behavior_name]}
-        else:
-            behavior_configs = config
-    else:
-        raise click.ClickException(
-            "Config file must contain a JSON/YAML list or object at the top level."
-        )
+    behavior_configs = resolve_behavior_configs(config, behavior_name)
 
     # --- Validate behaviors against the prediction file ----------------------
     available_in_file = _list_behaviors(prediction_file)

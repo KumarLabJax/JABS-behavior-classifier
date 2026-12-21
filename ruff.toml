@@ -24,7 +24,7 @@ exclude = [
     "docs",
 ]
 
-target-version = "py310"
+target-version = "py311"
 line-length = 99
 
 [lint.pydocstyle]
@@ -55,6 +55,12 @@ convention = "google"
 "src/jabs/scripts/cli/cli.py" = [
     "D301",  # Click uses \b in docstrings to control help formatting
     "D412",  # Click Examples sections look better with a blank line before \b blocks
+]
+"src/jabs/scripts/cli/behavior_tables.py" = [
+    "D301",  # Click uses \b in docstrings to control help formatting
+]
+"src/jabs/scripts/cli/merge_behavior_tables.py" = [
+    "D301",  # Click uses \b in docstrings to control help formatting
 ]
 "src/jabs/scripts/cli/sample_pose_intervals.py" = [
     "D301",  # Click uses \b in docstrings to control help formatting

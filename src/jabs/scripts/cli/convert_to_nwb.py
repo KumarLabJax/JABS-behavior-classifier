@@ -418,9 +418,9 @@ _SESSION_METADATA_FIELDS = frozenset(
 def _parse_session_start_time(value: str) -> datetime.datetime:
     """Parse an ISO 8601 datetime string into a timezone-aware datetime.
 
-    Accepts any offset-aware ISO 8601 string.  The trailing ``Z`` shorthand
-    for UTC is normalized to ``+00:00`` for Python 3.10 compatibility.  If the
-    string carries no timezone offset, UTC is assumed and a warning is logged.
+    Accepts any offset-aware ISO 8601 string, including the trailing ``Z``
+    shorthand for UTC.  If the string carries no timezone offset, UTC is
+    assumed and a warning is logged.
 
     Args:
         value: ISO 8601 datetime string, e.g. ``"2024-03-15T10:30:00-05:00"``
@@ -437,18 +437,15 @@ def _parse_session_start_time(value: str) -> datetime.datetime:
         raise ValueError(
             f"session_start_time must be a string, got {type(value).__name__!r}: {value!r}"
         )
-    normalized = value
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
     try:
-        dt = datetime.datetime.fromisoformat(normalized)
+        dt = datetime.datetime.fromisoformat(value)
     except ValueError as e:
         raise ValueError(
             f"session_start_time {value!r} is not a valid ISO 8601 datetime: {e}"
         ) from e
     if dt.tzinfo is None:
         logger.warning("session_start_time %r has no timezone; assuming UTC", value)
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
+        dt = dt.replace(tzinfo=datetime.UTC)
     return dt
 
 

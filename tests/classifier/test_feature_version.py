@@ -132,7 +132,7 @@ def test_feature_version_error_is_a_value_error() -> None:
 @pytest.mark.parametrize("version", [FEATURE_VERSION - 1, None], ids=["v19", "missing"])
 def test_training_refuses_data_exported_with_another_feature_version(version) -> None:
     """Exported data from another feature version is refused before fitting."""
-    data = {**_binary_data(), "file_version": version}
+    data = {**_binary_data(), "feature_version": version}
     classifier = Classifier()
     classifier.set_dict_settings(dict(_SETTINGS))
     with pytest.raises(ClassifierFeatureVersionError, match="re-export the training data"):
@@ -141,19 +141,19 @@ def test_training_refuses_data_exported_with_another_feature_version(version) ->
 
     multi = MultiClassClassifier(["Walk", "Run"])
     with pytest.raises(ClassifierFeatureVersionError, match="retrain"):
-        multi.train({**_multiclass_data(), "file_version": version})
+        multi.train({**_multiclass_data(), "feature_version": version})
 
 
 def test_training_on_current_exported_data_records_its_version() -> None:
     """Exported data from this feature version trains and is recorded."""
     classifier = Classifier()
     classifier.set_dict_settings(dict(_SETTINGS))
-    classifier.train({**_binary_data(), "file_version": FEATURE_VERSION})
+    classifier.train({**_binary_data(), "feature_version": FEATURE_VERSION})
     assert classifier._feature_version == FEATURE_VERSION
 
 
-def _export(tmp_path: Path, file_version: int) -> Path:
-    """Export binary training data and stamp ``file_version`` on it."""
+def _export(tmp_path: Path, feature_version: int) -> Path:
+    """Export binary training data recording ``feature_version`` as its feature version."""
     rows = 2 * Classifier.LABEL_THRESHOLD
     features = {
         "per_frame": pd.DataFrame({"feat_a": np.arange(rows, dtype=np.float32)}),
@@ -171,7 +171,8 @@ def _export(tmp_path: Path, file_version: int) -> Path:
     project.settings_manager = SimpleNamespace(get_behavior=lambda _: settings)
     out = export_training_data(project, "Walk", frozenset(), ClassifierType.RANDOM_FOREST)
     with h5py.File(out, "r+") as h5:
-        h5.attrs["file_version"] = file_version
+        h5.attrs["feature_version"] = feature_version
+        h5.attrs["file_version"] = feature_version
     return out
 
 

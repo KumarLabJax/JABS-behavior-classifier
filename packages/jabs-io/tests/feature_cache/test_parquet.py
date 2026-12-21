@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from jabs.core.exceptions import DistanceScaleException, FeatureVersionException
+from jabs.core.exceptions import DistanceScaleException, FeatureVersionException, PoseHashException
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
 from jabs.io.feature_cache import detect_cache_format
 from jabs.io.feature_cache.parquet import (
@@ -18,7 +18,6 @@ from jabs.io.feature_cache.parquet import (
     ParquetFeatureCacheReader,
     ParquetFeatureCacheWriter,
 )
-from jabs.pose_estimation import PoseHashException
 
 # ---------------------------------------------------------------------------
 # Test constants

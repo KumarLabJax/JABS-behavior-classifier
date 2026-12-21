@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pytest
@@ -57,7 +57,7 @@ def test_encode_one_simple(adapter):
 
 def test_encode_one_with_datetime(adapter):
     """_encode_one preserves datetime objects in the dict."""
-    dt = datetime(2024, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 6, 1, 12, 0, 0, tzinfo=UTC)
     record = TimestampedRecord(label="event", created_at=dt)
     result = adapter._encode_one(record)
     assert result["label"] == "event"
@@ -121,7 +121,7 @@ def test_decode_one_optional_datetime_none(adapter):
 
 def test_decode_one_leaves_non_str_datetime_alone(adapter):
     """If the datetime field already holds a datetime object, don't re-parse."""
-    dt = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    dt = datetime(2024, 1, 1, tzinfo=UTC)
     result = adapter._decode_one({"label": "e", "created_at": dt}, TimestampedRecord)
     assert result.created_at is dt
 
@@ -141,7 +141,7 @@ def test_roundtrip_simple(adapter):
 
 def test_roundtrip_with_datetime(adapter):
     """A datetime-bearing dataclass survives encode-then-decode."""
-    dt = datetime(2024, 6, 15, 8, 30, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 6, 15, 8, 30, 0, tzinfo=UTC)
     record = TimestampedRecord(label="ts", created_at=dt)
     encoded = adapter.encode(record)
     decoded = adapter.decode(encoded, TimestampedRecord)
@@ -150,7 +150,7 @@ def test_roundtrip_with_datetime(adapter):
 
 def test_roundtrip_optional_datetime_present(adapter):
     """An Optional[datetime] field with a value survives the round-trip."""
-    dt = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    dt = datetime(2025, 1, 1, tzinfo=UTC)
     record = OptionalTimestampRecord(label="opt", created_at=dt)
     encoded = adapter.encode(record)
     decoded = adapter.decode(encoded, OptionalTimestampRecord)
@@ -237,7 +237,7 @@ def test_file_roundtrip_list(tmp_path, adapter):
 def test_file_roundtrip_datetime(tmp_path, adapter):
     """A datetime-bearing dataclass survives a file write-then-read round-trip."""
     path = tmp_path / "ts.json"
-    dt = datetime(2024, 3, 15, 10, 0, 0, tzinfo=timezone.utc)
+    dt = datetime(2024, 3, 15, 10, 0, 0, tzinfo=UTC)
     record = TimestampedRecord(label="ts", created_at=dt)
     adapter.write(record, path)
     loaded = adapter.read(path, TimestampedRecord)

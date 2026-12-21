@@ -4,9 +4,9 @@ from pathlib import Path
 
 from jabs.core.exceptions import PoseHashException
 from jabs.core.pose_skeleton import MINIMUM_CONFIDENCE
+from jabs.core.utils import find_pose_file, is_legacy_pose_file, is_pose_file, is_unified_pose_file
 
 from .conversion_cache import open_unified
-from .discovery import find_pose_file, is_legacy_pose_file, is_pose_file, is_unified_pose_file
 from .errors import PoseOpenError
 from .metadata import (
     PoseMetadata,

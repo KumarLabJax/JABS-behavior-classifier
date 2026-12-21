@@ -7,7 +7,6 @@ not depend on it.
 
 import json
 import logging
-import re
 from collections.abc import Iterator
 from pathlib import Path
 from types import TracebackType
@@ -20,6 +19,7 @@ from shapely.geometry.base import BaseGeometry
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types import DynamicObjectData, SegmentationWindow
+from jabs.core.utils.pose_files import UNIFIED_POSE_SUFFIX, legacy_pose_version
 
 logger = logging.getLogger(__name__)
 
@@ -33,9 +33,6 @@ __all__ = [
 # source_format of a native unified pose file (``<video stem>_pose.h5``)
 NATIVE_SOURCE_FORMAT = "jabs.pose-file"
 
-_LEGACY_NAME_RE = re.compile(r"_pose_est_v(\d+)\.h5$")
-_NATIVE_NAME_RE = re.compile(r"_pose\.h5$")
-
 
 def source_format_from_path(path: Path) -> str | None:
     """Derive a pose source's ``source_format`` from its file name.
@@ -43,7 +40,8 @@ def source_format_from_path(path: Path) -> str | None:
     A legacy file named ``*_pose_est_v<N>.h5`` gives ``"pose_est_v<N>"``; a
     native unified file named ``*_pose.h5`` gives ``"jabs.pose-file"``. The
     file's contents are not inspected: legacy ``version`` attributes are not
-    reliable.
+    reliable. Unlike :func:`~jabs.core.utils.pose_files.is_pose_file`, any
+    legacy ``N`` is accepted and dotfiles are not excluded.
 
     Args:
         path: Path of the pose file the user has.
@@ -51,10 +49,10 @@ def source_format_from_path(path: Path) -> str | None:
     Returns:
         The source format, or None when the name follows neither convention.
     """
-    match = _LEGACY_NAME_RE.search(path.name)
-    if match is not None:
-        return f"pose_est_v{int(match.group(1))}"
-    if _NATIVE_NAME_RE.search(path.name):
+    version = legacy_pose_version(path)
+    if version is not None:
+        return f"pose_est_v{version}"
+    if path.name.endswith(UNIFIED_POSE_SUFFIX):
         return NATIVE_SOURCE_FORMAT
     return None
 

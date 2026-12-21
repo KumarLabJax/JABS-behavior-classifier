@@ -15,7 +15,7 @@ Two conventions this module enforces:
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from jabs.io.internal.pose_file.alternates import Alternate
 from jabs.io.internal.pose_file.schema import FORMAT_ID, SCHEMA_REVISION
@@ -194,7 +194,7 @@ def build_manifest(
     manifest: dict = {
         "format": FORMAT_ID,
         "schema_revision": SCHEMA_REVISION,
-        "created": created or datetime.now(timezone.utc).isoformat(),
+        "created": created or datetime.now(UTC).isoformat(),
         "dimensions": {k: int(v) for k, v in pose_file.dimensions.items()},
         "video": video,
         "components": [_component_entry(component, layouts) for component in pose_file.components],

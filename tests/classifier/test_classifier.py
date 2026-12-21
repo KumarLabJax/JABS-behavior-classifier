@@ -948,7 +948,7 @@ class TestFromTrainingFile:
             "window": sample_features[["feature_3"]],
             "labels": sample_labels,
             "training_seed": 42,
-            "file_version": FEATURE_VERSION,
+            "feature_version": FEATURE_VERSION,
         }
 
         # Mock both load_training_data and hash_file

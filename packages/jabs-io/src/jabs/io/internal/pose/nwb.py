@@ -1119,7 +1119,7 @@ class PoseNWBAdapter(Adapter):
             "session_description": kwargs.get("session_description", "JABS PoseEstimation Data"),
             "session_start_time": kwargs.get(
                 "session_start_time",
-                datetime.datetime.now(datetime.timezone.utc),
+                datetime.datetime.now(datetime.UTC),
             ),
             "identifier": str(kwargs.get("identifier", uuid.uuid4())),
         }
@@ -1207,7 +1207,7 @@ class PoseNWBAdapter(Adapter):
                 else datetime.datetime.fromisoformat(dob_raw)
             )
             if dob.tzinfo is None:
-                dob = dob.replace(tzinfo=datetime.timezone.utc)
+                dob = dob.replace(tzinfo=datetime.UTC)
             kwargs["date_of_birth"] = dob
 
         study_kwargs: dict = {}
