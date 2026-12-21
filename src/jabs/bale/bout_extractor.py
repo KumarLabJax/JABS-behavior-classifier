@@ -31,7 +31,11 @@ from jabs.core.exceptions import (
     FeatureVersionException,
     PoseHashException,
 )
-from jabs.core.utils.pose_files import pose_file_stem
+from jabs.core.utils.pose_files import (
+    is_legacy_pose_file,
+    is_unified_pose_file,
+    pose_file_stem,
+)
 from jabs.core.utils.utilities import hash_file
 from jabs.core.utils.video_files import VIDEO_FILE_EXTENSIONS
 from jabs.feature_extraction import FEATURE_VERSION
@@ -45,7 +49,6 @@ from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
-from jabs.pose_estimation.discovery import is_legacy_pose_file, is_unified_pose_file
 
 from .models import BoutFeatureMatrix, BoutRecord
 
