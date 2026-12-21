@@ -6,6 +6,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from jabs.core.utils.pose_util import identity_anchor_at
+
 try:
     from PySide6 import QtCore
     from PySide6.QtWidgets import QApplication
@@ -60,6 +62,7 @@ def _overlay(
         pixmap=lambda: SimpleNamespace(isNull=lambda: False),
         pose=SimpleNamespace(
             identities=list(identities),
+            has_segmentation=False,
             get_identity_convex_hulls=lambda identity: [None] * _FRAME + [hull],
         ),
         current_frame=_FRAME,
@@ -69,6 +72,12 @@ def _overlay(
         identity_overlay_mode=id_modes.FLOATING if floating else id_modes.BBOX,
         IdentityOverlayMode=id_modes,
         image_to_widget_coords_cropped=lambda x, y, rect: (int(x), int(y)),
+    )
+    # the frame widget's per-frame anchor cache, uncached, reading the current state
+    parent.identity_anchor = lambda identity: (
+        None
+        if parent.pose is None
+        else identity_anchor_at(parent.pose, identity, parent.current_frame)
     )
     overlay = LabelOverlay.__new__(LabelOverlay)
     overlay._parent = parent

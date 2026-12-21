@@ -106,7 +106,7 @@ def _write_png(path: Path, image: npt.NDArray[np.uint8]) -> None:
     show_default=True,
     help=(
         "Point to trace: the centroid of the keypoints' convex hull (where the GUI "
-        "places an identity's label), or a keypoint."
+        "places an identity's label on frames without segmentation), or a keypoint."
     ),
 )
 @click.option(
