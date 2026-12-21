@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import ALL_BEHAVIORS_EDIT_MARKER, MULTICLASS_NONE_BEHAVIOR
 from jabs.project.track_labels import TrackLabels
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ logger = logging.getLogger(__name__)
 
 _POS_VAL = int(TrackLabels.Label.BEHAVIOR.value)
 _NEG_VAL = int(TrackLabels.Label.NOT_BEHAVIOR.value)
-ALL_BEHAVIORS_EDIT_MARKER: str = "*"
 
 # Notes saved for bouts changed from the main window.
 CLEARED_IN_JABS_NOTE = "○ Cleared (No Label) in JABS"

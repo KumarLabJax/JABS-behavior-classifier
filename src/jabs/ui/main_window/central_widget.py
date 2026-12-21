@@ -13,7 +13,6 @@ from PySide6.QtWidgets import QApplication, QDialog
 from shapely.geometry import Point
 
 import jabs.feature_extraction
-from jabs.bale.live_label_sync import ALL_BEHAVIORS_EDIT_MARKER
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit
 from jabs.classifier import (
     Classifier,
@@ -22,7 +21,7 @@ from jabs.classifier import (
     UnsupportedClassifierError,
     factories,
 )
-from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import ALL_BEHAVIORS_EDIT_MARKER, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import (
     ClassifierMode,
     ClassifierType,

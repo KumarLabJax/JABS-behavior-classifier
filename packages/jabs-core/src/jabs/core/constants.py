@@ -29,3 +29,7 @@ DEFAULT_FPS = 30
 
 # reserved behavior name used in multi-class mode to store explicit negative labels
 MULTICLASS_NONE_BEHAVIOR = "None"
+
+# behavior recorded for a label edit that applies to every behavior at once (clearing
+# labels in a multi-class project clears every behavior's track)
+ALL_BEHAVIORS_EDIT_MARKER = "*"
