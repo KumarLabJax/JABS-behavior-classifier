@@ -466,9 +466,11 @@ def _read_pose_cm_per_pixel_cached(
     *,
     is_legacy: bool,
 ) -> tuple[float | None, bool]:
-    """Read `cm_per_pixel` sequentially without loading keypoint arrays.
+    """Read `cm_per_pixel` without loading keypoint arrays.
 
-    Must never be called concurrently across threads because HDF5/h5py is not thread-safe.
+    Safe to call from several threads: h5py serializes every HDF5 call behind its
+    global lock, and the result cache is guarded by ``_POSE_PARAMS_LOCK``. Concurrent
+    calls for the same uncached file may each read it, and store the same value.
     """
     with _POSE_PARAMS_LOCK:
         if stat_key in _POSE_SCALE_CACHE:
