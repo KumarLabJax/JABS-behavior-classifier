@@ -42,9 +42,6 @@ Files from older releases may record ``min_pose_version`` instead of
 
 import json
 import logging
-import os
-import shutil
-import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
@@ -126,46 +123,28 @@ def _write_pose_capabilities(out_h5: h5py.File, capabilities: AbstractSet[PoseCa
 
 
 @contextmanager
-def _replace_on_success(path: Path) -> Iterator[h5py.File]:
-    """Open a new HDF5 file to write in place of ``path``, without truncating it first.
+def _delete_on_failure(path: Path) -> Iterator[h5py.File]:
+    """Open ``path`` for writing, deleting the partial file if writing fails.
 
-    The file is written beside ``path`` under a temporary name and moved over
-    ``path`` only once writing finishes. If writing fails, the temporary file is
-    deleted and any file already at ``path`` is left as it was. A symlink at
-    ``path`` is followed, so the file it points to is the one replaced, and a
-    replaced file keeps its permission bits.
-
-    When the directory does not allow creating the temporary file, ``path`` is
-    overwritten in place instead, as releases before this one did, and a failed
-    write leaves a partial file.
+    The file is overwritten in place, so an existing file keeps its owner, group,
+    permissions and links, and one that cannot be opened for writing (such as a
+    read-only file) is refused and left as it was. If writing fails after the
+    file is opened, the partial file is deleted rather than left behind as a
+    corrupt export; its earlier contents are lost either way. Through a symlink,
+    the file it points to is the one written and deleted.
 
     Args:
-        path: File the written file replaces.
+        path: File to write.
 
     Yields:
         The open file to write into.
     """
-    path = Path(path).resolve()
-    if not os.access(path.parent, os.W_OK):
-        logger.warning(
-            "Cannot create a temporary file in %s; overwriting %s in place",
-            path.parent,
-            path,
-        )
-        with h5py.File(path, "w") as out_h5:
-            yield out_h5
-        return
-
-    # a fixed-length name, so a target name near the file system's limit still fits
-    tmp_path = path.parent / f".{uuid.uuid4().hex}.tmp"
+    out_h5 = h5py.File(path, "w")
     try:
-        with h5py.File(tmp_path, "x") as out_h5:
+        with out_h5:
             yield out_h5
-        if path.exists():
-            shutil.copymode(path, tmp_path)
-        os.replace(tmp_path, path)
     except BaseException:
-        tmp_path.unlink(missing_ok=True)
+        Path(path).resolve().unlink(missing_ok=True)
         raise
 
 
@@ -307,7 +286,8 @@ def write_training_data(
 ) -> None:
     """Write a binary training data file, replacing any file at ``path``.
 
-    If writing fails, a file already at ``path`` is left unchanged.
+    If writing fails partway, the partial file is deleted, so no corrupt file is
+    left at ``path``. A file that cannot be opened for writing is left as it was.
 
     Args:
         path: File to write.
@@ -329,7 +309,7 @@ def write_training_data(
         OSError: If the file cannot be created or written.
     """
     logger.debug("Writing binary training data for %s to %s", behavior, path)
-    with _replace_on_success(path) as out_h5:
+    with _delete_on_failure(path) as out_h5:
         _write_common_attributes(
             out_h5, capabilities, classifier_type, training_seed, feature_version, app_version
         )
@@ -362,7 +342,8 @@ def write_multiclass_training_data(
 ) -> None:
     """Write a multi-class training data file, replacing any file at ``path``.
 
-    If writing fails, a file already at ``path`` is left unchanged.
+    If writing fails partway, the partial file is deleted, so no corrupt file is
+    left at ``path``. A file that cannot be opened for writing is left as it was.
 
     Label arrays are stored by class index (``labels/<i>``), so class names are
     never used as HDF5 paths.
@@ -388,7 +369,7 @@ def write_multiclass_training_data(
     """
     logger.debug("Writing multi-class training data to %s", path)
     string_type = h5py.special_dtype(vlen=str)
-    with _replace_on_success(path) as out_h5:
+    with _delete_on_failure(path) as out_h5:
         _write_common_attributes(
             out_h5, capabilities, classifier_type, training_seed, feature_version, app_version
         )
