@@ -1,5 +1,7 @@
 """Tests for writing and reading training data files."""
 
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,7 @@ from jabs.core.enums import ClassifierType, PoseCapability, ProjectDistanceUnit
 from jabs.io.training_data import (
     FORMAT_VERSION,
     TrainingFileFormatError,
+    hdf5,
     read_multiclass_training_data,
     read_training_data,
     write_multiclass_training_data,
@@ -430,3 +433,45 @@ def test_failed_write_leaves_existing_file_unchanged(tmp_path: Path) -> None:
 
     assert out.read_bytes() == before
     assert list(tmp_path.iterdir()) == [out]
+
+
+def test_overwrite_follows_symlink_and_keeps_mode(tmp_path: Path) -> None:
+    """Overwriting through a symlink replaces its target and keeps the target's mode."""
+    target = _write_binary(tmp_path / "target.h5", {0: {"video": "a.mp4", "identity": 0}})
+    target.chmod(0o640)
+    link = tmp_path / "link.h5"
+    link.symlink_to(target)
+
+    _write_binary(
+        link, {0: {"video": "a.mp4", "identity": 0}, 1: {"video": "b.mp4", "identity": 1}}
+    )
+
+    assert link.is_symlink()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+    assert len(read_training_data(target)[1]) == 2
+
+
+def test_long_file_name_is_written(tmp_path: Path) -> None:
+    """A file name near the usual 255-byte limit still fits its temporary file."""
+    out = _write_binary(tmp_path / f"{'a' * 245}.h5", {0: {"video": "a.mp4", "identity": 0}})
+    assert out.exists()
+    assert list(tmp_path.iterdir()) == [out]
+
+
+def test_unwritable_directory_overwrites_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no temporary file can be created beside it, the file is overwritten in place."""
+    out = _write_binary(tmp_path / "t.h5", {0: {"video": "a.mp4", "identity": 0}})
+    inode = out.stat().st_ino
+    real_access = os.access
+    monkeypatch.setattr(
+        hdf5.os, "access", lambda p, mode: False if Path(p) == tmp_path else real_access(p, mode)
+    )
+
+    _write_binary(
+        out, {0: {"video": "a.mp4", "identity": 0}, 1: {"video": "b.mp4", "identity": 1}}
+    )
+
+    assert out.stat().st_ino == inode
+    assert len(read_training_data(out)[1]) == 2

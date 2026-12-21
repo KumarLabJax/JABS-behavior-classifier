@@ -43,6 +43,7 @@ Files from older releases may record ``min_pose_version`` instead of
 import json
 import logging
 import os
+import shutil
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -130,19 +131,38 @@ def _replace_on_success(path: Path) -> Iterator[h5py.File]:
 
     The file is written beside ``path`` under a temporary name and moved over
     ``path`` only once writing finishes. If writing fails, the temporary file is
-    deleted and any file already at ``path`` is left as it was.
+    deleted and any file already at ``path`` is left as it was. A symlink at
+    ``path`` is followed, so the file it points to is the one replaced, and a
+    replaced file keeps its permission bits.
+
+    When the directory does not allow creating the temporary file, ``path`` is
+    overwritten in place instead, as releases before this one did, and a failed
+    write leaves a partial file.
 
     Args:
         path: File the written file replaces.
 
     Yields:
-        The open temporary file to write into.
+        The open file to write into.
     """
-    path = Path(path)
-    tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    path = Path(path).resolve()
+    if not os.access(path.parent, os.W_OK):
+        logger.warning(
+            "Cannot create a temporary file in %s; overwriting %s in place",
+            path.parent,
+            path,
+        )
+        with h5py.File(path, "w") as out_h5:
+            yield out_h5
+        return
+
+    # a fixed-length name, so a target name near the file system's limit still fits
+    tmp_path = path.parent / f".{uuid.uuid4().hex}.tmp"
     try:
         with h5py.File(tmp_path, "x") as out_h5:
             yield out_h5
+        if path.exists():
+            shutil.copymode(path, tmp_path)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
