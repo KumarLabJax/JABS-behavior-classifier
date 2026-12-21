@@ -58,8 +58,10 @@ def compute_ap_ar(match_results: list[MatchResult]) -> tuple[float, float]:
     if not scores_parts:
         return 0.0, 0.0
 
-    # Filter out crowd-matched (ignored) detections before building PR curve
-    keep = ~np.concatenate(ignore_parts)
+    # Filter out crowd-matched (ignored) detections before building PR curve. The flags
+    # are cast to bool first: on an integer array ``~`` gives -1/-2, which indexing
+    # would read as positions rather than a mask.
+    keep = ~np.concatenate(ignore_parts).astype(np.bool_)
     all_scores = np.concatenate(scores_parts)[keep]
     all_tp = np.concatenate(tp_parts)[keep]
 
