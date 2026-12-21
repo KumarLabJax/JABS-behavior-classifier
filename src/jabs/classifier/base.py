@@ -113,29 +113,30 @@ def check_classifier_feature_version(classifier: typing.Any, path: Path) -> None
         )
 
 
-def check_training_data_feature_version(file_version: int | None) -> int:
+def check_training_data_feature_version(feature_version: int | None) -> int:
     """Refuse exported training data written with another feature version.
 
     Args:
-        file_version: The export's ``file_version`` attribute (None when absent).
+        feature_version: The ``FEATURE_VERSION`` the export was written with, as
+            its reader returns it (None when the file records none).
 
     Returns:
         The data's feature version, which equals this installation's.
 
     Raises:
-        ClassifierFeatureVersionError: If ``file_version`` differs from
+        ClassifierFeatureVersionError: If ``feature_version`` differs from
             ``FEATURE_VERSION`` or is missing.
     """
     expected = _current_feature_version()
-    if file_version != expected:
+    if feature_version != expected:
         raise ClassifierFeatureVersionError(
-            f"The training data was exported with {_describe_version(file_version)}, but this "
+            f"The training data was exported with {_describe_version(feature_version)}, but this "
             f"JABS computes feature version {expected}. Open the project with this JABS, "
             f"re-export the training data, and retrain the classifier from the new export.",
-            file_version,
+            feature_version,
             expected,
         )
-    return file_version
+    return feature_version
 
 
 # packages providing classifier algorithms that may be missing from an environment: the
@@ -524,9 +525,9 @@ class BaseClassifier:
     def _training_feature_version(data: dict) -> int:
         """Return the feature version of training data, refusing exports from another one.
 
-        Data collected from a project carries no ``file_version`` key and has the
-        current ``FEATURE_VERSION``. Data loaded from an export carries the
-        export's ``file_version``, which must equal the current one.
+        Data collected from a project carries no ``feature_version`` key and has
+        the current ``FEATURE_VERSION``. Data loaded from an export carries the
+        export's ``feature_version``, which must equal the current one.
 
         Args:
             data: The training data dict passed to ``train``.
@@ -538,8 +539,8 @@ class BaseClassifier:
             ClassifierFeatureVersionError: If the data was exported with another
                 feature version or records none.
         """
-        if "file_version" in data:
-            return check_training_data_feature_version(data["file_version"])
+        if "feature_version" in data:
+            return check_training_data_feature_version(data["feature_version"])
         return _current_feature_version()
 
     def reset_persistence_identity(self) -> None:

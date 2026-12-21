@@ -167,7 +167,7 @@ class MultiClassClassifier(BaseClassifier):
             - ``settings``: dict with ``symmetric_behavior`` (bool) and
               ``balance_labels`` (bool), both default False
             - ``feature_names``: explicit list of feature column names
-            - ``file_version``: feature version of an exported training file;
+            - ``feature_version``: feature version of an exported training file;
               absent for data collected from a project
 
         Args:
@@ -342,7 +342,7 @@ class MultiClassClassifier(BaseClassifier):
                 "per_frame": loaded["per_frame"],
                 "window": loaded["window"],
                 "labels_by_behavior": loaded["labels_by_behavior"],
-                "file_version": loaded["file_version"],
+                "feature_version": loaded["feature_version"],
             },
             random_seed=loaded["training_seed"],
         )

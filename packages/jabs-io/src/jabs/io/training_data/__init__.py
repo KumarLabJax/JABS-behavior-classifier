@@ -6,6 +6,8 @@ documented in :mod:`jabs.io.training_data.hdf5`.
 """
 
 from .hdf5 import (
+    FORMAT_VERSION,
+    TrainingFileFormatError,
     read_multiclass_training_data,
     read_project_settings,
     read_training_data,
@@ -15,6 +17,8 @@ from .hdf5 import (
 )
 
 __all__ = [
+    "FORMAT_VERSION",
+    "TrainingFileFormatError",
     "read_multiclass_training_data",
     "read_project_settings",
     "read_training_data",

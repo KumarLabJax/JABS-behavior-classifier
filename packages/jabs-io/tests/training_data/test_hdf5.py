@@ -10,6 +10,8 @@ import pytest
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierType, PoseCapability, ProjectDistanceUnit
 from jabs.io.training_data import (
+    FORMAT_VERSION,
+    TrainingFileFormatError,
     read_multiclass_training_data,
     read_training_data,
     write_multiclass_training_data,
@@ -93,6 +95,10 @@ def test_binary_round_trip(tmp_path: Path) -> None:
     assert features["extended_features"] is None
     with h5py.File(out, "r") as h5:
         assert h5.attrs["app_version"] == _APP_VERSION
+        assert h5.attrs["format_version"] == FORMAT_VERSION
+        assert h5.attrs["feature_version"] == _FEATURE_VERSION
+        # the deprecated duplicate, for releases that read only it
+        assert h5.attrs["file_version"] == _FEATURE_VERSION
 
 
 def test_read_training_data_decodes_group_mapping(tmp_path: Path) -> None:
@@ -256,7 +262,7 @@ def test_old_export_min_pose_version_maps_to_capabilities(
     assert features["pose_capabilities"] == expected
 
 
-def test_read_training_data_returns_file_version(tmp_path: Path) -> None:
+def test_read_training_data_returns_feature_version(tmp_path: Path) -> None:
     """The feature version the file was written with is returned with the data."""
     out = _write_binary(
         tmp_path / "t.h5", {0: {"video": "vid_a.mp4", "identity": 0}}, feature_version=19
@@ -264,8 +270,8 @@ def test_read_training_data_returns_file_version(tmp_path: Path) -> None:
 
     features, _ = read_training_data(out)
 
-    assert features["file_version"] == 19
-    assert type(features["file_version"]) is int
+    assert features["feature_version"] == 19
+    assert type(features["feature_version"]) is int
 
 
 def test_multiclass_round_trip(tmp_path: Path) -> None:
@@ -283,11 +289,12 @@ def test_multiclass_round_trip(tmp_path: Path) -> None:
     assert features["classifier_type"] == ClassifierType.XGBOOST
     assert features["training_seed"] == _SEED
     assert features["pose_capabilities"] == frozenset({PoseCapability.SOCIAL})
-    assert features["file_version"] == _FEATURE_VERSION
+    assert features["feature_version"] == _FEATURE_VERSION
     assert group_mapping[1]["identity"] is None
     assert group_mapping[0]["video"] == "vid_a.mp4"
     with h5py.File(out, "r") as h5:
         assert h5.attrs["classifier_mode"] == "multiclass"
+        assert h5.attrs["format_version"] == FORMAT_VERSION
         assert "behavior" not in h5.attrs
 
 
@@ -297,3 +304,79 @@ def test_read_multiclass_rejects_binary_file(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="not a multi-class training file"):
         read_multiclass_training_data(out)
+
+
+_KINDS = {
+    "binary": (
+        lambda path: _write_binary(path, {0: {"video": "vid_a.mp4", "identity": 0}}),
+        read_training_data,
+    ),
+    "multiclass": (_write_multiclass, read_multiclass_training_data),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_file_without_format_version_is_read(tmp_path: Path, kind: str) -> None:
+    """A file written before format_version existed reads as format 1."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        del h5.attrs["format_version"]
+
+    features, _ = read(out)
+
+    assert features["feature_version"] == _FEATURE_VERSION
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_newer_format_version_is_refused(tmp_path: Path, kind: str) -> None:
+    """A file in a format newer than this reader knows is refused, not misread."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        h5.attrs["format_version"] = FORMAT_VERSION + 1
+
+    with pytest.raises(
+        TrainingFileFormatError, match=f"training file format {FORMAT_VERSION + 1}"
+    ):
+        read(out)
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_feature_version_attr_is_preferred_over_file_version(tmp_path: Path, kind: str) -> None:
+    """When the two attributes differ, the feature version comes from ``feature_version``."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        h5.attrs["feature_version"] = 19
+        h5.attrs["file_version"] = 18
+
+    features, _ = read(out)
+
+    assert features["feature_version"] == 19
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_feature_version_falls_back_to_legacy_file_version(tmp_path: Path, kind: str) -> None:
+    """A file from an older release, with only ``file_version``, reads its feature version."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        del h5.attrs["feature_version"]
+        h5.attrs["file_version"] = 19
+
+    features, _ = read(out)
+
+    assert features["feature_version"] == 19
+
+
+@pytest.mark.parametrize("kind", sorted(_KINDS))
+def test_non_integer_format_version_is_refused(tmp_path: Path, kind: str) -> None:
+    """A format version that is not an integer raises the format error, not a bare ValueError."""
+    write, read = _KINDS[kind]
+    out = write(tmp_path / "t.h5")
+    with h5py.File(out, "r+") as h5:
+        h5.attrs["format_version"] = "2.0"
+
+    with pytest.raises(TrainingFileFormatError, match="does not recognize"):
+        read(out)

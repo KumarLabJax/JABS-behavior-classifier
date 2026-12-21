@@ -745,7 +745,10 @@ FEATURE_VERSION = N + 1
    `FEATURE_VERSION` it was trained on (`_feature_version`), and `load()`/`from_pickle()` raise
    `ClassifierFeatureVersionError` (a `ValueError`, in `jabs.classifier`) when the recorded
    version is missing or differs. Training from an exported training file likewise refuses an
-   export whose `file_version` differs. The user has to retrain (and re-export training data).
+   export whose `feature_version` attribute differs (older exports record it only in the
+   deprecated `file_version` attribute, which holds the same value and is not a file format
+   version; the format version is `format_version`). The user has to retrain (and re-export
+   training data).
 
 **Additional cache invalidation mechanisms:**
 
