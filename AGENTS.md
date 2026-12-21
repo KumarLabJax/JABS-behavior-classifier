@@ -9,8 +9,9 @@ import in `CLAUDE.md`; edit this file, not `CLAUDE.md`.
 JABS (JAX Animal Behavior System) is a Python platform for mouse behavioral phenotyping.
 It provides an interactive PySide6 GUI for behavior annotation and classifier training,
 plus CLI tools for batch processing. Input data is video + HDF5 pose estimation files;
-the system extracts behavioral features, trains classifiers (XGBoost, RandomForest,
-CatBoost), and generates predictions. Supports Python 3.11-3.14.
+the system extracts behavioral features, trains classifiers (Random Forest,
+HistGradientBoosting, XGBoost, CatBoost, LightGBM), and generates predictions. Supports
+Python 3.11-3.14.
 
 For comprehensive developer documentation, see `docs/development/development.md`
 (architecture deep-dives, detailed feature extraction guide, GUI architecture, release
@@ -59,24 +60,38 @@ uv lock                                    # Regenerate lockfile after manual py
 
 # Run the app
 uv run jabs                                # Launch GUI
+uv run jabs-viewer [video_or_pose_file]    # Standalone video/pose viewer (no project)
 uv run jabs-cli --help                     # Unified CLI utilities
 
 # Standalone CLI scripts
 uv run jabs-init /path/to/project          # Initialize a JABS project
-uv run jabs-classify --classifier model.pkl /path/to/pose.h5  # Batch classification
-uv run jabs-stats /path/to/project         # View project statistics
+uv run jabs-classify train training.h5 model.pkl  # Train from a JABS training export
+uv run jabs-classify classify --classifier model.pkl --input-pose pose.h5 --out-dir out/
+# (jabs-features is deprecated: it forwards to jabs-cli compute-features)
 
-# jabs-cli subcommands (preferred for new utilities)
-uv run jabs-cli compute-features           # Generate features for a pose file (batch, no GUI)
+# jabs-cli subcommands (preferred for new utilities; `uv run jabs-cli --help` lists them all)
+uv run jabs-cli compute-features           # Compute and cache features for a pose file (no GUI)
+uv run jabs-cli cross-validation           # Leave-one-group-out CV report for a project
+uv run jabs-cli evaluate                   # Evaluate a classifier against a densely labeled project
+uv run jabs-cli postprocess                # Apply a postprocessing pipeline to a prediction file
 uv run jabs-cli export-training            # Export training data from a project
 uv run jabs-cli merge                      # Merge one JABS project into another
 uv run jabs-cli rename-behavior            # Rename a behavior across a project
 uv run jabs-cli prune                      # Remove videos from a project
+uv run jabs-cli update-pose                # Move a project to an updated pose set, remapping labels
+uv run jabs-cli update-labels              # Replace labels with ones remapped from another project
+uv run jabs-cli convert-parquet            # Convert a parquet pose file to JABS HDF5 pose
+uv run jabs-cli convert-to-nwb             # Convert a JABS pose file to NWB
+uv run jabs-cli link-nwb-video             # Link NWB pose files to their source videos
+uv run jabs-cli export-video               # Copy a video with the pose overlay drawn on every frame
+uv run jabs-cli draw-path                  # Path or occupancy heat map over a video's first frame
+uv run jabs-cli sample-frames              # Sample frames filtered by a behavior label
+uv run jabs-cli sample-pose-intervals      # Sample contiguous intervals from pose + video files
 ```
 
 ### Optional dependencies and the test environment
 
-A plain `uv sync` installs neither the optional extras (`nwb`, `parquet`, `mlflow`)
+A plain `uv sync` installs neither the optional extras (`nwb`, `mlflow`, `extra-classifiers`)
 nor `jabs-vision` (not a root dependency). To run the suite the way CI does,
 use the same command CI uses (`.github/workflows/_run-tests-action.yml`):
 
@@ -146,10 +161,13 @@ classifiers, and CLI scripts.
       ├── session/             # Session logging
       └── cache/               # Performance cache
   ```
-- **`classifier/`** — Wraps scikit-learn/XGBoost/CatBoost models with cross-validation
-  and persistence.
+- **`classifier/`** — Wraps Random Forest and HistGradientBoosting (scikit-learn),
+  XGBoost, CatBoost and LightGBM models with cross-validation and persistence. CatBoost
+  and LightGBM come from the `extra-classifiers` extra; `factories.py` probes for them at
+  import time.
 - **`ui/`** — PySide6 GUI using Qt signals/slots. Use `MessageDialog` (not
-  `QMessageBox`) for error/warning/info dialogs.
+  `QMessageBox`) for error/warning/info dialogs. `ui/bale/` and `ui/continuum/` are the
+  front ends for the Qt-free packages of the same names; `ui/viewer/` is `jabs-viewer`.
 - **`scripts/`** — CLI entrypoints. New CLI utilities should be added as Click
   subcommands of `jabs-cli` in `scripts/cli/`. Only create standalone scripts for
   primary, frequently-used commands (like `jabs` for the GUI). See
@@ -158,7 +176,27 @@ classifiers, and CLI scripts.
   pose file (`<video>_pose.h5`, ADR 0002); legacy `*_pose_est_v2..v8.h5` files are
   converted into the cache at open time.
 - **`behavior_search/`** — Behavior search and query functionality.
-- **`video_reader/`** — Video file reading and processing.
+- **`video_reader/`** — Reads frames from a video file and nothing else. The process-pool
+  workers in `project/parallel_workers.py` import it, so keep Qt and other heavy imports
+  out of it.
+- **`overlay_drawing/`** — Qt drawing for every overlay painted on a frame (pose
+  skeleton, label/prediction markers, segmentation, landmarks, tracks). The player and
+  all exports draw through it so they can't drift apart; add new overlays here.
+- **`video_export/`** — Renders those overlays onto frames and writes annotated videos
+  (GUI frame/video export and `jabs-cli export-video`).
+- **`path_image/`** — OpenCV path and occupancy heat-map images for `jabs-cli draw-path`.
+- **`bale/`** — Qt-free core of BALE (Bout & Label Explorer): inspects labeled and
+  predicted bouts, ranks cross-class confusion, and handles relabeling. UI in `ui/bale/`.
+- **`continuum/`** — Qt-free core of the Bout Visualizer: similarity ordering, cohort
+  filters, and egocentric clip extraction and caching; builds on `bale/`. UI in
+  `ui/continuum/`.
+- **`schema/`** — JSON Schema for user-defined project metadata.
+- **`resources/`** — Package data: icons, ear-tag images, and the user guide
+  (`resources/docs/user_guide/`, the only copy to edit).
+- **`utils/`** — Only re-exports from `jabs-core` so existing GUI imports keep working.
+  Define nothing new here: shared constants go in `jabs.core.constants`, helpers in
+  `jabs.core.utils`.
+- **`version/`** — `version_str()`, the app version from package metadata.
 
 ### Feature Extraction Details
 
