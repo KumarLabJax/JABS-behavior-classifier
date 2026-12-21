@@ -358,8 +358,19 @@ def test_identity_anchor_at_falls_back_to_hull(
     assert (anchor.x, anchor.y) == pytest.approx((0.5, 0.5))
 
 
+class _ReaderError(Exception):
+    """Stand-in for a reader's own error type, such as jabs-io's PoseFileError."""
+
+
 @pytest.mark.parametrize(
-    "error", [OSError("corrupt block"), ValueError("reader is closed")], ids=["os", "value"]
+    "error",
+    [
+        OSError("corrupt block"),
+        ValueError("reader is closed"),
+        KeyError("contours"),
+        _ReaderError("shape disagrees with manifest"),
+    ],
+    ids=["os", "value", "key", "reader"],
 )
 def test_identity_anchor_at_unreadable_segmentation_falls_back_to_hull(
     square_hull: BaseGeometry, error: Exception, monkeypatch: pytest.MonkeyPatch

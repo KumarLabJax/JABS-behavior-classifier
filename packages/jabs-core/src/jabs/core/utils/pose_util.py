@@ -303,8 +303,9 @@ def identity_anchor_at(poses: PoseLike, identity: int, frame_index: int) -> Poin
     global _segmentation_read_failure_logged
     try:
         contours, external = identity_contours_at(poses, identity, frame_index)
-    except (OSError, ValueError, NotImplementedError):
-        # labels must still draw when the segmentation cannot be read
+    except Exception:
+        # labels must still draw when the segmentation cannot be read; broad because
+        # readers raise their own error types (jabs-io's PoseFileError, KeyError, ...)
         if not _segmentation_read_failure_logged:
             _segmentation_read_failure_logged = True
             logger.warning(
