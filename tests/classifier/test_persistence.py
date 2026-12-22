@@ -14,13 +14,15 @@ from jabs.classifier import (
     ClassifierRebuildError,
     MultiClassClassifier,
     UnsupportedClassifierError,
+    base,
+    classifier_utils,
     factories,
     persistence,
 )
 from jabs.classifier.model_codecs import MODEL_CODECS
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierType
-from jabs.io.trained_classifier import TrainedClassifierFormatError
+from jabs.io.trained_classifier import TrainedClassifierFormatError, read_classifier_info
 from jabs.project import TrackLabels
 from jabs.scripts.classify import load_classifier_file
 
@@ -33,6 +35,9 @@ SETTINGS = {
     "static_objects": {"lixit": True},
     "postprocessing": [{"name": "stitching", "enabled": True, "params": {"max_gap": 5}}],
 }
+
+# one file per classifier type, saved by the first release with this format
+SAVED_CLASSIFIERS = sorted((Path(__file__).parent / "saved_classifiers").glob("*.h5"))
 
 # left out of the parametrization below only when the package is missing here
 AVAILABLE_TYPES = sorted(factories.supported_classifier_types(multiclass=False))
@@ -190,19 +195,56 @@ def test_load_refuses_the_other_kind_of_classifier(saved: Path) -> None:
         MultiClassClassifier.from_file(saved)
 
 
-def test_load_refuses_another_classifier_version(saved: Path) -> None:
-    """A file from an incompatible classifier class is refused, as a pickle is."""
+def test_load_accepts_a_file_from_another_release(
+    saved: Path, features: pd.DataFrame, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the feature version ties a file to a release, not any other version."""
+    expected = Classifier.from_file(saved).predict_proba(features)
     with h5py.File(saved, "r+") as h5:
-        h5.attrs["classifier_version"] -= 1
-    with pytest.raises(ValueError, match=f"expected {Classifier._VERSION}"):
+        h5.attrs["app_version"] = "99.0.0"
+        h5["library_versions"].attrs["scikit-learn"] = "99.0.0"
+    monkeypatch.setattr(Classifier, "_VERSION", Classifier._VERSION + 1)
+
+    np.testing.assert_array_equal(Classifier.from_file(saved).predict_proba(features), expected)
+
+
+@pytest.mark.parametrize("path", SAVED_CLASSIFIERS, ids=lambda path: path.stem)
+def test_files_saved_by_earlier_releases_load(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Classifiers people have already saved keep loading and predicting the same.
+
+    ``from_file`` replays the predictions stored in each file. Never regenerate these
+    files to make this test pass: a failure means a release can no longer read
+    classifiers saved by an earlier one. Add files if the format changes.
+    """
+    info = read_classifier_info(path)
+    if ClassifierType(info.classifier_type) not in AVAILABLE_TYPES:
+        pytest.skip(f"{info.classifier_type} is not available")
+    # the files are about the format, so they stay valid when features change
+    monkeypatch.setattr(base, "_current_feature_version", lambda: info.feature_version)
+
+    assert load_classifier_file(path).feature_names
+
+
+def test_every_classifier_type_has_a_file_from_an_earlier_release() -> None:
+    """The test above covers every classifier type."""
+    types = {read_classifier_info(path).classifier_type for path in SAVED_CLASSIFIERS}
+    assert types == {classifier_type.value for classifier_type in ClassifierType}
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_load_notices_features_cleaned_differently(
+    saved: Path, value: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release that treats missing or infinite values differently refuses the file."""
+    clean_features = classifier_utils.clean_features
+
+    def clean_differently(features: pd.DataFrame, classifier_type: ClassifierType) -> pd.DataFrame:
+        affected = features.isna() if np.isnan(value) else features == value
+        return clean_features(features, classifier_type).mask(affected, 1e6)
+
+    monkeypatch.setattr(classifier_utils, "clean_features", clean_differently)
+    with pytest.raises(ClassifierRebuildError, match="predictions differ"):
         Classifier.from_file(saved)
-
-
-def test_load_records_the_file_identity(saved: Path) -> None:
-    """Predictions made with a loaded classifier can name the file it came from."""
-    loaded = Classifier.from_file(saved)
-    assert loaded.classifier_file == "saved.h5"
-    assert loaded.classifier_hash
 
 
 def test_save_refuses_an_untrained_classifier(tmp_path: Path) -> None:

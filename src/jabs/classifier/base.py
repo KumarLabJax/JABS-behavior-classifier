@@ -234,9 +234,10 @@ class BaseClassifier:
     """Shared persistence and identity machinery for JABS classifiers.
 
     Class attributes that subclasses must set:
-        ``_VERSION``: version of this subclass. A classifier saved by another
-            version is refused; bump it when a saved model would no longer give the
-            predictions it was trained to give.
+        ``_VERSION``: version an old pickle must have been saved with to be loaded.
+            Do not bump it: :meth:`save` writes no pickles, so that would only refuse
+            old ones. Files written by :meth:`save` are checked by replaying stored
+            predictions instead.
         ``_MULTICLASS``: True if this subclass operates in multi-class mode.
         ``_PERSISTED_REQUIRED``: tuple of instance attribute names that ``load``
             must restore from the saved classifier.
@@ -671,9 +672,8 @@ class BaseClassifier:
                 that is not available in this environment.
             ClassifierFeatureVersionError: If the classifier was trained on
                 another feature version and must be retrained.
-            ValueError: If the file is not a classifier of type ``cls``, was saved by
-                an incompatible JABS version, or holds a model the installed libraries
-                cannot reproduce.
+            ValueError: If the file is not a classifier of type ``cls``, or holds a
+                model that does not give its original predictions here.
             OSError: If the file cannot be read.
         """
         if not h5py.is_hdf5(path):
@@ -682,11 +682,6 @@ class BaseClassifier:
         data = read_trained_classifier(path)
         if (data.classifier_mode == ClassifierMode.MULTICLASS) != cls._MULTICLASS:
             raise ValueError(f"{path} is not an instance of {cls.__name__}")
-        if data.classifier_version != cls._VERSION:
-            raise ValueError(
-                f"Unable to load classifier. "
-                f"File version {data.classifier_version}, expected {cls._VERSION}."
-            )
         c = cls._new_from_saved(
             list(data.behavior_names), cls._available_classifier_type(data.classifier_type)
         )

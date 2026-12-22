@@ -26,6 +26,7 @@ from jabs.project import (
 from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from .behavior_tables import behavior_tables_command
+from .classifier_info import classifier_info_command
 from .compute_features import compute_features_command
 from .convert_parquet import convert_parquet_command
 from .convert_to_nwb import run_conversion
@@ -86,6 +87,7 @@ def cli(ctx: click.Context, verbose):
 
 cli.add_command(apply_postprocessing_command)
 cli.add_command(behavior_tables_command)
+cli.add_command(classifier_info_command)
 cli.add_command(compute_features_command)
 cli.add_command(draw_path_command)
 cli.add_command(evaluate_command)

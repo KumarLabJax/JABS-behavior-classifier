@@ -1450,7 +1450,7 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 2. Add a factory and register it in `_BINARY_FACTORIES` and `_MULTICLASS_FACTORIES` in `src/jabs/classifier/factories.py`
 3. Update `clean_features()` in `src/jabs/classifier/classifier_utils.py` if the classifier handles missing values natively
 4. Ensure scikit-learn compatibility and empty feature-importance handling in `training_report.py` / `cross_validation.py` if needed (the GUI dropdown populates dynamically from `Classifier().classifier_choices()`)
-5. Add an encode/decode pair to `MODEL_CODECS` in `src/jabs/classifier/model_codecs.py`, so trained classifiers of the type can be saved. Use the library's own model format if it has one that is stable across versions; never pickle
+5. Add an encode/decode pair to `MODEL_CODECS` in `src/jabs/classifier/model_codecs.py`, so trained classifiers of the type can be saved, and a small saved classifier to `tests/classifier/saved_classifiers/`, which checks that later releases still load it. Use the library's own model format if it has one that is stable across versions; never pickle
 6. Add unit and integration tests and update `classifier-types.md` / `cli-tools.md` in `src/jabs/resources/docs/user_guide/`
 
 ### Extending the GUI

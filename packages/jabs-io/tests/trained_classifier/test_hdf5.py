@@ -12,7 +12,7 @@ from jabs.io.trained_classifier import (
     FORMAT_VERSION,
     TrainedClassifierData,
     TrainedClassifierFormatError,
-    read_classifier_mode,
+    read_classifier_info,
     read_trained_classifier,
     write_trained_classifier,
 )
@@ -24,7 +24,6 @@ def data() -> TrainedClassifierData:
     return TrainedClassifierData(
         classifier_mode=ClassifierMode.MULTICLASS,
         classifier_type="Random Forest",
-        classifier_version=3,
         behavior_names=["Rearing", "Grooming"],
         feature_names=["base_features angle NOSE", "température"],
         feature_version=21,
@@ -43,7 +42,6 @@ def test_round_trip(data: TrainedClassifierData, tmp_path: Path) -> None:
     write_trained_classifier(path, data)
     result = read_trained_classifier(path)
 
-    assert read_classifier_mode(path) == ClassifierMode.MULTICLASS
     arrays = {"model", "check_features", "check_probabilities"}
     for field in dataclasses.fields(data):
         if field.name not in arrays:
@@ -54,6 +52,20 @@ def test_round_trip(data: TrainedClassifierData, tmp_path: Path) -> None:
         assert result.model[name].dtype == array.dtype
     np.testing.assert_array_equal(result.check_features, data.check_features)
     np.testing.assert_array_equal(result.check_probabilities, data.check_probabilities)
+
+
+def test_info_does_not_need_the_model(data: TrainedClassifierData, tmp_path: Path) -> None:
+    """The description reads back complete from a file whose model is gone."""
+    path = tmp_path / "classifier.h5"
+    write_trained_classifier(path, data)
+    with h5py.File(path, "r+") as h5:
+        del h5["model"], h5["check"], h5["feature_names"]
+
+    info = read_classifier_info(path)
+
+    for field in dataclasses.fields(info):
+        assert getattr(info, field.name) == getattr(data, field.name), field.name
+    assert info.window_size == 5
 
 
 def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_path: Path) -> None:

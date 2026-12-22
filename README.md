@@ -157,7 +157,7 @@ JABS uses four version numbers to track compatibility:
 |------------------------|------------------------------------------------------|
 | **Package version**    | Bumped every release                                 |
 | **Feature version**    | Bumped when feature values or storage format changes |
-| **Classifier version** | Bumped when classifier characteristics change        |
+| **Classifier version** | Only checked for classifier pickles of old releases   |
 | **Prediction version** | Bumped when prediction storage format changes        |
 
 ### Artifact Compatibility
@@ -175,7 +175,7 @@ JABS uses four version numbers to track compatibility:
 
 **Exported training data** is compatible across computers but should generally not be considered compatible across JABS package versions. Once we add the appropriate version checks, error messages should be clearer about when and why these aren't compatible across versions. A common use case is to export training data from a project folder, transfer it to an HPC cluster, and then train and run a classifier using the `jabs-classify` command from the same version of JABS that was used to export the training file.
 
-**Trained classifiers** are saved as `.h5` files, by the GUI in the project's `jabs/classifiers` directory or with **File→Export Classifier**, and by `jabs-classify train`. They load fast and work across operating systems, Python versions and library versions, for every classifier type. The two JABS installs must have the same feature version. We use these for large-scale predictions in pipelines—for example, using exported training data to train a classifier that then classifies many videos.
+**Trained classifiers** are saved as `.h5` files, by the GUI in the project's `jabs/classifiers` directory or with **File→Export Classifier**, and by `jabs-classify train`. They load fast and work across operating systems, Python versions, library versions and JABS releases, for every classifier type. The two JABS installs must have the same feature version. We use these for large-scale predictions in pipelines—for example, using exported training data to train a classifier that then classifies many videos.
 
 Earlier JABS releases saved classifiers as Python pickles (`.pickle`), which only load with the library versions that wrote them. JABS still reads those; `jabs-cli export-classifier` converts one without retraining.
 

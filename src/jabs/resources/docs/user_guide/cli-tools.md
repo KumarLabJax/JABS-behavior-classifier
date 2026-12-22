@@ -175,14 +175,15 @@ jabs-classify classify --classifier Grooming.h5 \
 ```
 
 This works for every classifier type, binary and multi-class. The other computer can have
-a different operating system, processor, Python version or library versions. Two things
-must match:
+a different operating system, processor, Python version, library versions or JABS release.
+Two things must match:
 
 - **Feature version.** Both JABS installations must compute the same [feature version](features.md). Otherwise the classifier is refused and has to be retrained.
 - **Classifier type.** CatBoost and LightGBM classifiers need JABS installed with the `extra-classifiers` extra on both computers.
 
 The file holds the model itself, the feature and behavior names, and the training
-settings. It contains no training data, and opening it does not run code. When JABS loads
+settings, which [`jabs-cli classifier-info`](#jabs-cli-classifier-info) prints. It contains
+no training data, and opening it does not run code. When JABS loads
 a classifier, it first checks that the model reproduces predictions stored in the file,
 and refuses it if it does not.
 
@@ -227,6 +228,7 @@ Options:
 
 Commands:
   behavior-tables        Write bout and binned summary tables of one video's behavior predictions.
+  classifier-info        Print what a trained classifier is and how it was trained, as JSON.
   compute-features       Compute and cache JABS features for a pose file.
   convert-parquet        Convert a parquet pose file to JABS HDF5 pose format.
   convert-to-nwb         Convert a JABS pose estimation file to NWB format.
@@ -258,6 +260,46 @@ To get help for a specific command, run:
 ```bash
 jabs-cli <command> --help
 ```
+
+## jabs-cli classifier-info
+
+The `jabs-cli classifier-info` command prints what a trained classifier is and how it was
+trained, as JSON. It does not load the model, so it works for a classifier this JABS
+installation cannot use, and in a pipeline it can check a classifier before any video is
+processed.
+
+**Usage:**
+
+```bash
+jabs-cli classifier-info <classifier>
+```
+
+- `<classifier>`: An `.h5` file saved by the GUI or by `jabs-classify train`. Required. Pickles from earlier releases have to be [converted](#jabs-cli-export-classifier) first.
+
+**Example output:**
+
+```json
+{
+  "behavior_names": ["Grooming"],
+  "classifier_mode": "binary",
+  "classifier_type": "XGBoost",
+  "feature_version": 21,
+  "jabs_feature_version": 21,
+  "settings": {
+    "cm_units": true,
+    "segmentation": false,
+    "social": true,
+    "static_objects": {"corners": true, "food_hopper": false, "lixit": false},
+    "window_size": 60
+  },
+  "app_version": "0.55.0",
+  "library_versions": {"xgboost": "2.1.4"}
+}
+```
+
+- `feature_version` is the feature version the classifier was trained with, and `jabs_feature_version` the one this JABS installation computes. They must be equal to use the classifier.
+- `settings` holds every setting the classifier was trained with; the example is shortened. `cm_units` is `true` for distances in cm and `false` for pixels.
+- `classifier_mode` is `binary` or `multiclass`. A multi-class classifier lists all its behaviors in `behavior_names`.
 
 ## jabs-cli export-classifier
 

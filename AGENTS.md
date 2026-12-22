@@ -75,6 +75,7 @@ uv run jabs-cli cross-validation           # Leave-one-group-out CV report for a
 uv run jabs-cli evaluate                   # Evaluate a classifier against a densely labeled project
 uv run jabs-cli postprocess                # Apply a postprocessing pipeline to a prediction file
 uv run jabs-cli export-training            # Export training data from a project
+uv run jabs-cli classifier-info            # Print a trained classifier's description as JSON
 uv run jabs-cli export-classifier          # Convert a classifier pickle from an earlier release
 uv run jabs-cli merge                      # Merge one JABS project into another
 uv run jabs-cli rename-behavior            # Rename a behavior across a project

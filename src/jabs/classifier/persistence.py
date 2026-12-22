@@ -4,8 +4,8 @@
 saved classifier holds the trained model as plain arrays (see
 :mod:`jabs.classifier.model_codecs` and :mod:`jabs.io.trained_classifier`) together with
 a few made-up input rows and the model's output for them. Replaying those rows after a
-load is what makes it safe to rebuild a model with other library versions than the ones
-that trained it.
+load is what makes it safe to use a model with other JABS and library versions than the
+ones that trained it.
 """
 
 from __future__ import annotations
@@ -72,7 +72,6 @@ def classifier_data(
     return TrainedClassifierData(
         classifier_mode=mode,
         classifier_type=classifier.classifier_type.value,
-        classifier_version=classifier.version,
         behavior_names=behavior_names,
         feature_names=feature_names,
         feature_version=feature_version,
@@ -131,11 +130,12 @@ def _check_features(n_features: int) -> npt.NDArray[np.float32]:
     """Return made-up input rows that reach many different leaves of any model.
 
     Feature scales differ by orders of magnitude, so the values do too. They are drawn
-    from a short list of distinct values to keep the file small, and include missing
-    values. No training data goes into the file.
+    from a short list of distinct values to keep the file small, and include missing and
+    infinite values, so that a JABS release that cleans features differently is noticed.
+    No training data goes into the file.
     """
     magnitudes = np.logspace(-3, 4, 15, dtype=np.float32)
-    values = np.concatenate([-magnitudes, magnitudes, np.float32([0, np.nan])])
+    values = np.concatenate([-magnitudes, magnitudes, np.float32([0, np.nan, np.inf, -np.inf])])
     return np.random.default_rng(0).choice(values, size=(_N_CHECK_ROWS, n_features))
 
 

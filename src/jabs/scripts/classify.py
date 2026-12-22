@@ -31,7 +31,7 @@ from jabs.feature_extraction import (
     PoseCapabilityError,
     require_pose_capabilities,
 )
-from jabs.io.trained_classifier import read_classifier_mode
+from jabs.io.trained_classifier import read_classifier_info
 from jabs.io.training_data import TrainingFileFormatError
 from jabs.pose_estimation import PoseOpenError, is_pose_file, open_pose_file
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
@@ -80,7 +80,7 @@ def load_classifier_file(path: Path) -> Classifier | MultiClassClassifier:
             (e.g. corrupt file).
     """
     if h5py.is_hdf5(path):
-        multiclass = read_classifier_mode(path) == ClassifierMode.MULTICLASS
+        multiclass = read_classifier_info(path).classifier_mode == ClassifierMode.MULTICLASS
         return (MultiClassClassifier if multiclass else Classifier).from_file(path)
 
     obj = unpickle_classifier(path)
