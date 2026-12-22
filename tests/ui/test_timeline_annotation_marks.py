@@ -12,7 +12,7 @@ from jabs.core.enums import ClassifierMode
 from jabs.project.timeline_annotations import TimelineAnnotations
 
 try:
-    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
     from PySide6.QtGui import QColor, QImage, QMouseEvent
     from PySide6.QtWidgets import QApplication, QDialog, QLabel, QWidget
 
@@ -306,9 +306,8 @@ class TestLabelDetailBarTicksAndMarks:
             seeks: list[int] = []
             bar.frame_seek_requested.connect(seeks.append)
 
-            # Single-click inside top stripe queues emission until double-click window elapses
+            # Single-click inside top stripe starts the timer on press until double-click window elapses
             _left_click(bar, 190.0, 3.0)
-            _left_release(bar, 190.0, 3.0)
             assert bar._annotation_click_timer.isActive()
             bar._emit_pending_annotation_click()
             assert len(clicked) == 1
@@ -317,7 +316,6 @@ class TestLabelDetailBarTicksAndMarks:
 
             # Double-clicking over the same mark cancels the pending annotation click and seeks
             _left_click(bar, 190.0, 3.0)
-            _left_release(bar, 190.0, 3.0)
             assert bar._annotation_click_timer.isActive()
             _left_double_click(bar, 190.0, 3.0)
             assert not bar._annotation_click_timer.isActive()
@@ -332,7 +330,6 @@ class TestLabelDetailBarTicksAndMarks:
 
             # Click below the top stripe -> does not queue annotation_clicked
             _left_click(bar, 190.0, 22.0)
-            _left_release(bar, 190.0, 22.0)
             assert not bar._annotation_click_timer.isActive()
             assert len(clicked) == 1
 
@@ -472,39 +469,92 @@ class TestVideoAnnotationStripAndTimelineIntegration:
     def test_clicking_inactive_animal_mark_in_all_mode_keeps_row_activation_and_double_click_seek(
         self,
     ) -> None:
-        """Press on an inactive animal mark still lets ALL-mode activation and double-click seek work."""
+        """Clicking an inactive animal's mark in All-animals mode still opens details after layout shift.
+
+        Wires ``identity_selected`` to ``active_identity_index`` the same way
+        ``CentralWidget`` does in multi-class mode with inactive per-class bars
+        collapsed so pressing on animal 1 collapses animal 0's bars and moves
+        animal 1's detail bar upward before mouse release.
+        """
         timeline = BehaviorTimelineWidget()
         try:
-            timeline.resize(500, 300)
+            timeline.resize(600, 400)
             timeline.pose = _FakePose(num_identities=2, num_frames=300)
             timeline.framerate = 30
-            timeline.set_classifier_mode(ClassifierMode.BINARY, ["groom"])
+            timeline.set_classifier_mode(ClassifierMode.MULTICLASS, ["groom", "rear", "sniff"])
             timeline.identity_mode = BehaviorTimelineWidget.IdentityMode.ALL
+            timeline.collapse_inactive_per_class_bars = True
             timeline.active_identity_index = 0
             timeline.set_current_frame(100)
             timeline.set_timeline_annotations(_sample_annotations())
             timeline.show()
+            QApplication.processEvents()
 
             clicked_marks: list[dict] = []
             seeks: list[int] = []
             timeline.annotation_clicked.connect(clicked_marks.append)
             timeline.frame_seek_requested.connect(seeks.append)
+            # Mirror CentralWidget._select_identity_by_index updating active_identity_index
+            timeline.identity_selected.connect(
+                lambda idx: setattr(timeline, "active_identity_index", idx)
+            )
 
             bar1 = timeline._label_overview_widgets[1].detail_bar
+            bar1_y_before = bar1.mapTo(timeline, QPoint(0, 0)).y()
             center_x = bar1.width() / 2.0
-            # Press is not consumed, allowing BehaviorTimelineWidget.eventFilter to activate the row
-            ev = _left_click(bar1, center_x, 3.0)
-            assert not ev.isAccepted()
-            _left_release(bar1, center_x, 3.0)
+
+            # Real Qt press propagates to animal 1's row, switching active animal and shifting bar1 up
+            press_pos = QPointF(center_x, 3.0)
+            press_event = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                press_pos,
+                bar1.mapToGlobal(press_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(bar1, press_event)
+            QApplication.processEvents()
+
+            assert timeline.active_identity_index == 1
+            assert bar1.mapTo(timeline, QPoint(0, 0)).y() < bar1_y_before
+            # Even if release lands outside bar1's shifted rect (or never reaches bar1), timer stays active
+            _left_release(bar1, center_x, float(bar1.height() + 40))
             assert bar1._annotation_click_timer.isActive()
             bar1._emit_pending_annotation_click()
             assert len(clicked_marks) == 1
             assert clicked_marks[0]["tag"] == "point"
+            assert clicked_marks[0]["id"] == "id-animal-1"
 
-            # Double-clicking over the mark cancels the annotation click and seeks instead
-            _left_click(bar1, center_x, 3.0)
-            _left_release(bar1, center_x, 3.0)
-            _left_double_click(bar1, center_x, 3.0)
+            # Double-clicking an inactive animal's mark cancels the pending annotation click even when
+            # the layout shift moves a different widget under the second press
+            timeline.active_identity_index = 0
+            QApplication.processEvents()
+            press_event2 = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                press_pos,
+                bar1.mapToGlobal(press_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(bar1, press_event2)
+            QApplication.processEvents()
+            assert timeline.active_identity_index == 1
+            assert bar1._annotation_click_timer.isActive()
+
+            # Second press lands on animal 1's row frame after the bar shifted upward
+            row1 = next(w for w, i in timeline._widget_to_identity_index.items() if i == 1)
+            dbl_pos = QPointF(1.0, 1.0)
+            dbl_event = QMouseEvent(
+                QEvent.Type.MouseButtonDblClick,
+                dbl_pos,
+                row1.mapToGlobal(dbl_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(row1, dbl_event)
             assert not bar1._annotation_click_timer.isActive()
             assert len(clicked_marks) == 1
             assert len(seeks) == 1

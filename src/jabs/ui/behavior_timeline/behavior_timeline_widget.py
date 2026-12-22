@@ -750,6 +750,7 @@ class BehaviorTimelineWidget(QWidget):
         ):
             frame = self._take_switch_press_frame()
             if frame is not None:
+                self._cancel_pending_annotation_clicks()
                 self.frame_seek_requested.emit(frame)
         return super().eventFilter(watched, event)
 
@@ -793,6 +794,11 @@ class BehaviorTimelineWidget(QWidget):
             return None
         return frame
 
+    def _cancel_pending_annotation_clicks(self) -> None:
+        """Cancel any queued single-click annotation timers across animal label tracks."""
+        for widget in self._label_overview_widgets:
+            widget.cancel_pending_annotation_click()
+
     @Slot(int)
     def _on_seek_requested(self, frame: int) -> None:
         """Forward a double-click seek from a timeline bar or the frame ruler.
@@ -804,6 +810,7 @@ class BehaviorTimelineWidget(QWidget):
             frame: The frame the double-clicked widget mapped the click to.
         """
         pressed_frame = self._take_switch_press_frame()
+        self._cancel_pending_annotation_clicks()
         self.frame_seek_requested.emit(frame if pressed_frame is None else pressed_frame)
 
     def _update_frame_border(self):

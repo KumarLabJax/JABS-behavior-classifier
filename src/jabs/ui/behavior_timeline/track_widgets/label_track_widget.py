@@ -222,6 +222,10 @@ class LabelTrackWidget(QWidget):
         self._timeline_widget.set_annotations(marks)
         self._label_widget.set_annotations(marks)
 
+    def cancel_pending_annotation_click(self) -> None:
+        """Cancel any queued single-click annotation emission on the detail bar."""
+        self._label_widget.cancel_pending_annotation_click()
+
     @Slot(int)
     def set_current_frame(self, current_frame: int) -> None:
         """Set the current frame in the timeline and label widgets.

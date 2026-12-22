@@ -213,7 +213,7 @@ class LabelDetailBar(QWidget):
             hit_y_max=hit_y_max,
         )
 
-    def _cancel_pending_annotation_click(self) -> None:
+    def cancel_pending_annotation_click(self) -> None:
         """Cancel any queued single-click annotation emission."""
         self._annotation_click_timer.stop()
         self._pending_annotation_click = None
@@ -247,30 +247,24 @@ class LabelDetailBar(QWidget):
         super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        """Queue an annotation click on press without blocking row activation or double-click seek."""
-        self._cancel_pending_annotation_click()
+        """Start the single-click annotation timer on press without blocking row activation or seek.
+
+        Starting the timer on press (rather than waiting for ``mouseReleaseEvent``) keeps
+        clicks on an inactive animal's mark working in All-animals mode even when row
+        activation hides/shows frames or shifts the bar vertically before mouse release.
+        """
+        self.cancel_pending_annotation_click()
         if event.button() == Qt.MouseButton.LeftButton and self._annotations:
             pos = event.position()
             mark = self._hit_test_annotation(pos.x(), pos.y())
             if mark is not None:
                 self._pending_annotation_click = dict(mark.data)
-        super().mousePressEvent(event)
-
-    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        """Start the single-click timer on release so a following double-click can cancel it."""
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._pending_annotation_click is not None
-        ):
-            if self.rect().contains(event.position().toPoint()):
                 self._annotation_click_timer.start(QApplication.doubleClickInterval())
-            else:
-                self._pending_annotation_click = None
-        super().mouseReleaseEvent(event)
+        super().mousePressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         """Seek to the clicked frame when double-clicking with the left mouse button."""
-        self._cancel_pending_annotation_click()
+        self.cancel_pending_annotation_click()
         if event.button() == Qt.MouseButton.LeftButton:
             frame = self.frame_at_x(event.position().x())
             if frame is not None:
@@ -483,7 +477,7 @@ class LabelDetailBar(QWidget):
         Args:
             marks: Normalized :class:`AnnotationMark` entries for this track.
         """
-        self._cancel_pending_annotation_click()
+        self.cancel_pending_annotation_click()
         self._annotations = list(marks)
         if not self._annotations:
             self.unsetCursor()
@@ -553,7 +547,7 @@ class LabelDetailBar(QWidget):
 
         Clears all internal attributes such as labels and identity mask and then triggers a repaint.
         """
-        self._cancel_pending_annotation_click()
+        self.cancel_pending_annotation_click()
         self._labels = None
         self._identity_mask = None
         self._selection_start = None
