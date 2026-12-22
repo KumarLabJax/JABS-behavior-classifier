@@ -224,7 +224,7 @@ class MultiClassClassifier(BaseClassifier):
         cleaned = self._clean_features(features)
         with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            self._classifier = clf.fit(cleaned, multiclass_labels)
+            self._classifier = self._fit_estimator(clf, cleaned, multiclass_labels)
 
         self._feature_version = feature_version
         self.reset_persistence_identity()
@@ -250,9 +250,9 @@ class MultiClassClassifier(BaseClassifier):
         with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
             # ravel() normalizes CatBoost MultiClass, which returns (n, 1).
-            result = np.ravel(self._classifier.predict(cleaned, **self._predict_kwargs())).astype(
-                np.int8
-            )
+            result = np.ravel(
+                self._classifier.predict(self._estimator_input(cleaned), **self._predict_kwargs())
+            ).astype(np.int8)
 
         if frame_indexes is not None:
             result_adjusted = np.full(result.shape, -1, dtype=np.int8)
@@ -281,9 +281,9 @@ class MultiClassClassifier(BaseClassifier):
         cleaned = self._get_features_to_classify(self._clean_features(features))
         with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            result = self._classifier.predict_proba(cleaned, **self._predict_kwargs()).astype(
-                np.float32
-            )
+            result = self._classifier.predict_proba(
+                self._estimator_input(cleaned), **self._predict_kwargs()
+            ).astype(np.float32)
 
         if frame_indexes is not None:
             result_adjusted = np.zeros(result.shape, dtype=np.float32)
