@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -17,6 +19,9 @@ from jabs.core.exceptions import (
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
 
 logger = logging.getLogger(__name__)
+
+# Given the names of every cached feature column, returns the ones to read, in order.
+ColumnSelector: TypeAlias = Callable[[list[str]], list[str]]
 
 
 class FeatureCacheReader(ABC):
@@ -119,11 +124,17 @@ class FeatureCacheReader(ABC):
         """
 
     @abstractmethod
-    def read_per_frame(self, identity_dir: Path) -> PerFrameCacheData:
+    def read_per_frame(
+        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+    ) -> PerFrameCacheData:
         """Read per-frame features and auxiliary arrays.
+
+        Reading never changes the cache on disk, even when it cannot be read.
 
         Args:
             identity_dir: Directory for this identity's cache.
+            select_columns: Chooses which feature columns to read; None reads
+                them all. The auxiliary arrays are always read.
 
         Raises:
             FeatureVersionException: ``feature_version`` mismatch.

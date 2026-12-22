@@ -1,5 +1,4 @@
 import logging
-from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import TypeAlias
@@ -16,16 +15,30 @@ from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
 from jabs.core.utils import pose_file_stem
 from jabs.io.feature_cache import clear_cache, detect_cache_format
 from jabs.io.feature_cache.base import FeatureCacheReader, FeatureCacheWriter
-from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheReader, HDF5FeatureCacheWriter
-from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader, ParquetFeatureCacheWriter
+from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheWriter
+from jabs.io.feature_cache.parquet import ParquetFeatureCacheWriter
 from jabs.pose_estimation import PoseHashException
 
 from .base_features import BaseFeatureGroup
 
 # import feature modules
 from .feature_base_class import Feature
+from .feature_settings import (
+    POINT_MASK_MODULE,
+    disabled_modules,
+    has_social_columns,
+    module_of,
+    social_enabled,
+)
 from .feature_timing import FeatureTimings
 from .landmark_features import LandmarkFeatureGroup
+from .per_frame_cache import (
+    CacheExpectation,
+    CacheStatus,
+    PoseParams,
+    load_cached_per_frame,
+    make_cache_reader,
+)
 from .segmentation_features import SegmentationFeatureGroup
 from .social_features import SocialFeatureGroup
 
@@ -45,12 +58,6 @@ FEATURE_VERSION = 21
 _FEATURE_MODULES = [BaseFeatureGroup, SocialFeatureGroup, SegmentationFeatureGroup]
 
 _EXTENDED_FEATURE_MODULES = [LandmarkFeatureGroup]
-
-_BASE_FILTERS: dict[str, dict[str, list[str]]] = {
-    "social": {"_all": SocialFeatureGroup.module_names()},
-    "segmentation": {"_all": SegmentationFeatureGroup.module_names()},
-    "static_objects": LandmarkFeatureGroup.feature_map,
-}
 
 
 def _migrate_legacy_cache_dir(directory: Path, source_file: str | Path) -> None:
@@ -118,45 +125,8 @@ def _float64_to_float32(arrays: dict[str, npt.NDArray[np.generic]]) -> None:
             arrays[name] = converted
 
 
-def _normalize_op_settings(settings: dict) -> dict:
-    """Normalize op_settings so all _BASE_FILTERS keys map to ``dict[str, bool]``.
-
-    project.json stores simple feature-group toggles (social, segmentation) as plain
-    booleans and compound settings (static_objects) as nested dicts.  Converting the
-    plain booleans to ``{"_all": value}`` at read time means downstream filter code
-    can always iterate uniformly without branching on the value type.
-    """
-    result = dict(settings)
-    for key in _BASE_FILTERS:
-        if key in result and not isinstance(result[key], dict):
-            result[key] = {"_all": result[key]}
-    return result
-
-
-_SOCIAL_MODULES = frozenset(SocialFeatureGroup.module_names())
-
-
 class _MissingSocialFeatures(Exception):
-    """A cached feature set lacks the social features this instance needs."""
-
-
-def _social_enabled(op_settings: dict | None) -> bool:
-    """Return whether ``op_settings`` ask for social features.
-
-    No settings, or settings without a ``social`` entry, mean every feature is
-    wanted, as before social features could be skipped.
-    """
-    if op_settings is None:
-        return True
-    value = op_settings.get("social", True)
-    if isinstance(value, dict):
-        return bool(value.get("_all", True))
-    return bool(value)
-
-
-def _has_social_columns(flat: Mapping[str, object]) -> bool:
-    """Return whether flat ``"module ..."`` feature keys include a social module."""
-    return any(key.split(" ", 1)[0] in _SOCIAL_MODULES for key in flat)
+    """Cached window features lack the social features this instance needs."""
 
 
 _WINDOW_FILTERS = {
@@ -220,7 +190,8 @@ class IdentityFeatures:
         self._converter_revision = pose_est.converter_revision
         self._identity = identity
         self._identity_mask = pose_est.identity_mask(identity)
-        self._op_settings = _normalize_op_settings(op_settings) if op_settings else None
+        self._op_settings = dict(op_settings) if op_settings else None
+        self._disabled_modules = disabled_modules(op_settings)
         self._distance_scale_factor = (
             pose_est.cm_per_pixel if (op_settings or {}).get("cm_units", False) else None
         )
@@ -244,7 +215,7 @@ class IdentityFeatures:
         # so they are not computed when the caller's settings leave them out. A
         # cache written without them is recomputed if they are needed later.
         self._compute_social_features = PoseCapability.SOCIAL in capabilities and (
-            _social_enabled(op_settings) or pose_est.num_identities > 1
+            social_enabled(op_settings) or pose_est.num_identities > 1
         )
         self._compute_segmentation_features = PoseCapability.SEGMENTATION in capabilities
 
@@ -282,7 +253,7 @@ class IdentityFeatures:
         # per frame features
         point_mask = pose_est.get_identity_point_mask(identity)
         self._keypoint_mask = {
-            "point_mask": {
+            POINT_MASK_MODULE: {
                 f"point_mask {keypoint.name}": point_mask[:, keypoint.value]
                 for keypoint in KeypointIndex
             }
@@ -328,71 +299,24 @@ class IdentityFeatures:
 
         self._reader: FeatureCacheReader | None = None
         if not force and detected is not None:
-            self._reader = self.__make_reader(detected)
+            self._reader = make_cache_reader(detected, FEATURE_VERSION, self.__pose_params)
 
-        # load or compute remaining per frame features
-        if force or self._identity_feature_dir is None or self._reader is None:
+        # load the per frame features from the cache if it has them, otherwise compute them.
+        # _reader is only set when there is a cache to read and force is off.
+        if self._reader is None or not self.__load_from_file(detected):
             self.__initialize_from_pose_estimation(pose_est)
-        else:
-            try:
-                # try to load from cache if it exists
-                self.__load_from_file()
-                if self._compute_social_features and not _has_social_columns(self._per_frame_flat):
-                    raise _MissingSocialFeatures
-                logger.debug(
-                    "Loaded per-frame features from cache for identity %d", self._identity
-                )
-            except (
-                OSError,
-                FeatureVersionException,
-                DistanceScaleException,
-                PoseHashException,
-                _MissingSocialFeatures,
-            ) as e:
-                # otherwise compute the per frame features and save
-                logger.info(
-                    "Cache miss for identity %d per-frame features (%s); recomputing",
-                    self._identity,
-                    type(e).__name__,
-                    exc_info=True,
-                )
-                # a cache that loaded but lacks social features left its features here
-                self._per_frame_flat = None
-                self.__initialize_from_pose_estimation(pose_est)
 
         # If _reader is still None after the load/compute step, per-frame features
         # were just written to disk for the first time.  Initialize the reader now
         # so that subsequent get_window_features() calls within this instance can
         # load from cache instead of always falling through to recompute.
         if self._reader is None and self._identity_feature_dir is not None:
-            self._reader = self.__make_reader(write_format)
+            self._reader = make_cache_reader(write_format, FEATURE_VERSION, self.__pose_params)
 
-    def __make_reader(self, fmt: CacheFormat) -> FeatureCacheReader:
-        """Instantiate a cache reader for the given format using this instance's validation params.
-
-        Args:
-            fmt: The cache format to read.
-
-        Returns:
-            A configured ``FeatureCacheReader`` for ``fmt``.
-        """
-        match fmt:
-            case CacheFormat.PARQUET:
-                return ParquetFeatureCacheReader(
-                    FEATURE_VERSION,
-                    self._pose_hash,
-                    self._distance_scale_factor,
-                    self._converter_revision,
-                )
-            case CacheFormat.HDF5:
-                return HDF5FeatureCacheReader(
-                    FEATURE_VERSION,
-                    self._pose_hash,
-                    self._distance_scale_factor,
-                    self._converter_revision,
-                )
-            case _:
-                raise NotImplementedError(f"Unsupported cache format: {fmt}")
+    @property
+    def __pose_params(self) -> PoseParams:
+        """The pose this instance's cache must have been computed from."""
+        return PoseParams(self._pose_hash, self._distance_scale_factor, self._converter_revision)
 
     def __initialize_from_pose_estimation(self, pose_est: PoseLike):
         """Compute per-frame features from a PoseLike object and cache them
@@ -416,24 +340,52 @@ class IdentityFeatures:
         if self._identity_feature_dir is not None:
             self.__save_per_frame()
 
-    def __load_from_file(self) -> None:
-        """Initialize from state previously saved in a cache file on disk.
+    def __load_from_file(self, cache_format: CacheFormat) -> bool:
+        """Initialize from per-frame features previously saved in the cache.
 
-        Raises:
-            OSError: If unable to open the cache file.
-            FeatureVersionException: If the cached feature version differs from
-                the current ``FEATURE_VERSION``.
-            PoseHashException: If the pose file contents changed since the
-                cache was written.
-            DistanceScaleException: If the distance scale factor differs from
-                the cached value.
+        Every cached feature is loaded, whatever the settings turn off, because window
+        features are computed from them; the ``get_*`` methods apply the settings.
+
+        Args:
+            cache_format: Storage format of the cache on disk.
+
+        Returns:
+            True if the features were loaded, False if they have to be computed.
         """
-        cache_data = self._reader.read_per_frame(self._identity_feature_dir)
-        self._frame_valid = cache_data.frame_valid
+        result = load_cached_per_frame(
+            self._identity_feature_dir,
+            CacheExpectation(
+                FEATURE_VERSION, self.__pose_params, require_social=self._compute_social_features
+            ),
+        )
+        if result.data is None:
+            logger.info(
+                "Cache miss for identity %d per-frame features (%s); recomputing",
+                self._identity,
+                result.reason,
+                exc_info=result.error,
+            )
+            # A Parquet cache without readable per-frame features is a total loss, its window
+            # files included. An HDF5 cache is one file, which recomputing overwrites.
+            if cache_format is CacheFormat.PARQUET and result.status in (
+                CacheStatus.MISSING,
+                CacheStatus.UNREADABLE,
+            ):
+                logger.warning(
+                    "Can't read per-frame features in %s (%s); deleting the cache",
+                    self._identity_feature_dir,
+                    result.error or result.reason,
+                )
+                clear_cache(self._identity_feature_dir)
+            return False
+
+        self._frame_valid = result.data.frame_valid
         assert len(self._frame_valid) == self._num_frames
         # Store the flat dict directly; skip unflatten here.
         # _per_frame is built lazily by get_per_frame() if the nested format is needed.
-        self._per_frame_flat = cache_data.features
+        self._per_frame_flat = result.data.features
+        logger.debug("Loaded per-frame features from cache for identity %d", self._identity)
+        return True
 
     def __save_per_frame(self) -> None:
         """Save per-frame features to the cache."""
@@ -524,7 +476,7 @@ class IdentityFeatures:
             ``__compute_window_features()``.
         """
         flat = self._reader.read_window(self._identity_feature_dir, window_size)
-        if self._compute_social_features and not _has_social_columns(flat):
+        if self._compute_social_features and not has_social_columns(flat):
             raise _MissingSocialFeatures
 
         # validate cache returned expected number of frames
@@ -648,17 +600,6 @@ class IdentityFeatures:
 
         return final_features
 
-    def _compute_base_filter_names(self) -> list[str]:
-        """Return the list of top-level module names to remove based on op_settings."""
-        names: list[str] = []
-        for setting_name, sub_settings in self._op_settings.items():
-            if setting_name not in _BASE_FILTERS:
-                continue
-            for sub_key, enabled in sub_settings.items():
-                if not enabled:
-                    names += _BASE_FILTERS[setting_name].get(sub_key, [])
-        return names
-
     def get_per_frame(self, labels: np.ndarray | None = None) -> PerFrameFeatureMap:
         """get per frame features
 
@@ -728,12 +669,10 @@ class IdentityFeatures:
             else:
                 flat = self._per_frame_flat
 
-            if self._op_settings is not None:
-                names_to_remove = self._compute_base_filter_names()
-                if names_to_remove:
-                    flat = {
-                        k: v for k, v in flat.items() if k.split(" ", 1)[0] not in names_to_remove
-                    }
+            if self._disabled_modules:
+                flat = {
+                    k: v for k, v in flat.items() if module_of(k) not in self._disabled_modules
+                }
             return flat
 
         return self.merge_per_frame_features(self.get_per_frame(labels))
@@ -787,8 +726,7 @@ class IdentityFeatures:
         Returns:
             filtered features
         """
-        names_to_remove = self._compute_base_filter_names()
-        return {k: v for k, v in features.items() if k not in names_to_remove}
+        return {k: v for k, v in features.items() if k not in self._disabled_modules}
 
     def _filter_window_features_by_op(self, features: WindowFeatureMap) -> WindowFeatureMap:
         """filter window features by the self._op_settings

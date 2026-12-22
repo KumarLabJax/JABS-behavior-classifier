@@ -14,23 +14,18 @@ import math
 import re
 import threading
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 import h5py
 import numpy as np
 import numpy.typing as npt
-import pyarrow as pa
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
-from jabs.core.enums import CacheFormat, ClassifierMode
+from jabs.core.enums import ClassifierMode
 from jabs.core.enums.cv_grouping import compile_grouping_regex, filename_group_key
-from jabs.core.exceptions import (
-    DistanceScaleException,
-    FeatureVersionException,
-    PoseHashException,
-)
+from jabs.core.types import PerFrameCacheData
 from jabs.core.utils.pose_files import (
     is_legacy_pose_file,
     is_unified_pose_file,
@@ -39,13 +34,14 @@ from jabs.core.utils.pose_files import (
 from jabs.core.utils.utilities import hash_file
 from jabs.core.utils.video_files import VIDEO_FILE_EXTENSIONS
 from jabs.feature_extraction import FEATURE_VERSION
-from jabs.feature_extraction.landmark_features.landmark_group import LandmarkFeatureGroup
-from jabs.feature_extraction.segmentation_features.segment_group import SegmentationFeatureGroup
-from jabs.feature_extraction.social_features.huddle_features import HuddleFeatures
-from jabs.feature_extraction.social_features.social_group import SocialFeatureGroup
-from jabs.io.feature_cache import detect_cache_format, inspect_identity_cache
-from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheReader
-from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader
+from jabs.feature_extraction.feature_settings import disabled_modules, social_enabled
+from jabs.feature_extraction.per_frame_cache import (
+    CacheExpectation,
+    CacheStatus,
+    PoseParams,
+    load_cached_per_frame,
+    per_frame_cache_stamp,
+)
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
@@ -67,22 +63,10 @@ STAT_SUFFIXES: tuple[str, ...] = (
     "half_delta",
 )
 
-_INTERNAL_META_PREFIXES: tuple[str, ...] = (
-    "_jabs_",
-    "point_mask",
-)
-
-_SOCIAL_PREFIXES: tuple[str, ...] = tuple(SocialFeatureGroup.module_names())
-
-_SEGMENTATION_PREFIXES: tuple[str, ...] = tuple(
-    dict.fromkeys([*SegmentationFeatureGroup.module_names(), HuddleFeatures.name()])
-)
-
 _DEFAULT_CAGE_RE = re.compile(r"(cage[_-]?\d+)", re.IGNORECASE)
 
 # In-memory LRU cache of loaded per-track feature matrices with strict byte budget:
-# key -> (cache_file_path, identity, mtime_ns, use_social, use_segmentation,
-#         disabled_landmarks, feat_ver, pose_hash, scale, converter_rev)
+# key -> (identity_dir, identity, per-frame cache stamp, disabled modules, cache expectation)
 _TRACK_ARRAY_CACHE: OrderedDict[
     tuple[Any, ...],
     tuple[np.ndarray, np.ndarray, list[str]],
@@ -184,17 +168,6 @@ def _resolve_cache_stem(video_name: str) -> str:
     return strip_known_video_suffix(base)
 
 
-def _disabled_landmark_prefixes(static_objects: dict[str, Any] | None) -> tuple[str, ...]:
-    """Return landmark feature prefixes explicitly disabled in behavior `static_objects` config."""
-    if not isinstance(static_objects, dict) or not static_objects:
-        return ()
-    disabled: list[str] = []
-    for obj_name, enabled in static_objects.items():
-        if not bool(enabled):
-            disabled.extend(LandmarkFeatureGroup.static_object_features(str(obj_name)))
-    return tuple(dict.fromkeys(sorted(disabled)))
-
-
 def clear_bout_extractor_cache() -> None:
     """Clear the in-memory track feature array cache, pose metadata caches, and video index."""
     global _TRACK_CACHE_BYTES
@@ -225,7 +198,7 @@ def invalidate_track_cache(
             for k in list(_TRACK_ARRAY_CACHE.keys())
             if (
                 stem is None
-                or Path(k[0]).parent.parent.name == stem
+                or Path(k[0]).parent.name == stem
                 or f"/{stem}/" in k[0].replace("\\", "/")
             )
             and (identity is None or k[1] == int(identity))
@@ -340,31 +313,7 @@ def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[st
     return defaults
 
 
-def _select_active_feature_columns(
-    all_columns: list[str],
-    *,
-    use_social: bool = True,
-    use_segmentation: bool = True,
-    disabled_landmark_prefixes: tuple[str, ...] = (),
-) -> list[str]:
-    """Filter per-frame feature columns according to behavior feature & static-object flags."""
-    selected: list[str] = []
-    for col in all_columns:
-        if any(col.startswith(p) for p in _INTERNAL_META_PREFIXES):
-            continue
-        if not use_social and any(col.startswith(p) for p in _SOCIAL_PREFIXES):
-            continue
-        if not use_segmentation and any(col.startswith(p) for p in _SEGMENTATION_PREFIXES):
-            continue
-        if disabled_landmark_prefixes and any(
-            col.startswith(p) for p in disabled_landmark_prefixes
-        ):
-            continue
-        selected.append(col)
-    return selected
-
-
-def uses_social_features(project: Project, beh_settings: dict[str, Any]) -> bool:
+def uses_social_features(project: Project, beh_settings: Mapping[str, Any]) -> bool:
     """Return whether BALE should use social feature columns for this behavior.
 
     Multi-class mode computes features with the project defaults rather than a
@@ -382,32 +331,23 @@ def uses_social_features(project: Project, beh_settings: dict[str, Any]) -> bool
     settings_manager = getattr(project, "settings_manager", None)
     if getattr(settings_manager, "classifier_mode", None) == ClassifierMode.MULTICLASS:
         return bool(project.get_project_defaults().get("social", True))
-    return bool(beh_settings.get("social", True))
+    return social_enabled(beh_settings)
 
 
-def requires_social_columns(project: Project, use_social: bool) -> bool:
+def requires_social_columns(project: Project, settings: Mapping[str, Any] | None) -> bool:
     """Return whether every track's cache must hold social columns for these settings.
 
-    When the project's pose files all support social features and BALE uses them,
-    a cache without social columns was written with social features turned off
-    (``IdentityFeatures`` skips them for one-mouse videos then) and is stale:
-    aligning it with caches that have them would zero-fill the columns.
-
-    Args:
-        project: Project whose caches are read.
-        use_social: Whether BALE uses social features (see `uses_social_features`).
-
-    Returns:
-        True if a cache without social columns must be treated as stale.
+    When the project's pose files all support social features and the behavior uses
+    them, a cache without social columns was written with social features turned off
+    (``IdentityFeatures`` skips them for one-mouse videos then) and is stale for this
+    behavior: aligning it with caches that have them would zero-fill the columns.
     """
     feature_manager = getattr(project, "feature_manager", None)
     # compared with ``is True`` so duck-typed stand-ins (e.g. mocks) never require it
-    return use_social and getattr(feature_manager, "can_use_social_features", False) is True
-
-
-def _has_social_column(columns: list[str]) -> bool:
-    """Return whether any column belongs to a social feature module."""
-    return any(col.startswith(p) for col in columns for p in _SOCIAL_PREFIXES)
+    return (
+        social_enabled(settings)
+        and getattr(feature_manager, "can_use_social_features", False) is True
+    )
 
 
 def _cache_get_track_array(
@@ -647,16 +587,23 @@ def _resolve_video_cache_params_batch(
     return params_by_video
 
 
+def _to_track_array(data: PerFrameCacheData) -> _TrackArray:
+    """Stack cached per-frame features into a float32 matrix, with 0 for missing values."""
+    columns = list(data.features)
+    X_track = np.empty((len(data.frame_valid), len(columns)), dtype=np.float32)
+    for j, values in enumerate(data.features.values()):
+        X_track[:, j] = values
+    np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return X_track, np.asarray(data.frame_valid) > 0, columns
+
+
 def _load_track_per_frame_array_with_status(
     project_dir: Path,
     video_name: str,
     identity: int,
     *,
-    use_social: bool = True,
-    use_segmentation: bool = True,
-    disabled_landmark_prefixes: tuple[str, ...] = (),
+    settings: Mapping[str, Any] | None = None,
     feature_dir: Path | None = None,
-    expected_feature_version: int = FEATURE_VERSION,
     expected_pose_hash: str | None = None,
     expected_distance_scale_factor: float | None = None,
     expected_converter_revision: int | None = None,
@@ -665,199 +612,54 @@ def _load_track_per_frame_array_with_status(
 ) -> _TrackLoadResult:
     """Load `(X_track, valid_mask, feature_names)` and status (`'ok'`, `'missing'`, or `'stale'`).
 
-    With ``require_social`` a cache that has no social columns is reported as stale
-    (see `requires_social_columns`).
+    `load_cached_per_frame` decides whether the cache can be used and which columns the
+    behavior `settings` keep. The `expected_*` pose parameters apply only with
+    ``validate_pose_params``; without it a cache computed from any pose is accepted. With
+    ``require_social`` a cache that has no social columns is reported as stale (see
+    `requires_social_columns`).
     """
     eff_feature_dir = (
         Path(feature_dir) if feature_dir is not None else (project_dir / "jabs" / "features")
     )
-    stem = _resolve_cache_stem(video_name)
-    identity_dir = eff_feature_dir / stem / str(identity)
-    if not identity_dir.is_dir():
-        return None, "missing"
-
-    fmt = detect_cache_format(identity_dir)
-    parquet_path = identity_dir / "per_frame.parquet"
-    meta_path = identity_dir / "metadata.json"
-    h5_path = identity_dir / "features.h5"
-
-    if fmt is None:
-        if parquet_path.is_file() or meta_path.is_file() or h5_path.is_file():
-            logger.warning(
-                "Incomplete or unvalidated feature cache files in %s; treating as stale/out-of-date",
-                identity_dir,
-            )
-            return None, "stale"
-        return None, "missing"
-
-    if validate_pose_params:
-        eff_pose_hash = expected_pose_hash
-        eff_scale = expected_distance_scale_factor
-        eff_conv_rev = expected_converter_revision
-    else:
-        info = inspect_identity_cache(identity_dir)
-        if info is None:
-            logger.warning(
-                "Missing or unreadable feature cache metadata for %s; skipping unvalidated cache",
-                identity_dir,
-            )
-            return None, "stale"
-        eff_pose_hash = expected_pose_hash if expected_pose_hash is not None else info.pose_hash
-        eff_scale = (
-            expected_distance_scale_factor
-            if expected_distance_scale_factor is not None
-            else info.distance_scale_factor
+    identity_dir = eff_feature_dir / _resolve_cache_stem(video_name) / str(identity)
+    pose = (
+        PoseParams(
+            str(expected_pose_hash or ""),
+            expected_distance_scale_factor,
+            expected_converter_revision,
         )
-        eff_conv_rev = (
-            expected_converter_revision
-            if expected_converter_revision is not None
-            else getattr(info, "converter_revision", None)
-        )
+        if validate_pose_params
+        else None
+    )
+    expected = CacheExpectation(FEATURE_VERSION, pose, require_social=require_social)
 
-    if fmt == CacheFormat.PARQUET:
-        if not parquet_path.is_file():
-            return None, "missing"
-        try:
-            reader = ParquetFeatureCacheReader(
-                expected_feature_version=int(expected_feature_version),
-                expected_pose_hash=str(eff_pose_hash or ""),
-                expected_distance_scale_factor=eff_scale,
-                expected_converter_revision=eff_conv_rev,
-            )
-            reader.read_metadata(identity_dir)
-        except (
-            FeatureVersionException,
-            PoseHashException,
-            DistanceScaleException,
-            OSError,
-            ValueError,
-            KeyError,
-        ):
-            logger.warning(
-                "Parquet feature cache validation failed for %s; treating as missing cache",
-                identity_dir,
-                exc_info=True,
-            )
-            return None, "stale"
-
-        mtime_ns = parquet_path.stat().st_mtime_ns
-        cache_key = (
-            str(parquet_path),
-            int(identity),
-            mtime_ns,
-            use_social,
-            use_segmentation,
-            disabled_landmark_prefixes,
-            int(expected_feature_version),
-            eff_pose_hash,
-            eff_scale,
-            eff_conv_rev,
-            require_social,
-        )
+    # A track in memory was validated against the same expectation when it was loaded, so
+    # it stays good for as long as the files it came from are unchanged.
+    stamp = per_frame_cache_stamp(identity_dir)
+    cache_key = (str(identity_dir), int(identity), stamp, disabled_modules(settings), expected)
+    if stamp is not None:
         cached = _cache_get_track_array(cache_key)
         if cached is not None:
             return cached, "ok"
 
-        try:
-            X_track, valid_mask, feat_cols = reader.read_per_frame_columns(
-                identity_dir,
-                lambda all_cols: _select_active_feature_columns(
-                    all_cols,
-                    use_social=use_social,
-                    use_segmentation=use_segmentation,
-                    disabled_landmark_prefixes=disabled_landmark_prefixes,
-                ),
-                use_threads=True,
-            )
-        except (OSError, ValueError, pa.ArrowException):
-            logger.warning(
-                "Parquet feature cache read failed for %s; treating as stale cache",
-                identity_dir,
-                exc_info=True,
-            )
-            return None, "stale"
-        if not feat_cols:
+    result = load_cached_per_frame(identity_dir, expected, settings, include_point_mask=False)
+    if result.data is None:
+        if result.status is CacheStatus.MISSING:
             return None, "missing"
-        if require_social and not _has_social_column(feat_cols):
-            return None, "stale"
-        np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-
-        result = (X_track, valid_mask, feat_cols)
-        _cache_put_track_array(cache_key, result)
-        return result, "ok"
-
-    if fmt == CacheFormat.HDF5:
-        if not h5_path.is_file():
-            return None, "missing"
-        mtime_ns = h5_path.stat().st_mtime_ns
-        cache_key = (
-            str(h5_path),
-            int(identity),
-            mtime_ns,
-            use_social,
-            use_segmentation,
-            disabled_landmark_prefixes,
-            int(expected_feature_version),
-            eff_pose_hash,
-            eff_scale,
-            eff_conv_rev,
-            require_social,
+        logger.warning(
+            "Feature cache in %s can't be used (%s); treating it as stale",
+            identity_dir,
+            result.reason,
+            exc_info=result.error,
         )
-        cached = _cache_get_track_array(cache_key)
-        if cached is not None:
-            return cached, "ok"
+        return None, "stale"
+    if not result.data.features:
+        return None, "missing"
 
-        try:
-            reader = HDF5FeatureCacheReader(
-                expected_feature_version=int(expected_feature_version),
-                expected_pose_hash=str(eff_pose_hash or ""),
-                expected_distance_scale_factor=eff_scale,
-                expected_converter_revision=eff_conv_rev,
-            )
-            pf_data = reader.read_per_frame(identity_dir)
-            raw_features = pf_data.features
-            valid_mask = np.asarray(pf_data.frame_valid, dtype=np.uint8) > 0
-        except (
-            # HDF5FeatureCacheReader raises KeyError/TypeError/AssertionError on corrupt attrs
-            # or mismatched dataset lengths (hdf5.py).
-            FeatureVersionException,
-            PoseHashException,
-            DistanceScaleException,
-            OSError,
-            ValueError,
-            KeyError,
-            TypeError,
-            AssertionError,
-        ):
-            logger.warning(
-                "HDF5FeatureCacheReader validation failed for %s; treating as missing cache",
-                identity_dir,
-                exc_info=True,
-            )
-            return None, "stale"
-
-        all_cols = sorted(raw_features.keys())
-        feat_cols = _select_active_feature_columns(
-            all_cols,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
-            disabled_landmark_prefixes=disabled_landmark_prefixes,
-        )
-        if not feat_cols:
-            return None, "missing"
-        if require_social and not _has_social_column(feat_cols):
-            return None, "stale"
-        first_arr = np.asarray(raw_features[feat_cols[0]])
-        n_rows = int(first_arr.shape[0])
-        X_track = np.empty((n_rows, len(feat_cols)), dtype=np.float32)
-        for j, col_name in enumerate(feat_cols):
-            arr = np.asarray(raw_features[col_name], dtype=np.float32).reshape(n_rows, -1)[:, 0]
-            X_track[:, j] = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-        result = (X_track, valid_mask, feat_cols)
-        _cache_put_track_array(cache_key, result)
-        return result, "ok"
-
-    return None, "missing"
+    track = _to_track_array(result.data)
+    if stamp is not None:
+        _cache_put_track_array(cache_key, track)
+    return track, "ok"
 
 
 def load_track_per_frame_array(
@@ -865,11 +667,8 @@ def load_track_per_frame_array(
     video_name: str,
     identity: int,
     *,
-    use_social: bool = True,
-    use_segmentation: bool = True,
-    disabled_landmark_prefixes: tuple[str, ...] = (),
+    settings: Mapping[str, Any] | None = None,
     feature_dir: Path | None = None,
-    expected_feature_version: int = FEATURE_VERSION,
     expected_pose_hash: str | None = None,
     expected_distance_scale_factor: float | None = None,
     expected_converter_revision: int | None = None,
@@ -878,20 +677,16 @@ def load_track_per_frame_array(
 ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
     """Load `(X_track, valid_mask, feature_names)` for one `(video, identity)` track.
 
-    Validates cache metadata via `ParquetFeatureCacheReader` / `HDF5FeatureCacheReader`
-    against `expected_feature_version` (`FEATURE_VERSION`) and pose parameters; stale,
-    corrupt, or unvalidated caches are treated as missing (`None`), as is a cache
-    without social columns when ``require_social`` is set.
+    A stale or unreadable cache is treated as missing (`None`), as is a cache without
+    social columns when ``require_social`` is set. See
+    `_load_track_per_frame_array_with_status`.
     """
     loaded, _ = _load_track_per_frame_array_with_status(
         project_dir,
         video_name,
         identity,
-        use_social=use_social,
-        use_segmentation=use_segmentation,
-        disabled_landmark_prefixes=disabled_landmark_prefixes,
+        settings=settings,
         feature_dir=feature_dir,
-        expected_feature_version=expected_feature_version,
         expected_pose_hash=expected_pose_hash,
         expected_distance_scale_factor=expected_distance_scale_factor,
         expected_converter_revision=expected_converter_revision,
@@ -1213,10 +1008,9 @@ def extract_bout_feature_matrix(
         else (project_dir / "jabs" / "features")
     )
     beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = uses_social_features(project, beh_settings)
-    require_social = requires_social_columns(project, use_social)
-    use_segmentation = bool(beh_settings.get("segmentation", True))
-    disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
+    # multi-class features use the project defaults for social (see uses_social_features)
+    beh_settings = {**beh_settings, "social": uses_social_features(project, beh_settings)}
+    require_social = requires_social_columns(project, beh_settings)
 
     by_track: dict[tuple[str, int], list[int]] = defaultdict(list)
     for idx, rec in enumerate(records):
@@ -1248,11 +1042,8 @@ def extract_bout_feature_matrix(
             project_dir,
             video_name,
             identity,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
-            disabled_landmark_prefixes=disabled_landmarks,
+            settings=beh_settings,
             feature_dir=feature_dir,
-            expected_feature_version=FEATURE_VERSION,
             expected_pose_hash=exp_pose_hash,
             expected_distance_scale_factor=exp_scale,
             expected_converter_revision=exp_conv_rev,
