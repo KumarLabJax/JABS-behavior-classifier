@@ -1238,8 +1238,9 @@ class Project:
             single_mouse: True when every video holds at most one mouse. Social
                 features then default to off even if the pose format supports
                 them: with one mouse they are constant (no other animal to
-                measure), so they add columns without adding information. They
-                can still be turned on per behavior.
+                measure), so they add columns without adding information. In
+                binary mode they can still be turned on per behavior; multi-class
+                mode always uses these defaults.
 
         Returns:
             Dictionary of default per-behavior settings.
