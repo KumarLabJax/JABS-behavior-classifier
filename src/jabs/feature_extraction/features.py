@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import TypeAlias
@@ -132,6 +133,32 @@ def _normalize_op_settings(settings: dict) -> dict:
     return result
 
 
+_SOCIAL_MODULES = frozenset(SocialFeatureGroup.module_names())
+
+
+class _MissingSocialFeatures(Exception):
+    """A cached feature set lacks the social features this instance needs."""
+
+
+def _social_enabled(op_settings: dict | None) -> bool:
+    """Return whether ``op_settings`` ask for social features.
+
+    No settings, or settings without a ``social`` entry, mean every feature is
+    wanted, as before social features could be skipped.
+    """
+    if op_settings is None:
+        return True
+    value = op_settings.get("social", True)
+    if isinstance(value, dict):
+        return bool(value.get("_all", True))
+    return bool(value)
+
+
+def _has_social_columns(flat: Mapping[str, object]) -> bool:
+    """Return whether flat ``"module ..."`` feature keys include a social module."""
+    return any(key.split(" ", 1)[0] in _SOCIAL_MODULES for key in flat)
+
+
 _WINDOW_FILTERS = {
     "window": list(Feature._window_operations.keys()),
     # note that fft_band features will contain a suffix for the band
@@ -213,7 +240,12 @@ class IdentityFeatures:
             self._identity_feature_dir = base / str(self._identity)
         self._cache_window = cache_window
         capabilities = pose_est.capabilities
-        self._compute_social_features = PoseCapability.SOCIAL in capabilities
+        # With one mouse, social features are constant (no other animal to measure),
+        # so they are not computed when the caller's settings leave them out. A
+        # cache written without them is recomputed if they are needed later.
+        self._compute_social_features = PoseCapability.SOCIAL in capabilities and (
+            _social_enabled(op_settings) or pose_est.num_identities > 1
+        )
         self._compute_segmentation_features = PoseCapability.SEGMENTATION in capabilities
 
         distance_scale = (
@@ -305,6 +337,8 @@ class IdentityFeatures:
             try:
                 # try to load from cache if it exists
                 self.__load_from_file()
+                if self._compute_social_features and not _has_social_columns(self._per_frame_flat):
+                    raise _MissingSocialFeatures
                 logger.debug(
                     "Loaded per-frame features from cache for identity %d", self._identity
                 )
@@ -313,6 +347,7 @@ class IdentityFeatures:
                 FeatureVersionException,
                 DistanceScaleException,
                 PoseHashException,
+                _MissingSocialFeatures,
             ) as e:
                 # otherwise compute the per frame features and save
                 logger.info(
@@ -321,6 +356,8 @@ class IdentityFeatures:
                     type(e).__name__,
                     exc_info=True,
                 )
+                # a cache that loaded but lacks social features left its features here
+                self._per_frame_flat = None
                 self.__initialize_from_pose_estimation(pose_est)
 
         # If _reader is still None after the load/compute step, per-frame features
@@ -479,12 +516,16 @@ class IdentityFeatures:
             FeatureVersionException: If the cached feature version differs.
             PoseHashException: If the pose file contents changed.
             DistanceScaleException: If the distance scale factor differs.
+            _MissingSocialFeatures: If social features are needed but the cache
+                was written without them.
 
         Returns:
             Window feature dict in the nested format produced by
             ``__compute_window_features()``.
         """
         flat = self._reader.read_window(self._identity_feature_dir, window_size)
+        if self._compute_social_features and not _has_social_columns(flat):
+            raise _MissingSocialFeatures
 
         # validate cache returned expected number of frames
         if flat:
@@ -565,6 +606,7 @@ class IdentityFeatures:
                 FeatureVersionException,
                 DistanceScaleException,
                 PoseHashException,
+                _MissingSocialFeatures,
             ) as e:
                 # no cached window features for this window size, the cached
                 # feature version is not compatible, or the pose file changed.
