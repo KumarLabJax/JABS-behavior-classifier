@@ -9,6 +9,7 @@ import pytest
 
 from jabs.feature_extraction.segmentation_features.moment_cache import (
     MomentInfo,
+    _shift_raw_moment_columns,
     _shift_raw_moments,
 )
 
@@ -167,3 +168,50 @@ def test_normalized_moments_are_invariant_to_pixel_scale(seg_data: dict) -> None
             atol=1e-9,
             equal_nan=True,
         )
+
+
+def test_shift_raw_moment_columns_matches_per_frame_shift() -> None:
+    """Shifting all frames at once gives exactly the per-frame result for pixel offsets."""
+    rng = np.random.default_rng(0)
+    keys = list(cv2.moments(np.empty(0)))
+    frames = [cv2.moments((rng.random((20, 30)) > 0.5).astype(np.uint8)) for _ in range(50)]
+    origins = rng.integers(0, 2000, size=(50, 2)).astype(np.float64)
+    moments = np.array([[m[k] for k in keys] for m in frames])
+
+    shifted = _shift_raw_moment_columns(moments, keys, origins)
+
+    for row, (m, (x0, y0)) in enumerate(zip(frames, origins, strict=True)):
+        expected = _shift_raw_moments(m, float(x0), float(y0))
+        np.testing.assert_array_equal(shifted[row], [expected[k] for k in keys])
+
+
+def _previous_moments(contour_list: list[npt.NDArray[np.int32]]) -> dict[str, float]:
+    """MomentInfo's per-frame moment calculation before moments were shifted in batch."""
+    points = np.concatenate(contour_list).reshape(-1, 2)
+    x0, y0 = points.min(axis=0)
+    width, height = points.max(axis=0) - (x0, y0) + 1
+    render = np.zeros((int(height), int(width), 1), dtype=np.uint8)
+    cv2.drawContours(render, contour_list, -1, [1], -1, offset=(-int(x0), -int(y0)))
+    return _shift_raw_moments(cv2.moments(render), float(x0), float(y0))
+
+
+@pytest.mark.parametrize("pixel_scale", [1.0, np.float32(0.07928075)], ids=["pixel", "cm"])
+def test_moment_info_matches_previous_implementation_exactly(
+    seg_data: dict, pixel_scale: float
+) -> None:
+    """Batching the moment shift changes no stored value, so features need no new version."""
+    info = MomentInfo(seg_data["pose_est_v6"], 1, pixel_scale)
+    keys = list(cv2.moments(np.empty(0)))
+    scale = MomentInfo._moment_scale_factors(pixel_scale, [info.get_pixel_power(k) for k in keys])
+
+    checked = 0
+    for frame in range(info._moments.shape[0]):
+        contours = info.get_trimmed_contours(frame)
+        if len(contours) == 0:
+            assert np.all(np.isnan(info._moments[frame]))
+            continue
+        moments = _previous_moments(contours)
+        expected = np.array([moments[k] for k in keys], dtype=scale.dtype) * scale
+        np.testing.assert_array_equal(info._moments[frame], expected.astype(np.float32))
+        checked += 1
+    assert checked > 0
