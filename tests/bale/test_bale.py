@@ -72,6 +72,7 @@ from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils.utilities import hash_file
 from jabs.feature_extraction import FEATURE_VERSION
+from jabs.feature_extraction.social_features import SocialFeatureGroup
 from jabs.io.annotations import LocalAnnotationStore
 from jabs.io.internal.pose_file import (
     Component,
@@ -5153,3 +5154,47 @@ def test_extract_bout_feature_matrix_midflight_cancel(
     assert cancelled["flag"] is True
     assert len(fm.records) == 0
     assert fm.X_bout.shape == (0, 0)
+
+
+def test_require_social_treats_a_cache_without_social_columns_as_stale(tmp_path: Path) -> None:
+    """A cache written with social features off is stale for a behavior that uses them."""
+    social_col = f"{SocialFeatureGroup.module_names()[0]} closest distance"
+    without_social = pd.DataFrame({"pairwise_distances NOSE-BASE_NECK": np.arange(5.0)})
+    with_social = without_social.assign(**{social_col: np.ones(5)})
+    feature_dir = tmp_path / "features"
+    _write_synthetic_parquet_cache(feature_dir / "a" / "0", without_social)
+    _write_synthetic_parquet_cache(feature_dir / "b" / "0", with_social)
+    common = {
+        "feature_dir": feature_dir,
+        "expected_pose_hash": "synth_pose_hash",
+        "validate_pose_params": True,
+    }
+
+    loaded, status = be._load_track_per_frame_array_with_status(
+        tmp_path, "a.mp4", 0, require_social=True, **common
+    )
+    assert loaded is None
+    assert status == "stale"
+
+    loaded, status = be._load_track_per_frame_array_with_status(
+        tmp_path, "b.mp4", 0, require_social=True, **common
+    )
+    assert status == "ok"
+    assert social_col in loaded[2]
+
+    # without the requirement the cache without social columns still loads
+    loaded, status = be._load_track_per_frame_array_with_status(tmp_path, "a.mp4", 0, **common)
+    assert status == "ok"
+
+
+@pytest.mark.parametrize(
+    ("use_social", "can_use_social", "expected"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["social_on", "social_off", "not_supported"],
+)
+def test_requires_social_columns(use_social: bool, can_use_social: bool, expected: bool) -> None:
+    """Social columns are required only when the behavior uses them and every video supports them."""
+    project = SimpleNamespace(
+        feature_manager=SimpleNamespace(can_use_social_features=can_use_social)
+    )
+    assert be.requires_social_columns(project, use_social) is expected

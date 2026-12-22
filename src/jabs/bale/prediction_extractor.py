@@ -508,6 +508,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
         collect_labeled_bout_records,
         expected_cache_params_for_video,
         load_track_per_frame_array,
+        requires_social_columns,
     )
 
     project_dir = Path(project.project_paths.project_dir)
@@ -515,6 +516,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
     active_beh = behavior or (behavior_names[0] if behavior_names else "")
     beh_settings = resolve_behavior_settings(project, behavior)
     use_social = bool(beh_settings.get("social", True))
+    require_social = requires_social_columns(project, use_social)
     use_segmentation = bool(beh_settings.get("segmentation", True))
 
     labeled_bouts = collect_labeled_bout_records(
@@ -551,6 +553,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
             expected_distance_scale_factor=exp_scale,
             expected_converter_revision=exp_conv_rev,
             validate_pose_params=has_pose,
+            require_social=require_social,
         )
         if loaded is None:
             continue

@@ -364,6 +364,24 @@ def _select_active_feature_columns(
     return selected
 
 
+def requires_social_columns(project: Project, use_social: bool) -> bool:
+    """Return whether every track's cache must hold social columns for these settings.
+
+    When the project's pose files all support social features and the behavior uses
+    them, a cache without social columns was written with social features turned off
+    (``IdentityFeatures`` skips them for one-mouse videos then) and is stale for this
+    behavior: aligning it with caches that have them would zero-fill the columns.
+    """
+    feature_manager = getattr(project, "feature_manager", None)
+    # compared with ``is True`` so duck-typed stand-ins (e.g. mocks) never require it
+    return use_social and getattr(feature_manager, "can_use_social_features", False) is True
+
+
+def _has_social_column(columns: list[str]) -> bool:
+    """Return whether any column belongs to a social feature module."""
+    return any(col.startswith(p) for col in columns for p in _SOCIAL_PREFIXES)
+
+
 def _cache_get_track_array(
     cache_key: tuple[Any, ...],
 ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
@@ -615,8 +633,13 @@ def _load_track_per_frame_array_with_status(
     expected_distance_scale_factor: float | None = None,
     expected_converter_revision: int | None = None,
     validate_pose_params: bool = False,
+    require_social: bool = False,
 ) -> _TrackLoadResult:
-    """Load `(X_track, valid_mask, feature_names)` and status (`'ok'`, `'missing'`, or `'stale'`)."""
+    """Load `(X_track, valid_mask, feature_names)` and status (`'ok'`, `'missing'`, or `'stale'`).
+
+    With ``require_social`` a cache that has no social columns is reported as stale
+    (see `requires_social_columns`).
+    """
     eff_feature_dir = (
         Path(feature_dir) if feature_dir is not None else (project_dir / "jabs" / "features")
     )
@@ -701,6 +724,7 @@ def _load_track_per_frame_array_with_status(
             eff_pose_hash,
             eff_scale,
             eff_conv_rev,
+            require_social,
         )
         cached = _cache_get_track_array(cache_key)
         if cached is not None:
@@ -726,6 +750,8 @@ def _load_track_per_frame_array_with_status(
             return None, "stale"
         if not feat_cols:
             return None, "missing"
+        if require_social and not _has_social_column(feat_cols):
+            return None, "stale"
         np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
         result = (X_track, valid_mask, feat_cols)
@@ -747,6 +773,7 @@ def _load_track_per_frame_array_with_status(
             eff_pose_hash,
             eff_scale,
             eff_conv_rev,
+            require_social,
         )
         cached = _cache_get_track_array(cache_key)
         if cached is not None:
@@ -790,6 +817,8 @@ def _load_track_per_frame_array_with_status(
         )
         if not feat_cols:
             return None, "missing"
+        if require_social and not _has_social_column(feat_cols):
+            return None, "stale"
         first_arr = np.asarray(raw_features[feat_cols[0]])
         n_rows = int(first_arr.shape[0])
         X_track = np.empty((n_rows, len(feat_cols)), dtype=np.float32)
@@ -817,12 +846,14 @@ def load_track_per_frame_array(
     expected_distance_scale_factor: float | None = None,
     expected_converter_revision: int | None = None,
     validate_pose_params: bool = False,
+    require_social: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, list[str]] | None:
     """Load `(X_track, valid_mask, feature_names)` for one `(video, identity)` track.
 
     Validates cache metadata via `ParquetFeatureCacheReader` / `HDF5FeatureCacheReader`
     against `expected_feature_version` (`FEATURE_VERSION`) and pose parameters; stale,
-    corrupt, or unvalidated caches are treated as missing (`None`).
+    corrupt, or unvalidated caches are treated as missing (`None`), as is a cache
+    without social columns when ``require_social`` is set.
     """
     loaded, _ = _load_track_per_frame_array_with_status(
         project_dir,
@@ -837,6 +868,7 @@ def load_track_per_frame_array(
         expected_distance_scale_factor=expected_distance_scale_factor,
         expected_converter_revision=expected_converter_revision,
         validate_pose_params=validate_pose_params,
+        require_social=require_social,
     )
     return loaded
 
@@ -1154,6 +1186,7 @@ def extract_bout_feature_matrix(
     )
     beh_settings = resolve_behavior_settings(project, behavior)
     use_social = bool(beh_settings.get("social", True))
+    require_social = requires_social_columns(project, use_social)
     use_segmentation = bool(beh_settings.get("segmentation", True))
     disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
 
@@ -1196,6 +1229,7 @@ def extract_bout_feature_matrix(
             expected_distance_scale_factor=exp_scale,
             expected_converter_revision=exp_conv_rev,
             validate_pose_params=has_pose,
+            require_social=require_social,
         )
 
     def _record_result(result: _TrackLoadResult, rec_indices: list[int]) -> None:
