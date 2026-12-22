@@ -1180,6 +1180,7 @@ class Project:
             self._feature_manager.capabilities,
             self._feature_manager.static_objects,
             self._feature_manager.distance_unit,
+            single_mouse=self._feature_manager.single_mouse,
         )
 
     def _save_project_defaults(self) -> None:
@@ -1223,6 +1224,8 @@ class Project:
         capabilities: AbstractSet[PoseCapability],
         static_objects: AbstractSet[str] | None = None,
         distance_unit: ProjectDistanceUnit = ProjectDistanceUnit.PIXEL,
+        *,
+        single_mouse: bool = False,
     ) -> dict:
         """Obtain default per-behavior settings for a set of pose capabilities.
 
@@ -1232,6 +1235,11 @@ class Project:
             static_objects: Names of the static objects available; each landmark
                 object is enabled when it is among them.
             distance_unit: Distance unit for the settings.
+            single_mouse: True when every video holds at most one mouse. Social
+                features then default to off even if the pose format supports
+                them: with one mouse they are constant (no other animal to
+                measure), so they add columns without adding information. They
+                can still be turned on per behavior.
 
         Returns:
             Dictionary of default per-behavior settings.
@@ -1242,7 +1250,7 @@ class Project:
         return {
             "cm_units": distance_unit == ProjectDistanceUnit.CM,
             "window_size": fe.DEFAULT_WINDOW_SIZE,
-            "social": PoseCapability.SOCIAL in capabilities,
+            "social": PoseCapability.SOCIAL in capabilities and not single_mouse,
             "static_objects": {
                 obj: obj in static_objects
                 for obj in fe.landmark_features.LandmarkFeatureGroup.feature_map
