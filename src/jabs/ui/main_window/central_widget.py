@@ -2923,7 +2923,7 @@ class CentralWidget(QtWidgets.QWidget):
         behavior: str | None = None,
         *,
         select_span: bool = True,
-    ) -> None:
+    ) -> bool:
         """Load ``video_name``, activate ``identity``, seek to ``start_frame``, and highlight the bout.
 
         Args:
@@ -2934,9 +2934,12 @@ class CentralWidget(QtWidgets.QWidget):
             behavior: Optional behavior name to activate in the controls.
             select_span: When True and ``end_frame`` is provided, highlight ``[start_frame, end_frame]``
                 on the timeline so the user can edit or relabel immediately.
+
+        Returns:
+            True if the video was opened (or already loaded) and sought, False on early return or error.
         """
         if self._project is None:
-            return
+            return False
 
         if self._player_widget.is_playing_or_pending:
             self._player_widget.stop()
@@ -2949,7 +2952,7 @@ class CentralWidget(QtWidgets.QWidget):
                 message=f"{video_basename} cannot be opened because its pose file is unusable.",
                 details=self._project.unusable_videos.get(video_basename, ""),
             )
-            return
+            return False
 
         video_to_load = self._project.video_manager.video_path(video_basename)
         if video_to_load != self._loaded_video:
@@ -2963,7 +2966,7 @@ class CentralWidget(QtWidgets.QWidget):
                     message=f"Unable to open the pose file for {video_basename}.",
                     details=e.reason,
                 )
-                return
+                return False
             except OSError as e:
                 logger.error("Unable to load video %s: %s", video_basename, e, exc_info=True)
                 MessageDialog.error(
@@ -2971,7 +2974,7 @@ class CentralWidget(QtWidgets.QWidget):
                     title="Unable to Load Video",
                     message=f"Unable to load {video_basename}: {e}",
                 )
-                return
+                return False
 
         if (
             behavior is not None
@@ -3018,6 +3021,7 @@ class CentralWidget(QtWidgets.QWidget):
                 end_frame=max(clamped_start, hit_end),
             )
         )
+        return True
 
     def play_bout_clip(
         self,
@@ -3027,7 +3031,7 @@ class CentralWidget(QtWidgets.QWidget):
         end_frame: int,
         behavior: str | None = None,
         context_frames: int = 10,
-    ) -> None:
+    ) -> bool:
         """Toggle bounded clip playback around ``[start_frame, end_frame]`` in the main player.
 
         If playback is currently active (or queued), stops it; otherwise seeks to the
@@ -3040,29 +3044,36 @@ class CentralWidget(QtWidgets.QWidget):
             end_frame: Inclusive last frame of the bout.
             behavior: Optional behavior name to activate.
             context_frames: Number of context frames to include before and after the bout.
+
+        Returns:
+            True if bounded clip playback started, False when stopping playback, if seeking failed,
+            or when the video does not contain a playable frame range.
         """
         if self._project is None:
-            return
+            return False
 
         if self._player_widget.is_playing_or_pending:
             self._player_widget.stop()
-            return
+            return False
 
-        self.seek_to_bout(
+        if not self.seek_to_bout(
             video_name,
             identity,
             start_frame,
             end_frame,
             behavior=behavior,
             select_span=True,
-        )
+        ):
+            return False
         num_frames = self._player_widget.num_frames
         if num_frames <= 1:
-            return
+            return False
         play_start = max(0, int(start_frame) - max(0, int(context_frames)))
         play_end = min(num_frames - 1, int(end_frame) + max(0, int(context_frames)))
         if play_end > play_start:
             self._player_widget.play_range(play_start, play_end)
+            return True
+        return False
 
     def seek_to_frame_only(self, frame_idx: int) -> None:
         """Seek the main video player to ``frame_idx`` without changing timeline selection.
