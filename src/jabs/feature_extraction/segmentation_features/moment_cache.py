@@ -38,6 +38,45 @@ def _shift_raw_moments(moments: dict[str, float], x0: float, y0: float) -> dict[
     return shifted
 
 
+def _shift_raw_moment_columns(
+    moments: npt.NDArray[np.float64],
+    keys: list[str],
+    origins: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    """Translate the raw moments of many frames back to (0, 0) at once.
+
+    The array form of :func:`_shift_raw_moments`: row ``f`` of ``moments`` holds
+    one frame's moments (columns named by ``keys``) for an image whose (0, 0) pixel
+    is at ``origins[f]``. It evaluates the same expansion with the same terms in the
+    same order, so for integer origins (pixel offsets) the results are identical.
+
+    Args:
+        moments: Moments, shape ``(n_frames, len(keys))``.
+        keys: cv2.moments key of each column.
+        origins: ``(x0, y0)`` of each frame's image origin, shape ``(n_frames, 2)``.
+
+    Returns:
+        Copy of ``moments`` with the raw moment columns relative to (0, 0).
+    """
+    x0, y0 = origins[:, 0], origins[:, 1]
+    column = {key: i for i, key in enumerate(keys)}
+    shifted = moments.copy()
+    for key in _RAW_MOMENT_KEYS:
+        p, q = int(key[1]), int(key[2])
+        total = np.zeros(len(moments))
+        for i in range(p + 1):
+            for j in range(q + 1):
+                total += (
+                    comb(p, i)
+                    * comb(q, j)
+                    * x0 ** (p - i)
+                    * y0 ** (q - j)
+                    * moments[:, column[f"m{i}{j}"]]
+                )
+        shifted[:, column[key]] = total
+    return shifted
+
+
 class MomentInfo:
     """Cached per-frame OpenCV image moments and contours for a single identity.
 
@@ -76,16 +115,19 @@ class MomentInfo:
                 self._seg_data.append(contours)
                 self._seg_flags.append(flags)
 
+        # Moments are computed for each frame's bounding-box image, then translated
+        # back to frame coordinates for all frames at once: per frame, the
+        # translation in Python cost more than rendering and measuring the contours.
+        local = np.full((self._poses.num_frames, len(self._moment_keys)), np.nan)
+        origins = np.zeros((self._poses.num_frames, 2))
         for frame, contours in enumerate(self._seg_data):
             # No segmentation data was present, skip calculating moments
             if len(contours) < 1:
-                self._moments[frame, :] = np.nan
                 continue
-            moments = self.calculate_moments(contours)
-            self._moments[frame, :] = (
-                np.array([moments[key] for key in self._moment_keys], dtype=moment_scale.dtype)
-                * moment_scale
-            )
+            moments, origins[frame] = self._local_moments(contours)
+            local[frame] = [moments[key] for key in self._moment_keys]
+        shifted = _shift_raw_moment_columns(local, self._moment_keys, origins)
+        self._moments[:] = shifted.astype(moment_scale.dtype) * moment_scale
 
     @staticmethod
     def _moment_scale_factors(pixel_scale: float, powers: list[int]) -> npt.NDArray[np.floating]:
@@ -234,10 +276,25 @@ class MomentInfo:
         Returns:
             dict of cv2.moments image moments, in frame pixel coordinates
         """
-        points = np.concatenate(contour_list).reshape(-1, 2)
-        x0, y0 = points.min(axis=0)
-        width, height = points.max(axis=0) - (x0, y0) + 1
+        moments, (x0, y0) = MomentInfo._local_moments(contour_list)
+        return _shift_raw_moments(moments, x0, y0)
+
+    @staticmethod
+    def _local_moments(
+        contour_list: list[npt.NDArray[np.int32]],
+    ) -> tuple[dict[str, float], tuple[float, float]]:
+        """Render contours into their bounding-box image and return its moments.
+
+        Args:
+            contour_list: Non-empty list of ``(L, 2)`` int32 contours.
+
+        Returns:
+            cv2.moments of the image, whose (0, 0) pixel is the bounding box's
+            top-left corner, and that corner's ``(x0, y0)`` frame coordinates.
+        """
+        points = contour_list[0] if len(contour_list) == 1 else np.concatenate(contour_list)
+        x0, y0, width, height = cv2.boundingRect(points.reshape(-1, 2))
         # Render the contours, translated so the bounding box starts at (0, 0)
-        render = np.zeros((int(height), int(width), 1), dtype=np.uint8)
-        _ = cv2.drawContours(render, contour_list, -1, [1], -1, offset=(-int(x0), -int(y0)))
-        return _shift_raw_moments(cv2.moments(render), float(x0), float(y0))
+        render = np.zeros((height, width, 1), dtype=np.uint8)
+        _ = cv2.drawContours(render, contour_list, -1, [1], -1, offset=(-x0, -y0))
+        return cv2.moments(render), (float(x0), float(y0))

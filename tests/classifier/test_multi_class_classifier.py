@@ -479,6 +479,8 @@ class TestTrain:
         )
         predictions = clf.predict(combined_features)
         assert predictions.shape == (len(combined_features),)
+        if classifier_type == ClassifierType.XGBOOST:
+            assert clf._classifier.get_booster().feature_names == clf.feature_names
 
     def test_train_with_symmetric_augmentation(self, two_behavior_labels):
         """Training with symmetric_behavior does not raise."""

@@ -207,6 +207,11 @@ This installs:
 - Development utilities (matplotlib for script to update keypoint legend for user guide)
 - Pre-commit hooks package
 
+It does **not** install the optional extras (`nwb`, `mlflow`, `extra-classifiers`) or
+the `jabs-vision` package, which is a workspace member but not a dependency of the root
+project. That is enough to run JABS and the main `tests/` suite, but not every package
+suite - see [Optional Dependencies and the Test Environment](#optional-dependencies-and-the-test-environment).
+
 4. **Install pre-commit hooks:**
 
 ```bash
@@ -1189,6 +1194,42 @@ pytest packages/jabs-io/tests
 pytest packages/jabs-behavior/tests
 pytest packages/jabs-vision/tests
 ```
+
+### Optional Dependencies and the Test Environment
+
+A plain `uv sync` installs neither the optional extras (`nwb`, `mlflow`,
+`extra-classifiers`) nor `jabs-vision`, which is a workspace member but not a root
+dependency. The main `tests/` suite runs fine that way, but some package suites do not.
+To get the environment CI uses, run the same command CI runs
+(see `.github/workflows/_run-tests-action.yml`):
+
+```bash
+uv sync --all-packages --all-extras --all-groups
+```
+
+Without it, these suites are partially or wholly unrunnable locally even though they
+pass in CI:
+
+| Suite | Plain `uv sync` | Needs |
+|---|---|---|
+| `packages/jabs-io/tests` | the NWB test modules skip; the rest pass | `--extra nwb` for the NWB tests |
+| `packages/jabs-vision/tests` | every test module errors at collection | `--all-packages` (installs `jabs.vision` and torch) |
+| `tests/scripts/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
+
+A collection error is the one to watch for: pytest aborts the **entire** directory run
+when a module fails to import, so a single missing extra takes every other test in that
+package with it. If `pytest packages/jabs-vision/tests` reports
+`ModuleNotFoundError: No module named 'jabs.vision'`, the environment is incomplete -
+the tests are not broken.
+
+#### Guard Optional Imports in Tests
+
+For the same reason, a new test module that imports an optional dependency must guard
+it. Use `pytest.importorskip("<module>")` before the guarded imports (see
+`packages/jabs-io/tests/internal/pose/test_nwb.py` for the pattern) and add an `E402`
+per-file ignore in `ruff.toml` for the imports that have to follow it. Qt imports in UI
+tests use the existing `try`/`except ImportError` plus `pytest.mark.skipif` pattern
+instead; keep non-Qt imports out of those blocks.
 
 ### Writing Tests
 

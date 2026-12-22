@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 from jabs.behavior_search import SearchHit
 
 from ...colors import BINARY_LABEL_COLOR_LUT, POSITION_MARKER_COLOR
+from .annotation_marks import AnnotationMark, draw_overview_annotation_marks
 from .timeline_util import DETAIL_WINDOW_SIZE, diamond_at, overview_x_to_frame, window_frame_count
 
 
@@ -155,6 +156,7 @@ class LabelOverviewBar(QWidget):
         self._color_lut: npt.NDArray[np.uint8] = self.COLOR_LUT
 
         self._search_results: list[SearchHit] = []
+        self._annotations: list[AnnotationMark] = []
 
         self._float_bin_size: float = 0.0
         self._pixmap: QPixmap | None = None
@@ -252,6 +254,16 @@ class LabelOverviewBar(QWidget):
         # Draw the label bar (fills the full widget width)
         qp.drawPixmap(0, 0, self._pixmap)
 
+        if self._annotations:
+            draw_overview_annotation_marks(
+                qp,
+                self._annotations,
+                self._num_frames,
+                widget_width,
+                y=0,
+                height=self._bar_padding,
+            )
+
         qp.setPen(QPen(Qt.GlobalColor.green, 1, Qt.PenStyle.SolidLine))
         qp.setBrush(QBrush(Qt.GlobalColor.green, Qt.BrushStyle.SolidPattern))
         center_y = self.size().height() // 2
@@ -306,6 +318,15 @@ class LabelOverviewBar(QWidget):
         """
         self._search_results = search_results
 
+    def set_annotations(self, marks: list[AnnotationMark]) -> None:
+        """Set timeline annotation marks to draw along the overview bar's top padding.
+
+        Args:
+            marks: Normalized :class:`AnnotationMark` entries for this track.
+        """
+        self._annotations = list(marks)
+        self.update()
+
     @Slot(int)
     def set_current_frame(self, current_frame: int) -> None:
         """Set the current frame to highlight in the timeline.
@@ -341,6 +362,7 @@ class LabelOverviewBar(QWidget):
         Clears any loaded labels and recalculates the scale, preparing the widget for new data.
         """
         self._labels = None
+        self._annotations = []
         self._color_lut = self.COLOR_LUT
         self._pixmap = None
         self._update_scale()

@@ -168,6 +168,26 @@ def test_one_mouse_video_keeps_social_features_on(tmp_path: Path, single_mouse_v
     assert project.get_project_defaults()["social"] is True
 
 
+def test_all_single_mouse_project_defaults_social_off(tmp_path: Path, single_mouse_v4) -> None:
+    """A project whose videos all hold one mouse defaults social features off in project.json.
+
+    The pose format still supports social features, so they can be turned on per behavior.
+    """
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    for name in ("a", "b"):
+        single_mouse_v4(project_dir / f"{name}_pose_est_v4.h5")
+        (project_dir / f"{name}.avi").touch()
+
+    project = _open(project_dir)
+
+    assert project.feature_manager.single_mouse
+    assert project.feature_manager.can_use_social_features
+    assert project.get_project_defaults()["social"] is False
+    saved = json.loads((project_dir / "jabs" / "project.json").read_text())
+    assert saved["defaults"]["social"] is False
+
+
 def test_scan_cache_from_the_identity_count_rule_is_ignored(
     tmp_path: Path, single_mouse_v4
 ) -> None:

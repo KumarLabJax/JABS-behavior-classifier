@@ -18,7 +18,9 @@ The label **Behavior** button will mark the selected interval of frames as showi
 
 ## Timeline Annotations
 
-Timeline annotations mark frame intervals that are not tied to a behavior label. They are never used for training and can apply to the entire video or to a specific animal (via an identity). Each annotation includes a short tag, an optional description, and a display color. Tags appear as overlays in the video and can be searched (with search hits highlighted in the label timeline), making it easy to flag edge cases, highlight areas of disagreement for review, or note uncertainty and poor pose quality.
+Timeline annotations mark frame intervals that are not tied to a behavior label. They are never used for training and can apply to the entire video or to a specific animal (via an identity). Each annotation includes a short tag, an optional description (which can include inline `#hashtags`), and a display color.
+
+Animal-specific annotations appear as colored marks along the top edge of that animal's manual label track (with 1-second ticks along the bottom edge), and whole-video annotations appear in a compact strip above the frame ruler that stays visible even in Predictions-only view. Clicking any mark on the timeline or tag overlay on the video opens the **Annotation Details** dialog, where you can edit or delete the annotation or click any `#hashtag` link to search for matching annotations across the project.
 
 ### Where They're Stored
 

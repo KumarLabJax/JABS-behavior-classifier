@@ -42,6 +42,7 @@ def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespa
         _project=SimpleNamespace(save_annotations=MagicMock()),
         _pose_est=SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}"),
         _labels=SimpleNamespace(timeline_annotations=annotations),
+        _jabs_timeline=SimpleNamespace(set_timeline_annotations=MagicMock()),
         _player_widget=SimpleNamespace(update=MagicMock()),
     )
 

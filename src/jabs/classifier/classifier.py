@@ -234,7 +234,7 @@ class Classifier(BaseClassifier):
         cleaned_features = self._clean_features(features)
         with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            self._classifier = classifier.fit(cleaned_features, labels)
+            self._classifier = self._fit_estimator(classifier, cleaned_features, labels)
 
         self._feature_version = feature_version
         self.reset_persistence_identity()
@@ -255,7 +255,9 @@ class Classifier(BaseClassifier):
         cleaned_features = self._get_features_to_classify(self._clean_features(features))
         with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            result = self._classifier.predict(cleaned_features, **self._predict_kwargs())
+            result = self._classifier.predict(
+                self._estimator_input(cleaned_features), **self._predict_kwargs()
+            )
 
         if frame_indexes is not None:
             result_adjusted = np.full(result.shape, -1, dtype=np.int8)
@@ -280,7 +282,9 @@ class Classifier(BaseClassifier):
         cleaned_features = self._get_features_to_classify(self._clean_features(features))
         with warnings.catch_warnings(), self._openmp_thread_limit():
             warnings.simplefilter("ignore", category=FutureWarning)
-            result = self._classifier.predict_proba(cleaned_features, **self._predict_kwargs())
+            result = self._classifier.predict_proba(
+                self._estimator_input(cleaned_features), **self._predict_kwargs()
+            )
 
         if frame_indexes is not None:
             result_adjusted = np.full(result.shape, 0, dtype=np.float32)

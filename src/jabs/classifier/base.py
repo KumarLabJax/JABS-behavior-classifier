@@ -440,6 +440,45 @@ class BaseClassifier:
         """Replace ±inf/NaN in feature matrix per classifier type."""
         return classifier_utils.clean_features(features, self._classifier_type)
 
+    def _estimator_input(self, features: pd.DataFrame) -> pd.DataFrame | npt.NDArray[np.float32]:
+        """Return the cleaned features in the form the estimator should receive.
+
+        XGBoost gets a NumPy array instead of the DataFrame. XGBoost converts a pandas
+        DataFrame to its own matrix column by column, and with thousands of feature
+        columns that conversion costs far more than the model itself: about 16 times
+        the whole prediction time for 3,764 features. Its feature names are put back on
+        the booster after fitting (see `_fit_estimator`), and prediction already
+        selects the columns in the booster's order (see `_get_features_to_classify`).
+
+        Args:
+            features: Cleaned feature DataFrame, columns in the order the model uses.
+
+        Returns:
+            ``features`` itself, or its values as an array for XGBoost.
+        """
+        if self._classifier_type == ClassifierType.XGBOOST:
+            return features.to_numpy()
+        return features
+
+    def _fit_estimator(
+        self, estimator: typing.Any, features: pd.DataFrame, labels: npt.ArrayLike
+    ) -> typing.Any:
+        """Fit ``estimator`` on cleaned features and return the fitted estimator.
+
+        Args:
+            estimator: Unfitted estimator from `_create_classifier`.
+            features: Cleaned feature DataFrame, columns in training order.
+            labels: Training labels, one per row of ``features``.
+
+        Returns:
+            The fitted estimator. An XGBoost model keeps the training column names on
+            its booster, as it does when fit on a DataFrame.
+        """
+        fitted = estimator.fit(self._estimator_input(features), labels)
+        if self._classifier_type == ClassifierType.XGBOOST:
+            fitted.get_booster().feature_names = [str(c) for c in features.columns]
+        return fitted
+
     def _get_features_to_classify(self, features: pd.DataFrame) -> pd.DataFrame:
         """Reorder/select feature columns to match the trained model.
 

@@ -313,6 +313,27 @@ def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[st
     return defaults
 
 
+def uses_social_features(project: Project, beh_settings: Mapping[str, Any]) -> bool:
+    """Return whether BALE should use social feature columns for this behavior.
+
+    Multi-class mode computes features with the project defaults rather than a
+    behavior's own settings, so there the defaults decide; otherwise BALE could
+    expect social columns that the caches were never written with, or drop ones the
+    classifier uses.
+
+    Args:
+        project: Project whose caches are read.
+        beh_settings: The behavior's resolved settings.
+
+    Returns:
+        True if social feature columns should be used.
+    """
+    settings_manager = getattr(project, "settings_manager", None)
+    if getattr(settings_manager, "classifier_mode", None) == ClassifierMode.MULTICLASS:
+        return bool(project.get_project_defaults().get("social", True))
+    return social_enabled(beh_settings)
+
+
 def requires_social_columns(project: Project, settings: Mapping[str, Any] | None) -> bool:
     """Return whether every track's cache must hold social columns for these settings.
 
@@ -987,6 +1008,8 @@ def extract_bout_feature_matrix(
         else (project_dir / "jabs" / "features")
     )
     beh_settings = resolve_behavior_settings(project, behavior)
+    # multi-class features use the project defaults for social (see uses_social_features)
+    beh_settings = {**beh_settings, "social": uses_social_features(project, beh_settings)}
     require_social = requires_social_columns(project, beh_settings)
 
     by_track: dict[tuple[str, int], list[int]] = defaultdict(list)

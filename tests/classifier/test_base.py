@@ -271,3 +271,87 @@ def test_other_classifiers_predict_without_extra_arguments() -> None:
 
     assert estimator.predict.call_args.kwargs == {}
     assert estimator.predict_proba.call_args.kwargs == {}
+
+
+def _xgboost_training_data() -> tuple[pd.DataFrame, np.ndarray]:
+    """Float32 features with JABS-style column names, and labels that depend on them."""
+    rng = np.random.default_rng(0)
+    columns = ["angles angle NOSE", "point_speeds mean NOSE speed", "moments m00"]
+    features = pd.DataFrame(rng.standard_normal((80, 3)).astype(np.float32), columns=columns)
+    labels = (features[columns[0]] + features[columns[2]] > 0).astype(int).to_numpy()
+    return features, labels
+
+
+def _trained_xgboost(features: pd.DataFrame, labels: np.ndarray) -> Classifier:
+    """An XGBoost Classifier trained through JABS on ``features``."""
+    classifier = Classifier(ClassifierType.XGBOOST, n_jobs=1)
+    classifier.set_dict_settings({})
+    classifier.train({"training_data": features, "training_labels": labels}, random_seed=0)
+    return classifier
+
+
+def test_xgboost_fits_and_predicts_on_arrays() -> None:
+    """XGBoost receives arrays, since its DataFrame conversion dominates its run time."""
+    features, labels = _xgboost_training_data()
+    with (
+        patch.object(
+            xgboost.XGBClassifier, "fit", autospec=True, side_effect=xgboost.XGBClassifier.fit
+        ) as fit,
+        patch.object(
+            xgboost.XGBClassifier,
+            "predict_proba",
+            autospec=True,
+            side_effect=xgboost.XGBClassifier.predict_proba,
+        ) as predict_proba,
+    ):
+        classifier = _trained_xgboost(features, labels)
+        classifier.predict_proba(features)
+
+    assert isinstance(fit.call_args.args[1], np.ndarray)
+    assert isinstance(predict_proba.call_args.args[1], np.ndarray)
+
+
+def test_xgboost_booster_keeps_the_training_feature_names() -> None:
+    """A model fit on an array still records the training columns, in training order."""
+    features, labels = _xgboost_training_data()
+
+    classifier = _trained_xgboost(features, labels)
+
+    assert classifier._classifier.get_booster().feature_names == list(features.columns)
+
+
+def test_xgboost_predictions_match_a_dataframe_fit() -> None:
+    """Fitting on the array gives the same model as fitting on the DataFrame."""
+    features, labels = _xgboost_training_data()
+    reference = xgboost.XGBClassifier(n_jobs=1, random_state=0).fit(features, labels)
+
+    classifier = _trained_xgboost(features, labels)
+
+    np.testing.assert_array_equal(
+        classifier.predict_proba(features), reference.predict_proba(features)
+    )
+
+
+def test_xgboost_selects_columns_by_name() -> None:
+    """Columns passed in another order are put back in the model's order before predicting."""
+    features, labels = _xgboost_training_data()
+    classifier = _trained_xgboost(features, labels)
+
+    reordered = features[features.columns[::-1]]
+
+    np.testing.assert_array_equal(
+        classifier.predict_proba(reordered), classifier.predict_proba(features)
+    )
+
+
+def test_xgboost_model_fit_on_a_dataframe_still_predicts() -> None:
+    """Saved XGBoost models that were fit on DataFrames predict as before."""
+    features, labels = _xgboost_training_data()
+    reference = xgboost.XGBClassifier(n_jobs=1, random_state=0).fit(features, labels)
+    classifier = Classifier(ClassifierType.XGBOOST, n_jobs=1)
+    classifier._classifier = reference
+    classifier._feature_names = list(features.columns)
+
+    probabilities = classifier.predict_proba(features[features.columns[::-1]])
+
+    np.testing.assert_array_equal(probabilities, reference.predict_proba(features))

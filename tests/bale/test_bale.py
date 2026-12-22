@@ -5212,3 +5212,24 @@ def test_prediction_synthesis_leaves_out_disabled_landmarks(tmp_path: Path) -> N
     )
 
     assert records
+
+
+@pytest.mark.parametrize(
+    ("mode", "behavior_social", "defaults_social", "expected"),
+    [
+        (ClassifierMode.MULTICLASS, True, False, False),
+        (ClassifierMode.MULTICLASS, False, True, True),
+        (ClassifierMode.BINARY, True, False, True),
+        (ClassifierMode.BINARY, False, True, False),
+    ],
+    ids=["mc_behavior_on", "mc_behavior_off", "binary_behavior_on", "binary_behavior_off"],
+)
+def test_uses_social_features_follows_the_settings_features_are_computed_with(
+    mode: ClassifierMode, behavior_social: bool, defaults_social: bool, expected: bool
+) -> None:
+    """Multi-class features use the project defaults; binary ones the behavior's settings."""
+    project = SimpleNamespace(
+        settings_manager=SimpleNamespace(classifier_mode=mode),
+        get_project_defaults=lambda: {"social": defaults_social},
+    )
+    assert be.uses_social_features(project, {"social": behavior_social}) is expected
