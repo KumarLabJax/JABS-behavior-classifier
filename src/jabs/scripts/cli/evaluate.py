@@ -33,8 +33,8 @@ postprocessed predictions and both are shown side by side.
 
 \b
 Examples:
-  jabs-cli evaluate /path/to/project --classifier grooming.pickle
-  jabs-cli evaluate /path/to/project --classifier grooming.pickle \\
+  jabs-cli evaluate /path/to/project --classifier grooming.h5
+  jabs-cli evaluate /path/to/project --classifier grooming.h5 \\
       --postprocess-config pipeline.yaml --out-dir results/
 """
 
@@ -78,7 +78,7 @@ from jabs.core.utils import pose_file_stem
 from jabs.feature_extraction import IdentityFeatures, require_pose_capabilities
 from jabs.project import Project
 from jabs.project.prediction_manager import PredictionManager
-from jabs.scripts.classify import load_classifier_from_pickle
+from jabs.scripts.classify import load_classifier_file
 from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from . import evaluate_report
@@ -536,7 +536,7 @@ def load_binary_classifier(classifier_path: Path) -> Classifier:
     """Load a trained binary classifier, rejecting multi-class ones.
 
     Args:
-        classifier_path: Path to the saved classifier pickle.
+        classifier_path: Path to the saved classifier.
 
     Returns:
         The loaded binary classifier.
@@ -546,7 +546,7 @@ def load_binary_classifier(classifier_path: Path) -> Classifier:
             multi-class classifier.
     """
     try:
-        classifier = load_classifier_from_pickle(classifier_path)
+        classifier = load_classifier_file(classifier_path)
     except Exception as exc:
         raise click.ClickException(
             f"Unable to load classifier from {classifier_path}: {exc}"
@@ -998,7 +998,7 @@ def evaluate_command(
     # load the classifier first: the behavior name it records is what the
     # postprocessing config lookup and the generated filenames key off
     classifier = load_binary_classifier(classifier_path)
-    # the pickle holds the thread count it was trained with; use this run's instead
+    # predict with this run's thread count, whatever the classifier was trained with
     classifier.set_n_jobs(resolve_n_jobs(n_jobs))
     behavior = resolve_behavior(classifier, behavior)
 

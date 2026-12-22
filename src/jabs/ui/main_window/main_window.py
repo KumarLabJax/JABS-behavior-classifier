@@ -143,6 +143,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._central_widget.export_training_status_change.connect(
             self._menu_refs.export_training.setEnabled
         )
+        self._central_widget.export_training_status_change.connect(
+            self._menu_refs.export_classifier.setEnabled
+        )
         self._central_widget.search_results_changed.connect(self.video_list.show_search_results)
         # a training or classification run may have computed features; rebuild the
         # project's cache status in the background rather than on the next click

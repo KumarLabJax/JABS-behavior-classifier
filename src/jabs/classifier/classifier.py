@@ -108,6 +108,19 @@ class Classifier(BaseClassifier):
         """Set the behavior name property."""
         self._behavior = value
 
+    def _saved_behavior_names(self) -> list[str]:
+        """Return the behavior name, or nothing if it was never set."""
+        return [] if self._behavior is None else [self._behavior]
+
+    @classmethod
+    def _new_from_saved(
+        cls, behavior_names: list[str], classifier_type: ClassifierType
+    ) -> "Classifier":
+        """Return an untrained classifier for a saved behavior name."""
+        classifier = cls(classifier_type)
+        classifier.behavior_name = behavior_names[0] if behavior_names else None
+        return classifier
+
     @staticmethod
     def get_leave_one_group_out_max(
         labels: np.ndarray, groups: np.ndarray, excluded_groups: set[int] | None = None

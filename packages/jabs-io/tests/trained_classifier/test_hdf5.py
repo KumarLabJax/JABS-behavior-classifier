@@ -1,0 +1,88 @@
+"""Tests for the saved classifier file format."""
+
+import dataclasses
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+from jabs.core.enums import ClassifierMode
+from jabs.io.trained_classifier import (
+    FORMAT_VERSION,
+    TrainedClassifierData,
+    TrainedClassifierFormatError,
+    read_classifier_mode,
+    read_trained_classifier,
+    write_trained_classifier,
+)
+
+
+@pytest.fixture
+def data() -> TrainedClassifierData:
+    """A small multi-class classifier with made-up model arrays."""
+    return TrainedClassifierData(
+        classifier_mode=ClassifierMode.MULTICLASS,
+        classifier_type="Random Forest",
+        classifier_version=3,
+        behavior_names=["Rearing", "Grooming"],
+        feature_names=["base_features angle NOSE", "température"],
+        feature_version=21,
+        settings={"window_size": 5, "social": True, "static_objects": {"lixit": False}},
+        model={"threshold": np.array([0.1, -2.0]), "blob": np.arange(9, dtype=np.uint8)},
+        check_features=np.array([[1.5, np.nan]], dtype=np.float32),
+        check_probabilities=np.array([[0.25, 0.5, 0.25]]),
+        app_version="1.2.3",
+        library_versions={"scikit-learn": "1.10.0"},
+    )
+
+
+def test_round_trip(data: TrainedClassifierData, tmp_path: Path) -> None:
+    """Every field reads back as it was written, arrays with their dtypes."""
+    path = tmp_path / "classifier.h5"
+    write_trained_classifier(path, data)
+    result = read_trained_classifier(path)
+
+    assert read_classifier_mode(path) == ClassifierMode.MULTICLASS
+    arrays = {"model", "check_features", "check_probabilities"}
+    for field in dataclasses.fields(data):
+        if field.name not in arrays:
+            assert getattr(result, field.name) == getattr(data, field.name), field.name
+    assert result.model.keys() == data.model.keys()
+    for name, array in data.model.items():
+        np.testing.assert_array_equal(result.model[name], array)
+        assert result.model[name].dtype == array.dtype
+    np.testing.assert_array_equal(result.check_features, data.check_features)
+    np.testing.assert_array_equal(result.check_probabilities, data.check_probabilities)
+
+
+def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_path: Path) -> None:
+    """A write that fails partway leaves the earlier export and nothing else."""
+    path = tmp_path / "classifier.h5"
+    write_trained_classifier(path, data)
+    before = path.read_bytes()
+
+    broken = dataclasses.replace(data, model={"bad": np.array([object()])})
+    with pytest.raises(TypeError):
+        write_trained_classifier(path, broken)
+
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_newer_format_is_refused(data: TrainedClassifierData, tmp_path: Path) -> None:
+    """A file from a later format asks the user to update."""
+    path = tmp_path / "classifier.h5"
+    write_trained_classifier(path, data)
+    with h5py.File(path, "r+") as h5:
+        h5.attrs["format_version"] = FORMAT_VERSION + 1
+    with pytest.raises(TrainedClassifierFormatError, match="Update JABS"):
+        read_trained_classifier(path)
+
+
+def test_other_hdf5_file_is_refused(tmp_path: Path) -> None:
+    """An HDF5 file of another kind is refused."""
+    path = tmp_path / "pose.h5"
+    h5py.File(path, "w").close()
+    with pytest.raises(TrainedClassifierFormatError, match="not a trained classifier"):
+        read_trained_classifier(path)

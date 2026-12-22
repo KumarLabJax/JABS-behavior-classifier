@@ -1,4 +1,3 @@
-import contextlib
 import copy
 import getpass
 import gzip
@@ -67,7 +66,10 @@ from .video_manager import VideoManager
 
 logger = logging.getLogger(__name__)
 
-MULTICLASS_CLASSIFIER_FILENAME = "_multiclass.pickle"
+MULTICLASS_CLASSIFIER_FILENAME = "_multiclass.h5"
+
+# Suffix of the classifiers earlier releases saved. JABS reads them but no longer writes them.
+LEGACY_CLASSIFIER_SUFFIX = ".pickle"
 
 # a cached conversion of a video's legacy pose file, under <cache_dir>/converted:
 # <video stem>.<40 hex digit legacy hash>-r<converter revision>.h5 (or, from earlier
@@ -1266,7 +1268,7 @@ class Project:
         }
 
     def _classifier_path(self, behavior: str | None = None) -> Path:
-        """Return the classifier path for the current classifier mode.
+        """Return the path the current classifier mode saves its classifier to.
 
         Args:
             behavior: Behavior name for binary classifiers. Ignored in multi-class mode.
@@ -1283,7 +1285,24 @@ class Project:
         if behavior is None:
             raise ValueError("behavior is required when saving or loading binary classifiers")
 
-        return self._paths.classifier_dir / f"{to_safe_name(behavior)}.pickle"
+        return self._paths.classifier_dir / f"{to_safe_name(behavior)}.h5"
+
+    @staticmethod
+    def _existing_classifier_path(path: Path) -> Path:
+        """Return the file to load a classifier from: ``path``, or an older pickle of it.
+
+        Both exist only when an earlier JABS release trained the classifier again after
+        this one saved it, so the newer file is the current classifier.
+
+        Args:
+            path: Path the classifier is saved to.
+
+        Returns:
+            The file that exists, the newer one if both do, or ``path`` if neither does.
+        """
+        candidates = [path, path.with_suffix(LEGACY_CLASSIFIER_SUFFIX)]
+        existing = [candidate for candidate in candidates if candidate.exists()]
+        return max(existing, key=lambda file: file.stat().st_mtime, default=path)
 
     def save_classifier(
         self,
@@ -1292,6 +1311,8 @@ class Project:
     ) -> None:
         """Save the classifier for the current classifier mode.
 
+        Replaces a pickle of the classifier left by an earlier release.
+
         Args:
             classifier: Classifier to save.
             behavior: Behavior name for binary classifiers. Ignored in multi-class mode.
@@ -1299,7 +1320,9 @@ class Project:
         Raises:
             ValueError: If binary mode is active and no behavior name is provided.
         """
-        classifier.save(self._classifier_path(behavior))
+        classifier_path = self._classifier_path(behavior)
+        classifier.save(classifier_path)
+        classifier_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
 
         # update app version saved in project metadata if necessary
         self._settings_manager.update_version()
@@ -1329,7 +1352,7 @@ class Project:
         # imports jabs.project, so a top-level import would be circular.
         from jabs.classifier import ClassifierFeatureVersionError
 
-        classifier_path = self._classifier_path(behavior)
+        classifier_path = self._existing_classifier_path(self._classifier_path(behavior))
         try:
             classifier.load(classifier_path)
             return True
@@ -1525,8 +1548,8 @@ class Project:
         shutil.rmtree(self._paths.prediction_dir / safe_behavior, ignore_errors=True)
 
         # remove classifier
-        with contextlib.suppress(FileNotFoundError):
-            (self._paths.classifier_dir / f"{safe_behavior}.pickle").unlink()
+        for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX):
+            (self._paths.classifier_dir / f"{safe_behavior}{suffix}").unlink(missing_ok=True)
 
         # save project file
         self._settings_manager.remove_behavior(behavior)
@@ -2241,7 +2264,7 @@ class Project:
     def _rename_behavior_binary_artifacts(self, old_name: str, new_name: str) -> None:
         """Rename binary-mode classifier and prediction artifacts for a behavior.
 
-        Binary mode stores one classifier pickle per behavior (keyed by safe
+        Binary mode stores one classifier file per behavior (keyed by safe
         name) and one prediction group per behavior inside each video's HDF5
         file. Both are renamed to track the behavior's new name.
 
@@ -2252,11 +2275,11 @@ class Project:
         safe_old_name = to_safe_name(old_name)
         safe_new_name = to_safe_name(new_name)
 
-        # rename pickled classifier
-        old_path = self._paths.classifier_dir / f"{safe_old_name}.pickle"
-        new_path = self._paths.classifier_dir / f"{safe_new_name}.pickle"
-        if old_path.exists():
-            old_path.rename(new_path)
+        # rename saved classifier
+        for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX):
+            old_path = self._paths.classifier_dir / f"{safe_old_name}{suffix}"
+            if old_path.exists():
+                old_path.rename(self._paths.classifier_dir / f"{safe_new_name}{suffix}")
 
         for video in self._video_manager.videos:
             # Rename predictions dataset inside the per-video HDF5 file.
@@ -2274,7 +2297,7 @@ class Project:
     def _rename_behavior_multiclass_artifacts(self, old_name: str, new_name: str) -> None:
         """Rename multi-class classifier and prediction artifacts for a behavior.
 
-        Multi-class mode stores a single classifier pickle and a single
+        Multi-class mode stores a single classifier file and a single
         prediction group shared across all behaviors; the behavior name is
         recorded inside each (``MultiClassClassifier._behavior_names`` and the
         per-video ``class_names`` dataset). These are updated in place so they
@@ -2289,13 +2312,14 @@ class Project:
         from jabs.classifier import ClassifierFeatureVersionError, MultiClassClassifier
 
         # update behavior name inside the saved multi-class classifier
-        classifier_path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
+        save_path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
+        classifier_path = self._existing_classifier_path(save_path)
         new_classifier_file: str | None = None
         new_classifier_hash: str | None = None
         classifier: MultiClassClassifier | None = None
         if classifier_path.exists():
             try:
-                classifier = MultiClassClassifier.from_pickle(classifier_path)
+                classifier = MultiClassClassifier.from_file(classifier_path)
             except ClassifierFeatureVersionError as e:
                 # a stale classifier can't be used anyway; leave it for the user to
                 # retrain rather than failing the rename
@@ -2307,11 +2331,12 @@ class Project:
                 )
         if classifier is not None and old_name in classifier.behavior_names:
             classifier.rename_behavior(old_name, new_name)
-            # The pickle's contents changed, so drop the stale file identity
+            # The file's contents change, so drop the stale file identity
             # and let save() record a hash matching the rewritten file.
             classifier.reset_persistence_identity()
-            classifier.save(classifier_path)
-            # Capture the rewritten pickle's identity so per-video prediction
+            classifier.save(save_path)
+            save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
+            # Capture the rewritten file's identity so per-video prediction
             # metadata can be repointed at the renamed classifier file.
             new_classifier_file = classifier.classifier_file
             new_classifier_hash = classifier.classifier_hash
@@ -2342,7 +2367,7 @@ class Project:
                 # The rename re-saved the classifier with a new content hash, so
                 # repoint this group's classifier metadata at the rewritten file;
                 # the predictions themselves remain valid (only a class name
-                # changed). Skipped when no classifier pickle was re-saved.
+                # changed). Skipped when no classifier was re-saved.
                 if new_classifier_file is not None:
                     group.attrs["classifier_file"] = new_classifier_file
                 if new_classifier_hash is not None:

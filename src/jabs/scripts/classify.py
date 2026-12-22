@@ -17,16 +17,21 @@ import pandas as pd
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn
 
-from jabs.classifier import Classifier, ClassifierFeatureVersionError, MultiClassClassifier
+from jabs.classifier import (
+    Classifier,
+    ClassifierFeatureVersionError,
+    MultiClassClassifier,
+)
 from jabs.classifier.base import unpickle_classifier
 from jabs.core.constants import APP_NAME, MULTICLASS_NONE_BEHAVIOR
-from jabs.core.enums import CacheFormat, ClassifierType
+from jabs.core.enums import CacheFormat, ClassifierMode, ClassifierType
 from jabs.core.utils import pose_file_stem
 from jabs.feature_extraction import (
     IdentityFeatures,
     PoseCapabilityError,
     require_pose_capabilities,
 )
+from jabs.io.trained_classifier import read_classifier_mode
 from jabs.io.training_data import TrainingFileFormatError
 from jabs.pose_estimation import PoseOpenError, is_pose_file, open_pose_file
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
@@ -51,15 +56,14 @@ def _require_pose_file_name(pose_path: Path) -> None:
         raise ValueError(f"{pose_path} is not a valid pose file path")
 
 
-def load_classifier_from_pickle(path: Path) -> Classifier | MultiClassClassifier:
-    """Load a binary or multi-class classifier from a pickle file.
+def load_classifier_file(path: Path) -> Classifier | MultiClassClassifier:
+    """Load a saved binary or multi-class classifier.
 
-    Peeks at the deserialized type, then delegates to the class-specific
-    ``from_pickle()`` classmethod so that version checks, supported
-    classifier-type checks, and metadata backfill are applied consistently.
+    Also reads the pickles earlier releases saved. The two are told apart by their
+    content, not their name.
 
     Args:
-        path: Path to the saved classifier pickle file.
+        path: Path to the saved classifier.
 
     Returns:
         Loaded ``Classifier`` or ``MultiClassClassifier`` instance.
@@ -68,12 +72,17 @@ def load_classifier_from_pickle(path: Path) -> Classifier | MultiClassClassifier
         UnsupportedClassifierError: If the classifier uses an algorithm that is
             not available in this environment.
         ValueError: If the file was trained with an incompatible sklearn or JABS
-            version or contains an unrecognized object type.
+            version, contains an unrecognized object type, or is another kind of
+            HDF5 file.
         FileNotFoundError: If ``path`` does not exist.
         PermissionError: If the file cannot be read.
         Exception: Other exceptions raised by joblib/pickle during deserialization
             (e.g. corrupt file).
     """
+    if h5py.is_hdf5(path):
+        multiclass = read_classifier_mode(path) == ClassifierMode.MULTICLASS
+        return (MultiClassClassifier if multiclass else Classifier).from_file(path)
+
     obj = unpickle_classifier(path)
 
     if isinstance(obj, MultiClassClassifier):
@@ -416,7 +425,7 @@ def classify_main() -> None:
     training_group.add_argument(
         "--classifier",
         help=f"Classifier file produced from the `{script_name()} train` command or saved "
-        "by the JABS GUI (binary .pickle or multi-class _multiclass.pickle)",
+        "or exported by the JABS GUI. Pickle files saved by earlier JABS releases also work.",
     )
 
     required_args.add_argument(
@@ -512,11 +521,11 @@ def _classify_with(args: argparse.Namespace, in_pose_path: Path, out_dir: Path) 
         )
     elif args.classifier is not None:
         try:
-            classifier = load_classifier_from_pickle(Path(args.classifier))
+            classifier = load_classifier_file(Path(args.classifier))
         except Exception as e:
             print(f"Unable to load classifier from {args.classifier}:")
             sys.exit(str(e))
-        # the pickle holds the thread count it was trained with; use this run's instead
+        # predict with this run's thread count, whatever the classifier was trained with
         classifier.set_n_jobs(args.n_jobs)
 
         classifier_settings = classifier.project_settings

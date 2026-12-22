@@ -274,9 +274,9 @@ class TestBinaryHistGradientBoosting:
         assert (preds == 1).sum() > 25
         assert (preds == 0).sum() > 25
 
-        save_path = tmp_path / "histgb_binary.pickle"
+        save_path = tmp_path / "histgb_binary.h5"
         clf.save(save_path)
-        loaded = Classifier.from_pickle(save_path)
+        loaded = Classifier.from_file(save_path)
 
         assert loaded.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING
         assert loaded.classifier_name == "HistGradientBoosting"
@@ -414,9 +414,9 @@ class TestMultiClassHistGradientBoosting:
         assert set(np.unique(preds)).issubset({0, 1, 2})
         assert clf.get_feature_importance() == []
 
-        save_path = tmp_path / "histgb_multiclass.pickle"
+        save_path = tmp_path / "histgb_multiclass.h5"
         clf.save(save_path)
-        loaded = MultiClassClassifier.from_pickle(save_path)
+        loaded = MultiClassClassifier.from_file(save_path)
         assert loaded.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING
         assert loaded.behavior_names == ["running", "grooming"]
         np.testing.assert_array_equal(loaded.predict(reordered), preds)

@@ -302,16 +302,16 @@ class MultiClassClassifier(BaseClassifier):
         super().load(path)
         logger.info("MultiClassClassifier loaded from %s", path)
 
-    @classmethod
-    def from_pickle(cls, path: Path) -> MultiClassClassifier:
-        """Load a MultiClassClassifier from a pickle file and log the source.
+    def _saved_behavior_names(self) -> list[str]:
+        """Return the behavior names in class-index order."""
+        return self.behavior_names
 
-        Thin wrapper over :meth:`BaseClassifier.from_pickle` that adds an
-        informational log entry; all validation lives in the base class.
-        """
-        classifier = super().from_pickle(path)
-        logger.info("MultiClassClassifier loaded from %s", path)
-        return classifier
+    @classmethod
+    def _new_from_saved(
+        cls, behavior_names: list[str], classifier_type: ClassifierType
+    ) -> MultiClassClassifier:
+        """Return an untrained classifier for saved behavior names."""
+        return cls(behavior_names, classifier_type)
 
     @classmethod
     def from_training_file(

@@ -65,8 +65,8 @@ uv run jabs-cli --help                     # Unified CLI utilities
 
 # Standalone CLI scripts
 uv run jabs-init /path/to/project          # Initialize a JABS project
-uv run jabs-classify train training.h5 model.pkl  # Train from a JABS training export
-uv run jabs-classify classify --classifier model.pkl --input-pose pose.h5 --out-dir out/
+uv run jabs-classify train training.h5 model.h5  # Train from a JABS training export
+uv run jabs-classify classify --classifier model.h5 --input-pose pose.h5 --out-dir out/
 # (jabs-features is deprecated: it forwards to jabs-cli compute-features)
 
 # jabs-cli subcommands (preferred for new utilities; `uv run jabs-cli --help` lists them all)
@@ -75,6 +75,7 @@ uv run jabs-cli cross-validation           # Leave-one-group-out CV report for a
 uv run jabs-cli evaluate                   # Evaluate a classifier against a densely labeled project
 uv run jabs-cli postprocess                # Apply a postprocessing pipeline to a prediction file
 uv run jabs-cli export-training            # Export training data from a project
+uv run jabs-cli export-classifier          # Convert a classifier pickle from an earlier release
 uv run jabs-cli merge                      # Merge one JABS project into another
 uv run jabs-cli rename-behavior            # Rename a behavior across a project
 uv run jabs-cli prune                      # Remove videos from a project

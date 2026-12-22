@@ -20,6 +20,7 @@ import warnings
 from pathlib import Path
 from typing import ClassVar
 
+import h5py
 import joblib
 import numpy as np
 import numpy.typing as npt
@@ -27,10 +28,11 @@ import pandas as pd
 import threadpoolctl
 from sklearn.exceptions import InconsistentVersionWarning
 
-from jabs.core.enums import ClassifierType
+from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.core.utils import hash_file
+from jabs.io.trained_classifier import read_trained_classifier, write_trained_classifier
 
-from . import classifier_utils, factories
+from . import classifier_utils, factories, persistence
 
 logger = logging.getLogger(__name__)
 
@@ -232,14 +234,20 @@ class BaseClassifier:
     """Shared persistence and identity machinery for JABS classifiers.
 
     Class attributes that subclasses must set:
-        ``_VERSION``: pickled-format version integer for this subclass.
+        ``_VERSION``: version of this subclass. A classifier saved by another
+            version is refused; bump it when a saved model would no longer give the
+            predictions it was trained to give.
         ``_MULTICLASS``: True if this subclass operates in multi-class mode.
         ``_PERSISTED_REQUIRED``: tuple of instance attribute names that ``load``
-            must restore from the pickled instance.
+            must restore from the saved classifier.
         ``_PERSISTED_OPTIONAL``: tuple of instance attribute names that
-            ``load`` should restore if present on the pickled instance (default
+            ``load`` should restore if present on the saved classifier (default
             to ``None`` otherwise). Used to support older pickles that may not
             have all attributes the live class now declares.
+
+    Methods that subclasses must implement:
+        ``_saved_behavior_names``: the behavior names to save.
+        ``_new_from_saved``: an untrained instance for saved behavior names.
     """
 
     _VERSION: ClassVar[int] = 0
@@ -414,7 +422,7 @@ class BaseClassifier:
         """Set how many CPU threads the classifier trains and predicts with.
 
         This also applies to an already-trained model, so a classifier loaded from
-        a pickle predicts with ``n_jobs`` threads rather than the count it was
+        a file predicts with ``n_jobs`` threads rather than the count it was
         trained with.
 
         Args:
@@ -613,23 +621,117 @@ class BaseClassifier:
         self._classifier_hash = hash_file(Path(path))
         self._classifier_source = source
 
+    def _saved_behavior_names(self) -> list[str]:
+        """Return the behavior names to save with the classifier."""
+        raise NotImplementedError
+
+    @classmethod
+    def _new_from_saved(
+        cls, behavior_names: list[str], classifier_type: ClassifierType
+    ) -> BaseClassifier:
+        """Return an untrained classifier with the behavior names and algorithm of a saved one."""
+        raise NotImplementedError
+
     def save(self, path: Path) -> None:
-        """Serialize the classifier to disk using joblib.
+        """Save the trained classifier to a file.
+
+        The file holds plain arrays, no pickle, so it can be used on another platform
+        and with other library versions, and opening it runs no code. Its layout is
+        described in :mod:`jabs.io.trained_classifier.hdf5`.
 
         Args:
             path: Destination file path.
+
+        Raises:
+            ValueError: If the classifier has not been trained.
         """
-        joblib.dump(self, path)
+        mode = ClassifierMode.MULTICLASS if self._MULTICLASS else ClassifierMode.BINARY
+        write_trained_classifier(
+            path, persistence.classifier_data(self, mode, self._saved_behavior_names())
+        )
         if self._classifier_file is None:
             self._record_persistence_identity(path, "serialized")
 
     @classmethod
-    def from_pickle(cls, path: Path) -> BaseClassifier:
-        """Load a classifier from a pickle file with full validation and metadata backfill.
+    def from_file(cls, path: Path) -> BaseClassifier:
+        """Load a saved classifier.
 
-        Applies the same version, classifier-type, and metadata checks as
-        :meth:`load`, but as a classmethod factory so no dummy instance is
-        required. The class of the returned object is determined by the
+        Also reads the pickles earlier releases saved, which are recognized by their
+        content (see :meth:`from_pickle`).
+
+        Args:
+            path: Path to the saved classifier.
+
+        Returns:
+            Loaded and validated classifier instance of type ``cls``. It predicts with
+            all available cores; see :meth:`set_n_jobs`.
+
+        Raises:
+            UnsupportedClassifierError: If the classifier uses an algorithm
+                that is not available in this environment.
+            ClassifierFeatureVersionError: If the classifier was trained on
+                another feature version and must be retrained.
+            ValueError: If the file is not a classifier of type ``cls``, was saved by
+                an incompatible JABS version, or holds a model the installed libraries
+                cannot reproduce.
+            OSError: If the file cannot be read.
+        """
+        if not h5py.is_hdf5(path):
+            return cls.from_pickle(path)
+
+        data = read_trained_classifier(path)
+        if (data.classifier_mode == ClassifierMode.MULTICLASS) != cls._MULTICLASS:
+            raise ValueError(f"{path} is not an instance of {cls.__name__}")
+        if data.classifier_version != cls._VERSION:
+            raise ValueError(
+                f"Unable to load classifier. "
+                f"File version {data.classifier_version}, expected {cls._VERSION}."
+            )
+        c = cls._new_from_saved(
+            list(data.behavior_names), cls._available_classifier_type(data.classifier_type)
+        )
+        c._feature_version = data.feature_version
+        check_classifier_feature_version(c, path)
+
+        c._project_settings = dict(data.settings)
+        c._feature_names = list(data.feature_names)
+        c._classifier = persistence.rebuild_model(data, path)
+        c.set_n_jobs(-1)
+        persistence.check_rebuilt_classifier(c, data, path)
+        c._record_persistence_identity(path, "serialized")
+        return c
+
+    @classmethod
+    def _available_classifier_type(cls, name: str) -> ClassifierType:
+        """Return the classifier type with this name.
+
+        Raises:
+            UnsupportedClassifierError: If JABS does not define it, or the package
+                that provides it is not available in this environment.
+        """
+        try:
+            classifier_type = ClassifierType(name)
+        except ValueError as e:
+            raise UnsupportedClassifierError(name) from e
+        if classifier_type not in cls._supported_classifier_choices():
+            detail = None
+            if classifier_type in factories.OPTIONAL_CLASSIFIER_PACKAGES:
+                package = factories.OPTIONAL_CLASSIFIER_PACKAGES[classifier_type]
+                detail = (
+                    f"the '{package}' package is not available. "
+                    f"{factories.EXTRA_CLASSIFIERS_ADVICE}"
+                )
+            raise UnsupportedClassifierError(name, detail)
+        return classifier_type
+
+    @classmethod
+    def from_pickle(cls, path: Path) -> BaseClassifier:
+        """Load a classifier that an earlier release saved as a pickle.
+
+        Unpickling can run code from the file, so only open pickles from a trusted
+        source. :meth:`save` no longer writes them.
+
+        The class of the returned object is determined by the
         calling class - ``Classifier.from_pickle(...)`` rejects pickled
         ``MultiClassClassifier`` instances and vice versa.
 
@@ -669,7 +771,7 @@ class BaseClassifier:
         return c
 
     def load(self, path: Path) -> None:
-        """Deserialize a classifier from disk, updating this instance in place.
+        """Load a saved classifier, updating this instance in place.
 
         Args:
             path: Source file path.
@@ -682,30 +784,14 @@ class BaseClassifier:
             ValueError: If the file is not an instance of this class or was saved
                 with a different version.
         """
-        c = unpickle_classifier(path)
-
-        if not isinstance(c, type(self)):
-            raise ValueError(f"{path} is not an instance of {type(self).__name__}")
-
-        if c._version != self._VERSION:
-            raise ValueError(
-                f"Unable to deserialize pickled classifier. "
-                f"File version {c._version}, expected {self._VERSION}."
-            )
-
-        if c._classifier_type not in self._supported_classifiers:
-            raise UnsupportedClassifierError(c._classifier_type.value)
-
-        check_classifier_feature_version(c, path)
+        c = self.from_file(path)
 
         for attr in self._PERSISTED_REQUIRED:
             setattr(self, attr, getattr(c, attr))
         for attr in self._PERSISTED_OPTIONAL:
             setattr(self, attr, getattr(c, attr, None))
+        self.set_n_jobs(self._n_jobs)
 
-        if c._classifier_file is not None:
-            self._classifier_file = c._classifier_file
-            self._classifier_hash = c._classifier_hash
-            self._classifier_source = c._classifier_source
-        else:
-            self._record_persistence_identity(path, "pickle")
+        self._classifier_file = c._classifier_file
+        self._classifier_hash = c._classifier_hash
+        self._classifier_source = c._classifier_source

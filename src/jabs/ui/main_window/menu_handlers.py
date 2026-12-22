@@ -16,8 +16,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QProgressDialog
 
+from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import FINAL_TRAIN_SEED
 from jabs.core.enums import ClassifierMode, PredictionType
+from jabs.core.utils import to_safe_name
 from jabs.overlay_drawing import pose_has_landmarks
 from jabs.utils import check_for_update
 
@@ -410,6 +412,55 @@ class MenuHandlers:
         self._export_progress_dialog.show()
 
         self._export_thread.start()
+
+    def export_classifier(self) -> None:
+        """Save a copy of the trained classifier to a file the user chooses."""
+        central_widget = self.window._central_widget
+        if not central_widget.classify_button_enabled:
+            MessageDialog.warning(
+                self.window,
+                "Unable to export classifier",
+                "Classifier has not been trained, or classifier parameters "
+                "have changed.\n\n"
+                "You must train the classifier before export.",
+            )
+            return
+
+        classifier = central_widget.classifier
+        name = (
+            "multiclass"
+            if isinstance(classifier, MultiClassClassifier)
+            else to_safe_name(classifier.behavior_name)
+        )
+        selected_file, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self.window,
+            "Export Classifier",
+            str(self.window._project.dir / f"{name}_classifier.h5"),
+            "JABS Classifier (*.h5)",
+            options=(
+                QtWidgets.QFileDialog.Option(0)
+                if USE_NATIVE_FILE_DIALOG
+                else QtWidgets.QFileDialog.Option.DontUseNativeDialog
+            ),
+        )
+        if not selected_file:
+            return  # user cancelled
+
+        out_path = Path(selected_file)
+        if out_path.suffix.lower() != ".h5":
+            # append, because with_suffix() would drop whatever follows the last dot
+            out_path = out_path.with_name(out_path.name + ".h5")
+        try:
+            classifier.save(out_path)
+        except Exception as error:
+            MessageDialog.error(
+                self.window,
+                "Export Failed",
+                f"Unable to export classifier:\n{error}",
+                details="".join(traceback.format_exception(error)),
+            )
+            return
+        self.window.display_status_message(f"Classifier exported: {out_path}", 5000)
 
     def _on_export_complete(self, out_path: Path) -> None:
         """Handle successful export completion."""

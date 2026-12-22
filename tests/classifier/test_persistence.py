@@ -1,0 +1,284 @@
+"""Tests for saving trained classifiers and loading them again."""
+
+from pathlib import Path
+
+import h5py
+import joblib
+import numpy as np
+import pandas as pd
+import pytest
+
+from jabs.classifier import (
+    Classifier,
+    ClassifierFeatureVersionError,
+    ClassifierRebuildError,
+    MultiClassClassifier,
+    UnsupportedClassifierError,
+    factories,
+    persistence,
+)
+from jabs.classifier.model_codecs import MODEL_CODECS
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import ClassifierType
+from jabs.io.trained_classifier import TrainedClassifierFormatError
+from jabs.project import TrackLabels
+from jabs.scripts.classify import load_classifier_file
+
+SETTINGS = {
+    "window_size": 5,
+    "social": True,
+    "cm_units": False,
+    "balance_labels": False,
+    "symmetric_behavior": False,
+    "static_objects": {"lixit": True},
+    "postprocessing": [{"name": "stitching", "enabled": True, "params": {"max_gap": 5}}],
+}
+
+# left out of the parametrization below only when the package is missing here
+AVAILABLE_TYPES = sorted(factories.supported_classifier_types(multiclass=False))
+
+
+@pytest.fixture(scope="module")
+def features() -> pd.DataFrame:
+    """600 rows of features on very different scales, some of them missing."""
+    rng = np.random.default_rng(0)
+    names = [f"base_features std_dev kp-{i}-left 0.1Hz-1.0Hz" for i in range(12)]
+    values = rng.standard_normal((600, len(names))) * np.logspace(-3, 4, len(names))
+    values[rng.random(values.shape) < 0.05] = np.nan
+    return pd.DataFrame(values, columns=names)
+
+
+@pytest.fixture(scope="module")
+def class_index(features: pd.DataFrame) -> np.ndarray:
+    """Class 0, 1 or 2 for each row, depending on several features."""
+    scaled = np.nan_to_num(features.to_numpy() / np.logspace(-3, 4, features.shape[1]))
+    return np.digitize(scaled[:, 0] + scaled[:, 1] * scaled[:, 2] + scaled[:, 8], [-0.5, 0.8])
+
+
+def _train(
+    multiclass: bool,
+    classifier_type: ClassifierType,
+    features: pd.DataFrame,
+    class_index: np.ndarray,
+) -> Classifier | MultiClassClassifier:
+    """Return a trained binary or three-class classifier."""
+    if not multiclass:
+        classifier = Classifier(classifier_type, n_jobs=1)
+        classifier.behavior_name = "Turning left"
+        classifier.set_dict_settings(SETTINGS)
+        classifier.train(
+            {"training_data": features, "training_labels": (class_index == 2).astype(np.int8)},
+            random_seed=1,
+        )
+        return classifier
+
+    labels = {
+        name: np.where(
+            class_index == i, TrackLabels.Label.BEHAVIOR.value, TrackLabels.Label.NONE.value
+        )
+        for i, name in enumerate((MULTICLASS_NONE_BEHAVIOR, "Rearing", "Grooming"))
+    }
+    classifier = MultiClassClassifier(["Rearing", "Grooming"], classifier_type, n_jobs=1)
+    classifier.train(
+        {
+            "per_frame": features.iloc[:, :6],
+            "window": features.iloc[:, 6:],
+            "labels_by_behavior": labels,
+            "settings": SETTINGS,
+        },
+        random_seed=1,
+    )
+    return classifier
+
+
+@pytest.fixture
+def random_forest(features: pd.DataFrame, class_index: np.ndarray) -> Classifier:
+    """A trained binary random forest."""
+    return _train(False, ClassifierType.RANDOM_FOREST, features, class_index)
+
+
+@pytest.fixture
+def saved(random_forest: Classifier, tmp_path: Path) -> Path:
+    """A file holding ``random_forest``."""
+    path = tmp_path / "saved.h5"
+    random_forest.save(path)
+    return path
+
+
+def test_every_classifier_type_has_a_codec() -> None:
+    """A classifier type added to JABS must also be savable."""
+    assert set(MODEL_CODECS) == set(ClassifierType)
+
+
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multiclass"])
+@pytest.mark.parametrize("classifier_type", AVAILABLE_TYPES, ids=lambda t: t.name.lower())
+def test_round_trip_keeps_the_classifier(
+    classifier_type: ClassifierType,
+    multiclass: bool,
+    features: pd.DataFrame,
+    class_index: np.ndarray,
+    tmp_path: Path,
+) -> None:
+    """A loaded classifier is indistinguishable from the one saved."""
+    original = _train(multiclass, classifier_type, features, class_index)
+    path = tmp_path / "classifier.h5"
+
+    original.save(path)
+    loaded = type(original).from_file(path)
+
+    assert type(loaded) is type(original)
+    assert loaded.classifier_type == classifier_type
+    assert loaded.feature_names == original.feature_names
+    assert loaded.project_settings == SETTINGS
+    if multiclass:
+        assert loaded.behavior_names == ["Rearing", "Grooming"]
+    else:
+        assert loaded.behavior_name == "Turning left"
+    # columns in another order, as a pose file with other features would give them
+    shuffled = features[features.columns[::-1]]
+    np.testing.assert_array_equal(loaded.predict_proba(shuffled), original.predict_proba(features))
+    np.testing.assert_array_equal(loaded.predict(features), original.predict(features))
+    assert loaded.get_feature_importance() == original.get_feature_importance()
+
+
+def test_loaded_classifier_can_be_saved_again(
+    saved: Path, features: pd.DataFrame, tmp_path: Path
+) -> None:
+    """A loaded classifier can be saved like a trained one."""
+    loaded = Classifier.from_file(saved)
+    loaded.save(tmp_path / "again.h5")
+
+    again = Classifier.from_file(tmp_path / "again.h5")
+    np.testing.assert_array_equal(again.predict_proba(features), loaded.predict_proba(features))
+
+
+def test_saved_file_is_not_a_pickle(saved: Path) -> None:
+    """Loading never goes through pickle, whatever the file is called."""
+    renamed = saved.rename(saved.with_name("grooming.pickle"))
+    assert h5py.is_hdf5(renamed)
+    with pytest.raises(Exception):  # noqa: B017 - joblib's error depends on its version
+        joblib.load(renamed)
+    assert isinstance(load_classifier_file(renamed), Classifier)
+
+
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multiclass"])
+def test_pickle_from_an_earlier_release_still_loads(
+    multiclass: bool, features: pd.DataFrame, class_index: np.ndarray, tmp_path: Path
+) -> None:
+    """Earlier releases saved the classifier object itself with joblib."""
+    original = _train(multiclass, ClassifierType.RANDOM_FOREST, features, class_index)
+    path = tmp_path / "old.pickle"
+    joblib.dump(original, path)
+
+    for loaded in (type(original).from_file(path), load_classifier_file(path)):
+        assert type(loaded) is type(original)
+        np.testing.assert_array_equal(
+            loaded.predict_proba(features), original.predict_proba(features)
+        )
+
+
+def test_load_keeps_the_thread_limit(saved: Path) -> None:
+    """Loading in place predicts with the threads this instance was given."""
+    classifier = Classifier(n_jobs=3)
+    classifier.load(saved)
+    assert classifier._classifier.n_jobs == 3
+
+
+def test_load_refuses_the_other_kind_of_classifier(saved: Path) -> None:
+    """A binary file does not load as a multi-class classifier."""
+    with pytest.raises(ValueError, match="not an instance of MultiClassClassifier"):
+        MultiClassClassifier.from_file(saved)
+
+
+def test_load_refuses_another_classifier_version(saved: Path) -> None:
+    """A file from an incompatible classifier class is refused, as a pickle is."""
+    with h5py.File(saved, "r+") as h5:
+        h5.attrs["classifier_version"] -= 1
+    with pytest.raises(ValueError, match=f"expected {Classifier._VERSION}"):
+        Classifier.from_file(saved)
+
+
+def test_load_records_the_file_identity(saved: Path) -> None:
+    """Predictions made with a loaded classifier can name the file it came from."""
+    loaded = Classifier.from_file(saved)
+    assert loaded.classifier_file == "saved.h5"
+    assert loaded.classifier_hash
+
+
+def test_save_refuses_an_untrained_classifier(tmp_path: Path) -> None:
+    """There is no model to save before training."""
+    with pytest.raises(ValueError, match="has not been trained"):
+        Classifier().save(tmp_path / "classifier.h5")
+    assert not list(tmp_path.iterdir())
+
+
+def test_save_refuses_a_type_changed_since_training(
+    random_forest: Classifier, tmp_path: Path
+) -> None:
+    """The trained model must be of the type the file would name."""
+    random_forest.set_classifier(ClassifierType.HIST_GRADIENT_BOOSTING)
+    with pytest.raises(ValueError, match="has not been trained"):
+        random_forest.save(tmp_path / "classifier.h5")
+
+
+def test_load_refuses_another_feature_version(saved: Path) -> None:
+    """A model for other features is refused, as it is from a pickle."""
+    with h5py.File(saved, "r+") as h5:
+        h5.attrs["feature_version"] -= 1
+    with pytest.raises(ClassifierFeatureVersionError, match="retrain"):
+        Classifier.from_file(saved)
+
+
+def test_load_refuses_an_unknown_classifier_type(saved: Path) -> None:
+    """A type from a later JABS is reported by name."""
+    with h5py.File(saved, "r+") as h5:
+        h5.attrs["classifier_type"] = "Future Forest"
+    with pytest.raises(UnsupportedClassifierError, match="Future Forest"):
+        Classifier.from_file(saved)
+
+
+def test_load_names_a_missing_package(saved: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A type whose package is not installed says which package, and how to get it."""
+    with h5py.File(saved, "r+") as h5:
+        h5.attrs["classifier_type"] = ClassifierType.LIGHTGBM.value
+    monkeypatch.setattr(
+        factories, "supported_classifier_types", lambda **_: {ClassifierType.RANDOM_FOREST}
+    )
+    with pytest.raises(UnsupportedClassifierError, match=r"'lightgbm'.*extra-classifiers"):
+        Classifier.from_file(saved)
+
+
+def test_load_refuses_a_model_that_predicts_differently(saved: Path) -> None:
+    """A model that does not reproduce the original's output is never returned."""
+    with h5py.File(saved, "r+") as h5:
+        thresholds = h5["model/threshold"]
+        thresholds[:] = -thresholds[:]
+    with pytest.raises(ClassifierRebuildError, match="predictions differ"):
+        Classifier.from_file(saved)
+
+
+def test_load_reports_a_model_the_library_cannot_rebuild(saved: Path) -> None:
+    """A failure inside the library names the file and both library versions."""
+    with h5py.File(saved, "r+") as h5:
+        del h5["model/threshold"]
+        h5["library_versions"].attrs["scikit-learn"] = "9.8.7"
+    with pytest.raises(
+        ClassifierRebuildError, match=r"saved\.h5, trained with scikit-learn 9\.8\.7"
+    ):
+        Classifier.from_file(saved)
+
+
+def test_loader_refuses_other_hdf5_files(tmp_path: Path) -> None:
+    """A training data file passed as a classifier is refused by name."""
+    path = tmp_path / "grooming_training.h5"
+    with h5py.File(path, "w") as h5:
+        h5.attrs["classifier_type"] = ClassifierType.RANDOM_FOREST.value
+    with pytest.raises(TrainedClassifierFormatError, match=r"grooming_training\.h5 is not"):
+        load_classifier_file(path)
+
+
+def test_check_rows_tell_models_apart(random_forest: Classifier) -> None:
+    """The stored check rows reach enough leaves to give varied predictions."""
+    rows = persistence._check_features(len(random_forest.feature_names))
+    output = persistence._check_output(random_forest, rows, random_forest.feature_names)
+    assert len(np.unique(output[:, 1])) > persistence._N_CHECK_ROWS // 2
