@@ -103,29 +103,29 @@ case is about 240× the largest real file. Timings are single-threaded on a deve
 **Largest real file (225 runs).** Every candidate reads and writes it in under 0.3 ms, except
 Parquet at 5.6 ms to encode and 1.5 ms to decode. Size is the only real difference:
 
-| encoding | bytes | gzip -6 |
-|---|---:|---:|
-| v1 JSON, `indent=2` (today's writer) | 43,651 | 2,445 |
-| v1 JSON, compact | 21,715 | 1,981 |
+| encoding                                    |      bytes |   gzip -6 |
+| ------------------------------------------- | ---------: | --------: |
+| v1 JSON, `indent=2` (today's writer)        |     43,651 |     2,445 |
+| v1 JSON, compact                            |     21,715 |     1,981 |
 | **v2 JSONL, one object per run (this ADR)** | **25,963** | **2,261** |
-| v2 JSONL, one array per run | 11,956 | 1,956 |
-| v2 TSV | 8,489 | 1,848 |
-| v2 JSONL, gzipped | 2,261 | n/a |
-| v2 Parquet, zstd | 3,955 | n/a |
+| v2 JSONL, one array per run                 |     11,956 |     1,956 |
+| v2 TSV                                      |      8,489 |     1,848 |
+| v2 JSONL, gzipped                           |      2,261 |       n/a |
+| v2 Parquet, zstd                            |      3,955 |       n/a |
 
 Encoding and decoding the whole `jabs-vivek` project (42 files, 3,336 runs) takes 8 ms in total.
 
 **Synthetic worst case (53,921 runs):**
 
-| encoding | bytes | gzip -6 | encode ms | decode ms |
-|---|---:|---:|---:|---:|
-| v1 JSON, `indent=2` (today's writer) | 10,510,287 | 858,779 | 31 | 49 |
-| v1 JSON, compact | 5,332,935 | 734,741 | 23 | 45 |
-| **v2 JSONL objects (this ADR)** | **6,206,059** | **431,893** | **60** | **53** |
-| v2 JSONL arrays | 2,888,374 | 378,733 | 47 | 42 |
-| v2 TSV | 2,047,435 | 355,355 | 9 | 35 |
-| v2 JSONL, gzipped | 431,893 | n/a | 89 | 55 |
-| v2 Parquet, zstd | 442,737 | n/a | 13 | 96 |
+| encoding                             |         bytes |     gzip -6 | encode ms | decode ms |
+| ------------------------------------ | ------------: | ----------: | --------: | --------: |
+| v1 JSON, `indent=2` (today's writer) |    10,510,287 |     858,779 |        31 |        49 |
+| v1 JSON, compact                     |     5,332,935 |     734,741 |        23 |        45 |
+| **v2 JSONL objects (this ADR)**      | **6,206,059** | **431,893** |    **60** |    **53** |
+| v2 JSONL arrays                      |     2,888,374 |     378,733 |        47 |        42 |
+| v2 TSV                               |     2,047,435 |     355,355 |         9 |        35 |
+| v2 JSONL, gzipped                    |       431,893 |         n/a |        89 |        55 |
+| v2 Parquet, zstd                     |       442,737 |         n/a |        13 |        96 |
 
 The v1 encode column covers only `json.dumps`. Today's save path also builds its block lists with
 `itertools.groupby`, twice (masked and unmasked), which takes **283 ms** on this input. That
@@ -136,14 +136,14 @@ tracks: a few milliseconds.
 
 **In git: 40 commits, each a single small edit to the worst-case file** (`git gc --aggressive`):
 
-| encoding | working file | `.git` after 40 commits | diff per edit |
-|---|---:|---:|---|
-| v1 JSON, `indent=2` | 10.5 MB | 0.92 MB | 10 lines |
-| v1 JSON, compact | 5.3 MB | 0.80 MB | 2 lines, i.e. the entire 5.3 MB file |
-| **v2 JSONL objects** | **6.2 MB** | **0.50 MB** | **3 lines** |
-| v2 TSV | 2.0 MB | 0.41 MB | 3 lines |
-| v2 JSONL, gzipped | 0.43 MB | **9.98 MB** | binary |
-| v2 Parquet, zstd | 0.44 MB | **9.56 MB** | binary |
+| encoding             | working file | `.git` after 40 commits | diff per edit                        |
+| -------------------- | -----------: | ----------------------: | ------------------------------------ |
+| v1 JSON, `indent=2`  |      10.5 MB |                 0.92 MB | 10 lines                             |
+| v1 JSON, compact     |       5.3 MB |                 0.80 MB | 2 lines, i.e. the entire 5.3 MB file |
+| **v2 JSONL objects** |   **6.2 MB** |             **0.50 MB** | **3 lines**                          |
+| v2 TSV               |       2.0 MB |                 0.41 MB | 3 lines                              |
+| v2 JSONL, gzipped    |      0.43 MB |             **9.98 MB** | binary                               |
+| v2 Parquet, zstd     |      0.44 MB |             **9.56 MB** | binary                               |
 
 Git compresses and delta-encodes plain text itself. A file that is already compressed defeats
 both: each small edit stores a near-complete new copy, so history grows 20× faster than with
@@ -151,12 +151,12 @@ plain text, and the diff is unreadable.
 
 **Git merges: two branches, each with one edit by a different person:**
 
-| encoding | different behaviors | same behavior, different mice | same track, far-apart bouts | same track, adjacent bouts |
-|---|---|---|---|---|
-| v1 JSON, `indent=2` (labeler stamped per save) | conflict | conflict | conflict | conflict |
-| v1 JSON, compact | conflict | conflict | conflict | conflict |
-| **v2 JSONL objects** | **clean** | **clean** | **clean** | conflict |
-| v2 TSV | clean | clean | clean | conflict |
+| encoding                                       | different behaviors | same behavior, different mice | same track, far-apart bouts | same track, adjacent bouts |
+| ---------------------------------------------- | ------------------- | ----------------------------- | --------------------------- | -------------------------- |
+| v1 JSON, `indent=2` (labeler stamped per save) | conflict            | conflict                      | conflict                    | conflict                   |
+| v1 JSON, compact                               | conflict            | conflict                      | conflict                    | conflict                   |
+| **v2 JSONL objects**                           | **clean**           | **clean**                     | **clean**                   | conflict                   |
+| v2 TSV                                         | clean               | clean                         | clean                       | conflict                   |
 
 Today, any two people who label the same video in parallel get a git conflict. In v2, only edits
 to neighboring bouts of the same track conflict, which is a genuine overlap. Decision 9's
