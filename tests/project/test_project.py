@@ -1220,6 +1220,32 @@ def test_settings_by_capabilities_follow_capabilities(
     assert settings["segmentation"] is segmentation
 
 
+def test_settings_by_capabilities_single_mouse_turns_social_off() -> None:
+    """A single-mouse project defaults social features off even when the format supports them."""
+    capabilities = frozenset({PoseCapability.SOCIAL, PoseCapability.SEGMENTATION})
+
+    settings = Project.settings_by_capabilities(capabilities, single_mouse=True)
+
+    assert settings["social"] is False
+    assert settings["segmentation"] is True
+
+
+def test_project_defaults_use_the_single_mouse_flag() -> None:
+    """get_project_defaults passes the feature manager's single-mouse flag through."""
+    project = Project.__new__(Project)
+    project._feature_manager = MagicMock(
+        capabilities=frozenset({PoseCapability.SOCIAL}),
+        static_objects=set(),
+        distance_unit=ProjectDistanceUnit.PIXEL,
+        single_mouse=True,
+    )
+
+    assert project.get_project_defaults()["social"] is False
+
+    project._feature_manager.single_mouse = False
+    assert project.get_project_defaults()["social"] is True
+
+
 def test_settings_by_capabilities_static_objects_by_name() -> None:
     """A static object default is on when the object is present, whatever the capabilities."""
     settings = Project.settings_by_capabilities(frozenset(), {"lixit"})

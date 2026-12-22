@@ -18,13 +18,14 @@ def _scan(
     *,
     static_objects: list[str] | None = None,
     error: str | None = None,
+    identity_count: int = 2,
 ) -> VideoScanResult:
     """Scan result for one video; pose files are never opened by FeatureManager."""
     return VideoScanResult(
         video=video,
         hdf5_frame_count=100,
         video_frame_count=None,
-        identity_count=2,
+        identity_count=identity_count,
         static_objects=static_objects or [],
         lixit_keypoints=3 if "lixit" in (static_objects or []) else 0,
         has_cm_per_pixel=True,
@@ -82,3 +83,51 @@ def test_extended_features_follow_static_objects_not_version(tmp_path: Path) -> 
     assert set(manager.extended_features[LandmarkFeatureGroup.name()]) == set(
         LandmarkFeatureGroup.feature_map["lixit"]
     )
+
+
+def test_single_mouse_when_every_video_has_one_identity(tmp_path: Path) -> None:
+    """A project is single-mouse when no usable video has more than one identity."""
+    manager = _manager(
+        tmp_path,
+        [
+            _scan("a.avi", ["social"], identity_count=1),
+            _scan("b.avi", ["social"], identity_count=1),
+        ],
+    )
+    assert manager.single_mouse
+    # the pose format still supports social features; only the default changes
+    assert manager.can_use_social_features
+
+
+def test_not_single_mouse_when_any_video_has_more_identities(tmp_path: Path) -> None:
+    """One multi-mouse video makes the project multi-mouse."""
+    manager = _manager(
+        tmp_path,
+        [
+            _scan("a.avi", ["social"], identity_count=1),
+            _scan("b.avi", ["social"], identity_count=3),
+        ],
+    )
+    assert not manager.single_mouse
+
+
+def test_unusable_video_keeps_the_project_from_being_single_mouse(tmp_path: Path) -> None:
+    """A video that could not be scanned may hold several mice, so it is not single-mouse.
+
+    Otherwise a multi-mouse video failing to scan once would turn social features off
+    in the defaults that behaviors created meanwhile copy.
+    """
+    manager = _manager(
+        tmp_path,
+        [
+            _scan("a.avi", ["social"], identity_count=1),
+            _scan("b.avi", [], error="bad file", identity_count=0),
+        ],
+    )
+    assert not manager.single_mouse
+
+
+def test_no_usable_videos_is_not_single_mouse(tmp_path: Path) -> None:
+    """With no usable video there is nothing to call single-mouse."""
+    manager = _manager(tmp_path, [_scan("a.avi", [], error="bad file", identity_count=0)])
+    assert not manager.single_mouse

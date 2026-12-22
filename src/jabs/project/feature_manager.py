@@ -66,6 +66,7 @@ class FeatureManager:
         capability_sets: list[frozenset[PoseCapability]] = []
         static_object_sets = []
         lixit_keypoints = []
+        identity_counts: list[int] = []
         distance_unit_valid = True
 
         # Single pass through all videos to gather all needed metadata
@@ -76,6 +77,7 @@ class FeatureManager:
                 continue
 
             capability_sets.append(frozenset(PoseCapability(c) for c in result["capabilities"]))
+            identity_counts.append(result["identity_count"])
 
             static_objs = result["static_objects"]
             if "lixit" in static_objs:
@@ -88,6 +90,15 @@ class FeatureManager:
         # Capabilities are those of ALL usable videos
         self._capabilities: frozenset[PoseCapability] = (
             frozenset.intersection(*capability_sets) if capability_sets else frozenset()
+        )
+
+        # Single-mouse only if every usable video holds at most one identity
+        # An unusable video's identity count is unknown, so with one the project is
+        # not called single-mouse: a multi-mouse video that fails to scan once must
+        # not turn social features off in the defaults new behaviors copy.
+        any_unusable = any(scan_results[vid]["error"] is not None for vid in videos)
+        self._single_mouse = (
+            bool(identity_counts) and max(identity_counts) <= 1 and not any_unusable
         )
 
         # Static objects are those present in ALL videos
@@ -127,6 +138,16 @@ class FeatureManager:
             True if social features are available, False otherwise.
         """
         return self._can_use_social
+
+    @property
+    def single_mouse(self) -> bool:
+        """Whether every usable video in the project holds at most one mouse.
+
+        Returns:
+            True if every video is usable and none has more than one identity,
+            False otherwise (including when any video could not be scanned).
+        """
+        return self._single_mouse
 
     @property
     def can_use_segmentation_features(self) -> bool:
