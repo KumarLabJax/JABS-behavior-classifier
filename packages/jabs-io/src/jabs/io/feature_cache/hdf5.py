@@ -11,7 +11,11 @@ import numpy.typing as npt
 
 from jabs.core.constants import COMPRESSION, COMPRESSION_OPTS_DEFAULT
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
-from jabs.io.feature_cache.base import FeatureCacheReader, FeatureCacheWriter
+from jabs.io.feature_cache.base import (
+    ColumnSelector,
+    FeatureCacheReader,
+    FeatureCacheWriter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +79,15 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
         self._validate(metadata)
         return metadata
 
-    def read_per_frame(self, identity_dir: Path) -> PerFrameCacheData:
+    def read_per_frame(
+        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+    ) -> PerFrameCacheData:
         """Read per-frame features and auxiliary arrays.
 
         Args:
             identity_dir: Directory for this identity's cache.
+            select_columns: Chooses which feature columns to read; None reads
+                them all. The auxiliary arrays are always read.
 
         Raises:
             FeatureVersionException: ``feature_version`` mismatch.
@@ -116,7 +124,10 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
                 closest_lixit = f["closest_lixit"][:]
 
             features: dict[str, npt.NDArray[np.generic]] = {}
-            for feature_key in f["features/per_frame"]:
+            feature_keys = list(f["features/per_frame"])
+            if select_columns is not None:
+                feature_keys = select_columns(feature_keys)
+            for feature_key in feature_keys:
                 values = f[f"features/per_frame/{feature_key}"][:]
                 assert len(values) == metadata.num_frames
                 features[feature_key] = values

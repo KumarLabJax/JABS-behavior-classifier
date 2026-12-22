@@ -16,6 +16,7 @@ __all__ = [
     "clear_cache",
     "detect_cache_format",
     "inspect_identity_cache",
+    "per_frame_files",
 ]
 
 
@@ -45,6 +46,21 @@ def detect_cache_format(identity_dir: Path) -> CacheFormat | None:
     if (identity_dir / "features.h5").exists():
         return CacheFormat.HDF5
     return None
+
+
+def per_frame_files(identity_dir: Path, cache_format: CacheFormat) -> tuple[Path, ...]:
+    """Return the files a cache in ``cache_format`` keeps its per-frame features in.
+
+    Args:
+        identity_dir: Per-identity cache directory.
+        cache_format: Storage format of the cache.
+
+    Returns:
+        Paths of the metadata and per-frame feature files, which need not exist.
+    """
+    if cache_format is CacheFormat.PARQUET:
+        return identity_dir / "metadata.json", identity_dir / "per_frame.parquet"
+    return (identity_dir / "features.h5",)
 
 
 def clear_cache(identity_dir: Path) -> None:

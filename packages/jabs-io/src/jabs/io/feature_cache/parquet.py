@@ -20,7 +20,11 @@ except ImportError:
 
 from jabs.core.exceptions import FeatureVersionException
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
-from jabs.io.feature_cache.base import FeatureCacheReader, FeatureCacheWriter
+from jabs.io.feature_cache.base import (
+    ColumnSelector,
+    FeatureCacheReader,
+    FeatureCacheWriter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +32,7 @@ logger = logging.getLogger(__name__)
 PARQUET_FORMAT_VERSION: int = 1
 
 # Column name constants for auxiliary (non-feature) columns in per_frame.parquet.
+_AUXILIARY_PREFIX = "_jabs_"
 _COL_FRAME_VALID = "_jabs_frame_valid"
 _COL_CLOSEST_IDENTITIES = "_jabs_closest_identities"
 _COL_CLOSEST_FOV_IDENTITIES = "_jabs_closest_fov_identities"
@@ -251,8 +256,9 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
     ``feature_version``, ``pose_hash``, and ``distance_scale_factor``.
 
     Error recovery:
-    - ``per_frame.parquet`` unreadable → all cache files are deleted and
-      ``OSError`` is raised so the caller falls back to recomputing.
+    - ``per_frame.parquet`` unreadable → ``OSError`` is raised and the files
+      are left alone, so a caller that only reads (BALE) never deletes a cache.
+      ``IdentityFeatures`` clears the cache and recomputes.
     - ``window_{size}.parquet`` unreadable → ``window_size`` is removed from
       ``cached_window_sizes`` in ``metadata.json`` and ``AttributeError`` is
       raised so only that window size is recomputed.
@@ -367,22 +373,6 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             )
             raise FeatureVersionException
 
-    @staticmethod
-    def _delete_all_cache_files(identity_dir: Path) -> None:
-        """Delete all Parquet files and ``metadata.json`` from ``identity_dir``.
-
-        Called when ``per_frame.parquet`` is unreadable so the caller can
-        safely recompute from scratch.
-
-        Args:
-            identity_dir: Directory for this identity's cache.
-        """
-        for path in identity_dir.glob("*.parquet"):
-            path.unlink(missing_ok=True)
-
-        (identity_dir / _METADATA_FILENAME).unlink(missing_ok=True)
-        logger.debug("Deleted all Parquet cache files in %s", identity_dir)
-
     def read_metadata(self, identity_dir: Path) -> FeatureCacheMetadata:
         """Read and return validated cache metadata from ``metadata.json``.
 
@@ -420,8 +410,8 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
 
         Reads the file's schema, asks ``select_columns`` which columns to load, and
         reads only those (and ``_jabs_frame_valid`` when present). Unlike
-        :meth:`read_per_frame`, this neither validates the metadata nor deletes an
-        unreadable cache: call :meth:`read_metadata` first.
+        :meth:`read_per_frame`, this does not validate the metadata: call
+        :meth:`read_metadata` first.
 
         Args:
             identity_dir: Directory for this identity's cache.
@@ -472,41 +462,41 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
                 features[:, j] = np.asarray(col_np, dtype=np.float32)
         return features, frame_valid, feat_cols
 
-    def read_per_frame(self, identity_dir: Path) -> PerFrameCacheData:
+    def read_per_frame(
+        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+    ) -> PerFrameCacheData:
         """Read per-frame features and auxiliary arrays from ``per_frame.parquet``.
 
-        Validates metadata first. If ``per_frame.parquet`` is missing or
-        unreadable, all cache files are deleted and ``OSError`` is raised so
-        the caller falls back to recomputing all features.
+        Validates metadata first.
 
         ``_jabs_*`` columns are mapped to their corresponding ``PerFrameCacheData``
         fields; all remaining columns are treated as feature columns.
 
         Args:
             identity_dir: Directory for this identity's cache.
+            select_columns: Chooses which feature columns to read; None reads
+                them all. The auxiliary arrays are always read.
 
         Raises:
             FeatureVersionException: ``feature_version`` or ``format_version``
                 mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If ``per_frame.parquet`` is missing or unreadable (cache
-                files are deleted before raising).
+            OSError: If ``per_frame.parquet`` is missing or unreadable.
         """
         self.read_metadata(identity_dir)  # validate before touching data files
         parquet_path = identity_dir / _PER_FRAME_FILENAME
         logger.info("Loading Parquet per-frame feature cache from %s", parquet_path)
 
         try:
-            table = pq.read_table(parquet_path)
+            with pq.ParquetFile(parquet_path) as parquet_file:
+                names = parquet_file.schema_arrow.names
+                feature_names = [n for n in names if not n.startswith(_AUXILIARY_PREFIX)]
+                if select_columns is not None:
+                    feature_names = select_columns(feature_names)
+                auxiliary_names = [n for n in names if n.startswith(_AUXILIARY_PREFIX)]
+                table = parquet_file.read(columns=auxiliary_names + feature_names)
         except Exception as exc:
-            logger.warning(
-                "Failed to read per-frame Parquet cache %s; deleting all cache files: %s",
-                parquet_path,
-                exc,
-                exc_info=True,
-            )
-            self._delete_all_cache_files(identity_dir)
             raise OSError(f"Unreadable per-frame cache at {parquet_path}") from exc
 
         col_names: set[str] = set(table.schema.names)
@@ -551,18 +541,9 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
                     table.column(col_name).to_numpy(zero_copy_only=False).astype(np.float64)
                 )
 
-        _jabs_cols: set[str] = {
-            _COL_FRAME_VALID,
-            _COL_CLOSEST_IDENTITIES,
-            _COL_CLOSEST_FOV_IDENTITIES,
-            _COL_CLOSEST_CORNERS,
-            _COL_CLOSEST_LIXIT,
-        } | {c for c in col_names if c.startswith(_COL_WALL_PREFIX)}
-
-        features: dict[str, npt.NDArray[np.generic]] = {}
-        for col_name in table.schema.names:
-            if col_name not in _jabs_cols:
-                features[col_name] = table.column(col_name).to_numpy(zero_copy_only=False)
+        features: dict[str, npt.NDArray[np.generic]] = {
+            name: table.column(name).to_numpy(zero_copy_only=False) for name in feature_names
+        }
 
         logger.debug("Loaded %d per-frame feature columns from %s", len(features), parquet_path)
         return PerFrameCacheData(

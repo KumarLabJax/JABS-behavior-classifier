@@ -255,7 +255,7 @@ def test_parquet_window_size_not_cached(
 def test_parquet_partial_loss_per_frame(
     tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
 ) -> None:
-    """OSError raised when per_frame.parquet is missing; all cache files are deleted."""
+    """OSError raised when per_frame.parquet is missing; reading leaves the other files alone."""
     rng = np.random.default_rng(8)
     identity_dir = tmp_path / "identity_0"
     writer.write_per_frame(identity_dir, _metadata(), _per_frame_data(rng))
@@ -271,9 +271,8 @@ def test_parquet_partial_loss_per_frame(
     with pytest.raises(OSError):
         reader.read_per_frame(identity_dir)
 
-    # All cache files must be deleted so detect_cache_format returns None.
-    assert not (identity_dir / "metadata.json").exists()
-    assert not any(identity_dir.glob("*.parquet"))
+    assert (identity_dir / "metadata.json").exists()
+    assert (identity_dir / "window_5.parquet").exists()
 
 
 def test_parquet_partial_loss_window(
@@ -648,3 +647,39 @@ def test_parquet_read_per_frame_columns_does_not_delete_on_error(
     with pytest.raises(pa.ArrowException):
         reader.read_per_frame_columns(identity_dir, lambda cols: cols)
     assert bad.exists()
+
+
+def test_parquet_read_per_frame_selected_columns(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A selector sees feature columns only; the auxiliary arrays are read regardless."""
+    data = _per_frame_data(np.random.default_rng(20), with_aux=True)
+    writer.write_per_frame(tmp_path, _metadata(avg_wall_length=10.0), data)
+    offered: list[str] = []
+
+    def select(columns: list[str]) -> list[str]:
+        offered.extend(columns)
+        return ["mod feat_3", "mod feat_1"]
+
+    result = reader.read_per_frame(tmp_path, select)
+
+    assert offered == sorted(data.features)
+    assert list(result.features) == ["mod feat_3", "mod feat_1"]
+    np.testing.assert_array_equal(result.features["mod feat_3"], data.features["mod feat_3"])
+    np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
+    np.testing.assert_array_equal(result.closest_identities, data.closest_identities)
+    assert set(result.wall_distances) == {"top", "bottom"}
+
+
+def test_parquet_unreadable_per_frame_is_left_alone(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """Reading a damaged per-frame file raises OSError without deleting anything."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(21)))
+    (tmp_path / "per_frame.parquet").write_bytes(b"damaged")
+
+    with pytest.raises(OSError):
+        reader.read_per_frame(tmp_path)
+
+    assert (tmp_path / "per_frame.parquet").read_bytes() == b"damaged"
+    assert (tmp_path / "metadata.json").exists()

@@ -654,6 +654,14 @@ implementations). `IdentityFeatures` never touches h5py or pyarrow directly — 
 the format of an existing cache, and only falls back to the requested `cache_format` when no cache
 is present.
 
+Per-frame features are loaded through `load_cached_per_frame()` in
+`src/jabs/feature_extraction/per_frame_cache.py`, both by `IdentityFeatures` and by BALE (and the
+Bout Visualizer, which is built on it). It decides whether a cache can be used and which columns the
+behavior settings keep, and returns either the features or the reason there are none
+(`CacheStatus.MISSING`, `STALE` or `UNREADABLE`). It never computes features and never changes the
+cache: `IdentityFeatures` recomputes on a miss, while BALE reports the track as stale or missing.
+Put any new rule about when a cache is valid there, not in a caller.
+
 **What it does:**
 
 When features are computed, they're cached in a per-identity directory under the project's
@@ -731,11 +739,10 @@ FEATURE_VERSION = N + 1
 1. Next time `IdentityFeatures` is instantiated, it tries to load cached features
 2. The reader sees a version mismatch between the cached metadata and `FEATURE_VERSION`
 3. Raises `FeatureVersionException`
-4. Exception is caught, triggers recomputation:
+4. `load_cached_per_frame()` catches it and reports the cache as stale, which triggers
+   recomputation:
    ```python
-   try:
-       self.__load_from_file()
-   except (OSError, FeatureVersionException, DistanceScaleException, PoseHashException):
+   if self._reader is None or not self.__load_from_file(detected):
        # Recompute features with new version
        self.__initialize_from_pose_estimation(pose_est)
    ```
@@ -796,6 +803,13 @@ private methods `_filter_base_features_by_op()` and `_filter_window_features_by_
 operate on the nested feature dict *before* it is converted to a DataFrame and passed to the
 classifier. This means the cache never needs to be invalidated when the user changes which feature
 groups are enabled.
+
+Which feature modules the `social`, `segmentation` and `static_objects` settings turn off is defined
+once, by `disabled_modules()` in `src/jabs/feature_extraction/feature_settings.py`. BALE filters with
+it too, so it shows the features a classifier with those settings sees. A module belongs to the
+setting of the feature group that computes it: `huddle_features` is part of `SocialFeatureGroup`, so
+only the `social` setting turns it off, even though some of its values use segmentation when the pose
+file has it.
 
 Features that were never computed (e.g., social features for a v2 pose file, whose format holds one animal) are
 simply absent from both the cache and the nested dict. Prediction does not fill them in: before computing features,

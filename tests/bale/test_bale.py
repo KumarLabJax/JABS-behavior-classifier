@@ -3003,7 +3003,7 @@ def test_pr608_round2_core_bugs_and_warnings(
     assert not np.isfinite(sp_mix.coords_xy[2]).any()
     assert any("unreadable video dimensions" in r.message for r in caplog.records)
 
-    # 4. HDF5FeatureCacheReader failure logs a warning and treats cache as missing (`None`)
+    # 4. A cache that fails to read logs a warning and is treated as missing (`None`)
     h5_proj_dir = tmp_path / "h5_warn_proj"
     feat_dir = h5_proj_dir / "jabs" / "features"
     id_dir = feat_dir / "vid_warn" / "0"
@@ -3034,12 +3034,11 @@ def test_pr608_round2_core_bugs_and_warnings(
             h5_proj_dir,
             "vid_warn.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=feat_dir,
         )
     assert loaded is None
-    assert any("HDF5FeatureCacheReader validation failed" in r.message for r in caplog.records)
+    assert any("can't be used (unreadable cache)" in r.message for r in caplog.records)
     clear_bout_extractor_cache()
 
 
@@ -3134,8 +3133,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
                 val_dir,
                 "pq_vid.mp4",
                 0,
-                use_social=False,
-                use_segmentation=False,
+                settings={"social": False, "segmentation": False},
                 feature_dir=f_dir,
             )
             is None
@@ -3154,8 +3152,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "pq_vid.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash="hash_B",
             validate_pose_params=True,
@@ -3167,8 +3164,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "pq_vid.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash="hash_A",
             expected_distance_scale_factor=None,
@@ -3181,8 +3177,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "pq_vid.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash="hash_A",
             expected_distance_scale_factor=0.25,
@@ -3214,8 +3209,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "h5_stale.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
         )
         is None
@@ -4780,8 +4774,7 @@ def test_expected_cache_params_lightweight_parity_and_invalidation(
             tmp_path,
             "unified.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash=orig_hash,
             validate_pose_params=True,
@@ -4831,8 +4824,7 @@ def test_expected_cache_params_lightweight_parity_and_invalidation(
             tmp_path,
             "unified.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash=new_hash,
             validate_pose_params=True,
@@ -4942,8 +4934,7 @@ def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
         tmp_path,
         "vid_corrupt.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash="hash_corrupt",
         validate_pose_params=True,
@@ -4955,7 +4946,7 @@ def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
     empty_sel_dir = f_dir / "vid_only_meta" / "0"
     _write_synthetic_parquet_cache(
         empty_sel_dir,
-        pd.DataFrame({"point_mask_0": np.ones(12, dtype=np.float32)}),
+        pd.DataFrame({"point_mask point_mask NOSE": np.ones(12, dtype=np.float32)}),
         identity=0,
         feature_version=FEATURE_VERSION,
         pose_hash="hash_meta",
@@ -4965,8 +4956,7 @@ def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
         tmp_path,
         "vid_only_meta.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash="hash_meta",
         validate_pose_params=True,
@@ -5032,8 +5022,7 @@ def test_resolve_video_cache_params_batch_cache_and_unreadable_fallback(
         tmp_path,
         "v_bad.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash=h_bad_cm,
         expected_converter_revision=rev_bad_cm,
@@ -5072,8 +5061,7 @@ def test_resolve_video_cache_params_batch_cache_and_unreadable_fallback(
         tmp_path,
         "v_bad.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash=params_nocm_cold["v_bad.mp4"][0],
         expected_converter_revision=params_nocm_cold["v_bad.mp4"][2],
@@ -5188,13 +5176,39 @@ def test_require_social_treats_a_cache_without_social_columns_as_stale(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("use_social", "can_use_social", "expected"),
-    [(True, True, True), (False, True, False), (True, False, False)],
-    ids=["social_on", "social_off", "not_supported"],
+    ("settings", "can_use_social", "expected"),
+    [
+        ({"social": True}, True, True),
+        ({}, True, True),
+        ({"social": False}, True, False),
+        ({"social": True}, False, False),
+    ],
+    ids=["social_on", "unset", "social_off", "not_supported"],
 )
-def test_requires_social_columns(use_social: bool, can_use_social: bool, expected: bool) -> None:
+def test_requires_social_columns(
+    settings: dict[str, bool], can_use_social: bool, expected: bool
+) -> None:
     """Social columns are required only when the behavior uses them and every video supports them."""
     project = SimpleNamespace(
         feature_manager=SimpleNamespace(can_use_social_features=can_use_social)
     )
-    assert be.requires_social_columns(project, use_social) is expected
+    assert be.requires_social_columns(project, settings) is expected
+
+
+def test_prediction_synthesis_leaves_out_disabled_landmarks(tmp_path: Path) -> None:
+    """Corners seen in only some videos don't break synthesis when their setting is off."""
+    from jabs.bale.prediction_extractor import _synthesize_unlabeled_predictions_from_tracks
+
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": False}}
+    per_frame = proj_dir / "jabs" / "features" / "cage_00" / "0" / "per_frame.parquet"
+    with_corners = pd.read_parquet(per_frame).assign(
+        **{"corner_distances distance to corner": np.ones(600, dtype=np.float32)}
+    )
+    _write_synthetic_parquet_cache(per_frame.parent, with_corners)
+
+    records, _, _ = _synthesize_unlabeled_predictions_from_tracks(
+        project, behavior="Grooming", is_multiclass=False, annotated_spans={}
+    )
+
+    assert records

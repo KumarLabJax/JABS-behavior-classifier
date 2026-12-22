@@ -324,3 +324,23 @@ def test_hdf5_converter_revision_must_match(
     else:
         with pytest.raises(PoseHashException):
             reader.read_per_frame(identity_dir)
+
+
+def test_hdf5_read_per_frame_selected_columns(
+    tmp_path, writer: HDF5FeatureCacheWriter, reader: HDF5FeatureCacheReader
+) -> None:
+    """A selector sees every feature column and decides which are read."""
+    data = _per_frame_data(np.random.default_rng(20))
+    writer.write_per_frame(tmp_path, _metadata(), data)
+    offered: list[str] = []
+
+    def select(columns: list[str]) -> list[str]:
+        offered.extend(columns)
+        return ["mod feat_3", "mod feat_1"]
+
+    result = reader.read_per_frame(tmp_path, select)
+
+    assert offered == sorted(data.features)
+    assert list(result.features) == ["mod feat_3", "mod feat_1"]
+    np.testing.assert_array_equal(result.features["mod feat_3"], data.features["mod feat_3"])
+    np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
