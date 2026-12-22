@@ -62,6 +62,9 @@ every external store must know which pose its labels were made against.
 8. **Labels never wait for the network.** Every edit is saved locally first.
 9. **A pose never changes underneath labels.** Changing it is an explicit operation that remaps the
    labels.
+10. **Shared labels name their labeler by a short ID that each person confirms once per store.** No
+    profile or email address is required, and JABS never puts an email address in a label file on
+    its own.
 
 ## Specification
 
@@ -120,7 +123,10 @@ repository per project works the same way.
   "behaviors": [
     "grooming",
     "rearing"
-  ]
+  ],
+  "people": {
+    "asmith": {"name": "A. Smith", "orcid": "0000-0000-0000-0000"}
+  }
 }
 ```
 
@@ -131,9 +137,12 @@ repository per project works the same way.
   a different mode cannot connect.
 - **`behaviors`** is sorted, one per line. Behaviors are defined in `project.json`, so without this
   list a pulled label could name a behavior that the project does not know.
+- **`people`** is optional and describes labeler IDs (see *Labeler identity*).
 
 The manifest changes only when one of these changes. It has no timestamps or per-video entries, so
-that it does not become a file everyone conflicts on.
+that it does not become a file everyone conflicts on. During *Sync Labels*, JABS merges it by key
+and not by line, so two people who each add a behavior or a `people` entry do not conflict. Only
+different values for the same key do, and the user chooses between them.
 
 **Behaviors.** On open and after each sync, JABS adds any behavior the manifest has and the project
 lacks, with default settings. Behavior settings such as window size stay in `project.json` and are
@@ -150,6 +159,42 @@ rules. JABS creates both files at the repository root, or adds the missing lines
 alone, so two people can work on different subsets. Removing a video from a project that uses an
 external store leaves its labels in the store by default. Pruning today deletes the annotation
 file, which here would delete it for everyone.
+
+### Labeler identity
+
+Every label run names its labeler in ADR 0004's `editor` field. In a project folder, that is the
+*Labeler name* preference or the OS user name, with no setup. In a shared store it must also be
+distinct from everyone else's, so connecting to one adds a single step.
+
+**Confirming an ID.** The first time a user connects to a directory store on a machine, JABS asks
+*What ID should your labels use?* The field is filled in with the current labeler name.
+
+- If the ID is already used in the store, in a label or in `people`, JABS asks *Is this you?* and
+  shows the matching name, if there is one. This catches two people with the same user name.
+- If it is new, JABS lists the IDs already in use, so that someone who labeled as `asmith` on
+  another machine can choose it instead of creating a second identity.
+- Labels being copied in from the project keep their labelers. If some carry the user's old name,
+  JABS offers to change them, as `labels reassign` does.
+
+The answer is saved with the store's location in the user's JABS settings. For that store it
+replaces the *Labeler name* preference. ADR 0004's order becomes: explicit value, `JABS_EDITOR`,
+the ID for this store, the *Labeler name* preference, the OS user name. `jabs-cli` does not prompt.
+Its commands that write labels to a directory store stop with an error if only the last two are
+available.
+
+Two people who choose the same new ID before either has synced are not detected. `labels reassign`
+cannot separate them afterward, but git history can.
+
+**`people`** maps an ID to an optional `name`, `orcid`, and `email`. It exists for readers of the
+data, for example to list labelers in a paper. JABS works the same without it. A user adds only
+their own entry, by choice, and JABS says that it will be visible to everyone with access to the
+repository and will stay in git history even if it is later removed.
+
+**Why not email.** An email address in `editor` would be repeated in every run and could not be
+removed from git history, which matters if a repository is ever published. It changes when someone
+moves institution, which would split one person into two labelers. It is also no better verified
+than any other ID in a local store. For contact details, git commits already carry the author's
+configured address.
 
 ### The pose check
 
@@ -238,6 +283,7 @@ own repository.
 | read and write labels | `GET` and `PUT` on `.../annotations`, with `If-Match` and `409` on conflict |
 | earlier versions | `GET .../annotations/history` |
 | keep the pose fixed | re-pinning a pose is refused (`pose_repin_requires_migration`) once labels exist |
+| a labeler ID for each project member | **missing** |
 | upgrade a pose with its labels | **missing** (Hub spec 0006 section 5.7 describes it) |
 | reject labels made against another pose | **missing** |
 
@@ -312,17 +358,30 @@ Hub enforces permissions. If the user may only read a project, JABS opens it rea
 #### Attribution
 
 Hub records the signed-in user as the author of each document version, whatever the document says.
-The `editor` on each run is still written by the client. JABS sets it from the signed-in user, but
-Hub does not check it. ADR 0004's Open question 3 covers which user field to use and whether Hub
-should verify it.
+The `editor` on each run is written by the client.
+
+A Hub user record has a subject, a display name, and an email address, but no user name. None of
+these suits `editor`: the subject is unreadable, display names are not unique and change, and email
+has the problems described under *Labeler identity*. Each project member should therefore have a
+**labeler ID**, unique within the project, that Hub links to their subject. A member chooses it when
+they first open the project for labeling, with the display name as a hint. It cannot be reused after
+the member leaves.
+
+JABS always uses that ID for a Hub project. An explicit `--editor` or `JABS_EDITOR` that names
+someone else is an error. Names for papers come from Hub, so `people` is not used. Whether Hub also
+checks the `editor` values in a document is ADR 0004's Open question 3.
+
+Labels that arrive when a project is connected keep the labelers they have, including IDs that
+belong to no Hub member. The user can first reassign their own old name to their labeler ID.
 
 ### Connecting a project
 
 #### To a directory
 
-The user picks a directory. If it has no manifest, JABS offers to create a store there and copy in
-the project's labels. If it has one, JABS checks the format and classifier mode, runs the pose check
-on each video, and shows what will happen before changing anything.
+The user picks a directory, and JABS confirms their labeler ID. If the directory has no manifest,
+JABS offers to create a store there and copy in the project's labels. If it has one, JABS checks
+the format and classifier mode, runs the pose check on each video, and shows what will happen
+before changing anything.
 
 If both the project and the store have labels, they are combined with `merge3` and no base, so
 labels on only one side are kept and disagreements are listed. The user chooses which side wins.
@@ -392,13 +451,17 @@ projects, and it needs one solution for both. It must be settled before either s
    re-pin check does not cover a video's *first* labels: the pin can change after JABS downloads the
    pose and before it sends them.
 2. **An atomic pose upgrade**, as described above.
+3. **A labeler ID for each project member**, unique within the project, linked to the member's
+   subject, and returned with the member list. The Hub store needs this before it can write labels.
 
 ## Relationship to existing decisions
 
 - **ADR 0004.** This ADR needs these changes there: `label_format` comes from the manifest for
-  external stores; the header gains `pose`, which `merge3` compares; and conflict copies move from
-  `jabs/annotations/conflicts/` to `jabs/label-conflicts/`. Its migration steps stay as they are,
-  because external stores never hold v1 files.
+  external stores; the header gains `pose`, which `merge3` compares; conflict copies move from
+  `jabs/annotations/conflicts/` to `jabs/label-conflicts/`; the store's labeler ID joins the order
+  that resolves the editor; and the statement that a Hub project's editor is the account's user name
+  is replaced, because Hub has none. The `people` list answers its Open question 4. Its migration
+  steps stay as they are, because external stores never hold v1 files.
 - **Hub plan D1, "no hybrid".** The plan rejected keeping media local because labels could then be
   paired with the wrong pose. That concern was about pose, not video. With pose and labels both
   from Hub, it is met without moving the largest files.
@@ -421,6 +484,7 @@ projects, and it needs one solution for both. It must be settled before either s
 
 - `project.json` alone no longer says where the labels are. Moving a project to a new machine needs
   one extra step.
+- Joining a shared store asks one extra question, about the labeler ID.
 - Git users must get matching pose files themselves. JABS detects a mismatch but cannot fix it.
 - Git users need git installed and some understanding of it when a sync stops.
 - Hub users need their videos and poses registered in Hub before connecting.
@@ -455,13 +519,15 @@ projects, and it needs one solution for both. It must be settled before either s
    which is the problem Hub can remove.
 8. **Use Hub as a git remote.** Hub already has versions, conflicts, and permissions for label
    documents. Hosting git would duplicate them.
+9. **Require a user profile with an email address.** Adds setup for every user, including those who
+   never share labels, and puts personal data in every label file. See *Labeler identity*.
 
 ## Implementation phases
 
 Phases 1 to 3 deliver the git store, and 4 to 6 the Hub store. All of them follow ADR 0004's store
 and migration phases.
 
-1. **Store selection:** the `label_store` key, manifest, per-machine location, and
+1. **Store selection:** the `label_store` key, manifest, per-machine location, labeler ID, and
    `--label-store`. `Project` reads the key before it builds its paths, because a Hub store also
    sets `pose_dir`. Move the code listed above onto the store.
 2. **Pose check:** the `pose` header, the shared hash helper, the override, and the GUI state for a
@@ -470,7 +536,8 @@ and migration phases.
    repositories and cover concurrent pushes, conflicts, and changes in other projects.
 4. **Hub client:** the package, device sign-in, and token storage, with a test that local projects
    make no Hub imports or requests.
-5. **Hub store:** pose download, video matching, the equivalence check, connecting, label sync, and offline edits.
+5. **Hub store:** pose download, video matching, the equivalence check, connecting, label
+   sync, and offline edits. Needs the labeler ID from Hub.
 6. **Pose upgrades** for Hub projects, once Hub has the operation.
 7. **Later:** video download, which completes the Hub plan.
 
@@ -480,8 +547,7 @@ and migration phases.
 2. **Should behavior settings be shared?** Window size and similar settings affect training. Hub
    projects have a settings document that could hold them, and the manifest could too. Leaving them
    out keeps this version small but lets collaborators train with different settings.
-3. **Which user field becomes `editor` for Hub projects?** Same as ADR 0004, Open question 3.
-4. **How is a project moved from git to Hub?** Disconnecting and reconnecting works but leaves the
+3. **How is a project moved from git to Hub?** Disconnecting and reconnecting works but leaves the
    git history behind. Is importing that history worth the effort?
 
 ## References
