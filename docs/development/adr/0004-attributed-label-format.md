@@ -323,7 +323,7 @@ lines as a conflict. The overlap check guards against hand edits and bad conflic
 
 CLI and API callers resolve it from an explicit `--editor` / argument, then the `JABS_EDITOR`
 environment variable, then steps 2 and 3. For Hub-backed projects, the editor is the Hub account's
-username (Open question 4).
+username (Open question 3).
 
 The same person can appear under different tokens, for example `gbeane` on a laptop and
 `glen.beane` on the cluster. `JABS_EDITOR` prevents this, and
@@ -360,7 +360,7 @@ attribution is the set of its runs' editors, and the Bout Viewer shows such bout
 
 - **Not proof.** In a local project, anyone who can edit a text file can change `editor`. Blame
   records claims, much as git commit authors do. In a Hub-backed project the server can
-  authenticate them (Open question 4).
+  authenticate them (Open question 3).
 - **Not history.** The file records the *last* editor of each frame. Who cleared a label, earlier
   values, and the time of each edit live in git or Hub history (Open question 1).
 - **Excluding is not reverting.** If Bob overwrote Alice's frames, excluding Bob leaves those
@@ -627,6 +627,13 @@ accountable for them. To exclude only Bob's agent runs, combine `users={"bob"}` 
 `agents=AgentPolicy.ONLY` for selection, or use `exclude_agents`. A filter is applied per frame
 as a lookup over the editor table followed by one vectorized mask over `editor_index`.
 
+**Training uses every label by default.** The default `LabelFilter()` accepts all editors and
+agents, so training, cross-validation, and `export-training` see the same labels they see today,
+AI proposals included. Excluding unverified AI labels (agent runs that no person has confirmed) is
+an option: `LabelFilter(agents=AgentPolicy.EXCLUDE)`. Projects that use agents to label in bulk
+on purpose therefore train exactly as before, and a project that wants only human-created or
+human-confirmed labels turns on that one option.
+
 ### Project-level queries (`query.py`)
 
 ```python
@@ -736,12 +743,14 @@ so an agent's proposals appear without reopening the video.
   The timeline gains an optional attribution overlay (agent runs hatched, editors color-coded),
   and the Bout Viewer and BALE gain editor and agent filters, *Accept proposals*, and *Remove
   proposals by agent*. Their existing promote and relabel actions are human actions and attribute
-  to the user. The training dialog shows frame counts per editor and agent and takes a
-  `LabelFilter`, which the trained classifier records next to its training metadata.
+  to the user. The training dialog shows frame counts per editor and agent. By default it trains
+  on every label. It offers an *Exclude unverified AI labels* option and an editor filter, and
+  the trained classifier records the resulting `LabelFilter` next to its training metadata.
 - **CLI.** A new `jabs-cli labels` group: `blame`, `summary`, `remove`, `confirm`, `reassign`,
   `migrate`, `check [--fix]`, `export --format {v1,jsonl,csv}`, and later `git-merge-driver`.
   Every writing command takes `--editor` and `--agent`. `jabs-cli export-training` and
-  `cross-validation` take `--exclude-editor`, `--only-editor`, and `--agents {include,exclude,only}`.
+  `cross-validation` take `--exclude-editor`, `--only-editor`, and
+  `--agents {include,exclude,only}`, where `include` is the default.
 - **MCP.** Tools are thin wrappers over the same functions: `get_labels`, `blame`, `label_summary`,
   `propose_labels` (always attributed as an agent: the agent id comes from server configuration,
   the person from configuration or the request), and `remove_labels`. The MCP server itself is
@@ -898,19 +907,14 @@ so an agent's proposals appear without reopening the video.
    `proposed_by` would let an audit find "AI-originated, human-confirmed" labels without git, at
    the cost of more run fragmentation. The requirement treats confirmed labels as human, so v2
    leaves this out.
-3. **Should training include unconfirmed agent proposals by default?** Leaning toward **excluding
-   them**: a proposal is not a label until a person confirms it, which matches the requirement's
-   own categories. The training dialog would show the excluded count, and bulk Accept makes
-   confirmation cheap. The cost is a behavior change for anyone using agents to label in bulk on
-   purpose.
-4. **Editor identity in Hub-backed projects.** Which Hub field becomes the token (username, email,
+3. **Editor identity in Hub-backed projects.** Which Hub field becomes the token (username, email,
    or subject)? Should Hub reject a document `PUT` whose changed runs name someone other than the
    caller, or an agent acting for the caller? That would turn local claims into authenticated
    attribution.
-5. **An editor registry for papers.** Should `project.json` map editor tokens to display names or
+4. **An editor registry for papers.** Should `project.json` map editor tokens to display names or
    ORCIDs, so that `attribution_summary` can produce author-ready provenance? It is useful, but it
    is personal data stored in the project, so it needs an owner.
-6. **A pose hash in the header.** Labels are keyed by identity index, which the pose file defines.
+5. **A pose hash in the header.** Labels are keyed by identity index, which the pose file defines.
    Recording the pose hash the labels were made against would catch the identity-misalignment
    problem described in the Hub plan §1, at the cost of a header change on every pose update
    (which already rewrites the labels).
