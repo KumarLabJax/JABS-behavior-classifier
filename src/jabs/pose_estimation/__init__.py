@@ -29,8 +29,8 @@ def open_pose_file(
 
     Args:
         path: path of pose file
-        cache_dir: optional project cache directory; conversions and convex
-            hulls are cached here, or in the per-user cache when None
+        cache_dir: optional project cache directory; conversions are
+            cached here, or in the per-user cache when None
         temporary_conversion: without ``cache_dir``, convert a legacy file into
             a temporary directory removed when the pose is closed, not into the
             per-user cache (for batch commands)

@@ -322,7 +322,6 @@ def open_unified(
     Args:
         path: A unified ``*_pose.h5`` or legacy ``*_pose_est_v<N>.h5`` file.
         cache_dir: The project's cache directory, or None for the per-user cache.
-            Convex hulls are cached here too when it is given.
         temporary_conversion: Without ``cache_dir``, convert a legacy file into a
             temporary directory the ``Pose`` removes when closed, instead of the
             per-user cache: for a batch command, so a run over many files does
@@ -347,7 +346,7 @@ def open_unified(
         raise PoseOpenError(path, f"cannot read: {error}") from error
     if not legacy:
         try:
-            return Pose(path, source_hash=source_hash, cache_dir=cache_dir)
+            return Pose(path, source_hash=source_hash)
         except _OPEN_ERRORS as error:
             raise PoseOpenError(path, _reason(path, error)) from error
 
@@ -441,7 +440,6 @@ def _open_converted(path: Path, source_hash: str, cache_dir: Path | None, strict
             pose_path,
             source_path=path,
             source_hash=source_hash,
-            cache_dir=cache_dir,
             converter_revision=_converter_revision(),
         )
     except _OPEN_ERRORS as error:
@@ -458,7 +456,6 @@ def _open_converted(path: Path, source_hash: str, cache_dir: Path | None, strict
             pose_path,
             source_path=path,
             source_hash=source_hash,
-            cache_dir=cache_dir,
             converter_revision=_converter_revision(),
         )
     except _OPEN_ERRORS as error:

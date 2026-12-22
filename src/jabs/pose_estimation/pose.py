@@ -17,10 +17,9 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-import joblib
 import numpy as np
 import numpy.typing as npt
-from shapely.geometry import MultiPoint
+import shapely
 from shapely.geometry.base import BaseGeometry
 
 from jabs.core.constants import DEFAULT_FPS
@@ -37,7 +36,7 @@ from jabs.core.pose_skeleton import (
     KeypointIndex,
 )
 from jabs.core.types import DynamicObjectData, SegmentationWindow
-from jabs.core.utils import hash_file, pose_file_stem
+from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import ComponentReader, HistoryEntry, PoseFileError
 
 logger = logging.getLogger(__name__)
@@ -321,7 +320,6 @@ class Pose:
             ``source_format``.
         source_hash: ``jabs.core.utils.hash_file`` of ``source_path``, when the
             caller already has it; computed otherwise.
-        cache_dir: Optional directory to cache convex hulls in.
         converter_revision: The converter revision that produced ``pose_path``
             from ``source_path``, or None when the file was not converted.
         cleanup_dir: A directory this ``Pose`` owns (a temporary conversion
@@ -341,14 +339,12 @@ class Pose:
         *,
         source_path: Path | None = None,
         source_hash: str | None = None,
-        cache_dir: Path | None = None,
         converter_revision: int | None = None,
         cleanup_dir: Path | None = None,
     ) -> None:
         self._pose_path = pose_path
         self._converter_revision = converter_revision
         self._path = source_path if source_path is not None else pose_path
-        self._cache_dir = cache_dir
         # hashed before the reader opens, so a failure here leaks no open file
         self._hash = source_hash if source_hash is not None else hash_file(self._path)
         self._reader = ComponentReader(pose_path)
@@ -796,31 +792,12 @@ class Pose:
         bearings[present] = np.degrees(np.arctan2(offset_xy[:, 1], offset_xy[:, 0]))
         return bearings
 
-    def _hull_cache_path(self, identity: int) -> Path | None:
-        """Return the convex hull cache file of an identity, or None without a cache."""
-        if self._cache_dir is None:
-            return None
-        # a conversion's hulls also depend on the converter that produced it
-        key = self._hash
-        if self._converter_revision is not None:
-            key = f"{key}-r{self._converter_revision}"
-        return (
-            self._cache_dir
-            / "convex_hulls"
-            # the pose file's name less its pose suffix, as for the feature cache
-            / pose_file_stem(self._path)
-            / key
-            / f"convex_hulls_{identity}.pickle"
-        )
-
     def get_identity_convex_hulls(self, identity: int) -> list[BaseGeometry | None]:
         """Return the per-frame convex hull of an identity's body keypoints.
 
-        Hulls use every valid keypoint except the tail ones. They are cached
-        in memory and, with a cache directory, on disk under
-        ``convex_hulls/<video base>/<hash>/`` (``<hash>-r<converter revision>``
-        for a converted legacy file), so a changed pose file, or a conversion
-        by another converter revision, never reuses another file's hulls.
+        Hulls use every valid keypoint except the tail ones. They are computed on
+        the first call for an identity and kept in memory, since some callers ask
+        for the whole list once per frame.
 
         Args:
             identity: Identity index.
@@ -832,39 +809,20 @@ class Pose:
         if identity in self._convex_hull_cache:
             return self._convex_hull_cache[identity]
 
-        convex_hulls = None
-        path = self._hull_cache_path(identity)
-        if path is not None:
-            # the project's own cache, written below, as the legacy readers do
-            try:
-                with path.open("rb") as f:
-                    convex_hulls = joblib.load(f)
-            except Exception:
-                # absent or unreadable: recompute it
-                logger.debug("No usable convex hull cache at %s", path)
+        points, point_masks = self.get_identity_poses(identity)
+        body = [k.value for k in KeypointIndex if k.name not in TAIL_KEYPOINTS]
+        valid = point_masks[:, body].astype(bool)
+        has_hull = valid.sum(axis=1) >= _MIN_BODY_KEYPOINTS
+        valid &= has_hull[:, np.newaxis]
 
-        if convex_hulls is None:
-            points, point_masks = self.get_identity_poses(identity)
-            body = [k.value for k in KeypointIndex if k.name not in TAIL_KEYPOINTS]
-            body_points = points[:, body, :]
-            body_point_masks = point_masks[:, body]
-            convex_hulls = []
-            for frame_index in range(self.num_frames):
-                frame_mask = body_point_masks[frame_index]
-                if frame_mask.sum() >= _MIN_BODY_KEYPOINTS:
-                    convex_hulls.append(
-                        MultiPoint(body_points[frame_index, frame_mask]).convex_hull
-                    )
-                else:
-                    convex_hulls.append(None)
-            if path is not None:
-                try:
-                    path.parent.mkdir(mode=0o775, parents=True, exist_ok=True)
-                    with path.open("wb") as f:
-                        joblib.dump(convex_hulls, f)
-                except OSError:
-                    logger.warning("Unable to cache convex hulls at %s", path, exc_info=True)
+        hulls = np.full(self.num_frames, None, dtype=object)
+        if has_hull.any():
+            # one multipoint per frame with a hull, numbered 0..n-1 in frame order
+            group = (np.cumsum(has_hull) - 1)[np.nonzero(valid)[0]]
+            body_points = shapely.points(points[:, body][valid])
+            hulls[has_hull] = shapely.convex_hull(shapely.multipoints(body_points, indices=group))
 
+        convex_hulls: list[BaseGeometry | None] = hulls.tolist()
         self._convex_hull_cache[identity] = convex_hulls
         return convex_hulls
 
