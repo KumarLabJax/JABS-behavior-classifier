@@ -221,6 +221,8 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
     before any project can migrate (Migration, step 0). `AnnotationStore` gains `LabelDocument`
     methods and an opaque version token, and the local store uses that token for a locked
     compare-and-swap, so the GUI and an agent can safely edit the same video.
+11. **Clearing a label is recorded.** The cleared frames keep a marker that names who cleared them.
+    They are unlabeled for every purpose except attribution, merging, and recovery from history.
 
 ## Specification
 
@@ -263,10 +265,39 @@ save would turn every pair of concurrent sessions into a git conflict on line 1.
 | `behavior` | string | Behavior name exactly as the project defines it (not `to_safe_name()`). Multi-class projects' reserved `"None"` track is an ordinary behavior here. |
 | `identity` | int | JABS identity index (pose slot), `>= 0`. External identities are resolved through the pose file. |
 | `start`, `end` | int | Inclusive frame range. |
-| `present` | bool | `true` = behavior, `false` = not behavior. Same meaning as v1 blocks, Hub Appendix A.1, and JABS-postprocess's `is_behavior`. |
+| `present` | bool | `true` = behavior, `false` = not behavior. Same meaning as v1 blocks, Hub Appendix A.1, and JABS-postprocess's `is_behavior`. Absent on a cleared run. |
+| `cleared` | `true`, in place of `present` | A label on these frames was removed, and `editor` removed it (see *Cleared runs*). |
 | `editor` | string | The accountable person (see *Editor identity*). |
 | `agent` | string, optional | The automated agent that set these frames on `editor`'s behalf. Omitted, never `null`, for human edits. |
 | `legacy` | `true`, optional | The frames were converted from v1 and no write has re-stamped them since, so whether a person or an AI set them is unknown (Migration, step 2). Omitted otherwise. |
+
+### Cleared runs
+
+```json
+{"behavior":"grooming","identity":0,"start":100,"end":200,"cleared":true,"editor":"gbeane"}
+```
+
+A cleared run marks frames that had a label until someone removed it. Every run line has exactly
+one of `present` and `cleared`.
+
+- **It is not a label.** Cleared frames are unlabeled for training, label counts, bouts, pruning,
+  and v1 export, exactly like frames that were never labeled.
+- **Only removing a label creates one.** Clearing a frame that is unlabeled or already cleared
+  changes nothing, so the marker keeps naming whoever removed the label.
+- **A new label replaces it.** Replacing one label with another leaves no marker, because the new
+  label names its editor. That includes a multi-class write that clears another behavior's track.
+- **One per frame in multi-class projects.** In an exclusive document, any write also drops markers
+  on the identity's other tracks over the same frames.
+- **Markers that nothing depends on can be dropped.** `drop_unshared_clears(reference)` removes
+  markers from frames that have neither a label nor a marker in `reference`, the last committed or
+  synced version. Painting a label by mistake and erasing it then leaves nothing behind. Nothing
+  drops markers automatically in a project without such a version.
+
+`cleared` is a separate key, not `"present":null`, so that a careless reader fails instead of being
+wrong. In Python, `if not run["present"]` would treat `null` as *not behavior*. With the key
+missing, it raises an error.
+
+Deleting a timeline annotation leaves no marker.
 
 ### Timeline annotation lines
 
@@ -297,7 +328,8 @@ unchanged, byte for byte.
    documented order and optional keys omitted rather than written as `null`. This is the same text
    `jq -c` produces, so `jq -c . file` returns a canonical file unchanged.
 3. Runs are coalesced: two runs of the same track where `a.end + 1 == b.start` and `present`,
-   `editor`, `agent`, and `legacy` all match are written as one.
+   `cleared`, `editor`, `agent`, and `legacy` all match are written as one. `cleared` takes the
+   place of `present` in the key order.
 4. Frame numbers are JSON integers.
 
 Sorting by behavior first is deliberate. The common way to split work on a shared project is by
@@ -314,7 +346,8 @@ part of the core plan rather than optional.
 Readers raise `LabelFormatError` (a `ValueError` with the offending line number) for: a missing
 or unparseable header; a version newer than supported; missing or mistyped keys; frames out of
 range or `start > end`; **overlapping runs within one track** (both line numbers are reported);
-duplicate annotation ids; and unrecognized record shapes.
+a run with both or neither of `present` and `cleared`; duplicate annotation ids; and unrecognized
+record shapes. Cleared runs count as runs in the overlap check.
 
 Readers **accept** non-canonical but valid input: uncoalesced runs, out-of-order lines, and CRLF.
 A clean git merge can produce these, and the next save canonicalizes them. `jabs-cli labels
@@ -391,8 +424,8 @@ editors, and the Bout Viewer shows a bout with more than one as *mixed*.
 - **Not proof.** In a local project, anyone who can edit a text file can change `editor`. Blame
   records claims, much as git commit authors do. In a Hub-backed project the server can
   authenticate them (Open question 3).
-- **Not history.** The file records the *last* editor of each frame. Who cleared a label, earlier
-  values, and the time of each edit live in git or Hub history (Open question 1).
+- **Not history.** The file records the *last* editor of each frame, including who cleared it.
+  Earlier values and the time of each edit live in git or Hub history.
 - **Excluding is not reverting.** If Bob overwrote Alice's frames, excluding Bob leaves those
   frames unlabeled rather than restoring Alice's labels (Alternative 11).
 
@@ -514,8 +547,8 @@ class LabelRun:
     identity: int
     start: int  # inclusive
     end: int  # inclusive
-    value: LabelValue  # BEHAVIOR or NOT_BEHAVIOR, never NONE
-    editor: Editor
+    value: LabelValue  # NONE only for a cleared run, which is returned only on request
+    editor: Editor  # for a cleared run, who cleared it
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,9 +588,10 @@ class LabelEdit:
 
 `AttributedTrack` stores two dense arrays per `(behavior, identity)`: `values` (int8, as
 `TrackLabels` does today) and `editor_index` (int16, an index into the document's editor table,
-`-1` where unlabeled). That is 3 bytes per frame per track: about 10 MB for the worst case above.
-Every GUI operation is O(1) per frame or a numpy slice, and run extraction is one vectorized
-pass.
+`-1` where never labeled). A cleared frame has the value `NONE` and the index of whoever cleared
+it, so labels are always selected by `values`, never by `editor_index` alone. That is 3 bytes per
+frame per track: about 10 MB for the worst case above. Every GUI operation is O(1) per frame or a
+numpy slice, and run extraction is one vectorized pass.
 
 ```python
 class AttributedTrack:
@@ -565,9 +599,9 @@ class AttributedTrack:
     def key(self) -> TrackKey: ...
     def values(self) -> npt.NDArray[np.int8]: ...  # read-only view
     def editor_index(self) -> npt.NDArray[np.int16]: ...  # read-only view
-    def runs(self) -> list[LabelRun]: ...
-    def blame(self, frame: int) -> Editor | None: ...
-    def blame_range(self, start: int, end: int) -> list[LabelRun]: ...
+    def runs(self, *, include_cleared: bool = False) -> list[LabelRun]: ...
+    def blame(self, frame: int) -> LabelRun | None: ...  # includes cleared runs
+    def blame_range(self, start: int, end: int) -> list[LabelRun]: ...  # includes cleared runs
 ```
 
 Edits go through the owning `LabelDocument`, which holds the editor table, so a track cannot be
@@ -599,6 +633,7 @@ class LabelDocument:
         *,
         label_filter: LabelFilter | None = None,
         mask: npt.NDArray[np.bool_] | None = None,  # identity mask: the old masked "labels" view
+        include_cleared: bool = False,
     ) -> Iterator[LabelRun]: ...
     def labels(
         self,
@@ -621,7 +656,9 @@ class LabelDocument:
 
         Used wherever v1 blocks were: to_v1, JABS-postprocess, BALE, and the summaries.
         """
-    def blame(self, behavior: str, identity: int, frame: int) -> Editor | None: ...
+    def blame(self, behavior: str, identity: int, frame: int) -> LabelRun | None:
+        """The run holding the frame, or None if it was never labeled. A cleared run has value
+        NONE, so callers can tell who set a label from who removed one."""
     def editors(self) -> dict[Editor, int]:
         """Labeled-frame count per editor, across all tracks."""
     def validate(self) -> list[str]:
@@ -638,13 +675,20 @@ class LabelDocument:
         In an exclusive document, a BEHAVIOR write first clears the identity's other behavior
         tracks over the range, as the GUI's multi-class labeling does today.
         """
-    def clear(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int: ...
+    def clear(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int:
+        """Remove labels and mark those frames as cleared by the editor. Returns labels removed."""
+    def drop_unshared_clears(self, reference: LabelDocument | None) -> int:
+        """Drop markers on frames with neither a label nor a marker in the reference."""
     def confirm(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int:
-        """Re-stamp existing labels as the editor's. Raises ValueError for an agent editor."""
+        """Re-stamp existing labels, not cleared runs, as the editor's. Raises ValueError for an
+        agent editor."""
     def apply(self, edits: Sequence[LabelEdit], editor: Editor) -> EditResult:
         """Validate every edit first, then apply all of them; on any invalid edit, apply none."""
-    def remove_where(self, label_filter: LabelFilter, *, behavior: str | None = None) -> int:
-        """Clear every frame whose editor the filter selects, e.g. one agent's proposals."""
+    def remove_where(
+        self, label_filter: LabelFilter, editor: Editor, *, behavior: str | None = None
+    ) -> int:
+        """Clear every labeled frame whose editor the filter selects, e.g. one agent's proposals.
+        `editor` is who is removing them, and is named on the markers."""
     def reassign(self, old: Editor, new: Editor) -> int: ...
 
     # ---- mechanical transforms: attribution preserved ---------------------
@@ -671,8 +715,8 @@ class LabelDocument:
     def from_dict(cls, document: Mapping[str, Any]) -> LabelDocument: ...
 ```
 
-`clear` takes an editor even though v2 does not record who cleared frames. If tombstones are
-adopted (Open question 1), the signature will not need to change.
+Mechanical transforms and `reassign` treat cleared runs like any other run: they move with their
+track, and their editor is kept or renamed the same way.
 
 ### Selecting by provenance (`filters.py`)
 
@@ -706,9 +750,10 @@ class LabelFilter:
 accountable for them. To exclude only the agent runs made for Bob, nest the selection:
 `LabelFilter(exclude=LabelFilter(users={"bob"}, agents=AgentPolicy.ONLY))`. Passing
 `LabelFilter(users={"bob"}, agents=AgentPolicy.ONLY)` itself selects exactly those runs, which
-suits `remove_where` but, as a training filter, would train on nothing else; `exclude_agents`
-drops an agent's runs for every person. A filter is applied per frame as a lookup over the
-editor table followed by one vectorized mask over `editor_index`.
+suits `remove_where` but, as a training filter, would train on nothing else; `exclude_agents` drops
+an agent's runs for every person. Filters select labels. Excluding whoever cleared a frame does not
+bring its label back, because the file no longer holds it. A filter is applied per frame as a
+lookup over the editor table followed by one vectorized mask over `editor_index`.
 
 **Training uses every label by default.** The default `LabelFilter()` accepts all editors and
 agents, so training, cross-validation, and `export-training` see the same labels they see today,
@@ -728,11 +773,15 @@ def iter_runs(
     videos: Iterable[str] | None = None,
     behaviors: Iterable[str] | None = None,
     label_filter: LabelFilter | None = None,
+    include_cleared: bool = False,
 ) -> Iterator[tuple[str, LabelRun]]: ...
 
 
 def runs_table(store: AnnotationStore, **selection: Any) -> dict[str, npt.NDArray[Any]]:
     """Columnar runs: video, behavior, identity, start, end, present, editor, agent.
+
+    Labels only. With include_cleared=True, cleared runs are added and a `cleared` column tells
+    them apart.
 
     Ready for pandas.DataFrame(...) or pyarrow.table(...) without adding either as a dependency.
     """
@@ -781,7 +830,10 @@ def merge3(base: LabelDocument | None, ours: LabelDocument, theirs: LabelDocumen
 
     Labels, over (value, editor) pairs: for each frame, if ours == base take theirs; if
     theirs == base take ours; if ours == theirs take it; otherwise record a conflict and keep
-    ours. Vectorized per track. When ours.exclusive, a frame that ends up BEHAVIOR on two tracks
+    ours. Vectorized per track. A cleared frame is a value of its own here, distinct from one that
+    was never labeled, so clearing against changing is a conflict, and so is clearing against a
+    label when base is None. If both sides cleared the frame, it is not a conflict and ours is
+    kept. When ours.exclusive, a frame that ends up BEHAVIOR on two tracks
     of one identity is also a conflict, resolved to ours.
 
     Annotations, keyed by id: added on one side, kept; deleted on one side and unchanged on the
@@ -874,7 +926,8 @@ so an agent's proposals appear without reopening the video.
 ### Surfaces built on the API
 
 - **GUI.** `Project.labeler` becomes `Project.editor: Editor`, and every label action passes it.
-  The timeline gains an optional attribution overlay (agent runs hatched, editors color-coded),
+  The timeline gains an optional attribution overlay (agent runs hatched, editors color-coded,
+  cleared frames marked so that they cannot be mistaken for labels),
   and the Bout Viewer and BALE gain editor and agent filters, *Accept proposals*, and *Remove
   proposals by agent*. Their existing promote and relabel actions are human actions and attribute
   to the user. The training dialog shows frame counts per editor and agent. By default it trains
@@ -970,7 +1023,9 @@ so an agent's proposals appear without reopening the video.
 - **Attribution is a claim, not proof**, in local projects (see *What attribution is not*).
 - **Legacy labels are attributed per file, or `unknown`.** Both projects examined have no
   `labeler`, so their history cannot be recovered.
-- **Clearing a label leaves no attribution** in the file (Open question 1).
+- **Cleared runs add lines that are not labels.** Scripts that read the file directly must skip
+  them, and `jq` and DuckDB return a missing `present` as null. `drop_unshared_clears` limits their
+  number.
 - **Exclusion is not reversion** (Alternative 11).
 - **JABS-postprocess must change** to keep reading labels from migrated projects.
 
@@ -1034,12 +1089,18 @@ so an agent's proposals appear without reopening the video.
 12. **A timestamp on each run.** Two edits by the same person at different times would no longer
     merge into one run, and every confirmation would churn lines. Time already lives in git and Hub
     history. Rejected.
+13. **Leave cleared frames empty, and let git show who cleared them.** Keeps the file smaller. But a
+    commit names whoever committed, not the agent that did the clearing. A merge without a common
+    base cannot tell a removed label from one never made, so removed labels come back. And
+    recovering earlier labels from history cannot look behind an excluded person's deletions.
+    Rejected.
 
 ## Implementation phases
 
 1. **`jabs.io.labels` core:** model, track, document, filters, codecs, `merge3`. Tests include
    canonical round-trip property tests (decode then encode returns the input), v1 conversion over
-   real projects, overlap and validation errors, and merge cases.
+   real projects, overlap and validation errors, cleared runs (never counted as labels,
+   and dropped only when unshared), and merge cases.
 2. **Store:** `load_labels` and `save_labels` beside the unchanged v1 dict path, the format chosen
    by `label_format`, the opaque version token with `ABSENT`, the locked compare-and-swap, and
    `AnnotationConflict`. `update-pose` and `update-labels` move onto the store (Migration,
@@ -1057,11 +1118,8 @@ so an agent's proposals appear without reopening the video.
 
 ## Open questions
 
-1. **Should clearing a label leave a tombstone?** A run with `"present":null` and an editor would
-   let blame say *agent X cleared these frames* without git. The cost: tombstones are permanent
-   clutter and blur "never labeled" against "cleared". Leaning toward deferring, since git and Hub
-   record clears. The API already passes an editor to `clear`, so the format can add tombstones in
-   a minor revision.
+1. **Should clearing a label leave a marker?** *Resolved: yes* (Decision 11, *Cleared runs*). It is
+   in the first release of version 2, because readers without it would reject files that use it.
 2. **Should a label remember that it came from an AI after a person confirms it?** Hub keeps
    `UNMODIFIED` (accepted untouched) separate from `CORRECTED` for keypoints. An optional
    `proposed_by` would let an audit find "AI-originated, human-confirmed" labels without git, at
