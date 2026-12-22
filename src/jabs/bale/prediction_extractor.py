@@ -509,13 +509,14 @@ def _synthesize_unlabeled_predictions_from_tracks(
         expected_cache_params_for_video,
         load_track_per_frame_array,
         requires_social_columns,
+        uses_social_features,
     )
 
     project_dir = Path(project.project_paths.project_dir)
     behavior_names = list(project.settings_manager.behavior_names)
     active_beh = behavior or (behavior_names[0] if behavior_names else "")
     beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = bool(beh_settings.get("social", True))
+    use_social = uses_social_features(project, beh_settings)
     require_social = requires_social_columns(project, use_social)
     use_segmentation = bool(beh_settings.get("segmentation", True))
 

@@ -364,13 +364,41 @@ def _select_active_feature_columns(
     return selected
 
 
+def uses_social_features(project: Project, beh_settings: dict[str, Any]) -> bool:
+    """Return whether BALE should use social feature columns for this behavior.
+
+    Multi-class mode computes features with the project defaults rather than a
+    behavior's own settings, so there the defaults decide; otherwise BALE could
+    expect social columns that the caches were never written with, or drop ones the
+    classifier uses.
+
+    Args:
+        project: Project whose caches are read.
+        beh_settings: The behavior's resolved settings.
+
+    Returns:
+        True if social feature columns should be used.
+    """
+    settings_manager = getattr(project, "settings_manager", None)
+    if getattr(settings_manager, "classifier_mode", None) == ClassifierMode.MULTICLASS:
+        return bool(project.get_project_defaults().get("social", True))
+    return bool(beh_settings.get("social", True))
+
+
 def requires_social_columns(project: Project, use_social: bool) -> bool:
     """Return whether every track's cache must hold social columns for these settings.
 
-    When the project's pose files all support social features and the behavior uses
-    them, a cache without social columns was written with social features turned off
-    (``IdentityFeatures`` skips them for one-mouse videos then) and is stale for this
-    behavior: aligning it with caches that have them would zero-fill the columns.
+    When the project's pose files all support social features and BALE uses them,
+    a cache without social columns was written with social features turned off
+    (``IdentityFeatures`` skips them for one-mouse videos then) and is stale:
+    aligning it with caches that have them would zero-fill the columns.
+
+    Args:
+        project: Project whose caches are read.
+        use_social: Whether BALE uses social features (see `uses_social_features`).
+
+    Returns:
+        True if a cache without social columns must be treated as stale.
     """
     feature_manager = getattr(project, "feature_manager", None)
     # compared with ``is True`` so duck-typed stand-ins (e.g. mocks) never require it
@@ -1185,7 +1213,7 @@ def extract_bout_feature_matrix(
         else (project_dir / "jabs" / "features")
     )
     beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = bool(beh_settings.get("social", True))
+    use_social = uses_social_features(project, beh_settings)
     require_social = requires_social_columns(project, use_social)
     use_segmentation = bool(beh_settings.get("segmentation", True))
     disabled_landmarks = _disabled_landmark_prefixes(beh_settings.get("static_objects"))
