@@ -73,6 +73,10 @@ _SEGMENTATION_CACHE_SIZE = 8
 # and for a convex hull.
 _MIN_BODY_KEYPOINTS = 3
 
+# Frames per batch when building convex hulls; bounds the shapely points held at
+# once (a whole hour of video at once needs about 4x the memory).
+_HULL_CHUNK_FRAMES = 10_000
+
 # Keypoints the Envision Hydranet (NVSN) pose lacks; when none of them is ever
 # valid, the NVSN skeleton is drawn (pose_est_v5.py).
 _MISSING_FROM_NVSN = (
@@ -816,11 +820,18 @@ class Pose:
         valid &= has_hull[:, np.newaxis]
 
         hulls = np.full(self.num_frames, None, dtype=object)
-        if has_hull.any():
+        for start in range(0, self.num_frames, _HULL_CHUNK_FRAMES):
+            chunk = slice(start, start + _HULL_CHUNK_FRAMES)
+            chunk_has_hull = has_hull[chunk]
+            if not chunk_has_hull.any():
+                continue
+            chunk_valid = valid[chunk]
             # one multipoint per frame with a hull, numbered 0..n-1 in frame order
-            group = (np.cumsum(has_hull) - 1)[np.nonzero(valid)[0]]
-            body_points = shapely.points(points[:, body][valid])
-            hulls[has_hull] = shapely.convex_hull(shapely.multipoints(body_points, indices=group))
+            group = (np.cumsum(chunk_has_hull) - 1)[np.nonzero(chunk_valid)[0]]
+            body_points = shapely.points(points[chunk, body][chunk_valid])
+            hulls[chunk][chunk_has_hull] = shapely.convex_hull(
+                shapely.multipoints(body_points, indices=group)
+            )
 
         convex_hulls: list[BaseGeometry | None] = hulls.tolist()
         self._convex_hull_cache[identity] = convex_hulls

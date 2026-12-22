@@ -13,6 +13,7 @@ import pytest
 from shapely.geometry import MultiPoint, Point
 
 import jabs.io.internal.pose_file as pose_file_package
+import jabs.pose_estimation.pose as pose_module
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import (
@@ -596,8 +597,12 @@ def test_convex_hulls_are_kept_in_memory(pose_file_factory: Factory) -> None:
         assert pose.get_identity_convex_hulls(0) is pose.get_identity_convex_hulls(0)
 
 
-def test_convex_hulls_match_a_per_frame_computation(pose_file_factory: Factory) -> None:
+@pytest.mark.parametrize("chunk_frames", [10_000, 64], ids=["one_chunk", "several_chunks"])
+def test_convex_hulls_match_a_per_frame_computation(
+    pose_file_factory: Factory, monkeypatch: pytest.MonkeyPatch, chunk_frames: int
+) -> None:
     """Each frame's hull is exactly the hull of its own valid body keypoints."""
+    monkeypatch.setattr(pose_module, "_HULL_CHUNK_FRAMES", chunk_frames)
     rng = np.random.default_rng(seed=7)
     frames = 200
     # from no valid keypoints to all of them, so some frames have no hull
