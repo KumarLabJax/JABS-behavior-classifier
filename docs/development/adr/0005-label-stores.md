@@ -251,7 +251,9 @@ If the store is inside a git work tree, **Sync Labels** (and `jabs-cli labels sy
 
 1. **Check.** Stop with an explanation if a merge or rebase is in progress, HEAD is detached, or
    the branch has no upstream.
-2. **Commit** only this store's directory, and the two root files if JABS changed them. Other
+2. **Tidy, then commit.** Drop markers for cleared labels that were never in a commit (ADR 0004,
+   `drop_unshared_clears`, compared with HEAD), because history holds nothing to recover for them.
+   Commit only this store's directory, and the two root files if JABS changed them. Other
    projects' changes, including staged ones, are left as they are. The default message names the
    project and the number of videos changed. The user can edit it.
 3. **Fetch and merge** the upstream branch, with ADR 0004's merge driver supplied on the command
@@ -335,7 +337,7 @@ This follows the Hub plan's section 4.8, with one improvement: conflicts are mer
 of last-write-wins.
 
 - A save writes `labels/` at once. A background worker sends the document shortly afterward with
-  the last known version.
+  the last known version. It first drops cleared-label markers that `base/` shows were never sent.
 - On `409`, JABS fetches Hub's document, runs `merge3` with `base/`, sends the result, and shows it.
   Frames that truly conflict keep the local value, and Hub's version goes to
   `jabs/label-conflicts/`.
@@ -410,7 +412,7 @@ gives it an ID, by writing `"label_store": {"type": "project", "id": ...}` to `p
 **Comparing.** `jabs-cli labels agreement <store> <store> [...]` compares each pair of stores and
 reports, per behavior:
 
-- frames labeled by both, by only one, and by neither;
+- frames labeled by both, by only one, and by neither (cleared frames are unlabeled);
 - percent agreement and Cohen's kappa, on frames labeled by both;
 - bout agreement at a stated overlap threshold.
 
@@ -421,30 +423,33 @@ completely. For a multi-class project, each frame is compared as one choice amon
 Videos whose labels name different poses are refused.
 
 **Resolving.** The sets can be combined into the shared labels with `merge3` and no base, which
-lists every disagreement. Agreed frames keep the labeler of the first store given. A frame that
-someone decides is attributed to that person.
+lists every disagreement. A label that one person cleared and the other kept is listed too. Agreed
+frames keep the labeler of the first store given. A frame that someone decides is attributed to
+that person.
 
-### Recovering replaced labels
+### Recovering replaced and cleared labels
 
 Excluding a labeler with ADR 0004's `LabelFilter` leaves their frames unlabeled, even where they
-replaced someone else's label. When the earlier label is wanted, it can be found in history:
+replaced or cleared someone else's label. When the earlier label is wanted, it can be found in
+history:
 
 ```text
 jabs-cli labels rebuild <project> --exclude-editor asmith --output <directory>
 ```
 
-It takes the same labeler and agent options as `export-training`. For each frame of the current
-labels:
+It takes the same labeler and agent options as `export-training`. For each frame:
 
-1. If the label's editor is accepted, keep the label.
-2. If not, look at the same frame in the version before, and repeat until a label is accepted or the
-   frame is unlabeled.
-3. At a git merge, look at both parents. If they lead to different accepted labels, leave the frame
-   unlabeled and report it.
+1. If it was set by an accepted editor, keep the label. If it was cleared by an accepted editor,
+   leave it unlabeled.
+2. If it was set or cleared by an excluded editor, look at the same frame in the version before, and
+   repeat from step 1.
+3. If it was never labeled, leave it unlabeled.
+4. At a git merge, look at both parents. If they lead to different results, leave the frame unlabeled
+   and report it. A parent where the frame was never labeled does not count as a different result.
 
-In a multi-class project, step 2 looks at the identity's label across all behaviors, not one
-behavior at a time. Changing grooming to rearing clears the grooming label, so looking only at
-rearing would never find it.
+In a multi-class project, the steps look at the identity's label or marker across all behaviors,
+not one behavior at a time. Changing grooming to rearing clears the grooming label, so looking only
+at rearing would never find it.
 
 The result is written to a new directory store, never over the shared labels. Labels keep their
 original attribution. The manifest records the source store, revision, and filter, so training on it
@@ -453,10 +458,9 @@ with `--label-store` is reproducible. JABS opens it read-only.
 **Limits.** The command reports how many frames each of these affects, where it can tell:
 
 - Only synced versions exist. A label replaced before it was committed or sent is lost.
-- A label that was *cleared* stays cleared. The files do not record who cleared it (ADR 0004, Open
-  question 1).
+- Labels cleared by hand-editing the file, or by a tool that leaves no marker, stay cleared.
 - It cannot look past a pose change or a behavior rename, because identities or names differ on
-  either side.
+  either side. Those frames are left unlabeled.
 - A project whose labels are in its own folder has no history, unless that folder is in git.
 - If the excluded person was correcting a mistake, the mistake returns. This is why recovery is a
   separate command and not how `LabelFilter` works.
@@ -554,7 +558,8 @@ projects, and it needs one solution for both. It must be settled before either s
   that resolves the editor; and the statement that a Hub project's editor is the account's user name
   is replaced, because Hub has none. Agent writes should also skip frames labeled by a person unless
   told to overwrite them. The `people` list answers its Open question 4. Its migration steps stay as
-  they are, because external stores never hold v1 files.
+  they are, because external stores never hold v1 files. Recovery and sync rely on its cleared runs
+  (Decision 11 there), which are already part of it.
 - **Hub plan D1, "no hybrid".** The plan rejected keeping media local because labels could then be
   paired with the wrong pose. That concern was about pose, not video. With pose and labels both
   from Hub, it is met without moving the largest files.
@@ -580,7 +585,7 @@ projects, and it needs one solution for both. It must be settled before either s
   one extra step.
 - Joining a shared store asks one extra question, about the labeler ID.
 - Git users must get matching pose files themselves. JABS detects a mismatch but cannot fix it.
-- Recovering a replaced label depends on it having been synced.
+- Recovering a replaced or cleared label depends on it having been synced.
 - Git users need git installed and some understanding of it when a sync stops.
 - Hub users need their videos and poses registered in Hub before connecting.
 - Connecting to Hub recomputes features for projects that used legacy pose files.
