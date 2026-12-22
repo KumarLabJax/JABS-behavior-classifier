@@ -111,8 +111,12 @@ def test_not_single_mouse_when_any_video_has_more_identities(tmp_path: Path) -> 
     assert not manager.single_mouse
 
 
-def test_errored_video_does_not_affect_single_mouse(tmp_path: Path) -> None:
-    """An unusable video is skipped when deciding whether the project is single-mouse."""
+def test_unusable_video_keeps_the_project_from_being_single_mouse(tmp_path: Path) -> None:
+    """A video that could not be scanned may hold several mice, so it is not single-mouse.
+
+    Otherwise a multi-mouse video failing to scan once would turn social features off
+    in the defaults that behaviors created meanwhile copy.
+    """
     manager = _manager(
         tmp_path,
         [
@@ -120,7 +124,7 @@ def test_errored_video_does_not_affect_single_mouse(tmp_path: Path) -> None:
             _scan("b.avi", [], error="bad file", identity_count=0),
         ],
     )
-    assert manager.single_mouse
+    assert not manager.single_mouse
 
 
 def test_no_usable_videos_is_not_single_mouse(tmp_path: Path) -> None:

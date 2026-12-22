@@ -1203,8 +1203,10 @@ class Project:
 
         The rebuild reuses the metadata collected by the project scan, so it
         re-reads no pose files. Because pruning can only remove constraints, a
-        capability can be gained here but never lost. The refreshed defaults are
-        written to project.json when they change, which is what reopening the
+        capability can be gained here but never lost. A default can still change
+        either way: pruning the last multi-mouse video makes the project
+        single-mouse, which turns the social default off. The refreshed defaults
+        are written to project.json when they change, which is what reopening the
         project would do anyway.
 
         Only removals are supported: the current videos must be a subset of the

@@ -93,7 +93,13 @@ class FeatureManager:
         )
 
         # Single-mouse only if every usable video holds at most one identity
-        self._single_mouse = bool(identity_counts) and max(identity_counts) <= 1
+        # An unusable video's identity count is unknown, so with one the project is
+        # not called single-mouse: a multi-mouse video that fails to scan once must
+        # not turn social features off in the defaults new behaviors copy.
+        any_unusable = any(scan_results[vid]["error"] is not None for vid in videos)
+        self._single_mouse = (
+            bool(identity_counts) and max(identity_counts) <= 1 and not any_unusable
+        )
 
         # Static objects are those present in ALL videos
         self._static_objects = (
@@ -138,8 +144,8 @@ class FeatureManager:
         """Whether every usable video in the project holds at most one mouse.
 
         Returns:
-            True if at least one video is usable and none has more than one
-            identity, False otherwise.
+            True if every video is usable and none has more than one identity,
+            False otherwise (including when any video could not be scanned).
         """
         return self._single_mouse
 
