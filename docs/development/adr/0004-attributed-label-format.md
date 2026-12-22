@@ -210,12 +210,13 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 6. **A person's write confirms; an agent's does not.** Any write by a person without an agent
    re-stamps those frames as theirs, even when the value is unchanged. Confirming an AI proposal
    therefore turns it into a human label, which is the "created or confirmed by a person"
-   category in the requirement. An agent's write re-stamps only the frames whose value it
-   changes, so an agent proposing over a person's labels never takes them over, and an agent
-   cannot confirm.
+   category in the requirement. An agent cannot confirm. By default, an agent's write skips frames
+   that a person has labeled and reports how many it skipped, because removing the agent's labels
+   later would not bring the person's back. Overwriting them takes an explicit option, and even
+   then only frames whose value changes are re-stamped.
 7. **Mechanical transforms preserve attribution.** Renaming or deleting a behavior, merging
-   projects, remapping identities for a pose update, and migrating formats never re-stamp the
-   runs they move.
+   projects, remapping identities for a pose update, undoing an edit, and migrating formats never
+   re-stamp the runs they move.
 8. **Plain, uncompressed UTF-8 text.** Compression is git's job (see Measurements).
 9. **A frame-level three-way merge is part of the API.** It resolves concurrent edits for the
    local store, the git merge driver, and Hub conflict handling.
@@ -231,12 +232,16 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 
 ### File naming and identification
 
-- Path: `jabs/annotations/<video_stem>.jsonl`. The new extension keeps v1 and v2 files apart, but
-  which format a project uses is decided by `project.json`, never by which files exist (see
+- Path: `jabs/labels/<video_stem>.jsonl`. Version 1 files stay in `jabs/annotations/`, so the two
+  formats never share a directory. Which one a project uses is decided by `project.json` (see
   Migration).
+- In a v2 project, `jabs/annotations` is a small text **file**, not a directory. It says that the
+  labels are in `jabs/labels/` and which JABS version can read them. Older versions create that
+  directory when they open a project, so they fail with an error instead of showing the project as
+  unlabeled (Migration, step 4).
 - Encoding: UTF-8 without a BOM, LF line endings, and a final newline. Readers accept CRLF, since
   a Windows git client may have converted the line endings. Writers always emit LF.
-- JABS writes `jabs/annotations/.gitattributes` containing `*.jsonl text eol=lf merge=jabs-labels`
+- JABS writes `jabs/labels/.gitattributes` containing `*.jsonl text eol=lf merge=jabs-labels`
   when it creates or migrates a v2 project, so git never rewrites line endings and uses the label
   merge driver (see *Three-way merge*) wherever it is registered.
 
@@ -354,6 +359,11 @@ range or `start > end`; **overlapping runs within one track** (both line numbers
 a run with both or neither of `present` and `cleared`; duplicate annotation ids; and unrecognized
 record shapes. Cleared runs count as runs in the overlap check.
 
+**Changing the format.** Readers reject unknown keys and unknown record types. Ignoring them would
+be worse, because the next save would erase them for everyone. Any new key or record type therefore
+needs a higher `jabs_labels` version. A writer uses the lowest version that can hold the document,
+so a file becomes unreadable to older versions only when it uses something they lack.
+
 Readers **accept** non-canonical but valid input: uncoalesced runs, out-of-order lines, and CRLF.
 A clean git merge can produce these, and the next save canonicalizes them. `jabs-cli labels
 check [--fix]` validates files and rewrites them in canonical form.
@@ -400,15 +410,21 @@ The same person can appear under different tokens, for example `gbeane` on a lap
 `agent` matches `[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,127}`. The recommended form is
 `<tool>/<model-or-version>`, e.g. `claude-code/claude-opus-5-5` or `jabs-mcp/claude-opus-5-5`.
 An agent writes with `Editor(user=<the person it acts for>, agent=<agent id>)`. The API has no
-way to express an agent write without a person. An agent write leaves attribution unchanged on
-frames that already hold the value it writes (Decision 6), and `confirm()` and `EditOp.CONFIRM`
-raise `ValueError` for an agent editor.
+way to express an agent write without a person. `confirm()` and `EditOp.CONFIRM` raise `ValueError`
+for an agent editor.
+
+An agent's set, clear, or removal skips frames labeled by a person, meaning runs with no `agent`,
+unless the caller passes `overwrite_human=True` (`--overwrite-human` in the CLI). Legacy runs count
+as a person's, because they may be. Cleared frames are not labels, so an agent may label them. In a
+multi-class project, a frame is skipped if a person labeled the identity with any behavior there.
 
 The worst outcome is an agent silently writing as a person, because that is exactly what the
 requirement exists to prevent. Writing `jabs-cli` commands therefore take `--agent` (or
 `JABS_AGENT`). When they detect a known agent environment marker (Claude Code sets
 `CLAUDECODE=1`, for example) and no agent is given, they refuse to write and ask for `--agent`, or
-for `--as-human` to state explicitly that a person directed the edit. Detection is best effort. It
+for `--as-human` to state explicitly that a person directed the edit. The GUI ignores `JABS_AGENT`,
+because labels painted in it are a person's even when an agent launched it, and shows a warning if
+the variable is set. Detection is best effort. It
 catches the honest mistake, not a determined one.
 
 #### Confirmation and the requirement's categories
@@ -435,7 +451,8 @@ editors, and the Bout Viewer shows a bout with more than one as *mixed*.
 - **Not history.** The file records the *last* editor of each frame, including who cleared it.
   Earlier values and the time of each edit live in git or Hub history.
 - **Excluding is not reverting.** If Bob overwrote Alice's frames, excluding Bob leaves those
-  frames unlabeled rather than restoring Alice's labels (Alternative 11).
+  frames unlabeled rather than restoring Alice's labels (Alternative 11). ADR 0005's
+  `labels rebuild` recovers them from git or Hub history when they are wanted.
 
 ### Hub document form
 
@@ -592,6 +609,17 @@ class LabelEdit:
     start: int
     end: int
     value: LabelValue | None = None  # required for SET
+
+
+@dataclass(frozen=True, slots=True)
+class EditResult:
+    frames_changed: int
+    frames_skipped: int  # labeled by a person, so an agent's write left them alone
+    annotations_deleted: int = 0  # remove_where only
+
+
+class LabelPatch:
+    """An opaque copy of one identity's labels over some spans, from LabelDocument.capture."""
 ```
 
 ### One track in memory (`track.py`)
@@ -680,45 +708,69 @@ class LabelDocument:
     def set_label(
         self, behavior: str, identity: int, start: int, end: int,
         value: LabelValue, editor: Editor, *, mask: npt.NDArray[np.bool_] | None = None,
-    ) -> int:  # frames changed
+        overwrite_human: bool = False,
+    ) -> EditResult:  # frames changed, and frames skipped because a person labeled them
         """A person's write re-stamps every frame; an agent's only frames whose value changes.
+        An agent skips frames labeled by a person unless overwrite_human is set. The same
+        applies to clear, apply, and remove_where.
 
         In an exclusive document, a BEHAVIOR write first clears the identity's other behavior
         tracks over the range, as the GUI's multi-class labeling does today.
         """
-    def clear(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int:
-        """Remove labels and mark those frames as cleared by the editor. Returns labels removed."""
+    def clear(
+        self, behavior: str, identity: int, start: int, end: int, editor: Editor,
+        *, overwrite_human: bool = False,
+    ) -> EditResult:
+        """Remove labels and mark those frames as cleared by the editor."""
     def drop_unshared_clears(self, reference: LabelDocument | None) -> int:
         """Drop markers on frames with neither a label nor a marker in the reference."""
     def confirm(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int:
         """Re-stamp existing labels, not cleared runs, as the editor's. Raises ValueError for an
         agent editor."""
-    def apply(self, edits: Sequence[LabelEdit], editor: Editor) -> EditResult:
+    def capture(self, identity: int, spans: Sequence[tuple[int, int]]) -> LabelPatch:
+        """Copy every behavior's values and editors over the spans, for undo."""
+    def restore(self, patch: LabelPatch) -> None:
+        """Put a captured patch back exactly, with its original editors and cleared runs."""
+    def apply(
+        self, edits: Sequence[LabelEdit], editor: Editor, *, overwrite_human: bool = False
+    ) -> EditResult:
         """Validate every edit first, then apply all of them; on any invalid edit, apply none."""
     def remove_where(
-        self, label_filter: LabelFilter, editor: Editor, *, behavior: str | None = None
-    ) -> int:
-        """Clear every labeled frame whose editor the filter selects, e.g. one agent's proposals.
-        `editor` is who is removing them, and is named on the markers."""
-    def reassign(self, old: Editor, new: Editor) -> int: ...
+        self, label_filter: LabelFilter, editor: Editor, *, behavior: str | None = None,
+        overwrite_human: bool = False,
+    ) -> EditResult:
+        """Clear every labeled frame whose editor the filter selects, e.g. one agent's proposals,
+        and, unless a behavior is given, delete the timeline annotations it selects.
+        `editor` is who is removing them, and is named on the markers. Raises ValueError for
+        a filter that selects everything."""
+    def reassign(self, old_user: str, new_user: str) -> int:
+        """Rename a person on every run and annotation. Each keeps its agent and legacy values,
+        so this cannot turn an agent's label into a person's."""
 
     # ---- mechanical transforms: attribution preserved ---------------------
     def rename_behavior(self, old: str, new: str) -> None: ...
     def delete_behavior(self, behavior: str) -> LabelDocument: ...  # returns removed tracks for archiving
     def remap_identities(
         self,
-        remap_run: Callable[[LabelRun], Sequence[tuple[int, int, int]]],
+        remap_bout: Callable[[Bout], Sequence[tuple[int, int, int]]],
         remap_annotation: Callable[[TimelineAnnotation], Sequence[TimelineAnnotation]],
     ) -> None:
-        """Pose update. Each run becomes (start, end, new identity) pieces, so a run can split
-        where its best-matching identity changes, as update-pose matches each block today; each
-        annotation becomes zero or more annotations. Every piece keeps its source's editor."""
+        """Pose update. Each bout becomes (start, end, new identity) pieces, so it can split where
+        its best-matching identity changes, as update-pose matches each block today. The pieces
+        are then applied to the runs inside the bout, which keep their editors. Matching whole
+        bouts means that who labeled a frame never affects which animal it goes to. Cleared
+        spans are matched the same way. Each annotation becomes zero or more annotations."""
     def merge_from(self, other: LabelDocument, strategy: MergeStrategy) -> None: ...  # project merge
 
     # ---- timeline annotations ----------------------------------------------
-    def annotations(self) -> list[TimelineAnnotation]: ...
-    def upsert_annotation(self, annotation: TimelineAnnotation, editor: Editor) -> None: ...
-    def delete_annotation(self, annotation_id: str) -> bool: ...
+    def annotations(
+        self, *, label_filter: LabelFilter | None = None
+    ) -> list[TimelineAnnotation]: ...
+    def upsert_annotation(self, annotation: TimelineAnnotation, editor: Editor) -> None:
+        """Raises PermissionError if an agent changes an annotation a person made."""
+    def delete_annotation(self, annotation_id: str, editor: Editor) -> bool:
+        """Raises PermissionError if an agent deletes an annotation a person made."""
+    def confirm_annotation(self, annotation_id: str, editor: Editor) -> None: ...  # people only
 
     # ---- serialization (see codec.py / legacy.py) --------------------------
     def to_dict(self) -> dict[str, Any]: ...  # Hub document form
@@ -746,7 +798,7 @@ class LabelFilter:
     users: frozenset[str] | None = None  # None: every person
     exclude_users: frozenset[str] = frozenset()
     agents: AgentPolicy = AgentPolicy.INCLUDE
-    only_agents: frozenset[str] | None = None  # None: every agent
+    only_agents: frozenset[str] | None = None  # set: select only runs made by these agents
     exclude_agents: frozenset[str] = frozenset()
     legacy: bool = True  # False: drop runs converted from v1 whose author is unknown
     exclude: LabelFilter | None = None  # reject everything this nested filter selects
@@ -756,6 +808,10 @@ class LabelFilter:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> LabelFilter: ...
 ```
+
+A run is accepted only if it passes every field. `only_agents` therefore rejects runs made by
+people, whatever `agents` says, so `remove_where(LabelFilter(only_agents={...}), editor)` cannot
+touch their labels. Combining it with `agents=EXCLUDE` raises `ValueError`.
 
 `exclude_users={"bob"}` also excludes agent proposals made on Bob's behalf, because Bob is
 accountable for them. To exclude only the agent runs made for Bob, nest the selection:
@@ -789,13 +845,17 @@ def iter_runs(
 
 
 def runs_table(store: AnnotationStore, **selection: Any) -> dict[str, npt.NDArray[Any]]:
-    """Columnar runs: video, behavior, identity, start, end, present, editor, agent.
+    """Columnar runs: video, behavior, identity, start, end, present, editor, agent, legacy.
 
     Labels only. With include_cleared=True, cleared runs are added and a `cleared` column tells
     them apart.
 
     Ready for pandas.DataFrame(...) or pyarrow.table(...) without adding either as a dependency.
     """
+
+
+def annotations_table(store: AnnotationStore, **selection: Any) -> dict[str, npt.NDArray[Any]]:
+    """Columnar timeline annotations: video, id, identity, start, end, tag, editor, agent, legacy."""
 
 
 def attribution_summary(store: AnnotationStore, **selection: Any) -> dict[str, npt.NDArray[Any]]:
@@ -808,7 +868,8 @@ def attribution_summary(store: AnnotationStore, **selection: Any) -> dict[str, n
 ```
 
 These back `jabs-cli labels summary`, the training dialog's counts, the classifier's recorded
-training provenance, and MCP's `label_summary` tool.
+training provenance, and MCP's `label_summary` tool. `labels summary` also counts timeline
+annotations per editor and agent.
 
 ### Three-way merge (`merge.py`)
 
@@ -873,12 +934,20 @@ uses: the local store's compare-and-swap (below), the git merge driver, and Hub'
 handling, where it replaces whole-document last-write-wins for disjoint edits (Hub plan §4.8,
 post-MVP).
 
-The git merge driver is part of the core plan. Git does not version merge-driver definitions,
-so `jabs-cli labels git-setup` registers `jabs-cli labels git-merge-driver %O %A %B` as
+A merge cannot see that a behavior was renamed. If one side renames `groom` to `grooming` while the
+other adds a `groom` bout, the merged file has both. Opening a project and `labels check` therefore
+report labels whose behavior the project does not define, and offer to rename or add it.
+
+The git merge driver is part of the core plan. Git does not version merge-driver definitions, so
+`jabs-cli labels git-setup` registers `jabs-cli labels git-merge-driver %O %A %B %P` as
 `merge.jabs-labels.driver` in the clone's git config, and migration's `.gitattributes` maps
-`*.jsonl` to it. The driver writes the merged file to `%A`. On genuine conflicts it exits
-non-zero and prints the conflicting frame ranges and annotation ids, leaving a valid file that
-holds our side. A clone without the driver registered falls back to git's line merge.
+`*.jsonl` to it. Git passes the first three as temporary files with no extension, so the driver
+reads them as JSONL whatever their names. An empty `%O` means that both sides added the file, and
+is `base=None`. `%P` is the file's path in the repository. The driver uses it to find the project
+or store and learn whether it is multi-class, and refuses to merge if it cannot. The driver writes
+the merged file to `%A`. On genuine conflicts it exits non-zero and prints the conflicting frame
+ranges and annotation ids, leaving a valid file that holds our side. A clone without the driver
+registered falls back to git's line merge.
 
 ### Codecs (`codec.py`, `legacy.py`)
 
@@ -914,13 +983,15 @@ save therefore re-encodes only the track the user just edited and concatenates t
 
 `AnnotationStore` keeps its dict-level methods and gains two for v2:
 
-- **`load_labels` / `save_labels` take a `LabelDocument`**, used when the project's
-  `label_format` is 2. For an external store, the format comes from the store's own manifest
-  (ADR 0005), because several projects can share the store. Each store chooses its own encoding: JSONL locally, `to_dict()` for Hub.
-  A v1 project keeps today's dict-level `load_document` / `save_document` path unchanged until
-  it migrates. `Project` still builds the v1 dict from `VideoLabels` with the pose's identity
-  masks, external identities, and metadata, so v1 files stay correct for JABS-postprocess.
-  The dict path, and its last-write-wins behavior, is removed when v1 support is.
+- **`load_labels` / `save_labels` take a `LabelDocument`**, used when the project's `label_format`
+  is 2. For an external store, the format comes from the store's own manifest (ADR 0005), because
+  several projects can share the store. Each store chooses its own encoding: JSONL locally,
+  `to_dict()` for Hub. A v1 project keeps today's dict-level `load_document` / `save_document` path
+  unchanged until it migrates. `Project` still builds the v1 dict from `VideoLabels` with the
+  pose's identity masks, external identities, and metadata, so v1 files stay correct for
+  JABS-postprocess. The dict path, and its last-write-wins behavior, is removed when v1 support is.
+  On a v2 project the dict methods raise an error. `ensure_local` returns the `.jsonl` path, which
+  feature-loading workers open with `read_labels`.
 - **The v2 version is an opaque `str` token.** For the local store it is the SHA-256 of the
   file's bytes; for Hub it is `str(version)`. A video with no document has the version
   `ABSENT`, a constant distinct from every content token. `save_labels(..., base_version=token)`
@@ -929,38 +1000,53 @@ save therefore re-encodes only the track the user just edited and concatenates t
   is a deliberate unconditional write, used only by migration and `labels check --fix`.
 - **The local check-and-replace is locked.** Reading the current hash, comparing it, and the
   `replace` all happen while the writer holds `<stem>.jsonl.lock`, created with
-  `O_CREAT | O_EXCL` and removed after the replace. The lock records host, pid, and time. A
-  writer that cannot take it within a few seconds raises `AnnotationConflict` instead of
-  writing. A lock whose process is gone (same host), or that is older than five minutes, is
-  broken as stale. Exclusive create is atomic on local filesystems and on NFSv3 and later.
-  Where it is not, the lock narrows the race without closing it, and the GUI's file watcher,
-  which reloads and merges, is the backstop.
+  `O_CREAT | O_EXCL` and removed after the replace. The lock records host, pid, and time.
+  Exclusive create is atomic on local filesystems and on NFSv3 and later. On a filesystem where it
+  is not, two simultaneous writers can still lose one of the writes. Such filesystems are not
+  supported for concurrent editing.
+- **A busy lock is not a conflict.** A writer that cannot take the lock within one second raises
+  `LabelStoreBusy`, and nothing is merged. The GUI keeps the edit in memory, retries in the
+  background without freezing, and shows *Labels not saved* until it succeeds. If the user closes
+  JABS first, it writes the labels to `jabs/label-conflicts/` and says so. CLI commands retry for
+  up to a minute and then fail.
+- **Stale locks.** A save holds the lock for well under a second. A lock is stale if its process is
+  gone (same host) or it is more than 30 seconds old. To break one, a writer renames it to a unique
+  name and checks that it is the lock it judged stale, so two writers cannot both break it.
 
-`Project.save_annotations` handles a conflict by running
-`merge3(base=<as loaded, or None if absent>, ours=<in memory>, theirs=<on disk>)`, saving the
-result against the new token, and handing the merged document back to the GUI, which refreshes
-the open video. Genuine
-conflicts resolve to the GUI's version and are written to
-`jabs/label-conflicts/<video>-<timestamp>.jsonl` for review, the same "never block, never
-lose" approach as Hub plan D23. The GUI also watches the open video's file (`QFileSystemWatcher`),
-so an agent's proposals appear without reopening the video.
+`Project.save_annotations` handles a conflict by running `merge3` with the in-memory document as
+ours and the stored one as theirs. The base is the document **as last loaded or saved**, meaning
+the one its version token refers to, or None if there was none. It is replaced after every save and
+merge. Using the document as first loaded would be wrong: a label added, saved, and then cleared in
+one session would look untouched on our side and come back. The result is saved against the new
+token and handed back to the GUI, which refreshes the open video.
+
+Genuine conflicts resolve to the GUI's version, and the other version is written to
+`jabs/label-conflicts/<video>-<timestamp>.jsonl` for review, the same "never block, never lose"
+approach as Hub plan D23.
+
+The GUI checks the open video's file every few seconds and reloads it if its token changed, so an
+agent's proposals appear without reopening the video. It polls because file-change notifications
+generally do not report another machine's writes on a network filesystem, and `QFileSystemWatcher`
+stops watching a file that is replaced, as every save does.
 
 ### Surfaces built on the API
 
 - **GUI.** `Project.labeler` becomes `Project.editor: Editor`, and every label action passes it.
   The timeline gains an optional attribution overlay (agent runs hatched, editors color-coded,
-  cleared frames marked so that they cannot be mistaken for labels),
-  and the Bout Viewer and BALE gain editor and agent filters, *Accept proposals*, and *Remove
-  proposals by agent*. Their existing promote and relabel actions are human actions and attribute
-  to the user. The training dialog shows frame counts per editor and agent. By default it trains
-  on every label. It offers an *Exclude unverified AI labels* option and an editor filter, and
-  the trained classifier records the resulting `LabelFilter` next to its training metadata.
+  cleared frames marked so that they cannot be mistaken for labels), and the Bout Viewer and BALE
+  gain editor and agent filters, *Accept proposals*, and *Remove proposals by agent*. BALE's undo
+  and redo use `capture` and `restore`. Today they repaint the old values, which would attribute
+  other people's labels to whoever pressed Undo. Their existing promote and relabel actions are
+  human actions and attribute to the user. The training dialog shows frame counts per editor and
+  agent. By default it trains on every label. It offers an *Exclude unverified AI labels* option
+  and an editor filter, and the trained classifier records the resulting `LabelFilter` next to its
+  training metadata.
 - **CLI.** A new `jabs-cli labels` group: `blame`, `summary`, `remove`, `confirm`, `reassign`,
   `migrate`, `check [--fix]`, `export --format {v1,jsonl,csv}`, `git-setup`, and
   `git-merge-driver`.
   Every writing command takes `--editor` and `--agent`. `jabs-cli export-training` and
   `cross-validation` take `--exclude-editor`, `--only-editor`, and
-  `--agents {include,exclude,only}`, where `include` is the default.
+  `--agents {include,exclude,only}`, where `include` is the default, and `--exclude-legacy`.
 - **MCP.** Tools are thin wrappers over the same functions: `get_labels`, `blame`, `label_summary`,
   `propose_labels` (always attributed as an agent: the agent id comes from server configuration,
   the person from configuration or the request), and `remove_labels`. The MCP server itself is
@@ -968,49 +1054,79 @@ so an agent's proposals appear without reopening the video.
 
 ## Migration
 
-0. **Prerequisite.** `update-pose` and `update-labels` build `<video>.json` paths themselves (Hub
-   plan §4.4.1). On a migrated project, `update-pose`'s "did not produce annotations" guard would
-   find nothing to check, and its apply step would swap the pose files while leaving the labels
-   on the old identities, with no error. `update-labels` would find no labeled videos. Their
-   existence checks, scans, and apply steps move onto the store before any project can migrate.
-1. **Detection.** `project.json`'s `"label_format"` (absent means 1) chooses the format, never
-   which files exist. A v2 project reads and writes only `<stem>.jsonl`, and a v1 project only
-   `<stem>.json`. New projects start at 2.
+0. **Prerequisite.** Everything that reads label files by path, or reads the v1 dict, moves to the
+   store and `LabelDocument` before any project can migrate:
+   - `update-pose` and `update-labels`, which build `<video>.json` paths themselves (Hub plan
+     §4.4.1). On a migrated project, `update-pose` would swap the pose files and leave the labels
+     on the old identities, with no error;
+   - the feature-loading workers (`parallel_workers.py`), which parse the file as one JSON
+     document, so training would fail;
+   - code that reads the `labels` and `unfragmented_labels` keys: `Project` (label counts, archive,
+     behavior rename and delete), `project_merge.py`, `behavior_search/`, `bale/` (bout and
+     prediction extractors, comment tags, screener), and `continuum/cohort.py`. Some of these would
+     report no labels and no error;
+   - `classifier/mlflow_logging.py` and pruning, which use the annotations directory or file path.
+1. **Detection.** `project.json`'s `"label_format"` (absent means 1) chooses the format. A v2
+   project reads and writes only `jabs/labels/<stem>.jsonl`, and a v1 project only
+   `jabs/annotations/<stem>.json`. New projects start at 2. The one exception is a project with a
+   `jabs/labels/` directory but no `"label_format": 2`: its migration was interrupted, or an older
+   session rewrote `project.json`, and step 3 describes how it is finished.
 2. **Conversion** (`from_v1`). Runs are rebuilt through the dense per-frame arrays, exactly as
-   `TrackLabels.load` reads a v1 file today: from `unfragmented_labels`, or `labels` for files
-   that predate it; where v1 blocks overlap the later block wins; and frames past `num_frames`
-   are clipped. Timeline annotations are clipped to the video, and one that starts past the last
-   frame is dropped. The returned `MigrationReport` lists every overlap, clip, and drop per video,
-   and `labels migrate` prints it. Attribution is the file's `labeler` if present, otherwise
+   `TrackLabels.load` reads a v1 file today: from `unfragmented_labels`, or `labels` for files that
+   predate it; where v1 blocks overlap the later block wins; and frames past `num_frames` are
+   clipped. Timeline annotations are clipped to the video, and one that starts past the last frame
+   is dropped. The returned `MigrationReport` lists every overlap, clip, and drop per video, and
+   `labels migrate` prints it. Attribution is the file's `labeler` if present, otherwise
    `--assume-editor`, otherwise `unknown`. Every converted run and annotation is marked `legacy`,
-   because a v1 label written by an AI under a person's name cannot be told apart, and filters
-   and `blame` can select them. The header records `migrated_from`. The masked `labels`,
-   `external_identities`, and `metadata` are dropped, since each is recomputed from its source.
-   A timeline annotation without an id gets a deterministic one: a `uuid5` in a fixed JABS
-   namespace over the video name, the annotation's canonical v1 fields, and its ordinal among
-   exact duplicates. Separate migrations of the same project, and repeated reads of an unmigrated
-   file, therefore assign the same ids.
+   because a v1 label written by an AI under a person's name cannot be told apart, and filters and
+   `blame` can select them. The header records `migrated_from`. The masked `labels`,
+   `external_identities`, and `metadata` are dropped, since each is recomputed from its source. A
+   timeline annotation without an id gets a deterministic one: a `uuid5` in a fixed JABS namespace
+   over the video name, the annotation's canonical v1 fields, and its ordinal among exact
+   duplicates. If several annotations share an id, the first in the file keeps it, the others get
+   ids made the same way, and the report lists them. Today's loader gives them random ids, so
+   migration does not use it. Separate migrations of the same project, and repeated reads of an
+   unmigrated file, therefore assign the same ids.
 3. **Trigger.** Migration is explicit, project-wide, and one time, because older JABS cannot read
    v2. The GUI offers it once when opening a v1 project, and `jabs-cli labels migrate <project>
-   [--assume-editor NAME]` does the same from the CLI. Both convert every video into
-   `jabs/annotations.v2-staging/` and validate every file there first. Only then do they zip the
-   v1 files to `jabs/archive/annotations-v1-<date>.zip`, move `jabs/annotations` to
-   `jabs/archive/annotations-v1-<date>/`, move the staging directory into its place, and finally
-   write `"label_format": 2`. Each stage is detectable on open. A staging directory beside an
-   intact v1 `jabs/annotations` means the migration was interrupted before the swap, so it is
-   discarded and the project is still v1. A swapped directory with `label_format` still 1 is
-   finished by writing it. Until a project is migrated, JABS keeps reading and writing v1,
-   records no attribution, and says so in the status bar.
-4. **Older JABS on a migrated project** finds no `*.json` and shows no labels. If it then writes
-   a v1 file next to a v2 file, newer JABS reports the stray file and offers to merge it as
-   `legacy` runs attributed to `unknown`. It never reads or deletes the file silently.
+   [--assume-editor NAME]` does the same from the CLI. The steps are:
+   1. Convert every video into `jabs/labels.staging/`, with a file recording each v1 file's hash,
+      and validate all of it. Any failure stops here and changes nothing.
+   2. Rename the staging directory to `jabs/labels/`. **This is the point of no return.**
+   3. Move `jabs/annotations/` to `jabs/archive/annotations-v1-<date>/`, and write the
+      `jabs/annotations` file in its place.
+   4. Compare the archived files with the recorded hashes. Convert again any that another session
+      saved in the meantime, and list them in the report.
+   5. Write `"label_format": 2`, and delete the hash record.
+
+   An interrupted migration is recovered when the project is next opened, before anything creates
+   directories. If only `jabs/labels.staging/` exists, it is deleted and the project is still v1.
+   If `jabs/labels/` exists, the remaining steps are run, and an empty `jabs/annotations/`
+   directory that an older version created in between is replaced by the file. The v2 labels are in
+   place before the v1 labels move, so a project never opens without labels. If the hash record is
+   already gone, only `label_format` needs restoring.
+
+   A session that still has the project open as v1 checks for `jabs/labels/` before each save. If
+   it is there, the session does not save, keeps the edit in memory, and asks the user to reopen
+   the project. An older JABS version gets an error, because it cannot write into a file. Until a
+   project is migrated, JABS keeps reading and writing v1, records no attribution, and says so in
+   the status bar.
+4. **Older JABS on a migrated project** fails to open it, because `jabs/annotations` is a file.
+   This matters because a project that only *looks* unlabeled invites harm: Prune would offer to
+   delete its videos, and people would label it again. Every sampled release from 0.28.0 to
+   0.55.0.dev1 creates that directory on open, and the current code was tested and refuses. The
+   error those versions show is a generic *File exists*, but the file it names explains the reason.
 5. **External readers.** JABS-postprocess
    (`src/jabs_postprocess/utils/project_utils.py:732`, `from_jabs_annotation_file`) reads the
    masked `labels` key. It moves to `jabs.io.labels.read_labels` plus `bouts(mask=...)`, which
    keeps today's bout counts and durations, since `jabs-io` is on PyPI. Until then,
    `jabs-cli labels export --format v1` produces what it reads. Hub plan Appendix A.1 is replaced
    by the Hub document form above.
-6. **Classifiers and features are unaffected.** Labels are not features, so `FEATURE_VERSION` does
+6. **Copying labels between projects.** `jabs-cli merge` and `update-labels` refuse to copy from a
+   v2 project into a v1 one, which has nowhere to record editors or agents: AI labels would become
+   the labels of whoever ran the command. The user migrates the destination first. A v1 source is
+   read through `from_v1`, so its labels arrive as `legacy`.
+7. **Classifiers and features are unaffected.** Labels are not features, so `FEATURE_VERSION` does
    not change. Training exports record the `LabelFilter` they used.
 
 ## Consequences
@@ -1111,8 +1227,8 @@ so an agent's proposals appear without reopening the video.
 12. **A timestamp on each run.** Two edits by the same person at different times would no longer
     merge into one run, and every confirmation would churn lines. Time already lives in git and Hub
     history. Rejected.
-13. **Leave cleared frames empty, and let git show who cleared them.** Keeps the file smaller. But a
-    commit names whoever committed, not the agent that did the clearing. A merge without a common
+13. **Leave cleared frames empty, and let git show who cleared them.** Keeps the file smaller. But
+    a commit names whoever committed, not the agent that did the clearing. A merge without a common
     base cannot tell a removed label from one never made, so removed labels come back. And
     recovering earlier labels from history cannot look behind an excluded person's deletions.
     Rejected.
@@ -1125,17 +1241,17 @@ so an agent's proposals appear without reopening the video.
    and dropped only when unshared), and merge cases.
 2. **Store:** `load_labels` and `save_labels` beside the unchanged v1 dict path, the format chosen
    by `label_format`, the opaque version token with `ABSENT`, the locked compare-and-swap, and
-   `AnnotationConflict`. `update-pose` and `update-labels` move onto the store (Migration,
-   step 0).
+   `AnnotationConflict` and `LabelStoreBusy`.
 3. **Root package:** `TrackLabels` and `VideoLabels` become adapters. `Project.editor` is threaded
-   through every edit path. Mechanical transforms preserve attribution. Training,
+   through every edit path. Every remaining consumer moves off paths and the v1 dict (Migration,
+   step 0). Mechanical transforms preserve attribution. Training,
    cross-validation, and `export-training` accept a `LabelFilter` and record it.
 4. **Migration:** the staged CLI command and its recovery on open, the GUI prompt and backup, v2
    as the default for new projects, `.gitattributes`, and the git merge driver with
    `labels git-setup`.
 5. **CLI `labels` group and MCP tools.**
-6. **GUI:** the editor setting and display, the attribution overlay, Bout Viewer and BALE filters
-   and Accept/Remove, the training-dialog filter, and the file watcher.
+6. **GUI:** the editor setting and display, BALE undo, the attribution overlay, Bout Viewer and
+   BALE filters and Accept/Remove, the training-dialog filter, and polling for changes.
 7. **Outside this repo:** JABS-postprocess reader and Hub plan Appendix A.1.
 
 ## Open questions
@@ -1147,10 +1263,10 @@ so an agent's proposals appear without reopening the video.
    `proposed_by` would let an audit find "AI-originated, human-confirmed" labels without git, at
    the cost of more run fragmentation. The requirement treats confirmed labels as human, so v2
    leaves this out.
-3. **Should Hub verify editors?** The editor token itself is settled: a labeler ID per project member
-   (ADR 0005). Should Hub also reject a document `PUT` whose changed runs name someone other than
-   the caller, or an agent acting for the caller? That would turn local claims into authenticated
-   attribution.
+3. **Should Hub verify editors?** The editor token itself is settled: a labeler ID per project
+   member (ADR 0005). Should Hub also reject a document `PUT` whose changed runs name someone other
+   than the caller, or an agent acting for the caller? That would turn local claims into
+   authenticated attribution.
 4. **An editor registry for papers.** *Resolved:* ADR 0005 adds an optional `people` list to an
    external store's manifest, where each person may add their own name and ORCID.
 5. **A pose hash in the header.** *Resolved: yes*, as the header's `pose` key.
