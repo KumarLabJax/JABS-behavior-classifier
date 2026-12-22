@@ -9,6 +9,9 @@ Replaces the on-disk format of `jabs/annotations/<video>.json` (`SERIALIZED_VERS
 each frame of each identity is unlabeled, behavior, or not-behavior. It changes how labels are
 stored, records who set each frame, and puts all label access behind a new `jabs.io.labels` API.
 
+ADR 0005 (Label Stores, also Proposed) builds on this one. It covers keeping labels outside the
+project, in a git repository or JABS Hub.
+
 ## Context
 
 ### The requirement
@@ -240,7 +243,7 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 ### Line 1: the header
 
 ```json
-{"jabs_labels":2,"video":"video1.mp4","num_frames":108150}
+{"jabs_labels":2,"video":"video1.mp4","num_frames":108150,"pose":"blake2b:<64 hex digits>"}
 ```
 
 | key | type | meaning |
@@ -248,9 +251,11 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 | `jabs_labels` | int | Format version. Identifies the file. Readers refuse a version newer than they support. |
 | `video` | string | Video filename, with extension. |
 | `num_frames` | int | Frame count. Every run satisfies `0 <= start <= end < num_frames`. |
+| `pose` | string, optional | Hash of the pose file the labels were made against, `blake2b:<64 hex digits>`. ADR 0005, *The pose check*, defines it and what happens on a mismatch. Absent after migration until the next save. |
 | `migrated_from` | object, optional | Written once by migration and never changed afterward: `{"version":1,"labeler":<string or null>}`. Tells an audit that runs older than the migration commit are attributed per file, not per frame. |
 
-The header has no timestamp, application version, or last saver. A field that changed on every
+The header changes only when the pose does, and a pose update rewrites the labels anyway. It has no
+timestamp, application version, or last saver. A field that changed on every
 save would turn every pair of concurrent sessions into a git conflict on line 1.
 
 ### Run lines
@@ -375,13 +380,16 @@ the current editor in one order:
 
 1. An explicit value (`--editor`, or an API argument).
 2. The `JABS_EDITOR` environment variable.
-3. The **Labeler name** preference (new; shown in the status bar as *Labeling as gbeane*). It is
+3. For labels in an external store, the labeler ID the user confirmed for that store (ADR 0005,
+   *Labeler identity*).
+4. The **Labeler name** preference (new; shown in the status bar as *Labeling as gbeane*). It is
    saved in a Qt-free user file, `<user config dir>/jabs/editor.json`, not in `QSettings`, so
    `Editor.from_environment` in `jabs.io` reads the same value the GUI shows.
-4. `getpass.getuser()`, which is what `Project.labeler` uses today.
-5. The reserved editor `unknown`.
+5. `getpass.getuser()`, which is what `Project.labeler` uses today.
+6. The reserved editor `unknown`.
 
-For Hub-backed projects, the editor is the Hub account's username (Open question 3).
+For Hub-backed projects, the editor is always the signed-in user's labeler ID in that project. Hub
+accounts have no user name, so ADR 0005 asks Hub to provide one ID per project member.
 
 The same person can appear under different tokens, for example `gbeane` on a laptop and
 `glen.beane` on the cluster. `JABS_EDITOR` prevents this, and
@@ -525,9 +533,11 @@ class Editor:
     def agent_for(cls, *, agent: str, user: str) -> Editor: ...
 
     @classmethod
-    def from_environment(cls, *, user: str | None = None, agent: str | None = None) -> Editor:
-        """Resolve the editor in the one documented order: explicit value, JABS_EDITOR,
-        the saved Labeler name, the OS user, then unknown (and JABS_AGENT for the agent)."""
+    def from_environment(
+        cls, *, user: str | None = None, agent: str | None = None, store_user: str | None = None
+    ) -> Editor:
+        """Resolve the editor in the one documented order (see Editor identity), and the agent
+        from JABS_AGENT. A caller with an external store passes that store's labeler ID."""
 
 
 UNKNOWN_EDITOR: Final = Editor("unknown")
@@ -618,6 +628,7 @@ class LabelDocument:
 
     video: str
     num_frames: int
+    pose: str | None  # the header's pose hash
     # True in multi-class projects: at most one behavior per (identity, frame). A project
     # setting, not stored in the file; whoever loads the document passes it.
     exclusive: bool
@@ -820,9 +831,15 @@ class AnnotationMergeConflict:
 
 
 @dataclass(frozen=True, slots=True)
+class PoseMergeConflict:
+    ours: str
+    theirs: str
+
+
+@dataclass(frozen=True, slots=True)
 class MergeResult:
     document: LabelDocument  # conflicts resolved as described below
-    conflicts: list[MergeConflict | AnnotationMergeConflict]
+    conflicts: list[MergeConflict | AnnotationMergeConflict | PoseMergeConflict]
 
 
 def merge3(base: LabelDocument | None, ours: LabelDocument, theirs: LabelDocument) -> MergeResult:
@@ -840,6 +857,10 @@ def merge3(base: LabelDocument | None, ours: LabelDocument, theirs: LabelDocumen
     other, deleted; changed on one side, that change; changed differently on both sides, a
     conflict resolved to ours; changed on one side and deleted on the other, a conflict that
     keeps the changed annotation.
+
+    If ours and theirs name different poses, identity 0 may be a different animal in each, so
+    nothing is merged: the result is ours, with one conflict covering the whole document. A
+    missing pose hash matches any pose.
 
     base=None means an empty document (no labels, no annotations), so two first saves of a
     never-labeled video merge as two sets of additions.
@@ -894,7 +915,8 @@ save therefore re-encodes only the track the user just edited and concatenates t
 `AnnotationStore` keeps its dict-level methods and gains two for v2:
 
 - **`load_labels` / `save_labels` take a `LabelDocument`**, used when the project's
-  `label_format` is 2. Each store chooses its own encoding: JSONL locally, `to_dict()` for Hub.
+  `label_format` is 2. For an external store, the format comes from the store's own manifest
+  (ADR 0005), because several projects can share the store. Each store chooses its own encoding: JSONL locally, `to_dict()` for Hub.
   A v1 project keeps today's dict-level `load_document` / `save_document` path unchanged until
   it migrates. `Project` still builds the v1 dict from `VideoLabels` with the pose's identity
   masks, external identities, and metadata, so v1 files stay correct for JABS-postprocess.
@@ -919,7 +941,7 @@ save therefore re-encodes only the track the user just edited and concatenates t
 result against the new token, and handing the merged document back to the GUI, which refreshes
 the open video. Genuine
 conflicts resolve to the GUI's version and are written to
-`jabs/annotations/conflicts/<video>-<timestamp>.jsonl` for review, the same "never block, never
+`jabs/label-conflicts/<video>-<timestamp>.jsonl` for review, the same "never block, never
 lose" approach as Hub plan D23. The GUI also watches the open video's file (`QFileSystemWatcher`),
 so an agent's proposals appear without reopening the video.
 
@@ -1125,17 +1147,13 @@ so an agent's proposals appear without reopening the video.
    `proposed_by` would let an audit find "AI-originated, human-confirmed" labels without git, at
    the cost of more run fragmentation. The requirement treats confirmed labels as human, so v2
    leaves this out.
-3. **Editor identity in Hub-backed projects.** Which Hub field becomes the token (username, email,
-   or subject)? Should Hub reject a document `PUT` whose changed runs name someone other than the
-   caller, or an agent acting for the caller? That would turn local claims into authenticated
+3. **Should Hub verify editors?** The editor token itself is settled: a labeler ID per project member
+   (ADR 0005). Should Hub also reject a document `PUT` whose changed runs name someone other than
+   the caller, or an agent acting for the caller? That would turn local claims into authenticated
    attribution.
-4. **An editor registry for papers.** Should `project.json` map editor tokens to display names or
-   ORCIDs, so that `attribution_summary` can produce author-ready provenance? It is useful, but it
-   is personal data stored in the project, so it needs an owner.
-5. **A pose hash in the header.** Labels are keyed by identity index, which the pose file defines.
-   Recording the pose hash the labels were made against would catch the identity-misalignment
-   problem described in the Hub plan §1, at the cost of a header change on every pose update
-   (which already rewrites the labels).
+4. **An editor registry for papers.** *Resolved:* ADR 0005 adds an optional `people` list to an
+   external store's manifest, where each person may add their own name and ORCID.
+5. **A pose hash in the header.** *Resolved: yes*, as the header's `pose` key.
 
 ## References
 
