@@ -145,6 +145,34 @@ def is_valid_tag(tag: str) -> bool:
     return _tag_length_valid(tag) and _tag_characters_valid(tag)
 
 
+def iter_hashtag_spans(description: str | None) -> Iterator[tuple[int, int, str]]:
+    """Yield ``(start, end, normalized_tag)`` spans for valid ``#hashtags`` in NFC text.
+
+    Spans are offsets into ``unicodedata.normalize("NFC", description)`` covering the
+    ``#`` prefix and the valid tag characters (excluding any trailing hyphens stripped
+    during validation). Tokens must be 1 to ``MAX_TAG_LEN`` characters drawn from
+    ``[A-Za-z0-9_-]`` and contain at least one ASCII letter so prose numbers such as
+    ``Mouse #2`` are ignored.
+
+    Args:
+        description: Optional free-text annotation description.
+
+    Yields:
+        ``(start, end, normalized_tag)`` tuples in appearance order, where
+        ``normalized_tag`` is lowercase without a leading ``#``.
+    """
+    if not isinstance(description, str) or "#" not in description:
+        return
+    normalized_text = unicodedata.normalize("NFC", description)
+    for match in _HASHTAG_TOKEN_RE.finditer(normalized_text):
+        raw_token = match.group(1)
+        token = raw_token.rstrip("-")
+        if not _tag_length_valid(token) or not any(c.isascii() and c.isalpha() for c in token):
+            continue
+        span_end = match.start() + 1 + len(token)
+        yield match.start(), span_end, token.lower()
+
+
 def extract_hashtags(description: str | None) -> tuple[str, ...]:
     """Extract unique lowercase ``#hashtag`` tokens from an annotation description.
 
@@ -160,16 +188,9 @@ def extract_hashtags(description: str | None) -> tuple[str, ...]:
         Tuple of unique lowercase tag names (without leading ``#``) in first-seen
         order, or ``()`` when ``description`` contains no valid hashtags.
     """
-    if not isinstance(description, str) or "#" not in description:
-        return ()
-    normalized_text = unicodedata.normalize("NFC", description)
     seen: set[str] = set()
     ordered: list[str] = []
-    for match in _HASHTAG_TOKEN_RE.findall(normalized_text):
-        token = match.rstrip("-")
-        if not _tag_length_valid(token) or not any(c.isascii() and c.isalpha() for c in token):
-            continue
-        normalized = token.lower()
+    for _start, _end, normalized in iter_hashtag_spans(description):
         if normalized not in seen:
             seen.add(normalized)
             ordered.append(normalized)
