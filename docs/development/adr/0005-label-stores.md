@@ -1,0 +1,498 @@
+# ADR 0005: Label Stores: Project Folder, Git Repository, and JABS Hub
+
+## Status
+
+Proposed
+
+Builds on ADR 0004 (Line-Oriented Label Files with Per-Frame Attribution), which is itself still
+Proposed (PR #725). External stores hold only ADR 0004's version 2 labels.
+
+Revises two confirmed decisions in the
+[Hub plan](../plans/jabs-hub-backed-projects-plan.md): D1 ("no hybrid") and D15 (library and media
+before annotations). See *Relationship to existing decisions*.
+
+## Context
+
+A JABS project keeps its labels in `jabs/annotations/`, inside the project directory. That
+directory also holds the videos and pose files, so it is large, lives on one machine or share, and
+is rarely under version control. Labels are the opposite: small, made by hand, expensive to
+recreate, and the one part of a project that several people need to change and exchange.
+
+We want two other places to keep them:
+
+1. **A git repository of all our projects' labels.** Each project has a directory in the
+   repository. A user clones it, points a JABS project at that directory, and commits and pushes
+   label changes. This gives history, review, backup, and sharing with tools we already have.
+2. **JABS Hub.** Labels are stored in Hub, which requires signing in. Hub also supplies the pose
+   files, so that pose and labels cannot drift apart. Videos stay on the user's machine.
+
+### What makes this practical
+
+- Label reads and writes in the GUI and training go through `AnnotationStore`
+  (`jabs.io.annotations`), and `Project.__init__` constructs the store in one place. Some CLI
+  commands still build paths themselves (see *Code that bypasses the store*).
+- `Project` already accepts a `pose_dir` separate from the project directory.
+- ADR 0004 gives labels a format that diffs and merges, plus a frame-level three-way merge.
+- Hub already has versioned annotation documents with optimistic concurrency and history, project
+  membership, and per-video pinned poses (checked against jabs-hub `e7ff2e53`, 2026-12-21).
+  Section 5.1 of the Hub plan, which lists these as not built, is out of date.
+
+### The main hazard: labels are only meaningful with their pose file
+
+A label names an identity by its index in the pose file. Paired with a different pose file, it can
+land on a different animal, and nothing in the label file shows it. Today the pose and labels sit
+in the same project directory, which hides the problem. Moving the labels elsewhere exposes it, so
+every external store must know which pose its labels were made against.
+
+## Decision
+
+1. **A project uses exactly one label store**: its own folder (the default, unchanged), an external
+   directory, or a Hub project. Labels are never read from two stores and combined.
+2. **An external directory is an ordinary `LocalAnnotationStore` at another path.** Git is a sync
+   feature on top of it, not a separate kind of store. A plain shared directory works too.
+3. **The project records which store it uses. Each machine records where that store is.** If a
+   machine cannot find the store, JABS asks. It never falls back to `jabs/annotations/`.
+4. **External stores require label format 2.** A v1 project is migrated in place first.
+5. **Every label file records the hash of the pose it was made against.** This adopts ADR 0004's
+   Open question 5. JABS checks it before using the labels.
+6. **Git sync is explicit.** Saving a label only writes a file. A *Sync Labels* action commits the
+   project's directory, merges, and pushes.
+7. **A Hub store supplies pose and labels together.** JABS uses Hub's pinned pose files, never a
+   local pose, for a project whose labels are in Hub. Videos stay local.
+8. **Labels never wait for the network.** Every edit is saved locally first.
+9. **A pose never changes underneath labels.** Changing it is an explicit operation that remaps the
+   labels.
+
+## Specification
+
+### Choosing a store
+
+`project.json` gains one key. A project without it uses `jabs/annotations/`, exactly as today.
+
+```json
+"label_store": {"type": "directory", "id": "7d0c6c1e-5a0b-4f0e-9a43-0a2f6b0d9e11"}
+```
+
+```json
+"label_store": {"type": "hub", "url": "https://hub.example.org", "project_id": "<uuid>"}
+```
+
+For a directory store, `id` matches the one in the store's manifest. The path is not in
+`project.json`, because the same project may be opened from several machines, each with its own
+clone. The mapping from `id` to path lives in the user's JABS settings. `jabs-cli` commands also
+accept `--label-store PATH`, and the `JABS_LABEL_STORE` environment variable covers batch jobs. The
+order is option, environment variable, user settings. In every case the manifest's `id` must match
+the project's.
+
+If the store cannot be resolved, the GUI asks the user to locate it, and `jabs-cli` stops with an
+error. Falling back to `jabs/annotations/` would show old labels, or none, and would accept new
+ones that nobody else ever sees.
+
+When a project moves to an external store, its `jabs/annotations/` is moved to
+`jabs/archive/annotations-<date>/`, so that only one copy looks live.
+
+### Directory store layout
+
+```text
+jabs-labels/                    the git repository
+  .gitattributes
+  .gitignore
+  grooming-study/               one project's label store
+    label-store.json
+    video1.jsonl
+    video2.jsonl
+  open-field-2026/
+    ...
+```
+
+JABS needs only the store directory. Its depth in the repository does not matter, and one
+repository per project works the same way.
+
+`label-store.json` is the manifest:
+
+```json
+{
+  "jabs_label_store": 1,
+  "id": "7d0c6c1e-5a0b-4f0e-9a43-0a2f6b0d9e11",
+  "name": "grooming-study",
+  "label_format": 2,
+  "classifier_mode": "multiclass",
+  "behaviors": [
+    "grooming",
+    "rearing"
+  ]
+}
+```
+
+- **`label_format`** is authoritative for an external store. ADR 0004 keeps it in `project.json`,
+  which is right only while the labels are inside the project. Several projects or clones can share
+  one external store, and they must agree on its format.
+- **`classifier_mode`** tells a merge whether a frame may hold more than one behavior. A project in
+  a different mode cannot connect.
+- **`behaviors`** is sorted, one per line. Behaviors are defined in `project.json`, so without this
+  list a pulled label could name a behavior that the project does not know.
+
+The manifest changes only when one of these changes. It has no timestamps or per-video entries, so
+that it does not become a file everyone conflicts on.
+
+**Behaviors.** On open and after each sync, JABS adds any behavior the manifest has and the project
+lacks, with default settings. Behavior settings such as window size stay in `project.json` and are
+not shared in this version. Renaming or deleting a behavior updates the manifest and the label
+files in one operation. If a name disappears from the manifest while the local project still has
+it, JABS reports it and asks. It does not guess that one name replaced another.
+
+**Files that are not labels.** Lock files (`*.lock`) must sit beside the label file, because every
+writer has to find them, so `.gitignore` excludes them. Conflict copies go to the project's
+`jabs/label-conflicts/`, not into the store. `.gitattributes` holds ADR 0004's line-ending and merge
+rules. JABS creates both files at the repository root, or adds the missing lines if they exist.
+
+**Videos.** A store may hold labels for videos the local project does not have. They are left
+alone, so two people can work on different subsets. Removing a video from a project that uses an
+external store leaves its labels in the store by default. Pruning today deletes the annotation
+file, which here would delete it for everyone.
+
+### The pose check
+
+The label file header gains an optional `pose` key:
+
+```json
+{"jabs_labels":2,"video":"video1.mp4","num_frames":108150,"pose":"blake2b:<64 hex digits>"}
+```
+
+It identifies the pose with a BLAKE2b-256 hash, in the spelling Hub uses:
+
+- for a unified pose file that was converted from a legacy one, the hash of the **legacy file**,
+  which the converter already records in the file's `convert` history entry (`source.content_hash`);
+- for any other pose file, the hash of the file itself.
+
+A legacy `pose_est_v*.h5` and its unified conversion therefore have the same pose hash. That is
+correct because the converter keeps every identity index. The recorded source hash is used only if
+no later history entry can have changed the identities. The converter's own `encode` entry cannot.
+Any operation JABS does not recognize is assumed to, and the file's own hash is used instead.
+
+This is not `jabs.core.utils.hash_file`, which produces a 160-bit BLAKE2b. The two digests cannot be
+converted into each other, and `hash_file` cannot change without invalidating every feature cache.
+The converter's `legacy_hash` already computes the right one and becomes a shared helper. JABS
+caches the result by path, size, and modification time.
+
+The hash belongs in the label file, not the manifest, because labels and hash must change together.
+A pose update rewrites both in one atomic replace. It must also be treated as part of the content by
+`merge3`: when two sides name different poses, their identities cannot be compared, so the whole
+file is a conflict and nothing is merged.
+
+When JABS opens a video whose labels name another pose:
+
+1. **The labels are not used.** The video is marked *labels were made with a different pose file*.
+   It cannot be labeled and is left out of training, with the reason shown. It counts as labeled
+   for pruning, so it is not offered for deletion. The user can get the matching pose, or remap the
+   labels with `update-pose`.
+2. **An override is possible but explicit**, per video and pose, and is stored only on that
+   machine. It does not change the recorded hash.
+
+A header without `pose` (labels migrated from v1) is accepted. The hash is written at the next
+save.
+
+### Git sync
+
+JABS runs the user's installed `git`, so existing credentials, SSH keys, hooks, and commit identity
+all apply. JABS stores no git credentials. Git runs outside the GUI thread with
+`GIT_TERMINAL_PROMPT=0`, so a missing credential is an error and not a hang.
+
+If the store is inside a git work tree, **Sync Labels** (and `jabs-cli labels sync`) does this:
+
+1. **Check.** Stop with an explanation if a merge or rebase is in progress, HEAD is detached, or
+   the branch has no upstream.
+2. **Commit** only this store's directory, and the two root files if JABS changed them. Other
+   projects' changes, including staged ones, are left as they are. The default message names the
+   project and the number of videos changed. The user can edit it.
+3. **Fetch and merge** the upstream branch, with ADR 0004's merge driver supplied on the command
+   line, so a clone that never ran `labels git-setup` still merges correctly.
+4. **Handle conflicts.** In this store, frames that truly conflict keep the local value, and the
+   other version is saved to `jabs/label-conflicts/`. If anything outside this store conflicts, the
+   merge is aborted and reported. JABS does not resolve another project's labels.
+5. **Validate** every file the merge changed, as `labels check` does. A clean text merge can still
+   be invalid, for example with two behaviors on one frame in a multi-class project. If validation
+   fails, stop before pushing.
+6. **Push.** If someone else pushed first, repeat from step 3, up to three times. Never force-push.
+7. **Reload** changed videos in the GUI, and report what was sent, received, and in conflict.
+
+Label saves that arrive during steps 3 to 5 are held until the merge finishes. They are then
+applied against the merged files through ADR 0004's compare-and-swap.
+
+The status bar shows whether the store has unsynced changes. JABS does not commit on every save,
+because a save happens on every label edit. Users who prefer their own git workflow can ignore the
+button. Everything on disk is an ordinary file, and `jabs-cli labels check` can run in CI.
+
+**Access.** Git hosts generally grant read access per repository, not per directory. Everyone who
+can clone the repository can read every project in it. A project with a narrower audience needs its
+own repository.
+
+### Hub store
+
+#### What Hub provides
+
+| need | Hub today |
+|---|---|
+| list a project's videos with pinned pose | `GET /projects/{id}/videos`: name, video hash, frame count, pinned artifacts with hash and state |
+| download a pose | `GET /videos/{videoId}/artifacts/{artifactId}/download-url` |
+| read and write labels | `GET` and `PUT` on `.../annotations`, with `If-Match` and `409` on conflict |
+| earlier versions | `GET .../annotations/history` |
+| keep the pose fixed | re-pinning a pose is refused (`pose_repin_requires_migration`) once labels exist |
+| upgrade a pose with its labels | **missing** (Hub spec 0006 section 5.7 describes it) |
+| reject labels made against another pose | **missing** |
+
+#### Local files
+
+```text
+jabs/hub/
+  pose/video1_pose.h5       pinned pose files; the project's pose_dir
+  labels/video1.jsonl       working copy of the labels
+  base/video1.jsonl         labels as last synced, the base for merge3
+  sync.json                 per video: Hub version, pose artifact id and hash, unsent changes
+```
+
+These are not under `jabs/cache/`, which users may delete, because `labels/` can hold work that has
+not been sent. Credentials are never stored here.
+
+#### Pose files
+
+JABS downloads each pinned pose to a temporary file, verifies its hash, and renames it into place.
+The name follows Hub's rule: the video's stem plus the artifact's `nameSuffix`, falling back to
+`_pose_est_v{poseVersion}.h5` and then `_pose.h5`. `jabs/hub/pose/` becomes the project's
+`pose_dir`. Pose files beside the videos are left alone and not used.
+
+A video is usable only when its pinned pose is present and verified. If Hub has no `READY` pose for
+it, or it is not in the Hub project, it is shown as unusable with the reason. JABS does not fall
+back to a local pose. Features and predictions stay local, and existing hash checks recompute them
+if the pose changes.
+
+#### Matching local videos
+
+Videos are matched by filename against `nameInProject`. The right pose on the wrong video is still
+wrong, so JABS also checks:
+
+- the video's content hash, where Hub has one. A mismatch makes the video unusable, because a
+  re-encoded file may have different frames;
+- otherwise the frame count, against the pose file itself, which is always available locally.
+
+Hub has no content hash for its own recordings, so those get only the frame-count check.
+Associations that are clips of a longer video are not supported in this version and are shown as
+unusable.
+
+#### Label sync
+
+This follows the Hub plan's section 4.8, with one improvement: conflicts are merged by frame instead
+of last-write-wins.
+
+- A save writes `labels/` at once. A background worker sends the document shortly afterward with
+  the last known version.
+- On `409`, JABS fetches Hub's document, runs `merge3` with `base/`, sends the result, and shows it.
+  Frames that truly conflict keep the local value, and Hub's version goes to
+  `jabs/label-conflicts/`.
+- If the `409` says that no document exists any more, JABS does not send the labels again. It keeps
+  them locally and asks the user, because the video may have been re-linked with another pose.
+- Offline edits stay in `labels/`, are marked unsent, and are sent on reconnect.
+- The status bar shows *synced*, *syncing*, *offline (N unsent)*, or *conflict*.
+- Hub has no route that deletes a label document. `delete_document` sends an empty one, and history
+  keeps the earlier version.
+
+#### Signing in
+
+Signing in happens only when the user opens or connects a Hub project, never at startup. Local and
+git projects make no Hub requests and do not import the Hub client.
+
+The first version uses the OAuth device flow, which Hub's own CLI already uses. It works for both
+the GUI and `jabs-cli` on a cluster login node. The Hub plan specifies a browser flow with PKCE,
+which can be added for the GUI later without affecting the store. Tokens are kept in the operating
+system's keyring. Where there is none, as on many cluster nodes, they go in a file only the user can
+read. JABS should have its own Auth0 client ID.
+
+Hub enforces permissions. If the user may only read a project, JABS opens it read-only.
+
+#### Attribution
+
+Hub records the signed-in user as the author of each document version, whatever the document says.
+The `editor` on each run is still written by the client. JABS sets it from the signed-in user, but
+Hub does not check it. ADR 0004's Open question 3 covers which user field to use and whether Hub
+should verify it.
+
+### Connecting a project
+
+#### To a directory
+
+The user picks a directory. If it has no manifest, JABS offers to create a store there and copy in
+the project's labels. If it has one, JABS checks the format and classifier mode, runs the pose check
+on each video, and shows what will happen before changing anything.
+
+If both the project and the store have labels, they are combined with `merge3` and no base, so
+labels on only one side are kept and disagreements are listed. The user chooses which side wins.
+
+#### To Hub
+
+The Hub project, with its videos and pinned poses, must already exist. Creating it and uploading
+files stays in the Hub web UI and CLI. For each video with local labels, JABS compares the local
+pose to the pinned one:
+
+| comparison | action |
+|---|---|
+| same pose hash | send the labels as they are |
+| different hash, equivalent identities | send the labels as they are, with Hub's pose hash |
+| different identities | remap the labels, or stop and pin the local pose in Hub instead |
+
+The first row covers the common case. Hub accepts only unified pose files, so a legacy
+`pose_est_v*.h5` is converted before upload, and the pose hash above still matches. The second row
+covers files that came from the same pose without a usable conversion record. JABS compares the two
+files directly: they are equivalent if the number of frames and identities match and every identity
+has the same keypoints in every frame, within floating-point tolerance.
+
+Remapping uses the matching from `update-pose`. JABS writes the result to a staging directory and
+shows what could not be matched. The user accepts it before anything is sent.
+
+Because the pose file changes, cached features are recomputed after connecting even when the
+identities are equivalent.
+
+#### Disconnecting
+
+JABS copies the labels back into `jabs/annotations/` and removes `label_store`. For a Hub project it
+also copies the Hub pose files beside the videos, after moving any existing ones to `jabs/archive/`.
+Otherwise the labels would be paired with the old pose again.
+
+### Changing the pose file
+
+- **Project folder or directory store.** `jabs-cli update-pose` remaps the labels and writes the new
+  pose hash with them. Collaborators who pull the change see the pose mismatch until they have the
+  new pose files, which is the intended result.
+- **Hub.** `update-pose` refuses to run on the project. The upgrade must be one Hub operation that
+  re-pins the pose and stores the remapped labels together, or neither. Until Hub has it, the pose
+  of a labeled video stays fixed.
+
+### Code that bypasses the store
+
+These use `jabs/annotations/` directly and must change before a project can use an external store:
+
+- `scripts/cli/update_pose.py` and `scripts/cli/update_labels.py` (already ADR 0004, Migration
+  step 0);
+- `classifier/mlflow_logging.py`, which archives the annotations directory, through
+  `cross_validation.py`;
+- pruning (`project/project_pruning.py`, `jabs-cli prune`, and the prune action in
+  `ui/main_window/menu_handlers.py`), which deletes the label file by path;
+- `Project.annotation_dir` and `ProjectPaths.create_directories`, which assume the directory is
+  inside the project.
+
+### Older versions of JABS
+
+An older JABS ignores `label_store` and shows the project as unlabeled. Someone could then label it
+again, or prune videos that look unlabeled. This is the hazard ADR 0004 already has for migrated
+projects, and it needs one solution for both. It must be settled before either ships.
+
+### Requests to JABS Hub
+
+1. **A pose precondition on label writes.** `PUT .../annotations` should accept the pose artifact ID
+   the labels were made against and reject the write if a different one is pinned. The existing
+   re-pin check does not cover a video's *first* labels: the pin can change after JABS downloads the
+   pose and before it sends them.
+2. **An atomic pose upgrade**, as described above.
+
+## Relationship to existing decisions
+
+- **ADR 0004.** This ADR needs these changes there: `label_format` comes from the manifest for
+  external stores; the header gains `pose`, which `merge3` compares; and conflict copies move from
+  `jabs/annotations/conflicts/` to `jabs/label-conflicts/`. Its migration steps stay as they are,
+  because external stores never hold v1 files.
+- **Hub plan D1, "no hybrid".** The plan rejected keeping media local because labels could then be
+  paired with the wrong pose. That concern was about pose, not video. With pose and labels both
+  from Hub, it is met without moving the largest files.
+- **Hub plan D15, build order.** Pose and labels come first, and video download is added later. The
+  sign-in, API client, pose cache, and sync engine are all needed by the full plan too, so none of
+  the work is thrown away.
+- **Hub plan section 4.5.** The Hub client stays in its own package, `jabs-hub-client`. It now also
+  depends on `jabs-io`, for `AnnotationStore` and `merge3`.
+
+## Consequences
+
+### Positive
+
+- Labels get history, review, backup, and sharing without moving videos.
+- Git and Hub use the same label format, merge, and pose check.
+- Pairing labels with the wrong pose is detected for every store and prevented for Hub.
+- Projects that use neither feature behave as they do today, apart from the pose check.
+
+### Negative and trade-offs
+
+- `project.json` alone no longer says where the labels are. Moving a project to a new machine needs
+  one extra step.
+- Git users must get matching pose files themselves. JABS detects a mismatch but cannot fix it.
+- Git users need git installed and some understanding of it when a sync stops.
+- Hub users need their videos and poses registered in Hub before connecting.
+- Connecting to Hub recomputes features for projects that used legacy pose files.
+
+### Risks
+
+| risk | mitigation |
+|---|---|
+| A merge produces labels that are wrong but valid | Merge by frame, keep conflict copies, and validate before pushing. Git or Hub keeps every synced version |
+| A user believes labels were shared when they were not | Unsynced state is always shown, and JABS warns on close |
+| The pose check blocks valid work | Converted files share their source's hash, and the user can override the check per video |
+| A large repository becomes slow | Labels are small text. A project can move to its own repository without changes to JABS |
+
+## Alternatives considered
+
+1. **Symlink `jabs/annotations` into the clone.** Needs little or no code. It has no pose check, no
+   behavior list, and no protection from pruning, and symlinks are awkward on Windows. It is
+   reasonable for a trial.
+2. **Make each project directory a git repository** that ignores everything but the labels. This
+   gives one repository per project copy and no single place for all labels. It is still possible,
+   because a store can be any directory.
+3. **JABS owns a hidden clone, configured by URL.** Simpler for people who do not know git, but it
+   hides the files from people who do. It can be added later on top of this design.
+4. **Commit and push on every save.** Produces thousands of tiny commits and ties labeling to the
+   network.
+5. **Rebase instead of merge when syncing.** Gives linear history, but can stop at each local commit
+   for the same conflict, which is hard to present in a GUI.
+6. **Keep pose files in the git repository**, directly or with Git LFS. Pose files are large
+   binaries that would dominate every clone. A hash is enough to detect a mismatch.
+7. **Labels in Hub with a local pose.** Needs every collaborator to hold an identical pose file,
+   which is the problem Hub can remove.
+8. **Use Hub as a git remote.** Hub already has versions, conflicts, and permissions for label
+   documents. Hosting git would duplicate them.
+
+## Implementation phases
+
+Phases 1 to 3 deliver the git store, and 4 to 6 the Hub store. All of them follow ADR 0004's store
+and migration phases.
+
+1. **Store selection:** the `label_store` key, manifest, per-machine location, and
+   `--label-store`. `Project` reads the key before it builds its paths, because a Hub store also
+   sets `pose_dir`. Move the code listed above onto the store.
+2. **Pose check:** the `pose` header, the shared hash helper, the override, and the GUI state for a
+   mismatched video. Users can already manage git themselves at this point.
+3. **Git sync:** `jabs-cli labels sync` first, then the GUI action and status. Tests use local bare
+   repositories and cover concurrent pushes, conflicts, and changes in other projects.
+4. **Hub client:** the package, device sign-in, and token storage, with a test that local projects
+   make no Hub imports or requests.
+5. **Hub store:** pose download, video matching, the equivalence check, connecting, label sync, and offline edits.
+6. **Pose upgrades** for Hub projects, once Hub has the operation.
+7. **Later:** video download, which completes the Hub plan.
+
+## Open questions
+
+1. **Should Hub accept labels without a pinned pose?** This ADR says no.
+2. **Should behavior settings be shared?** Window size and similar settings affect training. Hub
+   projects have a settings document that could hold them, and the manifest could too. Leaving them
+   out keeps this version small but lets collaborators train with different settings.
+3. **Which user field becomes `editor` for Hub projects?** Same as ADR 0004, Open question 3.
+4. **How is a project moved from git to Hub?** Disconnecting and reconnecting works but leaves the
+   git history behind. Is importing that history worth the effort?
+
+## References
+
+- ADR 0004, *Line-Oriented Label Files with Per-Frame Attribution* (PR #725)
+- [ADR 0002](0002-unified-pose-file-format.md), *Unified Pose File Format*
+- [Hub-backed projects plan](../plans/jabs-hub-backed-projects-plan.md), sections 2.4, 4.5, 4.7,
+  4.8, 5.1 and decisions D1, D15, D20
+- `packages/jabs-io/src/jabs/io/annotations/` (`AnnotationStore`, `LocalAnnotationStore`)
+- `packages/jabs-io/src/jabs/io/internal/pose_file/convert/provenance.py` (`legacy_hash`, the
+  `convert` history entry)
+- `src/jabs/project/project.py`, `src/jabs/project/project_paths.py`
+- JABS Hub ADR-0015 (annotation storage), ADR-0029 (uploaded poses are unified files), and spec 0006
+  section 5.7 (pose upgrades)
