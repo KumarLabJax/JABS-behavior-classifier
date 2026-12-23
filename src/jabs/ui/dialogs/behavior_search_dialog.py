@@ -37,7 +37,7 @@ class _SearchMethod(IntEnum):
     TIMELINE_ANNOTATION = auto()
 
 
-class _GatherTimelineAnnotationTagsThread(QThread):
+class GatherTimelineAnnotationTagsThread(QThread):
     """Background thread that gathers project timeline annotation tags and ``#hashtags``.
 
     Retains active instances in ``_draining_threads`` until ``finished`` fires on
@@ -46,7 +46,7 @@ class _GatherTimelineAnnotationTagsThread(QThread):
     """
 
     tags_ready = Signal(list)
-    _draining_threads: ClassVar[set[_GatherTimelineAnnotationTagsThread]] = set()
+    _draining_threads: ClassVar[set[GatherTimelineAnnotationTagsThread]] = set()
 
     def __init__(self, project: Project) -> None:
         """Initialize the background tag collector for ``project``."""
@@ -85,6 +85,9 @@ class _GatherTimelineAnnotationTagsThread(QThread):
             tags = []
         if not self._cancel_event.is_set():
             self.tags_ready.emit(tags)
+
+
+_GatherTimelineAnnotationTagsThread = GatherTimelineAnnotationTagsThread
 
 
 class BehaviorSearchDialog(QtWidgets.QDialog):

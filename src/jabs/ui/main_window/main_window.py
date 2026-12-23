@@ -207,6 +207,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.centralWidget().keyPressEvent(event)
             return
 
+        if key == Qt.Key.Key_NumberSign:
+            mods = event.modifiers()
+            has_ctrl_only = bool(mods & Qt.KeyboardModifier.ControlModifier) and not bool(
+                mods & Qt.KeyboardModifier.AltModifier
+            )
+            if not (mods & Qt.KeyboardModifier.MetaModifier) and not has_ctrl_only:
+                self.centralWidget().keyPressEvent(event)
+                return
+
         match key:
             case Qt.Key.Key_T:
                 self._menu_refs.show_track.trigger()

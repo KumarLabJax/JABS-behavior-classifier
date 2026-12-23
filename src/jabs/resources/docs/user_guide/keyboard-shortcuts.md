@@ -30,6 +30,7 @@
 | Label selection as behavior              | z                  |
 | Clear labels from selection              | x                  |
 | Label selection as not behavior          | c                  |
+| Add new timeline annotation              | #                  |
 | Exit select mode without making a change | Esc                |
 | Select all frames                        | Ctrl+A / ⌘A        |
 | Select current bout                      | Ctrl+Shift+A / ⌘⇧A |

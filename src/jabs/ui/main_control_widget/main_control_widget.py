@@ -229,7 +229,10 @@ class MainControlWidget(QtWidgets.QWidget):
                 """)
 
         self._timeline_annotation_button = QtWidgets.QPushButton("New Timeline Annotation")
+        self._timeline_annotation_button.setToolTip("[#]")
         self._timeline_annotation_button.clicked.connect(self.timeline_annotation_button_clicked)
+        # disabled until a video is loaded
+        self._timeline_annotation_button.setEnabled(False)
 
         self._clear_label_button = QtWidgets.QPushButton("Clear Label")
         self._clear_label_button.setToolTip("[x]")
@@ -371,14 +374,22 @@ class MainControlWidget(QtWidgets.QWidget):
         self._label_not_behavior_button.setEnabled(False)
         self._clear_label_button.setEnabled(False)
         self._select_button.setChecked(False)
-        self._timeline_annotation_button.setEnabled(False)
 
     def enable_label_buttons(self):
         """enable labeling buttons"""
         self._label_behavior_button.setEnabled(True)
         self._label_not_behavior_button.setEnabled(True)
         self._clear_label_button.setEnabled(True)
-        self._timeline_annotation_button.setEnabled(True)
+
+    @property
+    def timeline_annotation_button_enabled(self) -> bool:
+        """Return whether the New Timeline Annotation button is enabled."""
+        return self._timeline_annotation_button.isEnabled()
+
+    @timeline_annotation_button_enabled.setter
+    def timeline_annotation_button_enabled(self, enabled: bool) -> None:
+        """Enable or disable the New Timeline Annotation button."""
+        self._timeline_annotation_button.setEnabled(enabled)
 
     def set_use_balance_labels_checkbox_enabled(self, val: bool):
         """enable or disable the balance labels checkbox"""

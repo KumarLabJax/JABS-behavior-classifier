@@ -274,6 +274,8 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
     central_mock = SimpleNamespace(
         on_annotation_edited=MagicMock(),
         on_annotation_deleted=MagicMock(),
+        current_video_annotation_tags=lambda: [],
+        project=None,
     )
     info = AnnotationInfoDialog(
         {
@@ -327,6 +329,9 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
                 "description": "new",
                 "identity_scoped": True,
             }
+
+        def deleteLater(self) -> None:
+            pass
 
     payload = {
         "id": "uuid-info-9",

@@ -43,6 +43,7 @@ from ..behavior_timeline import (
 )
 from ..classification_thread import ClassifyThread
 from ..dialogs import AnnotationEditDialog, AnnotationInfoDialog, TrainingReportDialog
+from ..dialogs.annotation_edit_dialog import collect_local_annotation_tags
 from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
@@ -688,6 +689,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._jabs_timeline.set_timeline_annotations(
                 self._labels.timeline_annotations if self._labels is not None else None
             )
+            self._update_select_button_state()
             # the player has let go of both: the previous pose, and the new one if it opened
             _close_pose(previous_pose)
             if failed_pose is not previous_pose:
@@ -758,6 +760,17 @@ class CentralWidget(QtWidgets.QWidget):
                     self._start_selection(False)
             case QtCore.Qt.Key.Key_Question:
                 self._player_widget.show_closest()
+            case QtCore.Qt.Key.Key_NumberSign:
+                mods = event.modifiers()
+                has_ctrl_only = bool(mods & Qt.KeyboardModifier.ControlModifier) and not bool(
+                    mods & Qt.KeyboardModifier.AltModifier
+                )
+                if (
+                    not (mods & Qt.KeyboardModifier.MetaModifier)
+                    and not has_ctrl_only
+                    and self._controls.timeline_annotation_button_enabled
+                ):
+                    self._on_timeline_annotation_button_clicked()
             case (
                 QtCore.Qt.Key.Key_0
                 | QtCore.Qt.Key.Key_1
@@ -2716,6 +2729,12 @@ class CentralWidget(QtWidgets.QWidget):
         else:
             self._controls.select_button_enabled = True
 
+        self._controls.timeline_annotation_button_enabled = (
+            self._loaded_video is not None
+            and self._labels is not None
+            and self._pose_est is not None
+        )
+
     def _play_current_bout(self, use_predictions: bool = False) -> None:
         """Play the current bout: contiguous frames with the same label as the current frame.
 
@@ -2752,42 +2771,79 @@ class CentralWidget(QtWidgets.QWidget):
 
         self._player_widget.play_range(*bout)
 
+    @property
+    def project(self) -> Project | None:
+        """Return the currently open project, if any."""
+        return self._project
+
+    def current_video_annotation_tags(self) -> list[str]:
+        """Return sorted unique timeline annotation tags from the active video."""
+        if self._labels is None:
+            return []
+        return collect_local_annotation_tags(self._labels.timeline_annotations)
+
     def _on_timeline_annotation_button_clicked(self) -> None:
         """Handle the event when the button to create a new timeline annotation is clicked.
+
+        Uses the active frame selection when ``Select Frames`` is active; otherwise
+        defaults to a single-frame annotation at the current frame.
 
         Note: start, end, tag value, and identity uniquely identify an annotation. If one already exists
         with the same values, do not create a duplicate and show a warning message instead.
         """
-        identity_index = self._controls.current_identity_index
-        display_identity = self._pose_est.identity_index_to_display(identity_index)
-        start = min(self._selection_start, self._curr_frame_index)
-        end = max(self._selection_start, self._curr_frame_index)
+        if self._loaded_video is None or self._labels is None or self._pose_est is None:
+            return
+
+        current_identity_idx = self._controls.current_identity_index
+        has_valid_identity = (
+            self._pose_est.num_identities > 0
+            and 0 <= current_identity_idx < self._pose_est.num_identities
+        )
+        identity_index = current_identity_idx if has_valid_identity else None
+        display_identity = (
+            self._pose_est.identity_index_to_display(identity_index)
+            if identity_index is not None
+            else None
+        )
+        if self._controls.select_button_is_checked and self._selection_start is not None:
+            start, end = sorted([self._selection_start, self._curr_selection_end])
+        else:
+            start = end = self._player_widget.current_frame
 
         dialog = AnnotationEditDialog(
             start,
             end,
             identity_index=identity_index,
             display_identity=display_identity,
+            available_tags=self.current_video_annotation_tags(),
+            project=self._project,
             parent=self,
         )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            result = dialog.get_annotation()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            result = dialog.get_annotation() if accepted else None
+        finally:
+            dialog.deleteLater()
+
+        if result is not None:
             # result keys: tag, color, description, identity_scoped
             tag = result["tag"]
-            identity_index = (
-                self._controls.current_identity_index if result["identity_scoped"] else None
+            selected_identity = (
+                identity_index
+                if (result["identity_scoped"] and identity_index is not None)
+                else None
             )
-            display_identity = (
-                self._pose_est.identity_index_to_display(self._controls.current_identity_index)
-                if identity_index is not None
+            selected_display_identity = (
+                self._pose_est.identity_index_to_display(selected_identity)
+                if selected_identity is not None
                 else None
             )
 
             # Duplicate check: look for an interval with the same (start, end, tag, identity_index)
             if self._labels.timeline_annotations.annotation_exists(
-                start=start, end=end, tag=tag, identity_index=identity_index
+                start=start, end=end, tag=tag, identity_index=selected_identity
             ):
-                if identity_index is None:
+                if selected_identity is None:
                     message = f"A video-level annotation with tag '{tag}' already exists at frames {start}-{end}."
                 else:
                     message = f"An annotation with tag '{tag}' for this identity already exists at frames {start}-{end}."
@@ -2799,14 +2855,15 @@ class CentralWidget(QtWidgets.QWidget):
                 tag=tag,
                 color=result["color"],
                 description=result["description"],
-                identity_index=identity_index,
-                display_identity=display_identity,
+                identity_index=selected_identity,
+                display_identity=selected_display_identity,
                 start=start,
                 end=end,
             )
             self._labels.add_annotation(annotation)
+            if self._controls.select_button_is_checked:
+                self._start_selection(False)
             self._project.save_annotations(self._labels, self._pose_est)
-            self._label_button_common()
             self._jabs_timeline.set_timeline_annotations(
                 self._labels.timeline_annotations if self._labels is not None else None
             )
