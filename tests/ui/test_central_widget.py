@@ -943,6 +943,18 @@ def test_stale_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch):
     assert "retrain" in dialog.warning.call_args.args[2]
 
 
+def test_no_saved_classifier_drops_the_previous_behaviors_model() -> None:
+    """A behavior without a saved classifier doesn't keep the last behavior's model."""
+    stub = _stale_classifier_stub()
+    stub._project.load_classifier.side_effect = None
+    stub._project.load_classifier.return_value = False
+
+    CentralWidget._load_cached_classifier(stub)
+
+    stub._reset_classifier.assert_called_once()
+    stub._set_classify_enabled.assert_called_once_with(False)
+
+
 def test_unloadable_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch, caplog):
     """A saved classifier that can't be unpickled is dropped and a retrain dialog shown once.
 

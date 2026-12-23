@@ -26,12 +26,14 @@ from jabs.project import (
 from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from .behavior_tables import behavior_tables_command
+from .classifier_info import classifier_info_command
 from .compute_features import compute_features_command
 from .convert_parquet import convert_parquet_command
 from .convert_to_nwb import run_conversion
 from .cross_validation import run_cross_validation
 from .draw_path import draw_path_command
 from .evaluate import evaluate_command
+from .export_classifier import export_classifier_command
 from .export_video import export_video_command
 from .link_nwb_video import link_nwb_video_command
 from .merge_behavior_tables import merge_behavior_tables_command
@@ -85,9 +87,11 @@ def cli(ctx: click.Context, verbose):
 
 cli.add_command(apply_postprocessing_command)
 cli.add_command(behavior_tables_command)
+cli.add_command(classifier_info_command)
 cli.add_command(compute_features_command)
 cli.add_command(draw_path_command)
 cli.add_command(evaluate_command)
+cli.add_command(export_classifier_command)
 cli.add_command(convert_parquet_command)
 cli.add_command(merge_behavior_tables_command)
 cli.add_command(merge_projects_command)

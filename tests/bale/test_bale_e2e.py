@@ -462,7 +462,7 @@ def test_python_api_end_to_end_pipeline_multiclass(tmp_path: Path) -> None:
     project = Project(proj_dir, enable_video_check=True, enable_session_tracker=False)
     assert project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
     assert project.get_overlapping_behavior_label_videos() == []
-    assert (proj_dir / "jabs" / "classifiers" / "_multiclass.pickle").is_file()
+    assert (proj_dir / "jabs" / "classifiers" / "_multiclass.h5").is_file()
     pred_files = list((proj_dir / "jabs" / "predictions").glob("*.h5"))
     assert len(pred_files) == 4
 

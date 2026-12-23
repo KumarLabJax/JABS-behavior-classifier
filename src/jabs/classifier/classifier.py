@@ -15,6 +15,7 @@ from jabs.core.enums import (
     compile_grouping_regex,
     filename_group_key,
 )
+from jabs.io.trained_classifier import TrainingSummary
 from jabs.project import Project, load_training_data
 
 from . import classifier_utils
@@ -73,7 +74,7 @@ class Classifier(BaseClassifier):
         Returns:
             trained Classifier object
         """
-        loaded_training_data, _ = load_training_data(path)
+        loaded_training_data, group_mapping = load_training_data(path)
         behavior = loaded_training_data["behavior"]
 
         classifier = cls(n_jobs=n_jobs)
@@ -94,7 +95,7 @@ class Classifier(BaseClassifier):
             random_seed=loaded_training_data["training_seed"],
         )
 
-        classifier._record_persistence_identity(path, "training_file")
+        classifier._record_training_file(path, loaded_training_data["groups"], group_mapping)
 
         return classifier
 
@@ -107,6 +108,19 @@ class Classifier(BaseClassifier):
     def behavior_name(self, value: str | None) -> None:
         """Set the behavior name property."""
         self._behavior = value
+
+    def _saved_behavior_names(self) -> list[str]:
+        """Return the behavior name, or nothing if it was never set."""
+        return [] if self._behavior is None else [self._behavior]
+
+    @classmethod
+    def _new_from_saved(
+        cls, behavior_names: list[str], classifier_type: ClassifierType
+    ) -> "Classifier":
+        """Return an untrained classifier for a saved behavior name."""
+        classifier = cls(classifier_type)
+        classifier.behavior_name = behavior_names[0] if behavior_names else None
+        return classifier
 
     @staticmethod
     def get_leave_one_group_out_max(
@@ -223,6 +237,7 @@ class Classifier(BaseClassifier):
         # fit in feature_names order: prediction selects the columns in that order
         features = data["training_data"][self._feature_names]
         labels = data["training_labels"]
+        labeled_frames = np.bincount(labels, minlength=2).tolist()
         # Symmetric augmentation should occur before balancing so that the
         # class with more labels can sample from the whole set.
         if self._project_settings.get("symmetric_behavior", False):
@@ -237,6 +252,7 @@ class Classifier(BaseClassifier):
             self._classifier = self._fit_estimator(classifier, cleaned_features, labels)
 
         self._feature_version = feature_version
+        self._training = TrainingSummary(seed=random_seed, labeled_frames=labeled_frames)
         self.reset_persistence_identity()
 
     def predict(

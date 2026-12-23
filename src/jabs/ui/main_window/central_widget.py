@@ -420,6 +420,11 @@ class CentralWidget(QtWidgets.QWidget):
         return self._controls.current_behavior
 
     @property
+    def classifier(self) -> Classifier | MultiClassClassifier:
+        """Return the classifier for the current behavior or multi-class project."""
+        return self._classifier
+
+    @property
     def classifier_type(self) -> ClassifierType:
         """get the current classifier type"""
         return self._classifier.classifier_type
@@ -2488,7 +2493,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._reset_classifier()
             self._warn_stale_classifier(e)
         except Exception as e:
-            # an unreadable saved classifier is expected (e.g. pickled by an older JABS
+            # an unreadable saved classifier is expected (e.g. a pickle from an older JABS
             # whose modules have moved), so log it without a traceback and tell the user
             logger.warning("failed to load classifier, it will need to be retrained: %s", e)
             self._reset_classifier()
@@ -2497,6 +2502,9 @@ class CentralWidget(QtWidgets.QWidget):
         if classifier_loaded:
             self._update_classifier_controls()
         else:
+            # don't keep the previous behavior's model, which matching settings would
+            # make usable again
+            self._reset_classifier()
             self._set_classify_enabled(False)
 
     def _reset_classifier(self) -> None:

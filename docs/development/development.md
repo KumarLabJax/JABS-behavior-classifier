@@ -747,7 +747,7 @@ FEATURE_VERSION = N + 1
 5. New features are computed and cached with the new version
 6. Users see one-time delay as all features are recomputed
 7. Saved classifiers trained on the old version are refused: every classifier records the
-   `FEATURE_VERSION` it was trained on (`_feature_version`), and `load()`/`from_pickle()` raise
+   `FEATURE_VERSION` it was trained on (`_feature_version`), and `load()`/`from_file()` raise
    `ClassifierFeatureVersionError` (a `ValueError`, in `jabs.classifier`) when the recorded
    version is missing or differs. Training from an exported training file likewise refuses an
    export whose `feature_version` attribute differs (older exports record it only in the
@@ -1056,10 +1056,10 @@ jabs-init /path/to/project
 jabs-cli compute-features --pose-file /path/to/pose_file.h5 --feature-dir /path/to/features
 
 # Train a classifier from a training file exported by JABS
-jabs-classify train /path/to/training.h5 my_classifier.pkl
+jabs-classify train /path/to/training.h5 my_classifier.h5
 
 # Run batch classification
-jabs-classify classify --classifier my_classifier.pkl --input-pose /path/to/pose_file.h5 \
+jabs-classify classify --classifier my_classifier.h5 --input-pose /path/to/pose_file.h5 \
     --out-dir /path/to/output
 
 # Cross-validation report for a JABS project (the same report as the GUI's)
@@ -1450,7 +1450,8 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 2. Add a factory and register it in `_BINARY_FACTORIES` and `_MULTICLASS_FACTORIES` in `src/jabs/classifier/factories.py`
 3. Update `clean_features()` in `src/jabs/classifier/classifier_utils.py` if the classifier handles missing values natively
 4. Ensure scikit-learn compatibility and empty feature-importance handling in `training_report.py` / `cross_validation.py` if needed (the GUI dropdown populates dynamically from `Classifier().classifier_choices()`)
-5. Add unit and integration tests and update `classifier-types.md` / `cli-tools.md` in `src/jabs/resources/docs/user_guide/`
+5. Add an encode/decode pair to `MODEL_CODECS` in `src/jabs/classifier/model_codecs.py`, so trained classifiers of the type can be saved, and a small saved classifier to `tests/classifier/saved_classifiers/`, which checks that later releases still load it. Use the library's own model format if it has one that is stable across versions; never pickle
+6. Add unit and integration tests and update `classifier-types.md` / `cli-tools.md` in `src/jabs/resources/docs/user_guide/`
 
 ### Extending the GUI
 
