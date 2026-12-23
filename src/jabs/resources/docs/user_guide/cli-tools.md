@@ -20,19 +20,23 @@ See `jabs-classify COMMAND --help` for information on a specific command.
 usage: jabs-classify classify [-h] [--catboost | --hist-gradient-boosting |
                               --lightgbm | --random-forest | --xgboost]
                               (--training TRAINING | --classifier CLASSIFIER)
-                              --input-pose INPUT_POSE --out-dir OUT_DIR
-                              [--fps FPS] [--feature-dir FEATURE_DIR]
+                              [--no-pickle] --input-pose INPUT_POSE
+                              --out-dir OUT_DIR [--fps FPS]
+                              [--feature-dir FEATURE_DIR]
                               [--skip-window-cache] [--use-pose-hash]
                               [--cache-dir CACHE_DIR] [-j N]
 
 options:
   -h, --help            show this help message and exit
+  --no-pickle           Refuse a --classifier file that is a pickle. A pickle
+                        can run code when it is loaded, so use this for
+                        classifiers from an untrusted source.
   --fps FPS             deprecated and ignored, the frame rate is read from
                         the pose file
   --feature-dir FEATURE_DIR
                         Feature cache dir. If present, look here for features
-                        before computing. If features need to be computed, they
-                        will be saved here.
+                        before computing. If features need to be computed,
+                        they will be saved here.
   --skip-window-cache   Default will cache all features when --feature-dir is
                         provided. Providing this flag will only cache per-
                         frame features, reducing cache size at the cost of
@@ -191,7 +195,8 @@ Earlier JABS releases saved classifiers as Python pickles (`.pickle`). JABS stil
 those where the library versions match the ones that wrote them, and replaces a project's
 pickle the next time the classifier is trained. To convert one without retraining, use
 [`jabs-cli export-classifier`](#jabs-cli-export-classifier). A pickle can run code when it
-is opened, so only load pickles from people you trust.
+is opened, so only load pickles from people you trust. `jabs-classify classify
+--no-pickle` refuses them.
 
 ## jabs-features
 
@@ -264,23 +269,25 @@ jabs-cli <command> --help
 ## jabs-cli classifier-info
 
 The `jabs-cli classifier-info` command prints what a trained classifier is and how it was
-trained, as JSON. It does not load the model, so it works for a classifier this JABS
-installation cannot use, and in a pipeline it can check a classifier before any video is
-processed.
+trained, as JSON. It does not load the model, so it also describes a classifier this JABS
+installation cannot use. With `--verify` it loads the model too, and checks that it works
+here: a pipeline can use this to check a classifier once, before any video is processed.
 
 **Usage:**
 
 ```bash
-jabs-cli classifier-info <classifier>
+jabs-cli classifier-info [--verify] <classifier>
 ```
 
-- `<classifier>`: An `.h5` file saved by the GUI or by `jabs-classify train`. Required. Pickles from earlier releases have to be [converted](#jabs-cli-export-classifier) first.
+- `<classifier>`: An `.h5` file saved by the GUI or by `jabs-classify train`. Required. Pickles from earlier releases are refused without being opened; they have to be [converted](#jabs-cli-export-classifier) first.
+- `--verify`: Also load the model and check that it reproduces the predictions stored in the file. If this JABS installation cannot use the classifier, for example because of its feature version or a missing package, the command prints the reason and exits with a nonzero status.
 
 **Example output:**
 
 ```json
 {
-  "behavior_names": ["Grooming"],
+  "behavior_names": ["Rearing (supported)"],
+  "prediction_name": "Rearing_supported",
   "classifier_mode": "binary",
   "classifier_type": "XGBoost",
   "feature_version": 21,
@@ -292,6 +299,13 @@ jabs-cli classifier-info <classifier>
     "static_objects": {"corners": true, "food_hopper": false, "lixit": false},
     "window_size": 60
   },
+  "training": {
+    "seed": 42,
+    "labeled_frames": {"not_behavior": 5210, "behavior": 1874},
+    "videos": 12,
+    "identities": 31,
+    "training_file_hash": "0b1f4d1c0f0f2f6f3f0c4a5b8e6d7c9a1b2c3d4e"
+  },
   "app_version": "0.55.0",
   "library_versions": {"xgboost": "2.1.4"}
 }
@@ -299,6 +313,8 @@ jabs-cli classifier-info <classifier>
 
 - `feature_version` is the feature version the classifier was trained with, and `jabs_feature_version` the one this JABS installation computes. They must be equal to use the classifier.
 - `settings` holds every setting the classifier was trained with; the example is shortened. `cm_units` is `true` for distances in cm and `false` for pixels.
+- `prediction_name` is the name of the group that `jabs-classify` writes the classifier's predictions under. It can differ from the behavior name, which may hold characters that are not used in file names.
+- `training` is what the classifier was trained on, or `null` where that is not known. `labeled_frames` counts the labeled frames of each class before any balancing. `videos`, `identities` (animals, counted separately in each video) and `training_file_hash` are recorded when `jabs-classify train` trains from an exported training file, and the first two only if the file was exported with cross-validation grouped by individual animal.
 - `classifier_mode` is `binary` or `multiclass`. A multi-class classifier lists all its behaviors in `behavior_names`.
 
 ## jabs-cli export-classifier

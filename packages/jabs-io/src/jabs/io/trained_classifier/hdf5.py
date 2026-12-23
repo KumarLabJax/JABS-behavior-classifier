@@ -17,6 +17,9 @@ Layout::
                                        depends on classifier_type
       check/features                   synthetic input rows, one column per feature
       check/probabilities              the original model's output for those rows
+      training/ (group)                what the model was trained on; an attribute is
+                                       left out when it is not known
+        attrs: seed, labeled_frames, n_videos, n_identities, training_file_hash
       library_versions/ (group)
         attrs: <package>=<version>     libraries that trained the model
 
@@ -29,8 +32,9 @@ release that computes the same features can use the file, and decides whether th
 survived the trip by replaying ``check``.
 """
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +58,27 @@ class TrainedClassifierFormatError(ValueError):
 
 
 @dataclass(frozen=True, kw_only=True)
+class TrainingSummary:
+    """What a classifier was trained on, for the record; loading it needs none of this.
+
+    Attributes:
+        seed: Random seed it was trained with.
+        labeled_frames: Labeled frames per class, before balancing or augmentation:
+            not-behavior and behavior (binary), or "None" and then each behavior in
+            class-index order (multi-class).
+        n_videos: Videos the labels came from.
+        n_identities: Animals the labels came from, counted separately in each video.
+        training_file_hash: Hash of the exported training file it was trained from.
+    """
+
+    seed: int | None = None
+    labeled_frames: Sequence[int] | None = None
+    n_videos: int | None = None
+    n_identities: int | None = None
+    training_file_hash: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class TrainedClassifierInfo:
     """Description of a saved classifier, without its model.
 
@@ -68,6 +93,7 @@ class TrainedClassifierInfo:
             whether distances are in cm, and which feature groups it uses.
         app_version: JABS version that wrote the file.
         library_versions: Versions of the libraries that trained the model.
+        training: What the model was trained on.
     """
 
     classifier_mode: ClassifierMode
@@ -77,6 +103,7 @@ class TrainedClassifierInfo:
     settings: Mapping[str, Any]
     app_version: str
     library_versions: Mapping[str, str] = field(default_factory=dict)
+    training: TrainingSummary = field(default_factory=TrainingSummary)
 
     @property
     def window_size(self) -> int | None:
@@ -134,6 +161,9 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
             _write_array(check, "features", data.check_features)
             _write_array(check, "probabilities", data.check_probabilities)
             out_h5.create_group("library_versions").attrs.update(data.library_versions)
+            out_h5.create_group("training").attrs.update(
+                {name: value for name, value in asdict(data.training).items() if value is not None}
+            )
         partial.replace(path)
     finally:
         partial.unlink(missing_ok=True)
@@ -149,12 +179,11 @@ def read_trained_classifier(path: Path) -> TrainedClassifierData:
         The stored classifier.
 
     Raises:
-        TrainedClassifierFormatError: If the file is another kind of HDF5 file, or
-            is in a newer format than this reader supports.
-        OSError: If the file cannot be opened as HDF5.
+        TrainedClassifierFormatError: If the file is another kind of file, or is in a
+            newer format than this reader supports.
+        OSError: If the file cannot be read.
     """
-    with h5py.File(path, "r") as in_h5:
-        _check_format(in_h5, path)
+    with _open(path) as in_h5:
         return TrainedClassifierData(
             **_read_info(in_h5),
             feature_names=in_h5["feature_names"].asstr()[:].tolist(),
@@ -175,10 +204,9 @@ def read_classifier_info(path: Path) -> TrainedClassifierInfo:
 
     Raises:
         TrainedClassifierFormatError: As for :func:`read_trained_classifier`.
-        OSError: If the file cannot be opened as HDF5.
+        OSError: If the file cannot be read.
     """
-    with h5py.File(path, "r") as in_h5:
-        _check_format(in_h5, path)
+    with _open(path) as in_h5:
         return TrainedClassifierInfo(**_read_info(in_h5))
 
 
@@ -192,19 +220,40 @@ def _read_info(in_h5: h5py.File) -> dict[str, Any]:
         "settings": read_project_settings(in_h5["settings"]),
         "app_version": in_h5.attrs["app_version"],
         "library_versions": dict(in_h5["library_versions"].attrs),
+        "training": TrainingSummary(
+            **{
+                name: value.tolist() if isinstance(value, np.generic | np.ndarray) else value
+                for name, value in in_h5["training"].attrs.items()
+            }
+        ),
     }
 
 
-def _check_format(in_h5: h5py.File, path: Path) -> None:
-    """Refuse an HDF5 file that is not a saved classifier in a format known here."""
-    if in_h5.attrs.get("file_type") != FILE_TYPE:
-        raise TrainedClassifierFormatError(f"{Path(path).name} is not a trained classifier file.")
-    format_version = int(in_h5.attrs["format_version"])
-    if format_version > FORMAT_VERSION:
+@contextmanager
+def _open(path: Path) -> Iterator[h5py.File]:
+    """Open a saved classifier, refusing any other file.
+
+    Raises:
+        TrainedClassifierFormatError: If the file is not a saved classifier in a format
+            known here.
+        OSError: If the file cannot be read.
+    """
+    name = Path(path).name
+    if Path(path).is_file() and not h5py.is_hdf5(path):
         raise TrainedClassifierFormatError(
-            f"{Path(path).name} uses trained classifier format {format_version}, but this "
-            f"JABS reads formats up to {FORMAT_VERSION}. Update JABS to use it."
+            f"{name} is not a portable classifier file. Classifiers saved by earlier JABS "
+            "releases are pickles; convert them with jabs-cli export-classifier."
         )
+    with h5py.File(path, "r") as in_h5:
+        if in_h5.attrs.get("file_type") != FILE_TYPE:
+            raise TrainedClassifierFormatError(f"{name} is not a trained classifier file.")
+        format_version = int(in_h5.attrs["format_version"])
+        if format_version > FORMAT_VERSION:
+            raise TrainedClassifierFormatError(
+                f"{name} uses trained classifier format {format_version}, but this "
+                f"JABS reads formats up to {FORMAT_VERSION}. Update JABS to use it."
+            )
+        yield in_h5
 
 
 def _write_array(group: h5py.Group, name: str, array: npt.NDArray[Any]) -> None:

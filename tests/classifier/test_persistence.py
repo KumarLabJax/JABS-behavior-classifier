@@ -22,7 +22,12 @@ from jabs.classifier import (
 from jabs.classifier.model_codecs import MODEL_CODECS
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierType
-from jabs.io.trained_classifier import TrainedClassifierFormatError, read_classifier_info
+from jabs.core.utils import hash_file
+from jabs.io.trained_classifier import (
+    TrainedClassifierFormatError,
+    TrainingSummary,
+    read_classifier_info,
+)
 from jabs.project import TrackLabels
 from jabs.scripts.classify import load_classifier_file
 
@@ -180,6 +185,82 @@ def test_pickle_from_an_earlier_release_still_loads(
         np.testing.assert_array_equal(
             loaded.predict_proba(features), original.predict_proba(features)
         )
+
+
+class _RunsCodeWhenUnpickled:
+    """An object whose pickle creates a file when it is loaded."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+
+    def __reduce__(self) -> tuple:
+        return Path.touch, (self._path,)
+
+
+def test_pickle_can_be_refused_without_running_it(tmp_path: Path) -> None:
+    """With allow_pickle=False a pickle from an untrusted source never runs."""
+    evidence = tmp_path / "code-ran"
+    path = tmp_path / "classifier.h5"
+    joblib.dump(_RunsCodeWhenUnpickled(evidence), path)
+
+    for load in (Classifier.from_file, MultiClassClassifier.from_file, load_classifier_file):
+        with pytest.raises(TrainedClassifierFormatError, match="not a portable classifier"):
+            load(path, allow_pickle=False)
+    assert not evidence.exists()
+
+    # the pickle does run code when it is allowed, so the check above means something
+    with pytest.raises(ValueError, match="Unrecognized classifier type"):
+        load_classifier_file(path)
+    assert evidence.exists()
+
+
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multiclass"])
+def test_training_summary_is_saved(
+    multiclass: bool, features: pd.DataFrame, class_index: np.ndarray, tmp_path: Path
+) -> None:
+    """The seed and labeled frames per class are kept, also when saved again after loading."""
+    original = _train(multiclass, ClassifierType.RANDOM_FOREST, features, class_index)
+    counts = np.bincount(class_index if multiclass else class_index == 2).tolist()
+    in_place = type(original)(["x"]) if multiclass else Classifier()
+
+    original.save(tmp_path / "first.h5")
+    in_place.load(tmp_path / "first.h5")
+    in_place.save(tmp_path / "second.h5")
+
+    for name in ("first.h5", "second.h5"):
+        summary = read_classifier_info(tmp_path / name).training
+        assert summary == TrainingSummary(seed=1, labeled_frames=counts)
+
+
+@pytest.mark.parametrize(
+    ("identities", "expected"),
+    [((0, 1, 0), (2, 3)), ((None, None, None), (None, None))],
+    ids=["grouped-by-individual", "grouped-otherwise"],
+)
+def test_training_file_is_recorded(
+    random_forest: Classifier,
+    tmp_path: Path,
+    identities: tuple[int | None, ...],
+    expected: tuple[int | None, int | None],
+) -> None:
+    """Videos and animals are counted only if the training file tells them apart."""
+    training_file = tmp_path / "training.h5"
+    training_file.write_bytes(b"training data")
+    videos = ("a.avi", "a.avi", "b.avi")
+    mapping = {
+        group: {"identity": identity, "video": video}
+        for group, (identity, video) in enumerate(zip(identities, videos, strict=True))
+    }
+    # a group none of the labels belong to
+    mapping[3] = {"identity": identities[0], "video": "c.avi"}
+
+    random_forest._record_training_file(training_file, np.array([0, 0, 1, 2]), mapping)
+    random_forest.save(tmp_path / "classifier.h5")
+
+    summary = read_classifier_info(tmp_path / "classifier.h5").training
+    assert (summary.n_videos, summary.n_identities) == expected
+    assert summary.training_file_hash == hash_file(training_file)
+    assert summary.seed == 1
 
 
 def test_load_keeps_the_thread_limit(saved: Path) -> None:

@@ -81,6 +81,7 @@ def classifier_data(
         check_probabilities=_check_output(classifier, check_features, feature_names),
         app_version=version_str(),
         library_versions={codec.package: importlib.metadata.version(codec.package)},
+        training=classifier._training,
     )
 
 

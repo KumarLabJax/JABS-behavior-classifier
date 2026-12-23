@@ -14,6 +14,7 @@ subclasses satisfy structurally.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import typing
 import warnings
@@ -30,7 +31,11 @@ from sklearn.exceptions import InconsistentVersionWarning
 
 from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.core.utils import hash_file
-from jabs.io.trained_classifier import read_trained_classifier, write_trained_classifier
+from jabs.io.trained_classifier import (
+    TrainingSummary,
+    read_trained_classifier,
+    write_trained_classifier,
+)
 
 from . import classifier_utils, factories, persistence
 
@@ -255,6 +260,9 @@ class BaseClassifier:
     _MULTICLASS: ClassVar[bool] = False
     _PERSISTED_REQUIRED: ClassVar[tuple[str, ...]] = ()
     _PERSISTED_OPTIONAL: ClassVar[tuple[str, ...]] = ()
+
+    # A class attribute, so that classifiers unpickled from earlier releases have it too.
+    _training: TrainingSummary = TrainingSummary()
 
     def __init__(self, classifier_type: ClassifierType, n_jobs: int = 1) -> None:
         self._classifier_type = classifier_type
@@ -633,6 +641,32 @@ class BaseClassifier:
         """Return an untrained classifier with the behavior names and algorithm of a saved one."""
         raise NotImplementedError
 
+    def _record_training_file(
+        self, path: Path, groups: npt.NDArray[np.integer], group_mapping: dict[int, dict]
+    ) -> None:
+        """Record the exported training file this classifier was trained from.
+
+        Args:
+            path: The training file.
+            groups: Cross-validation group of every labeled frame in it.
+            group_mapping: Its mapping of group id to video and identity.
+        """
+        self._record_persistence_identity(path, "training_file")
+        sources = [group_mapping[group] for group in np.unique(groups).tolist()]
+        # The groups are animals only if the file was exported with grouping by
+        # individual. Otherwise they can span several animals or videos, and the file
+        # does not say how many.
+        if all(source["identity"] is not None for source in sources):
+            n_videos, n_identities = len({source["video"] for source in sources}), len(sources)
+        else:
+            n_videos, n_identities = None, None
+        self._training = dataclasses.replace(
+            self._training,
+            n_videos=n_videos,
+            n_identities=n_identities,
+            training_file_hash=self._classifier_hash,
+        )
+
     def save(self, path: Path) -> None:
         """Save the trained classifier to a file.
 
@@ -654,7 +688,7 @@ class BaseClassifier:
             self._record_persistence_identity(path, "serialized")
 
     @classmethod
-    def from_file(cls, path: Path) -> BaseClassifier:
+    def from_file(cls, path: Path, *, allow_pickle: bool = True) -> BaseClassifier:
         """Load a saved classifier.
 
         Also reads the pickles earlier releases saved, which are recognized by their
@@ -662,6 +696,8 @@ class BaseClassifier:
 
         Args:
             path: Path to the saved classifier.
+            allow_pickle: Whether to load a pickle. Use False for a file from an
+                untrusted source, because a pickle can run code when it is loaded.
 
         Returns:
             Loaded and validated classifier instance of type ``cls``. It predicts with
@@ -676,7 +712,7 @@ class BaseClassifier:
                 model that does not give its original predictions here.
             OSError: If the file cannot be read.
         """
-        if not h5py.is_hdf5(path):
+        if allow_pickle and not h5py.is_hdf5(path):
             return cls.from_pickle(path)
 
         data = read_trained_classifier(path)
@@ -690,6 +726,7 @@ class BaseClassifier:
 
         c._project_settings = dict(data.settings)
         c._feature_names = list(data.feature_names)
+        c._training = data.training
         c._classifier = persistence.rebuild_model(data, path)
         c.set_n_jobs(-1)
         persistence.check_rebuilt_classifier(c, data, path)
@@ -785,6 +822,7 @@ class BaseClassifier:
             setattr(self, attr, getattr(c, attr))
         for attr in self._PERSISTED_OPTIONAL:
             setattr(self, attr, getattr(c, attr, None))
+        self._training = c._training
         self.set_n_jobs(self._n_jobs)
 
         self._classifier_file = c._classifier_file
