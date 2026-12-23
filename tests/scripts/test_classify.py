@@ -141,7 +141,7 @@ def test_classify_reports_an_unopenable_pose_file_without_a_traceback(
         behavior_name="grooming",
         project_settings={"window_size": 5, "social": False, "cm_units": False},
     )
-    monkeypatch.setattr(classify, "load_classifier_file", lambda _path: classifier)
+    monkeypatch.setattr(classify, "load_classifier_file", lambda _path, **_: classifier)
     monkeypatch.setattr(
         "sys.argv",
         [
@@ -238,7 +238,7 @@ def test_classify_cache_dir_option_is_forwarded(
         behavior_name="grooming",
         project_settings={"window_size": 5, "social": False, "cm_units": False},
     )
-    monkeypatch.setattr(classify, "load_classifier_file", lambda _path: classifier)
+    monkeypatch.setattr(classify, "load_classifier_file", lambda _path, **_: classifier)
     classify_pose = mock.Mock()
     monkeypatch.setattr(classify, "classify_pose", classify_pose)
     monkeypatch.setattr(
@@ -293,7 +293,7 @@ def test_classify_sets_n_jobs_on_a_loaded_classifier(
         behavior_name="grooming",
         project_settings={"window_size": 5, "social": False, "cm_units": False},
     )
-    monkeypatch.setattr(classify, "load_classifier_file", lambda _path: classifier)
+    monkeypatch.setattr(classify, "load_classifier_file", lambda _path, **_: classifier)
     monkeypatch.setattr(classify, "classify_pose", mock.Mock())
     monkeypatch.setattr("sys.argv", _classify_argv(tmp_path, "--classifier", *extra_args))
 

@@ -537,11 +537,12 @@ def test_from_training_file_trains_with_n_jobs(
         "labels_by_behavior": two_behavior_labels,
         "feature_version": FEATURE_VERSION,
         "training_seed": 42,
+        "groups": np.zeros(len(per_frame), dtype=int),
     }
     with (
         patch(
             "jabs.classifier.multi_class_classifier.load_multiclass_training_data",
-            return_value=(loaded, None),
+            return_value=(loaded, {0: {"identity": 0, "video": "a.avi"}}),
         ),
         patch("jabs.classifier.base.hash_file", return_value="hash"),
     ):

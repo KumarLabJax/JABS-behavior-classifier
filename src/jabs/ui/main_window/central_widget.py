@@ -2502,6 +2502,9 @@ class CentralWidget(QtWidgets.QWidget):
         if classifier_loaded:
             self._update_classifier_controls()
         else:
+            # don't keep the previous behavior's model, which matching settings would
+            # make usable again
+            self._reset_classifier()
             self._set_classify_enabled(False)
 
     def _reset_classifier(self) -> None:

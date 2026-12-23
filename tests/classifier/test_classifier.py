@@ -949,6 +949,7 @@ class TestFromTrainingFile:
             "labels": sample_labels,
             "training_seed": 42,
             "feature_version": FEATURE_VERSION,
+            "groups": np.zeros(len(sample_labels), dtype=int),
         }
 
         # Mock both load_training_data and hash_file
@@ -956,7 +957,7 @@ class TestFromTrainingFile:
             patch("jabs.classifier.classifier.load_training_data") as mock_load,
             patch("jabs.classifier.base.hash_file") as mock_hash,
         ):
-            mock_load.return_value = (training_data, None)
+            mock_load.return_value = (training_data, {0: {"identity": 0, "video": "a.avi"}})
             mock_hash.return_value = "mock_hash_value"
 
             clf = Classifier.from_training_file(training_file_path, **n_jobs_kwargs)

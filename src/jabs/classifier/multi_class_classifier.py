@@ -21,6 +21,7 @@ from jabs.core.enums import (
     filename_group_key,
 )
 from jabs.core.utils import validate_behavior_names
+from jabs.io.trained_classifier import TrainingSummary
 from jabs.project import load_multiclass_training_data
 
 from . import classifier_utils
@@ -193,6 +194,10 @@ class MultiClassClassifier(BaseClassifier):
             data["labels_by_behavior"], self._behavior_names
         )
 
+        labeled_frames = np.bincount(
+            multiclass_labels, minlength=len(self._behavior_names) + 1
+        ).tolist()
+
         n_classes_present = len(np.unique(multiclass_labels))
         if n_classes_present < 2:
             raise ValueError(
@@ -227,6 +232,7 @@ class MultiClassClassifier(BaseClassifier):
             self._classifier = self._fit_estimator(clf, cleaned, multiclass_labels)
 
         self._feature_version = feature_version
+        self._training = TrainingSummary(seed=random_seed, labeled_frames=labeled_frames)
         self.reset_persistence_identity()
         logger.info("MultiClassClassifier trained on %d behaviors", len(self._behavior_names))
 
@@ -332,7 +338,7 @@ class MultiClassClassifier(BaseClassifier):
         Raises:
             ValueError: If the file is not a valid multi-class training export.
         """
-        loaded, _ = load_multiclass_training_data(path)
+        loaded, group_mapping = load_multiclass_training_data(path)
 
         classifier = cls(behavior_names=loaded["behavior_names"], n_jobs=n_jobs)
         classifier._apply_training_file_classifier_type(loaded["classifier_type"], classifier_type)
@@ -346,7 +352,7 @@ class MultiClassClassifier(BaseClassifier):
             },
             random_seed=loaded["training_seed"],
         )
-        classifier._record_persistence_identity(path, "training_file")
+        classifier._record_training_file(path, loaded["groups"], group_mapping)
         return classifier
 
     @staticmethod

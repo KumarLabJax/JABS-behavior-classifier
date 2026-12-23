@@ -12,6 +12,7 @@ from jabs.io.trained_classifier import (
     FORMAT_VERSION,
     TrainedClassifierData,
     TrainedClassifierFormatError,
+    TrainingSummary,
     read_classifier_info,
     read_trained_classifier,
     write_trained_classifier,
@@ -33,6 +34,7 @@ def data() -> TrainedClassifierData:
         check_probabilities=np.array([[0.25, 0.5, 0.25]]),
         app_version="1.2.3",
         library_versions={"scikit-learn": "1.10.0"},
+        training=TrainingSummary(seed=0, labeled_frames=[30, 10, 20], n_videos=2),
     )
 
 
@@ -98,3 +100,18 @@ def test_other_hdf5_file_is_refused(tmp_path: Path) -> None:
     h5py.File(path, "w").close()
     with pytest.raises(TrainedClassifierFormatError, match="not a trained classifier"):
         read_trained_classifier(path)
+
+
+def test_pickle_is_refused_without_opening_it(tmp_path: Path) -> None:
+    """A file that is not HDF5 is refused with a hint about old classifiers."""
+    path = tmp_path / "old.pickle"
+    path.write_bytes(b"cos\nsystem\n(S'exit 1'\ntR.")
+    for read in (read_classifier_info, read_trained_classifier):
+        with pytest.raises(TrainedClassifierFormatError, match="export-classifier"):
+            read(path)
+
+
+def test_missing_file_is_reported_as_missing(tmp_path: Path) -> None:
+    """A path that does not exist is not mistaken for another kind of file."""
+    with pytest.raises(FileNotFoundError):
+        read_classifier_info(tmp_path / "missing.h5")
