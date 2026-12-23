@@ -2337,19 +2337,21 @@ class Project:
         # imports jabs.project, so a top-level import would be circular.
         from jabs.classifier import Classifier
 
-        path = self._existing_classifier_path(self._classifier_path(new_name))
-        if not path.exists():
-            return None, None
         try:
-            classifier = Classifier.from_file(path)
+            loaded = self._load_saved_classifier(
+                self._classifier_path(new_name), Classifier.from_file
+            )
         except Exception as e:
             logger.warning(
-                "%s still holds the old behavior name because it could not be loaded; "
-                "retrain the classifier: %s",
-                path,
+                "The saved classifier for %r still holds the old behavior name because it "
+                "could not be loaded; retrain the classifier: %s",
+                new_name,
                 e,
             )
             return None, None
+        if loaded is None:
+            return None, None
+        classifier = loaded[1]
         old_hash = classifier.classifier_hash
         classifier.behavior_name = new_name
         classifier.reset_persistence_identity()
