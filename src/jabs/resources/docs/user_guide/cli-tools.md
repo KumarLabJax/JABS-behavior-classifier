@@ -196,7 +196,7 @@ those where the library versions match the ones that wrote them, and replaces a 
 pickle the next time the classifier is trained. To convert one without retraining, use
 [`jabs-cli export-classifier`](#jabs-cli-export-classifier). A pickle can run code when it
 is opened, so only load pickles from people you trust. `jabs-classify classify
---no-pickle` refuses them.
+--no-pickle` refuses them, and JABS never opens a file named `.h5` as a pickle.
 
 ## jabs-features
 

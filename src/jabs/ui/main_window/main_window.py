@@ -143,7 +143,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._central_widget.export_training_status_change.connect(
             self._menu_refs.export_training.setEnabled
         )
-        self._central_widget.export_training_status_change.connect(
+        self._central_widget.classify_availability_changed.connect(
             self._menu_refs.export_classifier.setEnabled
         )
         self._central_widget.search_results_changed.connect(self.video_list.show_search_results)

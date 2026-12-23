@@ -15,6 +15,7 @@ every rebuilt model against stored predictions before it is used.
 from __future__ import annotations
 
 import copy
+import logging
 import tempfile
 import typing
 from collections.abc import Callable, Mapping, Sequence
@@ -27,6 +28,8 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 
 from jabs.core.enums import ClassifierType
+
+logger = logging.getLogger(__name__)
 
 ModelArrays: typing.TypeAlias = Mapping[str, npt.NDArray[typing.Any]]
 
@@ -121,7 +124,9 @@ def _decode_nodes(
     """
     nodes = np.empty(len(is_leaf), dtype=template.dtype)
     nodes[is_leaf] = template[template_is_leaf][0]
-    nodes[~is_leaf] = template[~template_is_leaf][0]
+    # a model trained on one class has no splits, and neither has its placeholder
+    if not is_leaf.all():
+        nodes[~is_leaf] = template[~template_is_leaf][0]
     for name in fields:
         nodes[name] = model[name]
     # copies, because scikit-learn needs each tree's nodes in their own array

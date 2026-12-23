@@ -12,7 +12,7 @@ import numpy.typing as npt
 import pandas as pd
 import pytest
 
-from jabs.classifier import MultiClassClassifier
+from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.classifier.protocols import ClassifierProtocol
 from jabs.core.constants import CLASSIFIER_MODE_KEY, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode, PoseCapability, ProjectDistanceUnit
@@ -379,7 +379,7 @@ def test_load_classifier_uses_mode_specific_path(
     expected_filename: str,
     file_exists: bool,
 ) -> None:
-    """Load reads the mode-specific classifier file and returns False instead of raising if absent.
+    """Load reads the mode-specific classifier file, and returns False if there is none.
 
     Args:
         tmp_path: Temporary directory for the project.
@@ -397,7 +397,7 @@ def test_load_classifier_uses_mode_specific_path(
         expected_path.write_text("classifier", encoding="utf-8")
 
     assert project.load_classifier(classifier, behavior) is file_exists
-    assert classifier.loaded_path == expected_path
+    assert classifier.loaded_path == (expected_path if file_exists else None)
 
 
 def _trained_multiclass(behavior_names: list[str]) -> MultiClassClassifier:
@@ -442,6 +442,42 @@ def test_load_classifier_reads_a_pickle_from_an_earlier_release(
 
     assert project.load_classifier(classifier, "Walk")
     assert classifier.loaded_path == project.classifier_dir / expected
+
+
+@pytest.mark.parametrize(
+    ("saved_time", "pickle_time"), [(200, 100), (100, 200)], ids=["h5-newer", "pickle-newer"]
+)
+def test_load_classifier_falls_back_to_the_other_file(
+    tmp_path: Path, saved_time: int, pickle_time: int
+) -> None:
+    """When the newer file cannot be loaded here, the other one is."""
+    project = _bare_project(tmp_path)
+    for name, modified in (("Walk.h5", saved_time), ("Walk.pickle", pickle_time)):
+        path = project.classifier_dir / name
+        path.touch()
+        os.utime(path, (modified, modified))
+    newer = "Walk.h5" if saved_time > pickle_time else "Walk.pickle"
+    older = "Walk.pickle" if newer == "Walk.h5" else "Walk.h5"
+    loaded: list[str] = []
+
+    def load(path: Path) -> None:
+        if path.name == newer:
+            raise ValueError("cannot load")
+        loaded.append(path.name)
+
+    classifier = _PathRecordingClassifier()
+    with patch.object(classifier, "load", side_effect=load):
+        assert project.load_classifier(classifier, "Walk")
+    assert loaded == [older]
+
+
+def test_load_classifier_reports_a_damaged_file(tmp_path: Path) -> None:
+    """A classifier file that exists but cannot be read is an error, not a missing file."""
+    project = _bare_project(tmp_path)
+    (project.classifier_dir / "Walk.h5").write_bytes(b"\x89HDF\r\n\x1a\n truncated")
+
+    with pytest.raises(OSError):
+        project.load_classifier(Classifier(), "Walk")
 
 
 def test_save_classifier_replaces_a_pickle_from_an_earlier_release(tmp_path: Path) -> None:
@@ -502,6 +538,23 @@ def test_rename_behavior_multiclass_converts_an_old_pickle(tmp_path: Path) -> No
     assert [path.name for path in project.classifier_dir.iterdir()] == ["_multiclass.h5"]
     renamed = MultiClassClassifier.from_file(project.classifier_dir / "_multiclass.h5")
     assert renamed.behavior_names == ["Stroll", "Run"]
+
+
+def test_rename_behavior_multiclass_skips_a_classifier_that_cannot_be_loaded(
+    tmp_path: Path,
+) -> None:
+    """A saved classifier that cannot be loaded here does not block the rename."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
+    )
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    (project.classifier_dir / "_multiclass.h5").write_bytes(b"not a classifier")
+
+    project.rename_behavior("Walk", "Stroll")
+
+    assert set(project.settings_manager.behavior_names) == {"Stroll", "Run"}
 
 
 # ---------------------------------------------------------------------------

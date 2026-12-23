@@ -32,6 +32,7 @@ release that computes the same features can use the file, and decides whether th
 survived the trip by replaying ``check``.
 """
 
+import logging
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -51,6 +52,8 @@ from ..training_data import read_project_settings, write_project_settings
 FORMAT_VERSION = 1
 
 FILE_TYPE = "trained_classifier"
+
+logger = logging.getLogger(__name__)
 
 
 class TrainedClassifierFormatError(ValueError):
@@ -165,6 +168,7 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
                 {name: value for name, value in asdict(data.training).items() if value is not None}
             )
         partial.replace(path)
+        logger.debug("Wrote trained classifier %s", path)
     finally:
         partial.unlink(missing_ok=True)
 

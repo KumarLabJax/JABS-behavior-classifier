@@ -11,6 +11,7 @@ ones that trained it.
 from __future__ import annotations
 
 import importlib.metadata
+import logging
 import typing
 from collections.abc import Sequence
 from pathlib import Path
@@ -27,6 +28,8 @@ from .model_codecs import MODEL_CODECS
 
 if typing.TYPE_CHECKING:
     from .base import BaseClassifier
+
+logger = logging.getLogger(__name__)
 
 _N_CHECK_ROWS = 32
 
@@ -125,6 +128,7 @@ def check_rebuilt_classifier(
         raise ClassifierRebuildError(
             f"{_failure(data, path)}: its predictions differ from the original's."
         )
+    logger.debug("The model rebuilt from %s reproduces its stored predictions", path)
 
 
 def _check_features(n_features: int) -> npt.NDArray[np.float32]:

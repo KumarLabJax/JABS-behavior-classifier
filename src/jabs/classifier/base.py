@@ -152,6 +152,8 @@ _OPTIONAL_CLASSIFIER_PACKAGES = frozenset(
     {"xgboost", *factories.OPTIONAL_CLASSIFIER_PACKAGES.values()}
 )
 
+_HDF5_SUFFIXES = frozenset({".h5", ".hdf5"})
+
 
 def unpickle_classifier(path: Path) -> typing.Any:
     """Load a pickled classifier, translating unsupported-algorithm failures.
@@ -165,8 +167,13 @@ def unpickle_classifier(path: Path) -> typing.Any:
     Raises:
         UnsupportedClassifierError: If the pickle references a classifier type
             or algorithm package that is not available in this environment.
-        ValueError: If the classifier was trained with a different sklearn version.
+        ValueError: If the classifier was trained with a different sklearn version,
+            or the file is named like an HDF5 file.
     """
+    # a file named like the portable format is expected to run no code when opened,
+    # so never unpickle one, whatever it holds
+    if Path(path).suffix.lower() in _HDF5_SUFFIXES:
+        raise ValueError(f"{Path(path).name} is not an HDF5 file; refusing to unpickle it.")
     with warnings.catch_warnings(record=True) as caught_warnings:
         warnings.simplefilter("always", InconsistentVersionWarning)
         try:
@@ -391,9 +398,19 @@ class BaseClassifier:
         """
         return {t: t.value for t in sorted(self._supported_classifiers, key=lambda t: t.value)}
 
-    def _openmp_thread_limit(self) -> contextlib.AbstractContextManager[typing.Any]:
-        """Cap OpenMP threads for estimators that lack an ``n_jobs`` parameter."""
-        if self._classifier_type != ClassifierType.HIST_GRADIENT_BOOSTING:
+    def _openmp_thread_limit(
+        self, *, any_classifier_type: bool = False
+    ) -> contextlib.AbstractContextManager[typing.Any]:
+        """Cap OpenMP threads for estimators that lack an ``n_jobs`` parameter.
+
+        Args:
+            any_classifier_type: Cap them whatever the classifier type, not only for
+                HistGradientBoosting.
+        """
+        if (
+            not any_classifier_type
+            and self._classifier_type != ClassifierType.HIST_GRADIENT_BOOSTING
+        ):
             return contextlib.nullcontext()
         n_jobs = getattr(self, "_n_jobs", -1)
         if n_jobs in (-1, 0):
@@ -686,9 +703,12 @@ class BaseClassifier:
         )
         if self._classifier_file is None:
             self._record_persistence_identity(path, "serialized")
+        logger.debug("Saved %s to %s", type(self).__name__, path)
 
     @classmethod
-    def from_file(cls, path: Path, *, allow_pickle: bool = True) -> BaseClassifier:
+    def from_file(
+        cls, path: Path, *, allow_pickle: bool = True, n_jobs: int = -1
+    ) -> BaseClassifier:
         """Load a saved classifier.
 
         Also reads the pickles earlier releases saved, which are recognized by their
@@ -697,11 +717,13 @@ class BaseClassifier:
         Args:
             path: Path to the saved classifier.
             allow_pickle: Whether to load a pickle. Use False for a file from an
-                untrusted source, because a pickle can run code when it is loaded.
+                untrusted source, because a pickle can run code when it is loaded. A
+                file named ``.h5`` is never unpickled.
+            n_jobs: Number of CPU threads to load and predict with; -1 uses all
+                available cores. See :meth:`set_n_jobs`.
 
         Returns:
-            Loaded and validated classifier instance of type ``cls``. It predicts with
-            all available cores; see :meth:`set_n_jobs`.
+            Loaded and validated classifier instance of type ``cls``.
 
         Raises:
             UnsupportedClassifierError: If the classifier uses an algorithm
@@ -713,7 +735,9 @@ class BaseClassifier:
             OSError: If the file cannot be read.
         """
         if allow_pickle and not h5py.is_hdf5(path):
-            return cls.from_pickle(path)
+            c = cls.from_pickle(path)
+            c.set_n_jobs(n_jobs)
+            return c
 
         data = read_trained_classifier(path)
         if (data.classifier_mode == ClassifierMode.MULTICLASS) != cls._MULTICLASS:
@@ -727,10 +751,14 @@ class BaseClassifier:
         c._project_settings = dict(data.settings)
         c._feature_names = list(data.feature_names)
         c._training = data.training
-        c._classifier = persistence.rebuild_model(data, path)
-        c.set_n_jobs(-1)
+        c._n_jobs = n_jobs
+        # rebuilding fits placeholder models, which would otherwise use every core
+        with c._openmp_thread_limit(any_classifier_type=True):
+            c._classifier = persistence.rebuild_model(data, path)
+        c.set_n_jobs(n_jobs)
         persistence.check_rebuilt_classifier(c, data, path)
         c._record_persistence_identity(path, "serialized")
+        logger.debug("Loaded %s from %s", cls.__name__, path)
         return c
 
     @classmethod
@@ -816,7 +844,7 @@ class BaseClassifier:
             ValueError: If the file is not an instance of this class or was saved
                 with a different version.
         """
-        c = self.from_file(path)
+        c = self.from_file(path, n_jobs=self._n_jobs)
 
         for attr in self._PERSISTED_REQUIRED:
             setattr(self, attr, getattr(c, attr))

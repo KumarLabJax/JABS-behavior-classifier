@@ -57,7 +57,7 @@ def _require_pose_file_name(pose_path: Path) -> None:
 
 
 def load_classifier_file(
-    path: Path, *, allow_pickle: bool = True
+    path: Path, *, allow_pickle: bool = True, n_jobs: int = ALL_CORES
 ) -> Classifier | MultiClassClassifier:
     """Load a saved binary or multi-class classifier.
 
@@ -67,7 +67,10 @@ def load_classifier_file(
     Args:
         path: Path to the saved classifier.
         allow_pickle: Whether to load a pickle. Use False for a file from an
-            untrusted source, because a pickle can run code when it is loaded.
+            untrusted source, because a pickle can run code when it is loaded. A
+            file named ``.h5`` is never unpickled.
+        n_jobs: Number of CPU threads to load and predict with; -1 uses all
+            available cores.
 
     Returns:
         Loaded ``Classifier`` or ``MultiClassClassifier`` instance.
@@ -86,14 +89,14 @@ def load_classifier_file(
     if not allow_pickle or h5py.is_hdf5(path):
         multiclass = read_classifier_info(path).classifier_mode == ClassifierMode.MULTICLASS
         classifier_class = MultiClassClassifier if multiclass else Classifier
-        return classifier_class.from_file(path, allow_pickle=allow_pickle)
+        return classifier_class.from_file(path, allow_pickle=allow_pickle, n_jobs=n_jobs)
 
     obj = unpickle_classifier(path)
 
     if isinstance(obj, MultiClassClassifier):
-        return MultiClassClassifier.from_pickle(path)
+        return MultiClassClassifier.from_file(path, n_jobs=n_jobs)
     if isinstance(obj, Classifier):
-        return Classifier.from_pickle(path)
+        return Classifier.from_file(path, n_jobs=n_jobs)
     raise ValueError(f"Unrecognized classifier type in {path}: {type(obj).__name__}")
 
 
@@ -534,7 +537,7 @@ def _classify_with(args: argparse.Namespace, in_pose_path: Path, out_dir: Path) 
     elif args.classifier is not None:
         try:
             classifier = load_classifier_file(
-                Path(args.classifier), allow_pickle=not args.no_pickle
+                Path(args.classifier), allow_pickle=not args.no_pickle, n_jobs=args.n_jobs
             )
         except Exception as e:
             print(f"Unable to load classifier from {args.classifier}:")

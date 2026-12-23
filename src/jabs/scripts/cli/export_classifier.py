@@ -1,11 +1,14 @@
 """Convert a classifier saved by an earlier JABS release to a portable file."""
 
+import logging
 from pathlib import Path
 
 import click
 import h5py
 
 from jabs.scripts.classify import load_classifier_file
+
+logger = logging.getLogger(__name__)
 
 
 @click.command(name="export-classifier")
@@ -41,4 +44,5 @@ def export_classifier_command(classifier: Path, outfile: Path | None) -> None:
         load_classifier_file(classifier).save(outfile)
     except Exception as e:
         raise click.ClickException(f"Unable to convert {classifier}: {e}") from e
+    logger.info("Converted classifier %s to %s", classifier, outfile)
     click.echo(f"Saved classifier to {outfile}")

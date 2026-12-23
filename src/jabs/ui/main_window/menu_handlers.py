@@ -450,6 +450,13 @@ class MenuHandlers:
         if out_path.suffix.lower() != ".h5":
             # append, because with_suffix() would drop whatever follows the last dot
             out_path = out_path.with_name(out_path.name + ".h5")
+            # the dialog checked for an existing file under the name without .h5
+            if out_path.exists() and not MessageDialog.confirm(
+                self.window,
+                "Replace File?",
+                f"{out_path.name} already exists. Do you want to replace it?",
+            ):
+                return
         try:
             classifier.save(out_path)
         except Exception as error:

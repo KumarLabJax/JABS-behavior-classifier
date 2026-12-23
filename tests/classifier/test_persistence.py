@@ -209,9 +209,22 @@ def test_pickle_can_be_refused_without_running_it(tmp_path: Path) -> None:
     assert not evidence.exists()
 
     # the pickle does run code when it is allowed, so the check above means something
+    pickle_path = path.rename(tmp_path / "classifier.pickle")
     with pytest.raises(ValueError, match="Unrecognized classifier type"):
-        load_classifier_file(path)
+        load_classifier_file(pickle_path)
     assert evidence.exists()
+
+
+def test_pickle_named_h5_is_never_run(tmp_path: Path) -> None:
+    """A file named like the portable format is not unpickled, even if pickles are allowed."""
+    evidence = tmp_path / "code-ran"
+    path = tmp_path / "classifier.h5"
+    joblib.dump(_RunsCodeWhenUnpickled(evidence), path)
+
+    for load in (Classifier.from_file, MultiClassClassifier.from_file, load_classifier_file):
+        with pytest.raises(ValueError, match="refusing to unpickle"):
+            load(path)
+    assert not evidence.exists()
 
 
 @pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multiclass"])
@@ -261,6 +274,34 @@ def test_training_file_is_recorded(
     assert (summary.n_videos, summary.n_identities) == expected
     assert summary.training_file_hash == hash_file(training_file)
     assert summary.seed == 1
+
+
+def test_single_class_random_forest_round_trip(features: pd.DataFrame, tmp_path: Path) -> None:
+    """A forest trained on one class has no splits, and still loads."""
+    original = Classifier(ClassifierType.RANDOM_FOREST, n_jobs=1)
+    original.behavior_name = "Turning left"
+    original.set_dict_settings(SETTINGS)
+    original.train(
+        {"training_data": features, "training_labels": np.zeros(len(features), dtype=np.int8)},
+        random_seed=1,
+    )
+    path = tmp_path / "classifier.h5"
+
+    original.save(path)
+    loaded = Classifier.from_file(path)
+
+    np.testing.assert_array_equal(loaded.predict_proba(features), original.predict_proba(features))
+
+
+def test_settings_round_trip_exactly(random_forest: Classifier, tmp_path: Path) -> None:
+    """Settings that HDF5 has no exact type for come back as they were saved."""
+    settings = {**SETTINGS, "none": None, "text": "abc", "pair": [1, 2], "empty": {}}
+    random_forest.set_dict_settings(settings)
+    path = tmp_path / "classifier.h5"
+
+    random_forest.save(path)
+
+    assert Classifier.from_file(path).project_settings == settings
 
 
 def test_load_keeps_the_thread_limit(saved: Path) -> None:
