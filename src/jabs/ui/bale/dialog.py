@@ -1885,6 +1885,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._pending_click_already_sought_row: int | None = None
         self._pending_bring_main_window_to_front: bool = False
         self._table_left_press_pending_seek: bool = False
+        self._table_left_press_row: int = -1
         self._table_left_release_queued: bool = False
         self._video_table_left_press_pending_seek: bool = False
         self._video_table_left_release_queued: bool = False
@@ -6225,6 +6226,8 @@ class BaleDialog(QtWidgets.QDialog):
         if self._is_closing or not self._table_left_press_pending_seek:
             return
         self._table_left_press_pending_seek = False
+        press_row = self._table_left_press_row
+        self._table_left_press_row = -1
         self._cancel_pending_auto_advance()
         if (
             self._report is None
@@ -6234,7 +6237,7 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         sel_rows = sorted({it.row() for it in self.table.selectedItems()})
-        if len(sel_rows) != 1:
+        if len(sel_rows) != 1 or (press_row >= 0 and sel_rows[0] != press_row):
             return
         id_item = self.table.item(sel_rows[0], 0)
         if id_item is None:
@@ -6259,6 +6262,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Sync JABS Player on row click, or toggle Seen directly when clicking Col 4 (`Seen`)."""
         btn = self._table_mouse_press_btn
         self._table_left_press_pending_seek = False
+        self._table_left_press_row = -1
         self._table_left_release_queued = False
         self._clear_table_mouse_press_state()
         if self._report is None or btn == Qt.MouseButton.RightButton:
@@ -6281,6 +6285,9 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if len(self._selected_table_bout_indices()) >= 2:
             self._pending_bring_main_window_to_front = False
+            self._pending_click_already_sought_row = None
+            return
+        if row not in {it.row() for it in self.table.selectedItems()}:
             self._pending_click_already_sought_row = None
             return
         if self._pending_click_already_sought_row == row:
@@ -10329,6 +10336,9 @@ class BaleDialog(QtWidgets.QDialog):
                         and press_index.isValid()
                         and self._table_mouse_press_col != 4
                     )
+                    self._table_left_press_row = (
+                        press_index.row() if self._table_left_press_pending_seek else -1
+                    )
                 elif event.type() == QtCore.QEvent.Type.MouseButtonRelease and isinstance(
                     event, QtGui.QMouseEvent
                 ):
@@ -10348,6 +10358,7 @@ class BaleDialog(QtWidgets.QDialog):
                 ):
                     if not self._table_left_release_queued:
                         self._table_left_press_pending_seek = False
+                        self._table_left_press_row = -1
                     self._clear_table_mouse_press_state()
                 return False
         if vtbl is not None:
