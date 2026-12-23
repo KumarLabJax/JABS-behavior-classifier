@@ -521,6 +521,94 @@ def test_rename_and_archive_behavior_move_the_classifier(tmp_path: Path, suffix:
     assert not list(project.classifier_dir.iterdir())
 
 
+def _binary_project_with_predictions(
+    tmp_path: Path, behavior: str, pickled: bool = False
+) -> tuple[Project, Path]:
+    """Return a project with a trained classifier, and predictions it made for one video.
+
+    A second video has predictions made by an earlier classifier for the same behavior.
+    """
+    project = _make_project_with_mock_vm(tmp_path, {"current.avi": None, "earlier.avi": None})
+    project.settings_manager.save_behavior(behavior, {})
+    values = np.repeat([0.0, 1.0], 20)
+    classifier = Classifier()
+    classifier.behavior_name = behavior
+    classifier.set_dict_settings({"window_size": 5})
+    classifier.train(
+        {
+            "training_data": pd.DataFrame({"a": values}),
+            "training_labels": values.astype(np.int8),
+        }
+    )
+    safe_name = to_safe_name(behavior)
+    if pickled:
+        path = project.classifier_dir / f"{safe_name}.pickle"
+        joblib.dump(classifier, path)
+    else:
+        path = project.classifier_dir / f"{safe_name}.h5"
+        project.save_classifier(classifier, behavior)
+
+    for video, classifier_hash in (("current", hash_file(path)), ("earlier", "earlier-hash")):
+        with h5py.File(project.project_paths.prediction_dir / f"{video}.h5", "w") as hf:
+            group = hf.create_group(f"predictions/{safe_name}")
+            group["predicted_class"] = np.array([[0, 1, 1]])
+            group.attrs["classifier_file"] = path.name
+            group.attrs["classifier_hash"] = classifier_hash
+    return project, path
+
+
+@pytest.mark.parametrize("pickled", [False, True], ids=["saved", "old-pickle"])
+@pytest.mark.parametrize(
+    ("old_name", "new_name"),
+    [("Walk", "Stroll"), ("Walk fast", "Walk_fast")],
+    ids=["other-file-name", "same-file-name"],
+)
+def test_rename_behavior_binary_updates_classifier_and_predictions(
+    tmp_path: Path, old_name: str, new_name: str, pickled: bool
+) -> None:
+    """The new name is written into the classifier, and its predictions follow it.
+
+    Two names can have the same safe name, and so the same files.
+    """
+    project, old_path = _binary_project_with_predictions(tmp_path, old_name, pickled)
+    old_file_name = old_path.name
+
+    project.rename_behavior(old_name, new_name)
+
+    new_path = project.classifier_dir / f"{to_safe_name(new_name)}.h5"
+    assert list(project.classifier_dir.iterdir()) == [new_path]
+    assert Classifier.from_file(new_path).behavior_name == new_name
+
+    expected_attrs = {
+        "current": (new_path.name, hash_file(new_path)),
+        # made by a classifier that is gone, so it must not be credited to this one
+        "earlier": (old_file_name, "earlier-hash"),
+    }
+    for video, expected in expected_attrs.items():
+        with h5py.File(project.project_paths.prediction_dir / f"{video}.h5", "r") as hf:
+            assert list(hf["predictions"]) == [to_safe_name(new_name)]
+            group = hf[f"predictions/{to_safe_name(new_name)}"]
+            np.testing.assert_array_equal(group["predicted_class"], [[0, 1, 1]])
+            assert (group.attrs["classifier_file"], group.attrs["classifier_hash"]) == expected
+
+
+def test_rename_behavior_binary_with_an_unreadable_classifier(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A classifier that cannot be loaded is logged and does not stop the rename."""
+    project, path = _binary_project_with_predictions(tmp_path, "Walk")
+    path.write_bytes(b"not a classifier")
+
+    with caplog.at_level("WARNING", logger="jabs.project.project"):
+        project.rename_behavior("Walk", "Stroll")
+
+    assert "still holds the old behavior name" in caplog.text
+    assert (project.classifier_dir / "Stroll.h5").read_bytes() == b"not a classifier"
+    assert project.settings_manager.behavior_names == ["Stroll"]
+    with h5py.File(project.project_paths.prediction_dir / "current.h5", "r") as hf:
+        assert list(hf["predictions"]) == ["Stroll"]
+
+
 def test_rename_behavior_multiclass_converts_an_old_pickle(tmp_path: Path) -> None:
     """Renaming rewrites the shared classifier, so an old pickle becomes a new file."""
     project = _make_project_with_mock_vm(tmp_path, {})
