@@ -1,6 +1,7 @@
 """Tests for the saved classifier file format."""
 
 import dataclasses
+import os
 from pathlib import Path
 
 import h5py
@@ -83,6 +84,40 @@ def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_p
 
     assert path.read_bytes() == before
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_read_only_file_is_not_replaced(data: TrainedClassifierData, tmp_path: Path) -> None:
+    """A classifier protected against writing is kept."""
+    path = tmp_path / "classifier.h5"
+    path.write_bytes(b"protected")
+    path.chmod(0o444)
+    if os.access(path, os.W_OK):
+        pytest.skip("this user can write to read-only files")
+
+    with pytest.raises(PermissionError, match=r"classifier\.h5"):
+        write_trained_classifier(path, data)
+
+    assert path.read_bytes() == b"protected"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX permissions and symbolic links")
+def test_replacing_a_file_keeps_its_mode_and_links(
+    data: TrainedClassifierData, tmp_path: Path
+) -> None:
+    """Saving through a symbolic link updates its target, which keeps its permissions."""
+    target = tmp_path / "shared" / "classifier.h5"
+    target.parent.mkdir()
+    target.touch()
+    target.chmod(0o660)
+    link = tmp_path / "classifier.h5"
+    link.symlink_to(target)
+
+    write_trained_classifier(link, data)
+
+    assert link.is_symlink()
+    assert read_classifier_info(target).app_version == data.app_version
+    assert target.stat().st_mode & 0o777 == 0o660
 
 
 def test_overlapping_writes_both_succeed(

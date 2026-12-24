@@ -32,7 +32,10 @@ release that computes the same features can use the file, and decides whether th
 survived the trip by replaying ``check``.
 """
 
+import errno
 import logging
+import os
+import shutil
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -137,13 +140,20 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
     """Save a trained classifier.
 
     The file is written beside ``path`` and moved into place once complete, so a
-    failed write leaves an existing file as it was.
+    failed write leaves an existing file as it was. Replacing a file keeps its
+    permissions, and a symbolic link keeps pointing to the file that is replaced.
 
     Args:
         path: File to write.
         data: The classifier to store.
+
+    Raises:
+        PermissionError: If ``path`` is an existing file that is not writable.
+        OSError: If the file cannot be written.
     """
-    path = Path(path)
+    path = Path(path).resolve()
+    if path.exists() and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
     # unique, so that overlapping writes to the same path don't share a temporary file
     partial = path.with_name(f".{uuid.uuid4().hex}.partial")
     try:
@@ -169,6 +179,8 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
             out_h5.create_group("training").attrs.update(
                 {name: value for name, value in asdict(data.training).items() if value is not None}
             )
+        if path.exists():
+            shutil.copymode(path, partial)
         partial.replace(path)
         logger.debug("Wrote trained classifier %s", path)
     finally:
