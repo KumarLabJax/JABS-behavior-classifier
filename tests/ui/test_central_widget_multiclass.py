@@ -6,6 +6,9 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 
+from jabs.classifier import MultiClassClassifier
+from jabs.core.enums import ClassifierMode
+
 try:
     from jabs.ui.main_window.central_widget import CentralWidget
 
@@ -97,6 +100,7 @@ def test_get_multiclass_prediction_rows_falls_back_on_bad_saved_predictions(
         _pose_est=SimpleNamespace(num_identities=1),
         _player_widget=SimpleNamespace(num_frames=4),
         _controls=SimpleNamespace(behaviors=["Walk", "Run"]),
+        _multiclass_class_names=["None", "Walk", "Run"],
         _predictions={0: predictions},
         _probabilities={0: probabilities},
         _decompose_multiclass_prediction_rows=CentralWidget._decompose_multiclass_prediction_rows,
@@ -112,3 +116,62 @@ def test_get_multiclass_prediction_rows_falls_back_on_bad_saved_predictions(
         np.testing.assert_array_equal(row, np.zeros(4, dtype=np.int16))
     for row in probability_rows[0]:
         np.testing.assert_array_equal(row, np.zeros(4, dtype=np.float32))
+
+
+def _renamed_behavior_widget(saved_class_names: list[str]) -> SimpleNamespace:
+    """A widget whose predictions were saved with the given classes, one frame per class."""
+    n_classes = len(saved_class_names)
+    return SimpleNamespace(
+        _pose_est=SimpleNamespace(num_identities=1),
+        _player_widget=SimpleNamespace(num_frames=n_classes + 1),
+        _controls=SimpleNamespace(behaviors=["Amble", "Groom", "Rear"]),
+        _multiclass_class_names=saved_class_names,
+        _predictions={0: np.array([-1, *range(n_classes)], dtype=np.int8)},
+        _probabilities={0: np.vstack([np.zeros(n_classes), np.eye(n_classes)])},
+        _decompose_multiclass_prediction_rows=CentralWidget._decompose_multiclass_prediction_rows,
+    )
+
+
+def test_multiclass_predictions_follow_behaviors_that_changed_order() -> None:
+    """Predictions are drawn for the behavior they were made for after a rename.
+
+    "Walk" was renamed to "Amble", which the project lists first but the classifier last.
+    """
+    widget = _renamed_behavior_widget(["None", "Groom", "Rear", "Amble"])
+
+    rows, probabilities = CentralWidget._get_multiclass_prediction_rows(widget)
+    overlay = CentralWidget._build_multiclass_overlay_labels(widget)
+
+    # the frames predicted as Amble, Groom and Rear are the last, second and third
+    frames = {"None": 1, "Amble": 4, "Groom": 2, "Rear": 3}
+    for row, probability, frame in zip(rows[0], probabilities[0], frames.values(), strict=True):
+        assert np.flatnonzero(row == 2).tolist() == [frame]
+        assert np.flatnonzero(probability).tolist() == [frame]
+    np.testing.assert_array_equal(overlay[0], [0, 1, 3, 4, 2])
+
+
+def test_multiclass_predictions_for_other_behaviors_are_not_drawn() -> None:
+    """As many classes as the project has is not enough: they have to be the same ones."""
+    widget = _renamed_behavior_widget(["None", "Groom", "Rear", "Jump"])
+
+    rows, _ = CentralWidget._get_multiclass_prediction_rows(widget)
+
+    assert len(rows[0]) == 4
+    assert not np.any(rows[0])
+    assert not np.any(CentralWidget._build_multiclass_overlay_labels(widget))
+
+
+def test_classifier_is_kept_when_only_the_order_of_behaviors_changed() -> None:
+    """A rename keeps the classifier's class order, so it still fits the project."""
+    classifier = MultiClassClassifier(["Groom", "Amble"])
+    widget = SimpleNamespace(
+        _project=SimpleNamespace(
+            settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.MULTICLASS)
+        ),
+        _controls=SimpleNamespace(
+            behaviors=["Amble", "Groom"], classifier_type=classifier.classifier_type
+        ),
+        _classifier=classifier,
+    )
+    CentralWidget._ensure_classifier_for_mode(widget)
+    assert widget._classifier is classifier

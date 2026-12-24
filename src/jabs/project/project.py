@@ -1522,7 +1522,19 @@ class Project:
         self._save_annotation_documents(to_save)
 
         # remove predictions
-        shutil.rmtree(self._paths.prediction_dir / safe_behavior, ignore_errors=True)
+        for video in self._video_manager.videos:
+            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            if not pred_file.exists():
+                continue
+            try:
+                with h5py.File(pred_file, "r+") as hf:
+                    if f"predictions/{safe_behavior}" in hf:
+                        del hf[f"predictions/{safe_behavior}"]
+            except OSError as e:
+                # the labels are archived by now, so finish removing the behavior
+                logger.warning(
+                    "Unable to remove the predictions for %r from %s: %s", behavior, pred_file, e
+                )
 
         # remove classifier
         with contextlib.suppress(FileNotFoundError):
@@ -2184,11 +2196,23 @@ class Project:
             new_name (str): new behavior name
 
         Raises:
-            ValueError: If ``new_name`` is already a behavior, or is reserved.
+            ValueError: If ``new_name`` is already a behavior, is reserved, or would
+                use the same classifier and prediction names as another behavior.
             KeyError: If any video already has labels named ``new_name``.
         """
         if new_name in self._settings_manager.behavior_names:
             raise ValueError(f"Behavior {new_name} already exists in project")
+
+        # Classifiers and predictions are stored under safe names, which different names
+        # can share, as can names that differ only in case on some file systems. The
+        # rename would replace the other behavior's classifier and predictions.
+        safe_new_name = to_safe_name(new_name).casefold()
+        for other in self._settings_manager.behavior_names:
+            if other != old_name and to_safe_name(other).casefold() == safe_new_name:
+                raise ValueError(
+                    f"Behavior {new_name} would use the same file names as the existing "
+                    f"behavior {other}"
+                )
 
         # In multi-class mode "None" is a reserved background class that must not
         # appear in the project's behavior list. Reject the rename here so it is
@@ -2226,17 +2250,23 @@ class Project:
                 if pose is not None:
                     pose.close()
 
-        # Classifier and prediction storage differs between modes, so update the
-        # mode-specific artifacts separately.
-        if self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
+        # Classifier and prediction storage differs between modes. The project can hold
+        # both kinds, because its mode can be switched, so update both. A binary project
+        # can use the name that is reserved in multi-class mode.
+        self._rename_behavior_binary_artifacts(old_name, new_name)
+        if new_name != MULTICLASS_NONE_BEHAVIOR:
             self._rename_behavior_multiclass_artifacts(old_name, new_name)
-        else:
-            self._rename_behavior_binary_artifacts(old_name, new_name)
 
         self._save_annotation_documents(to_save)
 
         # update project settings
         self._settings_manager.rename_behavior(old_name, new_name)
+
+        # Keep the bouts and videos marked as reviewed in BALE. Imported here because
+        # jabs.bale imports jabs.project, so a top-level import would be circular.
+        from jabs.bale.examined_store import ExaminedBoutStore
+
+        ExaminedBoutStore(self.dir).rename_behavior(old_name, new_name)
 
     def _rename_behavior_binary_artifacts(self, old_name: str, new_name: str) -> None:
         """Rename binary-mode classifier and prediction artifacts for a behavior.
@@ -2286,19 +2316,21 @@ class Project:
         """
         # Imported here rather than at module scope because jabs.classifier
         # imports jabs.project, so a top-level import would be circular.
-        from jabs.classifier import ClassifierFeatureVersionError, MultiClassClassifier
+        from jabs.classifier import MultiClassClassifier
 
         # update behavior name inside the saved multi-class classifier
         classifier_path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
+        old_classifier_hash: str | None = None
         new_classifier_file: str | None = None
         new_classifier_hash: str | None = None
         classifier: MultiClassClassifier | None = None
         if classifier_path.exists():
             try:
                 classifier = MultiClassClassifier.from_pickle(classifier_path)
-            except ClassifierFeatureVersionError as e:
-                # a stale classifier can't be used anyway; leave it for the user to
-                # retrain rather than failing the rename
+            except Exception as e:
+                # A classifier that can't be loaded can't be used here anyway; leave it
+                # for the user to retrain rather than failing the rename. A binary project
+                # may not even be using it.
                 logger.warning(
                     "Not renaming %r in %s, which must be retrained: %s",
                     old_name,
@@ -2306,6 +2338,7 @@ class Project:
                     e,
                 )
         if classifier is not None and old_name in classifier.behavior_names:
+            old_classifier_hash = classifier.classifier_hash
             classifier.rename_behavior(old_name, new_name)
             # The pickle's contents changed, so drop the stale file identity
             # and let save() record a hash matching the rewritten file.
@@ -2342,8 +2375,12 @@ class Project:
                 # The rename re-saved the classifier with a new content hash, so
                 # repoint this group's classifier metadata at the rewritten file;
                 # the predictions themselves remain valid (only a class name
-                # changed). Skipped when no classifier pickle was re-saved.
-                if new_classifier_file is not None:
+                # changed). Skipped when no classifier pickle was re-saved, or when
+                # an earlier classifier made these predictions.
+                if (
+                    new_classifier_file is not None
+                    and new_classifier_hash is not None
+                    and group.attrs.get("classifier_hash") == old_classifier_hash
+                ):
                     group.attrs["classifier_file"] = new_classifier_file
-                if new_classifier_hash is not None:
                     group.attrs["classifier_hash"] = new_classifier_hash

@@ -10,6 +10,7 @@ import numpy.typing as npt
 import pandas as pd
 import pytest
 
+from jabs.bale.examined_store import ExaminedBoutStore
 from jabs.classifier import MultiClassClassifier
 from jabs.classifier.protocols import ClassifierProtocol
 from jabs.core.constants import CLASSIFIER_MODE_KEY, MULTICLASS_NONE_BEHAVIOR
@@ -698,13 +699,13 @@ def test_rename_behavior_multiclass_updates_classifier_and_predictions(tmp_path:
     classifier.save(classifier_path)
 
     # write a prediction file holding the shared multi-class class_names dataset
-    # plus stale classifier metadata referencing the pre-rename pickle
+    # plus classifier metadata referencing the pre-rename pickle
     safe_multiclass = to_safe_name(MULTICLASS_PREDICTION_KEY)
     pred_file = project.project_paths.prediction_dir / "video1.h5"
     with h5py.File(pred_file, "w") as hf:
         group = hf.create_group(f"predictions/{safe_multiclass}")
         group.attrs["classifier_file"] = "_multiclass.pickle"
-        group.attrs["classifier_hash"] = "stale-pre-rename-hash"
+        group.attrs["classifier_hash"] = hash_file(classifier_path)
         group.create_dataset(
             "class_names",
             data=np.array([MULTICLASS_NONE_BEHAVIOR, "Walk", "Run"], dtype=object),
@@ -732,6 +733,134 @@ def test_rename_behavior_multiclass_updates_classifier_and_predictions(tmp_path:
     # project settings reflect the rename
     assert "Standing" in project.settings_manager.behavior_names
     assert "Walk" not in project.settings_manager.behavior_names
+
+
+def _write_prediction_group(
+    project: Project, video: str, name: str, class_names: list[str] | None = None, **attrs: str
+) -> Path:
+    """Add a prediction group with the given attributes to a video's prediction file."""
+    path = project.project_paths.prediction_dir / f"{video}.h5"
+    with h5py.File(path, "a") as hf:
+        group = hf.create_group(f"predictions/{name}")
+        group.attrs.update(attrs)
+        if class_names is not None:
+            group.create_dataset("class_names", data=class_names, dtype=h5py.string_dtype())
+    return path
+
+
+def test_rename_behavior_multiclass_keeps_the_record_of_an_earlier_classifier(
+    tmp_path: Path,
+) -> None:
+    """Predictions an earlier classifier made are not credited to the current one."""
+    project = _make_project_with_mock_vm(tmp_path, {"video1.avi": None})
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
+    )
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    classifier = MultiClassClassifier(["Walk", "Run"])
+    classifier._feature_version = FEATURE_VERSION
+    classifier.save(project.classifier_dir / "_multiclass.pickle")
+    group_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
+    names = [MULTICLASS_NONE_BEHAVIOR, "Walk", "Run"]
+    path = _write_prediction_group(
+        project, "video1", group_name, names, classifier_file="old", classifier_hash="earlier"
+    )
+
+    project.rename_behavior("Walk", "Stroll")
+
+    with h5py.File(path, "r") as hf:
+        group = hf[f"predictions/{group_name}"]
+        assert group["class_names"].asstr()[1] == "Stroll"
+        assert (group.attrs["classifier_file"], group.attrs["classifier_hash"]) == (
+            "old",
+            "earlier",
+        )
+
+
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_rename_behavior_updates_the_files_of_both_modes(
+    tmp_path: Path, mode: ClassifierMode
+) -> None:
+    """A project can be switched between modes, so neither keeps the old name."""
+    project = _make_project_with_mock_vm(tmp_path, {"video1.avi": None})
+    project.settings_manager.save_project_file({"settings": {CLASSIFIER_MODE_KEY: mode.value}})
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    (project.classifier_dir / "Walk.pickle").write_bytes(b"binary classifier")
+    classifier = MultiClassClassifier(["Walk", "Run"])
+    classifier._feature_version = FEATURE_VERSION
+    classifier.save(project.classifier_dir / "_multiclass.pickle")
+    group_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
+    _write_prediction_group(project, "video1", "Walk")
+    path = _write_prediction_group(
+        project, "video1", group_name, [MULTICLASS_NONE_BEHAVIOR, "Walk", "Run"]
+    )
+
+    project.rename_behavior("Walk", "Stroll")
+
+    assert (project.classifier_dir / "Stroll.pickle").read_bytes() == b"binary classifier"
+    assert not (project.classifier_dir / "Walk.pickle").exists()
+    renamed = MultiClassClassifier.from_pickle(project.classifier_dir / "_multiclass.pickle")
+    assert renamed.behavior_names == ["Stroll", "Run"]
+    with h5py.File(path, "r") as hf:
+        assert set(hf["predictions"]) == {"Stroll", group_name}
+        assert hf[f"predictions/{group_name}/class_names"].asstr()[1] == "Stroll"
+
+
+def test_rename_behavior_ignores_an_unreadable_classifier_of_the_other_mode(
+    tmp_path: Path,
+) -> None:
+    """A binary project is renamed even if its old multi-class classifier can't be loaded."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_behavior("Walk", {})
+    leftover = project.classifier_dir / "_multiclass.pickle"
+    leftover.write_bytes(b"not a classifier")
+
+    project.rename_behavior("Walk", "Stroll")
+
+    assert project.settings_manager.behavior_names == ["Stroll"]
+    assert leftover.read_bytes() == b"not a classifier"
+
+
+@pytest.mark.parametrize("new_name", ["Walk_fast", "walk fast", "Walk (fast)"])
+def test_rename_behavior_refuses_the_file_names_of_another_behavior(
+    tmp_path: Path, new_name: str
+) -> None:
+    """The rename would replace the other behavior's classifier and predictions."""
+    project = _make_project_with_mock_vm(tmp_path, {"video1.avi": None})
+    for name in ("Walk fast", "Run"):
+        project.settings_manager.save_behavior(name, {})
+        (project.classifier_dir / f"{to_safe_name(name)}.pickle").write_text(name)
+        path = _write_prediction_group(project, "video1", to_safe_name(name), made_for=name)
+
+    with pytest.raises(ValueError, match="same file names as the existing behavior Walk fast"):
+        project.rename_behavior("Run", new_name)
+
+    assert sorted(project.settings_manager.behavior_names) == ["Run", "Walk fast"]
+    assert (project.classifier_dir / "Walk_fast.pickle").read_text() == "Walk fast"
+    assert (project.classifier_dir / "Run.pickle").read_text() == "Run"
+    with h5py.File(path, "r") as hf:
+        assert hf["predictions/Walk_fast"].attrs["made_for"] == "Walk fast"
+
+
+def test_rename_behavior_can_change_only_the_case_of_a_name(tmp_path: Path) -> None:
+    """The behavior being renamed does not count as another one with the same file names."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_behavior("walk", {})
+    project.rename_behavior("walk", "Walk")
+    assert project.settings_manager.behavior_names == ["Walk"]
+
+
+def test_rename_behavior_keeps_bouts_reviewed_in_bale(tmp_path: Path) -> None:
+    """Bouts and videos reviewed under the old name are reviewed under the new one."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_behavior("Walk", {})
+    ExaminedBoutStore(tmp_path).mark_video("video1.avi", "Walk")
+
+    project.rename_behavior("Walk", "Stroll")
+
+    assert ExaminedBoutStore(tmp_path).seen_videos_for_behavior("Stroll") == {"video1.avi"}
 
 
 def test_rename_behavior_multiclass_rejects_reserved_none_name(tmp_path: Path) -> None:
@@ -1020,6 +1149,34 @@ def test_archive_behavior_keys_archive_by_behavior_name(tmp_path: Path) -> None:
         assert archive["video1.avi"][section][behavior] == {
             "0": [{"start": 10, "end": 20, "present": True}]
         }
+
+
+@pytest.mark.parametrize("locked", [False, True], ids=["removable", "unreadable-file"])
+def test_archive_behavior_removes_its_predictions(
+    tmp_path: Path, locked: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """They would otherwise come back as those of a later behavior with the same name.
+
+    A prediction file that can't be changed is logged, because the labels are archived by
+    then and the behavior still has to be removed.
+    """
+    labels = VideoLabels("video1.avi", 100)
+    labels.get_track_labels("0", "Walk").label_behavior(10, 20)
+    project = _project_for_archive(tmp_path, "video1.avi", labels, _pose_mock_with_mask(100))
+    project.settings_manager.save_behavior("Walk", {})
+    path = _write_prediction_group(project, "video1", "Walk")
+    _write_prediction_group(project, "video1", "Run")
+    if locked:
+        path.write_bytes(b"not an HDF5 file")
+
+    project.archive_behavior("Walk")
+
+    assert "Walk" not in project.settings_manager.behavior_names
+    if locked:
+        assert "Unable to remove the predictions" in caplog.text
+    else:
+        with h5py.File(path, "r") as hf:
+            assert list(hf["predictions"]) == ["Run"]
 
 
 def test_archive_behavior_archives_both_label_sections(tmp_path: Path) -> None:

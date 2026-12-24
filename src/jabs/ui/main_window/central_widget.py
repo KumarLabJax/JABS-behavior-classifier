@@ -1456,7 +1456,8 @@ class CentralWidget(QtWidgets.QWidget):
                 return
             if (
                 not isinstance(self._classifier, MultiClassClassifier)
-                or self._classifier.behavior_names != behavior_names
+                # a rename keeps the classifier's order, which can differ from the project's
+                or sorted(self._classifier.behavior_names) != sorted(behavior_names)
             ):
                 self._classifier = MultiClassClassifier(
                     behavior_names,
@@ -1787,19 +1788,28 @@ class CentralWidget(QtWidgets.QWidget):
     def _build_multiclass_overlay_labels(self) -> list[np.ndarray]:
         """Build per-identity LUT-index arrays for the multiclass prediction overlay.
 
-        Maps prediction class indices from ``self._predictions`` to LUT indices:
-        -1 (no pose) -> 0, 0..N-1 -> 1..N.
+        Maps prediction class indices from ``self._predictions`` to LUT indices: -1 (no
+        pose) -> 0, and each class to its place in the project's list, from 1. Every frame
+        is 0 if the predictions were made for other behaviors.
 
         Returns:
             List of arrays, one per identity, with LUT indices for each frame.
         """
         n_frames = self._player_widget.num_frames
+        order = central_widget_mode.saved_class_order(
+            self._multiclass_class_names, self._controls.behaviors
+        )
+        if order is None:
+            return [np.zeros(n_frames, dtype=np.int16)] * self._pose_est.num_identities
+        # indexed by the saved class index plus one, so that -1 comes first
+        lut_indices = np.zeros(len(order) + 1, dtype=np.int16)
+        lut_indices[np.asarray(order) + 1] = np.arange(1, len(order) + 1)
         overlay_labels = []
         for i in range(self._pose_est.num_identities):
             arr = self._predictions.get(i)
             if arr is None:
                 arr = np.full(n_frames, -1, dtype=np.int16)
-            overlay_labels.append(np.where(arr == -1, 0, np.asarray(arr, dtype=np.int16) + 1))
+            overlay_labels.append(lut_indices[np.asarray(arr, dtype=np.int16) + 1])
         return overlay_labels
 
     def _manual_overlay_labels(self, multiclass: bool) -> list[np.ndarray] | None:
@@ -2048,17 +2058,17 @@ class CentralWidget(QtWidgets.QWidget):
             if self._multiclass_export_lut is None:
                 return None, _NO_PREDICTIONS_REASON
 
-            class_names = [MULTICLASS_NONE_BEHAVIOR, *self._controls.behaviors]
-            if self._multiclass_class_names != class_names:
+            order = central_widget_mode.saved_class_order(
+                self._multiclass_class_names, self._controls.behaviors
+            )
+            if order is None:
                 # The color table and the legend are built from the project's current
-                # behavior list, but the label values are class indices from the saved
-                # prediction record. If the project has gained, lost or reordered a
-                # behavior since the video was classified, index 1 no longer means what
-                # the table's entry 1 says, and the export would burn in a marker under
-                # another behavior's name and color. The timeline already falls back to
-                # empty rows when the class count disagrees; refusing here is the same
-                # answer for a file that outlives the session. Re-classifying the video
-                # writes a record that matches and makes the export available again.
+                # behavior list. If the project has gained or lost a behavior since the
+                # video was classified, some classes in the saved prediction record have
+                # no entry there. The timeline falls back to empty rows; refusing here is
+                # the same answer for a file that outlives the session. Re-classifying
+                # the video writes a record that matches and makes the export available
+                # again.
                 return None, _STALE_PREDICTIONS_REASON
 
             multiclass_predictions = self._build_multiclass_overlay_labels()
@@ -2135,6 +2145,9 @@ class CentralWidget(QtWidgets.QWidget):
         probability_rows: list[list[np.ndarray]] = []
         expected_classes = 1 + len(self._controls.behaviors)
         expected_frames = self._player_widget.num_frames
+        order = central_widget_mode.saved_class_order(
+            self._multiclass_class_names, self._controls.behaviors
+        )
 
         def append_empty_rows() -> None:
             empty_pred = np.zeros(expected_frames, dtype=np.int16)
@@ -2146,7 +2159,7 @@ class CentralWidget(QtWidgets.QWidget):
             identity_predictions = self._predictions.get(i)
             identity_probabilities = self._probabilities.get(i)
 
-            if identity_predictions is None or identity_probabilities is None:
+            if order is None or identity_predictions is None or identity_probabilities is None:
                 append_empty_rows()
                 continue
 
@@ -2171,8 +2184,8 @@ class CentralWidget(QtWidgets.QWidget):
             if len(per_class_preds) != expected_classes:
                 append_empty_rows()
                 continue
-            prediction_rows.append(per_class_preds)
-            probability_rows.append(per_class_probs)
+            prediction_rows.append([per_class_preds[index] for index in order])
+            probability_rows.append([per_class_probs[index] for index in order])
 
         return prediction_rows, probability_rows
 
