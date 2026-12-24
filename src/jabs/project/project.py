@@ -3,7 +3,6 @@ import getpass
 import gzip
 import json
 import logging
-import os
 import re
 import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -2360,26 +2359,24 @@ class Project:
         else:
             if loaded is not None:
                 loaded_path, classifier, newer_error = loaded
-        if classifier is not None and newer_error is not None and loaded_path != save_path:
-            # saving would replace the newer classifier, which may load elsewhere
+        if newer_error is not None:
+            # The older file is not the project's current classifier: saving it could
+            # replace the newer one, which may load elsewhere, and would credit the
+            # predictions to it. Leave both files and the predictions' record alone.
             logger.warning(
-                "Not renaming %r in the saved classifier: %s could not be loaded and is newer",
+                "Not renaming %r in the saved classifier: a newer file than %s could not "
+                "be loaded",
                 old_name,
-                save_path,
+                loaded_path,
             )
             classifier = None
         if classifier is not None and old_name in classifier.behavior_names:
-            modified = loaded_path.stat()
             classifier.rename_behavior(old_name, new_name)
             # The file's contents change, so drop the stale file identity
             # and let save() record a hash matching the rewritten file.
             classifier.reset_persistence_identity()
             classifier.save(save_path)
-            if newer_error is None:
-                save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
-            else:
-                # keep the newer pickle that could not be loaded here, and keep it newer
-                os.utime(save_path, ns=(modified.st_atime_ns, modified.st_mtime_ns))
+            save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
             # Capture the rewritten file's identity so per-video prediction
             # metadata can be repointed at the renamed classifier file.
             new_classifier_file = classifier.classifier_file

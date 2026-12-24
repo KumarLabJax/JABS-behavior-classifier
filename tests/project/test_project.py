@@ -597,33 +597,40 @@ def test_rename_behavior_multiclass_skips_a_classifier_that_cannot_be_loaded(
 def test_rename_behavior_multiclass_keeps_a_newer_classifier_that_cannot_be_loaded(
     tmp_path: Path, unloadable: str
 ) -> None:
-    """The newest classifier may load elsewhere, so a rename keeps it and it stays newest."""
-    project = _make_project_with_mock_vm(tmp_path, {})
+    """The newest classifier may load elsewhere, so the rename changes nothing about either file.
+
+    The predictions are not credited to the older classifier either.
+    """
+    project = _make_project_with_mock_vm(tmp_path, {"video1.avi": None})
     project.settings_manager.save_project_file(
         {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
     )
     for name in ("Walk", "Run"):
         project.settings_manager.save_behavior(name, {})
-    newer = project.classifier_dir / unloadable
-    newer.write_bytes(b"trained elsewhere")
     h5 = project.classifier_dir / "_multiclass.h5"
     pickle = project.classifier_dir / "_multiclass.pickle"
-    if newer == pickle:
-        older = h5
+    newer, older = (pickle, h5) if unloadable == pickle.name else (h5, pickle)
+    if older == h5:
         _trained_multiclass(["Walk", "Run"]).save(h5)
     else:
-        older = pickle
         joblib.dump(_trained_multiclass(["Walk", "Run"]), pickle)
+    newer.write_bytes(b"trained elsewhere")
     os.utime(older, (100, 100))
     os.utime(newer, (200, 200))
+    before = {path: (path.read_bytes(), path.stat().st_mtime) for path in (newer, older)}
+    pred_file = project.project_paths.prediction_dir / "video1.h5"
+    group_name = f"predictions/{to_safe_name(MULTICLASS_PREDICTION_KEY)}"
+    with h5py.File(pred_file, "w") as hf:
+        group = hf.create_group(group_name)
+        group.attrs["classifier_hash"] = "hash of the newer file"
+        group["class_names"] = [MULTICLASS_NONE_BEHAVIOR, "Walk", "Run"]
 
     project.rename_behavior("Walk", "Stroll")
 
-    assert newer.read_bytes() == b"trained elsewhere"
-    assert newer.stat().st_mtime > older.stat().st_mtime
-    # the older .h5 can be rewritten; an older pickle could only be saved over the .h5
-    expected = ["Stroll", "Run"] if older == h5 else ["Walk", "Run"]
-    assert MultiClassClassifier.from_file(older).behavior_names == expected
+    assert {path: (path.read_bytes(), path.stat().st_mtime) for path in before} == before
+    with h5py.File(pred_file, "r") as hf:
+        assert hf[group_name].attrs["classifier_hash"] == "hash of the newer file"
+        assert hf[group_name]["class_names"].asstr()[1] == "Stroll"
 
 
 # ---------------------------------------------------------------------------
