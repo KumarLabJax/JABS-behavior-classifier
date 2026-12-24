@@ -2287,11 +2287,22 @@ class Project:
         safe_old_name = to_safe_name(old_name)
         safe_new_name = to_safe_name(new_name)
 
-        # rename saved classifier
-        for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX):
-            old_path = self._paths.classifier_dir / f"{safe_old_name}{suffix}"
-            if old_path.exists():
-                old_path.rename(self._paths.classifier_dir / f"{safe_new_name}{suffix}")
+        # Rename the saved classifier. A file of the other type left at the new name
+        # belongs to an earlier behavior and could be loaded instead, so remove it. Only
+        # a type that was not renamed is removed: names that differ in case can be the
+        # same file.
+        renames = {
+            self._paths.classifier_dir / f"{safe_old_name}{suffix}": (
+                self._paths.classifier_dir / f"{safe_new_name}{suffix}"
+            )
+            for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX)
+        }
+        if any(old_path.exists() for old_path in renames):
+            for old_path, new_path in renames.items():
+                if old_path.exists():
+                    old_path.replace(new_path)
+                else:
+                    new_path.unlink(missing_ok=True)
 
         for video in self._video_manager.videos:
             # Rename predictions dataset inside the per-video HDF5 file.

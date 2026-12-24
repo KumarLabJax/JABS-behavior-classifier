@@ -521,6 +521,38 @@ def test_rename_and_archive_behavior_move_the_classifier(tmp_path: Path, suffix:
     assert not list(project.classifier_dir.iterdir())
 
 
+@pytest.mark.parametrize(
+    ("saved", "leftover"), [(".pickle", ".h5"), (".h5", ".pickle")], ids=["pickle", "h5"]
+)
+def test_rename_behavior_removes_another_behaviors_leftover_classifier(
+    tmp_path: Path, saved: str, leftover: str
+) -> None:
+    """A classifier left at the new name cannot be loaded instead of the renamed one."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_behavior("Foo", {})
+    (project.classifier_dir / f"Foo{saved}").write_text("Foo")
+    (project.classifier_dir / f"Walk{leftover}").write_text("archived Walk")
+
+    project.rename_behavior("Foo", "Walk")
+
+    assert [path.name for path in project.classifier_dir.iterdir()] == [f"Walk{saved}"]
+    assert (project.classifier_dir / f"Walk{saved}").read_text() == "Foo"
+
+
+@pytest.mark.parametrize("suffix", [".h5", ".pickle"])
+def test_rename_behavior_that_changes_only_case_keeps_the_classifier(
+    tmp_path: Path, suffix: str
+) -> None:
+    """Both names are the same file on a case-insensitive file system."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_behavior("walk", {})
+    (project.classifier_dir / f"walk{suffix}").touch()
+
+    project.rename_behavior("walk", "Walk")
+
+    assert [path.name for path in project.classifier_dir.iterdir()] == [f"Walk{suffix}"]
+
+
 def test_rename_behavior_multiclass_converts_an_old_pickle(tmp_path: Path) -> None:
     """Renaming rewrites the shared classifier, so an old pickle becomes a new file."""
     project = _make_project_with_mock_vm(tmp_path, {})
