@@ -1151,6 +1151,34 @@ def test_archive_behavior_keys_archive_by_behavior_name(tmp_path: Path) -> None:
         }
 
 
+@pytest.mark.parametrize("locked", [False, True], ids=["removable", "unreadable-file"])
+def test_archive_behavior_removes_its_predictions(
+    tmp_path: Path, locked: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """They would otherwise come back as those of a later behavior with the same name.
+
+    A prediction file that can't be changed is logged, because the labels are archived by
+    then and the behavior still has to be removed.
+    """
+    labels = VideoLabels("video1.avi", 100)
+    labels.get_track_labels("0", "Walk").label_behavior(10, 20)
+    project = _project_for_archive(tmp_path, "video1.avi", labels, _pose_mock_with_mask(100))
+    project.settings_manager.save_behavior("Walk", {})
+    path = _write_prediction_group(project, "video1", "Walk")
+    _write_prediction_group(project, "video1", "Run")
+    if locked:
+        path.write_bytes(b"not an HDF5 file")
+
+    project.archive_behavior("Walk")
+
+    assert "Walk" not in project.settings_manager.behavior_names
+    if locked:
+        assert "Unable to remove the predictions" in caplog.text
+    else:
+        with h5py.File(path, "r") as hf:
+            assert list(hf["predictions"]) == ["Run"]
+
+
 def test_archive_behavior_archives_both_label_sections(tmp_path: Path) -> None:
     """Masked (``labels``) and unmasked (``unfragmented_labels``) blocks are both archived."""
     labels = VideoLabels("video1.avi", 100)

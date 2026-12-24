@@ -1522,7 +1522,19 @@ class Project:
         self._save_annotation_documents(to_save)
 
         # remove predictions
-        shutil.rmtree(self._paths.prediction_dir / safe_behavior, ignore_errors=True)
+        for video in self._video_manager.videos:
+            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            if not pred_file.exists():
+                continue
+            try:
+                with h5py.File(pred_file, "r+") as hf:
+                    if f"predictions/{safe_behavior}" in hf:
+                        del hf[f"predictions/{safe_behavior}"]
+            except OSError as e:
+                # the labels are archived by now, so finish removing the behavior
+                logger.warning(
+                    "Unable to remove the predictions for %r from %s: %s", behavior, pred_file, e
+                )
 
         # remove classifier
         with contextlib.suppress(FileNotFoundError):
