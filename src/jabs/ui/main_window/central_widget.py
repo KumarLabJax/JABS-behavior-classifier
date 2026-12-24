@@ -1594,6 +1594,9 @@ class CentralWidget(QtWidgets.QWidget):
 
         if isinstance(error, ThreadTerminatedError):
             self.status_message.emit("Training Canceled", 3000)
+            # cross-validation trains this same classifier, which may now hold a fold's
+            # model, so go back to the saved one
+            self._load_cached_classifier()
         else:
             self._log_exception(error)
             self.status_message.emit("Training Failed", 3000)
@@ -1602,6 +1605,8 @@ class CentralWidget(QtWidgets.QWidget):
                 message=f"An exception occurred during training:\n{error}",
                 details="".join(traceback.format_exception(error)),
             )
+            # matching settings would make a cross-validation fold's model usable
+            self._reset_classifier()
             self._set_classify_enabled(False)
 
     def _classify_thread_error_callback(self, error: Exception) -> None:

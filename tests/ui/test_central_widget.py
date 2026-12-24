@@ -818,6 +818,19 @@ def test_training_completion_is_quiet_when_cross_validation_ran(monkeypatch):
     assert warnings == []
 
 
+@pytest.mark.parametrize("canceled", [True, False], ids=["canceled", "failed"])
+def test_interrupted_training_does_not_keep_a_folds_model(monkeypatch, canceled: bool) -> None:
+    """Canceling goes back to the saved classifier, and failing drops the model."""
+    monkeypatch.setattr(central_widget_module, "MessageDialog", MagicMock())
+    stub = MagicMock()
+    error = central_widget_module.ThreadTerminatedError("canceled") if canceled else ValueError()
+
+    CentralWidget._training_thread_error_callback(stub, error)
+
+    assert stub._load_cached_classifier.called is canceled
+    assert stub._reset_classifier.called is not canceled
+
+
 def test_update_training_status_updates_status_bar_and_progress_dialog():
     """Training status updates reach both the main status bar and the modal progress dialog."""
     dialog = MagicMock()
