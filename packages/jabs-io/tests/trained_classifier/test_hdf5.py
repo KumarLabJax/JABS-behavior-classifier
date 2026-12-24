@@ -72,6 +72,19 @@ def test_info_does_not_need_the_model(data: TrainedClassifierData, tmp_path: Pat
     assert info.window_size == 5
 
 
+def test_training_details_of_a_later_release_are_ignored(
+    data: TrainedClassifierData, tmp_path: Path
+) -> None:
+    """A later release can record more about the training without a new format version."""
+    path = tmp_path / "classifier.h5"
+    write_trained_classifier(path, data)
+    with h5py.File(path, "r+") as h5:
+        h5["training"].attrs["added_later"] = 1
+
+    assert read_classifier_info(path).training == data.training
+    assert read_trained_classifier(path).training == data.training
+
+
 def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_path: Path) -> None:
     """A write that fails partway leaves the earlier export and nothing else."""
     path = tmp_path / "classifier.h5"

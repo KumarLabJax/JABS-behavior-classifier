@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import h5py
 import joblib
 import numpy as np
 import pandas as pd
@@ -74,3 +75,13 @@ def test_portable_input_is_refused(saved_classifier: Path, tmp_path: Path) -> No
     result = CliRunner().invoke(cli, ["export-classifier", str(path)])
     assert result.exit_code == 1
     assert "already portable" in result.output
+
+
+def test_other_hdf5_file_is_refused(tmp_path: Path) -> None:
+    """A pose or training file is not mistaken for a portable classifier."""
+    path = tmp_path / "video_pose.h5"
+    h5py.File(path, "w").close()
+    result = CliRunner().invoke(cli, ["export-classifier", str(path)])
+    assert result.exit_code == 1
+    assert "not a trained classifier" in result.output
+    assert "already portable" not in result.output

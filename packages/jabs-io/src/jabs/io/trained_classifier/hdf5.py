@@ -39,7 +39,7 @@ import shutil
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -230,6 +230,8 @@ def read_classifier_info(path: Path) -> TrainedClassifierInfo:
 
 def _read_info(in_h5: h5py.File) -> dict[str, Any]:
     """Return the fields of :class:`TrainedClassifierInfo` from an open file."""
+    # a later release may record more, without a new format version
+    known = {field.name for field in fields(TrainingSummary)}
     return {
         "classifier_mode": ClassifierMode(in_h5.attrs["classifier_mode"]),
         "classifier_type": in_h5.attrs["classifier_type"],
@@ -242,6 +244,7 @@ def _read_info(in_h5: h5py.File) -> dict[str, Any]:
             **{
                 name: value.tolist() if isinstance(value, np.generic | np.ndarray) else value
                 for name, value in in_h5["training"].attrs.items()
+                if name in known
             }
         ),
     }

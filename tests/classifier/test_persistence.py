@@ -385,6 +385,34 @@ def test_save_refuses_a_type_changed_since_training(
         random_forest.save(tmp_path / "classifier.h5")
 
 
+@pytest.mark.parametrize("allow_pickle", [True, False])
+@pytest.mark.parametrize("name", ["missing.h5", "missing.pickle", "directory"])
+def test_missing_file_or_directory_is_reported_as_such(
+    tmp_path: Path, name: str, allow_pickle: bool
+) -> None:
+    """A mistyped path is not mistaken for a classifier in the wrong format."""
+    (tmp_path / "directory").mkdir()
+    expected = IsADirectoryError if name == "directory" else FileNotFoundError
+    for load in (Classifier.from_file, load_classifier_file):
+        with pytest.raises(expected):
+            load(tmp_path / name, allow_pickle=allow_pickle)
+
+
+def test_load_refuses_a_file_without_check_rows(
+    saved: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model that cannot be checked is not used."""
+    with h5py.File(saved, "r+") as h5:
+        for name in ("features", "probabilities"):
+            rows = h5[f"check/{name}"][:0]
+            del h5[f"check/{name}"]
+            h5[f"check/{name}"] = rows
+    # scikit-learn refuses empty input itself, other libraries return nothing
+    monkeypatch.setattr(persistence, "_check_output", lambda *_: np.empty((0, 2)))
+    with pytest.raises(ClassifierRebuildError):
+        Classifier.from_file(saved)
+
+
 def test_load_refuses_another_feature_version(saved: Path) -> None:
     """A model for other features is refused, as it is from a pickle."""
     with h5py.File(saved, "r+") as h5:

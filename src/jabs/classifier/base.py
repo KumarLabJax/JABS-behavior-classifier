@@ -734,7 +734,8 @@ class BaseClassifier:
                 model that does not give its original predictions here.
             OSError: If the file cannot be read.
         """
-        if allow_pickle and not h5py.is_hdf5(path):
+        # a missing file or a directory is not HDF5 either, but should be reported as such
+        if allow_pickle and Path(path).is_file() and not h5py.is_hdf5(path):
             c = cls.from_pickle(path)
             c.set_n_jobs(n_jobs)
             return c

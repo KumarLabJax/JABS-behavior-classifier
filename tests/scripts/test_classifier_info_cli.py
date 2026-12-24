@@ -10,7 +10,7 @@ import pytest
 from click.testing import CliRunner
 
 from jabs.classifier import Classifier
-from jabs.core.enums import ClassifierMode
+from jabs.core.enums import ClassifierMode, ProjectDistanceUnit
 from jabs.core.utils import to_safe_name
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.io.trained_classifier import TrainedClassifierInfo, TrainingSummary
@@ -97,6 +97,30 @@ def test_describes_a_multiclass_classifier() -> None:
     )
     assert description["training"]["labeled_frames"] == {"None": 5, "Rearing": 3, "Grooming": 4}
     assert description["prediction_name"] == to_safe_name(MULTICLASS_PREDICTION_KEY)
+
+
+def test_cm_units_is_printed_as_a_boolean() -> None:
+    """Old training files store the unit as a number, which the guide does not mention."""
+    description = describe_classifier(
+        TrainedClassifierInfo(
+            classifier_mode=ClassifierMode.BINARY,
+            classifier_type="XGBoost",
+            behavior_names=["Grooming"],
+            feature_version=21,
+            settings={"cm_units": ProjectDistanceUnit.CM},
+            app_version="1.0",
+        )
+    )
+    assert description["settings"]["cm_units"] is True
+
+
+def test_incomplete_file_is_refused(saved_classifier: Path) -> None:
+    """A classifier file with a part missing gives an error message, not a traceback."""
+    with h5py.File(saved_classifier, "r+") as h5:
+        del h5["settings"]
+    result = CliRunner().invoke(cli, ["classifier-info", str(saved_classifier)])
+    assert result.exit_code == 1
+    assert f"Unable to read {saved_classifier}" in result.output
 
 
 def test_verify_accepts_a_working_classifier(saved_classifier: Path) -> None:
