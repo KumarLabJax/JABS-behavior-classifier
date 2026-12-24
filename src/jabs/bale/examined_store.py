@@ -449,6 +449,44 @@ class ExaminedBoutStore:
         self.save()
         return len(keys_to_drop) + len(video_keys_to_drop)
 
+    def rename_behavior(self, old_name: str, new_name: str) -> None:
+        """Move every examined bout and Seen video of a behavior to its new name.
+
+        Entries already under ``new_name`` belong to an earlier behavior of that name
+        and are dropped.
+
+        Args:
+            old_name: Current behavior name.
+            new_name: New behavior name.
+        """
+        old_name, new_name = str(old_name).strip(), str(new_name).strip()
+        entries: dict[str, dict[str, Any]] = {}
+        videos: dict[str, dict[str, Any]] = {}
+        changed = False
+        for source, renamed in ((self._entries, entries), (self._videos, videos)):
+            for key, ent in source.items():
+                behavior = str(ent.get("behavior", "")).strip()
+                if behavior not in (old_name, new_name):
+                    renamed[key] = ent
+                    continue
+                changed = True
+                if behavior == new_name:
+                    continue
+                video = str(ent.get("video", ""))
+                if source is self._videos:
+                    new_key = make_video_signature_key(video, new_name)
+                else:
+                    new_key = (
+                        f"{_normalize_video(video)}|{int(ent.get('identity', 0))}|{new_name}|"
+                        f"{ent.get('origin_source', 'labeled')}|"
+                        f"{int(ent.get('start_frame', 0))}|{int(ent.get('end_frame', 0))}"
+                    )
+                renamed[new_key] = {**ent, "key": new_key, "behavior": new_name}
+        if changed:
+            self._entries, self._videos = entries, videos
+            self._rebuild_index()
+            self.save()
+
     def count(self, *, behavior: str | None = None) -> int:
         """Return the number of persisted examined entries (optionally filtered by behavior)."""
         if behavior is None:

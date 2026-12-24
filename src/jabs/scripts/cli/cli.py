@@ -248,7 +248,10 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
     console = Console()
     status_text = f"Renaming behavior '{old_name}' to '{new_name}'"
     with console.status(status_text, spinner="dots"):
-        jabs_project.rename_behavior(old_name, new_name)
+        try:
+            jabs_project.rename_behavior(old_name, new_name)
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
 
 
 @cli.command(name="prune")
