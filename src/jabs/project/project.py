@@ -3,6 +3,7 @@ import getpass
 import gzip
 import json
 import logging
+import os
 import re
 import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -1290,7 +1291,9 @@ class Project:
         return self._paths.classifier_dir / f"{to_safe_name(behavior)}.h5"
 
     @staticmethod
-    def _load_saved_classifier(path: Path, load: Callable[[Path], _T]) -> tuple[Path, _T] | None:
+    def _load_saved_classifier(
+        path: Path, load: Callable[[Path], _T]
+    ) -> tuple[Path, _T, Exception | None] | None:
         """Load a saved classifier from ``path`` or from an older pickle of it.
 
         Both files exist when an earlier JABS release trained the classifier again after
@@ -1303,7 +1306,8 @@ class Project:
             load: Loads the classifier from a file.
 
         Returns:
-            The file loaded and what ``load`` returned, or None if neither file exists.
+            The file loaded, what ``load`` returned, and the error if a newer file could
+            not be loaded, or None if neither file exists.
 
         Raises:
             Exception: Whatever ``load`` raised for the newer file, if neither loads.
@@ -1317,7 +1321,7 @@ class Project:
         errors: list[Exception] = []
         for file in existing:
             try:
-                return file, load(file)
+                return file, load(file), errors[0] if errors else None
             except Exception as e:
                 logger.warning("Unable to load classifier %s: %s", file, e)
                 errors.append(e)
@@ -1352,12 +1356,15 @@ class Project:
         self,
         classifier: "ClassifierProtocol",
         behavior: str | None = None,
+        on_outdated: Callable[[], None] | None = None,
     ) -> bool:
         """Load cached classifier for the current classifier mode.
 
         Args:
             classifier: Classifier to load into.
             behavior: Behavior name for binary classifiers. Ignored in multi-class mode.
+            on_outdated: Called when an older file was loaded because the newest one
+                could not be.
 
         Returns:
             True if load is successful; False if there is no saved classifier.
@@ -1369,10 +1376,12 @@ class Project:
             Exception: Whatever else made the saved classifier fail to load, such as
                 a damaged file.
         """
-        return (
-            self._load_saved_classifier(self._classifier_path(behavior), classifier.load)
-            is not None
-        )
+        loaded = self._load_saved_classifier(self._classifier_path(behavior), classifier.load)
+        if loaded is None:
+            return False
+        if loaded[2] is not None and on_outdated is not None:
+            on_outdated()
+        return True
 
     def save_predictions(
         self,
@@ -2339,6 +2348,7 @@ class Project:
         new_classifier_file: str | None = None
         new_classifier_hash: str | None = None
         classifier: MultiClassClassifier | None = None
+        newer_error: Exception | None = None
         try:
             loaded = self._load_saved_classifier(save_path, MultiClassClassifier.from_file)
         except Exception as e:
@@ -2348,14 +2358,28 @@ class Project:
                 "Not renaming %r in the saved classifier, which must be retrained: %s", old_name, e
             )
         else:
-            classifier = loaded[1] if loaded is not None else None
+            if loaded is not None:
+                loaded_path, classifier, newer_error = loaded
+        if classifier is not None and newer_error is not None and loaded_path != save_path:
+            # saving would replace the newer classifier, which may load elsewhere
+            logger.warning(
+                "Not renaming %r in the saved classifier: %s could not be loaded and is newer",
+                old_name,
+                save_path,
+            )
+            classifier = None
         if classifier is not None and old_name in classifier.behavior_names:
+            modified = loaded_path.stat()
             classifier.rename_behavior(old_name, new_name)
             # The file's contents change, so drop the stale file identity
             # and let save() record a hash matching the rewritten file.
             classifier.reset_persistence_identity()
             classifier.save(save_path)
-            save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
+            if newer_error is None:
+                save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
+            else:
+                # keep the newer pickle that could not be loaded here, and keep it newer
+                os.utime(save_path, ns=(modified.st_atime_ns, modified.st_mtime_ns))
             # Capture the rewritten file's identity so per-video prediction
             # metadata can be repointed at the renamed classifier file.
             new_classifier_file = classifier.classifier_file

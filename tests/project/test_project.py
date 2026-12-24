@@ -440,8 +440,10 @@ def test_load_classifier_reads_a_pickle_from_an_earlier_release(
             os.utime(path, (modified, modified))
     classifier = _PathRecordingClassifier()
 
-    assert project.load_classifier(classifier, "Walk")
+    on_outdated = MagicMock()
+    assert project.load_classifier(classifier, "Walk", on_outdated)
     assert classifier.loaded_path == project.classifier_dir / expected
+    on_outdated.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -466,9 +468,11 @@ def test_load_classifier_falls_back_to_the_other_file(
         loaded.append(path.name)
 
     classifier = _PathRecordingClassifier()
+    on_outdated = MagicMock()
     with patch.object(classifier, "load", side_effect=load):
-        assert project.load_classifier(classifier, "Walk")
+        assert project.load_classifier(classifier, "Walk", on_outdated)
     assert loaded == [older]
+    on_outdated.assert_called_once_with()
 
 
 def test_load_classifier_reports_a_damaged_file(tmp_path: Path) -> None:
@@ -587,6 +591,39 @@ def test_rename_behavior_multiclass_skips_a_classifier_that_cannot_be_loaded(
     project.rename_behavior("Walk", "Stroll")
 
     assert set(project.settings_manager.behavior_names) == {"Stroll", "Run"}
+
+
+@pytest.mark.parametrize("unloadable", ["_multiclass.pickle", "_multiclass.h5"])
+def test_rename_behavior_multiclass_keeps_a_newer_classifier_that_cannot_be_loaded(
+    tmp_path: Path, unloadable: str
+) -> None:
+    """The newest classifier may load elsewhere, so a rename keeps it and it stays newest."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
+    )
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    newer = project.classifier_dir / unloadable
+    newer.write_bytes(b"trained elsewhere")
+    h5 = project.classifier_dir / "_multiclass.h5"
+    pickle = project.classifier_dir / "_multiclass.pickle"
+    if newer == pickle:
+        older = h5
+        _trained_multiclass(["Walk", "Run"]).save(h5)
+    else:
+        older = pickle
+        joblib.dump(_trained_multiclass(["Walk", "Run"]), pickle)
+    os.utime(older, (100, 100))
+    os.utime(newer, (200, 200))
+
+    project.rename_behavior("Walk", "Stroll")
+
+    assert newer.read_bytes() == b"trained elsewhere"
+    assert newer.stat().st_mtime > older.stat().st_mtime
+    # the older .h5 can be rewritten; an older pickle could only be saved over the .h5
+    expected = ["Stroll", "Run"] if older == h5 else ["Walk", "Run"]
+    assert MultiClassClassifier.from_file(older).behavior_names == expected
 
 
 # ---------------------------------------------------------------------------

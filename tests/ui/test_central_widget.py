@@ -930,6 +930,7 @@ def _stale_classifier_stub() -> SimpleNamespace:
         _reset_classifier=MagicMock(),
         _update_classifier_controls=MagicMock(),
         _set_classify_enabled=MagicMock(),
+        _warn_outdated_classifier=MagicMock(),
     )
     stub._claim_saved_classifier_warning = lambda: CentralWidget._claim_saved_classifier_warning(
         stub
@@ -966,6 +967,31 @@ def test_no_saved_classifier_drops_the_previous_behaviors_model() -> None:
 
     stub._reset_classifier.assert_called_once()
     stub._set_classify_enabled.assert_called_once_with(False)
+
+
+def test_outdated_classifier_is_used_and_the_user_told(monkeypatch) -> None:
+    """When only an older saved classifier loads, it is used and a dialog says so once."""
+    dialog = MagicMock()
+    monkeypatch.setattr(central_widget_module, "MessageDialog", dialog)
+    monkeypatch.setattr(
+        central_widget_module.QtCore.QTimer, "singleShot", lambda _ms, _ctx, fn: fn()
+    )
+    stub = _stale_classifier_stub()
+    stub._warn_outdated_classifier = lambda: CentralWidget._warn_outdated_classifier(stub)
+
+    def load(_classifier, _behavior, on_outdated) -> bool:
+        on_outdated()
+        return True
+
+    stub._project.load_classifier.side_effect = load
+
+    CentralWidget._load_cached_classifier(stub)
+    CentralWidget._load_cached_classifier(stub)
+
+    stub._update_classifier_controls.assert_called()
+    stub._reset_classifier.assert_not_called()
+    dialog.warning.assert_called_once()
+    assert "older" in dialog.warning.call_args.args[2]
 
 
 def test_unloadable_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch, caplog):
