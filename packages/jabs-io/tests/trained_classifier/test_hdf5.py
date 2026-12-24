@@ -13,6 +13,7 @@ from jabs.io.trained_classifier import (
     TrainedClassifierData,
     TrainedClassifierFormatError,
     TrainingSummary,
+    hdf5,
     read_classifier_info,
     read_trained_classifier,
     write_trained_classifier,
@@ -81,6 +82,26 @@ def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_p
         write_trained_classifier(path, broken)
 
     assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_overlapping_writes_both_succeed(
+    data: TrainedClassifierData, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second write to the same path during the first one breaks neither."""
+    path = tmp_path / "classifier.h5"
+    write_settings = hdf5.write_project_settings
+
+    def write_during_write(*args) -> None:
+        monkeypatch.setattr(hdf5, "write_project_settings", write_settings)
+        write_trained_classifier(path, dataclasses.replace(data, app_version="second"))
+        assert read_classifier_info(path).app_version == "second"
+        write_settings(*args)
+
+    monkeypatch.setattr(hdf5, "write_project_settings", write_during_write)
+    write_trained_classifier(path, data)
+
+    assert read_trained_classifier(path).app_version == data.app_version
     assert list(tmp_path.iterdir()) == [path]
 
 

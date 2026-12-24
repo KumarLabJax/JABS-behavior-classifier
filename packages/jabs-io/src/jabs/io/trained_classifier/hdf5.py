@@ -33,6 +33,7 @@ survived the trip by replaying ``check``.
 """
 
 import logging
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -143,7 +144,8 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
         data: The classifier to store.
     """
     path = Path(path)
-    partial = path.with_name(f".{path.name}.partial")
+    # unique, so that overlapping writes to the same path don't share a temporary file
+    partial = path.with_name(f".{uuid.uuid4().hex}.partial")
     try:
         with h5py.File(partial, "w") as out_h5:
             out_h5.attrs["file_type"] = FILE_TYPE
