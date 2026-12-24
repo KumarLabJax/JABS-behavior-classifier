@@ -7,6 +7,7 @@ itself can call the operation uniformly and the mode check lives in one place.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -53,6 +54,29 @@ def load_video_predictions(
         video_name, behavior
     )
     return predictions, probabilities, postprocessed, None
+
+
+def saved_class_order(
+    saved_class_names: Sequence[str] | None, behaviors: Sequence[str]
+) -> list[int] | None:
+    """Return where each of a multi-class project's classes is in its saved predictions.
+
+    Predictions hold class indices in the order the classifier was trained with, while
+    the project lists its behaviors alphabetically. Renaming a behavior can change its
+    place in that list, so the two orders can differ.
+
+    Args:
+        saved_class_names: Class names saved with the predictions, in class-index order.
+        behaviors: The project's behaviors.
+
+    Returns:
+        The saved class index of the "None" class and then of each behavior, or None if
+        the predictions were made for other behaviors.
+    """
+    class_names = [MULTICLASS_NONE_BEHAVIOR, *behaviors]
+    if saved_class_names is None or sorted(saved_class_names) != sorted(class_names):
+        return None
+    return [list(saved_class_names).index(name) for name in class_names]
 
 
 def apply_behavior_label(
