@@ -582,6 +582,18 @@ class TestClassifierSettings:
 
         mock_project.settings_manager.get_behavior.assert_called_with("Walking")
 
+    def test_project_settings_do_not_follow_later_changes(self, mock_project):
+        """Changing the project's settings in place leaves the trained-with ones alone."""
+        live = {"window_size": 5, "static_objects": {"lixit": True}}
+        mock_project.settings_manager.get_behavior.return_value = live
+        clf = Classifier()
+        clf.set_project_settings(mock_project, "Walking")
+
+        live["window_size"] = 60
+        live["static_objects"]["lixit"] = False
+
+        assert clf.project_settings == {"window_size": 5, "static_objects": {"lixit": True}}
+
     def test_set_dict_settings(self):
         """Test setting project settings via dictionary."""
         clf = Classifier()
