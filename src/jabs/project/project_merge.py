@@ -21,6 +21,21 @@ class MergeStrategy(enum.IntEnum):
     DESTINATION_WINS = enum.auto()
 
 
+def _report_progress(message: str) -> None:
+    """Write one user-facing progress line for a merge.
+
+    Progress goes to stdout rather than through the module logger because
+    :func:`merge_projects` is reached only from ``jabs-cli merge``, which installs
+    no logging handler. Python's handler of last resort emits WARNING and above,
+    so a ``logger.info`` line is dropped before it reaches the user while the
+    warnings and errors this module logs for failures still get through.
+
+    Args:
+        message: The line to show, without a trailing newline.
+    """
+    print(message)
+
+
 def unique_behaviors(project1: "Project", project2: "Project") -> tuple[set[str], set[str]]:
     """Find behaviors that are unique to each project."""
     behaviors1 = set(project1.settings_manager.behavior_names)
@@ -64,8 +79,7 @@ def _merge_annotations_with_pose(
     Note:
         Failures are reported through the module logger, the same way
         :func:`_merge_annotations_without_pose` reports them. The per-video progress
-        lines stay on stdout: ``jabs-cli`` installs no logging handler, so moving
-        them to ``logger.info`` would silence output the user sees today.
+        lines go to stdout through :func:`_report_progress`, which documents why.
     """
     source_labels = source.video_manager.load_video_labels(video)
 
@@ -99,11 +113,11 @@ def _merge_annotations_with_pose(
 
     if destination_labels is None:
         # destination project does not have annotations for this video, so we can just copy the source annotations
-        print(f"Adding annotations for video {video} to destination project...")
+        _report_progress(f"Adding annotations for video {video} to destination project...")
         destination.save_annotations(source_labels, destination_pose)
     else:
         # both projects have annotations for this video so need to merge source into destination
-        print(
+        _report_progress(
             f"Merging annotations for video {video} from source project into destination project..."
         )
         try:
@@ -178,10 +192,10 @@ def _merge_annotations_without_pose(
     destination_document = None if copied else destination.video_manager.load_annotations(video)
     labels = VideoLabels.load(source_document)
     if destination_document is None:
-        logger.info("Adding annotations for video %s to destination project", video)
+        _report_progress(f"Adding annotations for video {video} to destination project...")
     else:
-        logger.info(
-            "Merging annotations for video %s from source project into destination project", video
+        _report_progress(
+            f"Merging annotations for video {video} from source project into destination project..."
         )
         destination_labels = VideoLabels.load(destination_document)
         destination_labels.merge(labels, strategy)
@@ -227,7 +241,9 @@ def merge_projects(destination: "Project", source: "Project", strategy: MergeStr
 
     # copy videos and poses that are unique to the source project into the destination project
     for video in videos_unique_to_source:
-        print(f"Copying unique video {video} from source project to destination project...")
+        _report_progress(
+            f"Copying unique video {video} from source project to destination project..."
+        )
         # Copy video file
         source_video_path = source.video_manager.video_path(video)
         destination_video_path = destination.project_paths.video_dir / source_video_path.name
@@ -240,7 +256,9 @@ def merge_projects(destination: "Project", source: "Project", strategy: MergeStr
 
     # add behaviors that are unique to the source project to the destination project
     for behavior in behaviors_unique_to_source:
-        print(f"Adding unique behavior {behavior} from source project to destination project...")
+        _report_progress(
+            f"Adding unique behavior {behavior} from source project to destination project..."
+        )
         destination.settings_manager.save_behavior(
             behavior, source.settings_manager.get_behavior(behavior)
         )

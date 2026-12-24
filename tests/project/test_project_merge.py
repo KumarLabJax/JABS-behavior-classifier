@@ -509,3 +509,35 @@ def test_merge_projects_merges_timeline_annotations_and_unknown_fields(
     assert by_id[src_only_id]["description"] == "src distinct id annotation"
     assert by_id[src_only_id]["author"] == "src_user"
     assert by_id[src_only_id]["qc_flag"] is True
+
+
+@pytest.mark.parametrize("pose_file", [USABLE_POSE, UNUSABLE_POSE], ids=["usable", "unusable"])
+@pytest.mark.parametrize(
+    ("dest_labeled", "expected"),
+    [
+        (False, "Adding annotations for video shared.avi"),
+        (True, "Merging annotations for video shared.avi"),
+    ],
+    ids=["adding", "merging"],
+)
+def test_merge_reports_annotation_progress_on_stdout(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pose_file: Path,
+    dest_labeled: bool,
+    expected: str,
+) -> None:
+    """Progress reaches the CLI user whether or not the pose file can be opened.
+
+    ``jabs-cli`` installs no logging handler, so a progress line logged at INFO
+    never reaches the user; both merge paths must report on stdout.
+    """
+    _write_labels(tmp_path / "src", "shared.avi", [(10, 20, True)])
+    if dest_labeled:
+        _write_labels(tmp_path / "dest", "shared.avi", [(30, 40, True)])
+    src = _real_project(tmp_path / "src", {"shared.avi": pose_file})
+    dest = _real_project(tmp_path / "dest", {"shared.avi": pose_file})
+
+    merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert expected in capsys.readouterr().out
