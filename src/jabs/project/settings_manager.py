@@ -1,7 +1,10 @@
 import copy
 import json
 import logging
+import os
+import socket
 import typing
+import uuid
 
 import jabs.feature_extraction as feature_extraction
 from jabs.core.constants import (
@@ -69,11 +72,16 @@ class SettingsManager:
 
         self._project_info["version"] = version_str()
 
-        # atomically save combined info to file
-        tmp = self._paths.project_file.with_suffix(".json.tmp")
-        with tmp.open("w") as f:
-            json.dump(self._project_info, f, indent=2, sort_keys=True)
-        tmp.replace(self._paths.project_file)
+        # atomically save combined info to file using a unique temp filename for NFS safety
+        target = self._paths.project_file
+        tmp = target.with_name(f"{target.name}.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            with tmp.open("w") as f:
+                json.dump(self._project_info, f, indent=2, sort_keys=True)
+            tmp.replace(target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     @property
     def project_settings(self) -> dict:
@@ -303,6 +311,32 @@ class SettingsManager:
             when the behavior has no postprocessing configured.
         """
         return self.get_behavior(behavior).get(POSTPROCESSING_KEY, [])
+
+    def multiclass_postprocessing_config(self, fallback_behavior: str | None = None) -> list[dict]:
+        """Get the shared prediction postprocessing stage configuration for multi-class mode.
+
+        Args:
+            fallback_behavior: Optional behavior key to check before falling back
+                to the first configured behavior or project defaults.
+
+        Returns:
+            Copy of the ordered stage configuration list, or ``[]`` when none is
+            configured.
+        """
+        candidates: list[str] = []
+        if fallback_behavior and fallback_behavior in self.behavior_names:
+            candidates.append(fallback_behavior)
+        for beh in self.behavior_names:
+            if beh not in candidates:
+                candidates.append(beh)
+
+        for beh in candidates:
+            cfg = self.get_behavior(beh).get(POSTPROCESSING_KEY)
+            if isinstance(cfg, list):
+                return copy.deepcopy(cfg)
+
+        default_cfg = self._project_info.get("defaults", {}).get(POSTPROCESSING_KEY, [])
+        return copy.deepcopy(default_cfg) if isinstance(default_cfg, list) else []
 
     def evaluate_postprocessing_in_cv(self, behavior: str) -> bool:
         """Return whether cross-validation should also report postprocessed metrics.

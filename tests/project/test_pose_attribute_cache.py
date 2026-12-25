@@ -268,3 +268,37 @@ def test_cached_load_matches_fresh_scan(tmp_path):
     assert cached.feature_manager.min_pose_version == fresh.feature_manager.min_pose_version
     assert cached.feature_manager.static_objects == fresh.feature_manager.static_objects
     assert cached.feature_manager.is_cm_unit == fresh.feature_manager.is_cm_unit
+
+
+def test_save_concurrent_threads_leaves_valid_json_and_zero_tmp_files(tmp_path):
+    """Concurrent pose_attribute_cache.save calls never corrupt JSON or leave .tmp files."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache_path = tmp_path / "pose_attribute_cache.json"
+
+    def _save(idx: int) -> None:
+        pose_attribute_cache.save(cache_path, {f"v{idx}.avi": {"identity_count": idx + 1}})
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        list(ex.map(_save, range(12)))
+
+    loaded = pose_attribute_cache.load(cache_path)
+    assert isinstance(loaded, dict) and len(loaded) == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_save_cleans_up_tmp_on_replace_oserror(tmp_path, monkeypatch):
+    """Failed atomic rename cleans up temporary JSON files without crashing."""
+    cache_path = tmp_path / "pose_attribute_cache.json"
+    orig_replace = Path.replace
+
+    def _fail_tmp_replace(self: Path, target: Path) -> Path:
+        if self.name.endswith(".tmp"):
+            raise OSError("disk error")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _fail_tmp_replace)
+    pose_attribute_cache.save(cache_path, {"v1.avi": {"identity_count": 1}})
+
+    assert not cache_path.exists()
+    assert list(tmp_path.glob("*.tmp")) == []

@@ -197,7 +197,8 @@ class MultiClassClassifier(BaseClassifier):
             )
 
         combined = classifier_utils.combine_data(data["per_frame"], data["window"])
-        features = combined[include_mask].reset_index(drop=True)
+        features = combined[include_mask]
+        features = features.reset_index(drop=True)
 
         if "feature_names" in data:
             self._feature_names = data["feature_names"]

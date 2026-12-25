@@ -318,3 +318,65 @@ def test_get_points_per_lixit_without_a_lixit(tmpdir_with_pose_files) -> None:
     """A pose file with no lixit static object reports zero keypoints."""
     pose_path = tmpdir_with_pose_files / "sample_pose_est_v5.h5"
     assert jabs.pose_estimation.get_points_per_lixit(pose_path) == 0
+
+
+def test_v6_segmentation_is_loaded_lazily() -> None:
+    """PoseEstimationV6 reports has_segmentation in __init__ without reading seg_data."""
+    pose = jabs.pose_estimation.open_pose_file(
+        Path(__file__).parent.parent / "data" / "sample_pose_est_v6.h5"
+    )
+    assert pose.has_segmentation is True
+    assert pose._seg_loaded is False
+
+    seg0 = pose.get_segmentation_data(0)
+    assert pose._seg_loaded is True
+    assert seg0 is not None
+    assert pose.has_segmentation is True
+
+
+def test_v6_without_seg_data_reports_false_without_loading(tmp_path: Path) -> None:
+    """PoseEstimationV6 without seg_data skips seg loading and handles on-demand access cleanly."""
+    pose_path = tmp_path / "no_seg_pose_est_v6.h5"
+    shutil.copy(Path(__file__).parent.parent / "data" / "sample_pose_est_v6.h5", pose_path)
+    with h5py.File(pose_path, "r+") as pose_h5:
+        del pose_h5["poseest/seg_data"]
+
+    pose = jabs.pose_estimation.open_pose_file(pose_path)
+    assert pose.has_segmentation is False
+    assert pose._seg_loaded is False
+    assert pose.get_segmentation_data(0) is None
+    assert pose.get_segmentation_data_per_frame(0, 0) is None
+    assert pose._seg_loaded is True
+
+
+def test_v8_atomic_bbox_cache_roundtrip_and_zero_tmp_files(tmp_path: Path) -> None:
+    """PoseEstimationV8 writes atomic pose + bbox caches and reloads without .tmp leftovers."""
+    src_v6 = Path(__file__).parent.parent / "data" / "sample_pose_est_v6.h5"
+
+    no_bbox_v8 = tmp_path / "nobbox_pose_est_v8.h5"
+    shutil.copy(src_v6, no_bbox_v8)
+    cache_empty = tmp_path / "cache_empty"
+    p_empty = jabs.pose_estimation.open_pose_file(no_bbox_v8, cache_dir=cache_empty)
+    assert p_empty.has_bounding_boxes is False
+    assert (cache_empty / "nobbox_pose_est_v8_cache.h5").is_file()
+    assert list(cache_empty.glob("*.tmp")) == []
+    p_empty_cached = jabs.pose_estimation.open_pose_file(no_bbox_v8, cache_dir=cache_empty)
+    assert p_empty_cached.has_bounding_boxes is False
+
+    with_bbox_v8 = tmp_path / "withbbox_pose_est_v8.h5"
+    shutil.copy(src_v6, with_bbox_v8)
+    with h5py.File(with_bbox_v8, "r+") as f:
+        n_frames, max_inst = f["poseest/id_mask"].shape
+        bbox_arr = np.ones((n_frames, max_inst, 2, 2), dtype=np.float32) * 12.5
+        ds = f["poseest"].create_dataset("bbox", data=bbox_arr)
+        ds.attrs["bboxes_generated"] = True
+
+    cache_bbox = tmp_path / "cache_bbox"
+    p_bbox = jabs.pose_estimation.open_pose_file(with_bbox_v8, cache_dir=cache_bbox)
+    assert p_bbox.has_bounding_boxes is True
+    assert (cache_bbox / "withbbox_pose_est_v8_cache.h5").is_file()
+    assert list(cache_bbox.glob("*.tmp")) == []
+
+    p_bbox_cached = jabs.pose_estimation.open_pose_file(with_bbox_v8, cache_dir=cache_bbox)
+    assert p_bbox_cached.has_bounding_boxes is True
+    np.testing.assert_array_equal(p_bbox_cached.get_bounding_boxes(0), p_bbox.get_bounding_boxes(0))

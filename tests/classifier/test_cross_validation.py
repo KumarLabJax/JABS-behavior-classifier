@@ -217,6 +217,30 @@ def test_multiclass_cv_reuses_classifier_settings_without_resetting() -> None:
     assert classifier.train_settings == [{"window_size": 123, "balance_labels": True}]
 
 
+def test_build_multiclass_cv_result_excludes_absent_classes_from_macro_f1() -> None:
+    """Macro F1 averages only over classes present in test_labels so absent classes do not zero it out."""
+    # 3 classes ["None", "Walk", "Run"], but held-out fold only has classes 0 ("None") and 1 ("Walk").
+    # One frame of class 0 is mispredicted as class 2 ("Run", which has 0 ground-truth support).
+    data = {"test_labels": np.array([0, 0, 0, 1, 1, 1], dtype=np.int8)}
+    predictions = np.array([0, 0, 2, 1, 1, 1], dtype=np.int8)
+    result = cross_validation._build_multiclass_cv_result(
+        iteration=1,
+        test_label="video_a.mp4 [0]",
+        accuracy=5 / 6,
+        confusion=np.zeros((2, 2), dtype=int),
+        top_features=[],
+        data=data,
+        predictions=predictions,
+        class_names=["None", "Walk", "Run"],
+    )
+
+    # Full confusion matrix has shape (3, 3) for all 3 classes
+    assert result.confusion_matrix.shape == (3, 3)
+    # Class 0 F1 = 4/5 = 0.8; Class 1 F1 = 1.0; Class 2 has support=0 and is excluded from macro average
+    assert result.f1_macro == pytest.approx(0.9)
+
+
+
 class _BinaryCVClassifier:
     """Minimal binary test double yielding a single valid LOGO split."""
 

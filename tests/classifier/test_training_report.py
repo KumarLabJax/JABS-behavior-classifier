@@ -309,8 +309,12 @@ class TestMulticlassReport:
         )
 
         report = generate_markdown_report(training_data)
+        assert "# Training Report: Multi-Class (Walk, Run)" in report
+        assert "- **Behaviors:** Walk, Run" in report
+        assert "- **Classes:** None, Walk, Run" in report
         assert "Mean F1 Score (Macro)" in report
         assert "Mean F1 Score (Micro)" in report
+        assert "### Per-Class Performance Summary" in report
         assert "Precision (Macro)" in report
         assert "F1 Score (Micro)" in report
         assert "**None frames:** 100" in report

@@ -12,6 +12,8 @@ from enum import Enum, auto
 
 import numpy as np
 
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import ClassifierMode
 from jabs.project import Project, TrackLabels
 
 logger = logging.getLogger(__name__)
@@ -73,10 +75,21 @@ class SearchHit:
     end_frame: int
 
 
+@dataclass(frozen=True)
+class CustomBoutListSearchQuery(BehaviorSearchQuery):
+    """Query backed by an explicit, pre-ranked list of `SearchHit` bouts (e.g. from Label Explorer)."""
+
+    hits: tuple[SearchHit, ...] = ()
+    description: str = "Label Explorer Review Queue"
+    preserve_rank_order: bool = True
+
+
 def search_behaviors(
     project: Project | None, search_query: BehaviorSearchQuery
 ) -> list[SearchHit]:
     """Perform the search based on the current query and project."""
+    if isinstance(search_query, CustomBoutListSearchQuery) and search_query.preserve_rank_order:
+        return list(search_query.hits)
     return _sorted_search_results(list(_search_behaviors_gen(project, search_query)))
 
 
@@ -95,6 +108,10 @@ def _search_behaviors_gen(
             if label_query.positive or label_query.negative:
                 video_manager = project.video_manager
                 sorted_videos = sorted(video_manager.videos)
+                is_multiclass = (
+                    getattr(project.settings_manager, "classifier_mode", ClassifierMode.BINARY)
+                    == ClassifierMode.MULTICLASS
+                )
 
                 for video in sorted_videos:
                     anno_dict = video_manager.load_annotations(video)
@@ -107,13 +124,18 @@ def _search_behaviors_gen(
                         for identity, identified_labels in labels.items():
                             for behavior, blocks in identified_labels.items():
                                 for block in blocks:
-                                    block_matches_query = (
-                                        behavior == label_query.behavior_label
-                                        or label_query.behavior_label is None
-                                    ) and (
-                                        (label_query.positive and block["present"])
-                                        or (label_query.negative and not block["present"])
-                                    )
+                                    if is_multiclass and behavior == MULTICLASS_NONE_BEHAVIOR:
+                                        block_matches_query = bool(
+                                            label_query.negative and block["present"]
+                                        )
+                                    else:
+                                        block_matches_query = (
+                                            behavior == label_query.behavior_label
+                                            or label_query.behavior_label is None
+                                        ) and (
+                                            (label_query.positive and block["present"])
+                                            or (label_query.negative and not block["present"])
+                                        )
                                     if block_matches_query:
                                         yield SearchHit(
                                             file=video,
@@ -133,7 +155,66 @@ def _search_behaviors_gen(
 
             video_manager = project.video_manager
             sorted_videos = sorted(video_manager.videos)
+            is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
             for video in sorted_videos:
+                if is_multiclass:
+                    mc_preds, mc_probs, _, class_names = (
+                        project.prediction_manager.load_multiclass_predictions(video)
+                    )
+                    if not class_names:
+                        continue
+                    for behavior in behaviors:
+                        if behavior not in class_names:
+                            continue
+                        class_idx = class_names.index(behavior)
+                        for aid, animal_mc_probs in mc_probs.items():
+                            if animal_mc_probs is None or animal_mc_probs.size == 0:
+                                continue
+                            animal_mc_preds = mc_preds.get(aid)
+                            if (
+                                animal_mc_preds is None
+                                or animal_mc_probs.ndim != 2
+                                or animal_mc_preds.shape[0] != animal_mc_probs.shape[0]
+                                or class_idx >= animal_mc_probs.shape[1]
+                            ):
+                                continue
+                            binary_preds = np.full(
+                                animal_mc_preds.shape[0],
+                                TrackLabels.Label.NONE.value,
+                                dtype=np.int8,
+                            )
+                            valid_mask = animal_mc_preds >= 0
+                            binary_preds[valid_mask] = TrackLabels.Label.NOT_BEHAVIOR.value
+                            binary_preds[animal_mc_preds == class_idx] = (
+                                TrackLabels.Label.BEHAVIOR.value
+                            )
+                            binary_probs = animal_mc_probs[:, class_idx].astype(float).copy()
+                            not_beh_mask = binary_preds == TrackLabels.Label.NOT_BEHAVIOR.value
+                            binary_probs[not_beh_mask] = 1.0 - binary_probs[not_beh_mask]
+
+                            for start, end in _gen_contig_true_intervals(
+                                pred_query, binary_preds, binary_probs
+                            ):
+                                interval_length = end - start + 1
+                                if (
+                                    pred_query.min_contiguous_frames is not None
+                                    and interval_length < pred_query.min_contiguous_frames
+                                ):
+                                    continue
+                                if (
+                                    pred_query.max_contiguous_frames is not None
+                                    and interval_length > pred_query.max_contiguous_frames
+                                ):
+                                    continue
+                                yield SearchHit(
+                                    file=video,
+                                    identity=str(aid),
+                                    behavior=behavior,
+                                    start_frame=start,
+                                    end_frame=end,
+                                )
+                    continue
+
                 for behavior in behaviors:
                     # Load predictions for the video and behavior
                     preds, probs, _ = project.prediction_manager.load_predictions(video, behavior)
@@ -232,6 +313,9 @@ def _search_behaviors_gen(
                             start_frame=start,
                             end_frame=end,
                         )
+
+        case CustomBoutListSearchQuery() as custom_query:
+            yield from custom_query.hits
 
         case _:
             raise ValueError("Unknown query type or unsupported search.")

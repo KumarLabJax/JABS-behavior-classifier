@@ -393,3 +393,114 @@ def test_status_callback_before_the_task_exists_is_a_no_op() -> None:
     callback("early message")
 
     assert progress.tasks == []
+
+
+def test_n_jobs_option_forwarded_as_keyword(tmp_path: Path, run_cv_spy: mock.Mock) -> None:
+    """``-j`` / ``--n-jobs`` is forwarded as a keyword argument without shifting args."""
+    result = _invoke(tmp_path, "-j", "16")
+
+    assert result.exit_code == 0, result.output
+    assert run_cv_spy.call_args.args[1] == "Walk"
+    assert run_cv_spy.call_args.kwargs["n_jobs"] == 16
+
+
+def test_run_cross_validation_loads_features_once_and_filters_excluded_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_cross_validation calls get_labeled_features once and excludes test-only groups from final fit."""
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    import jabs.scripts.cli.cross_validation as cv_cli
+    from jabs.core.enums import ClassifierType, ProjectDistanceUnit
+
+    rng = np.random.default_rng(11)
+    labels = np.array([0, 1] * 30, dtype=np.int8)
+    groups = np.repeat(np.array([0, 1, 2], dtype=np.int64), 20)
+    per_frame = pd.DataFrame({"f1": rng.normal(size=60) + labels * 2.0})
+    window = pd.DataFrame({"w1": rng.normal(size=60) + labels * 2.0})
+    features_payload = {
+        "per_frame": per_frame,
+        "window": window,
+        "labels": labels,
+        "groups": groups,
+        "excluded_groups": {2},
+    }
+    group_mapping = {
+        0: {"video": "v0.mp4", "identity": 0},
+        1: {"video": "v1.mp4", "identity": 0},
+        2: {"video": "v2.mp4", "identity": 0},
+    }
+
+    fake_project = mock.MagicMock()
+    fake_project.settings_manager = SimpleNamespace(
+        classifier_mode="binary",
+        behavior_names=["Walk"],
+        get_behavior=lambda _b: {"window_size": 2, "balance_labels": False, "symmetric_behavior": False},
+        evaluate_postprocessing_in_cv=lambda _b: False,
+        postprocessing_config=lambda _b: [],
+        cv_grouping_strategy=CrossValidationGroupingStrategy.INDIVIDUAL,
+        cv_grouping_regex=None,
+    )
+    fake_project.feature_manager = SimpleNamespace(distance_unit=ProjectDistanceUnit.CM)
+    fake_project.annotation_dir = tmp_path / "annotations"
+    fake_project.get_labeled_features.return_value = (features_payload, group_mapping)
+    fake_project.counts.return_value = {"v0.mp4": {0: {"unfragmented_bout_counts": (2, 2)}}}
+
+    train_row_counts: list[int] = []
+    real_classifier = cv_cli.Classifier
+    created_classifiers: list[object] = []
+
+    def _make_classifier(*args, **kwargs):
+        clf = real_classifier(*args, **kwargs)
+        orig_train = clf.train
+
+        def _wrapped_train(data, *a, **kw):
+            train_row_counts.append(len(data["training_labels"]))
+            return orig_train(data, *a, **kw)
+
+        clf.train = _wrapped_train  # type: ignore[method-assign]
+        created_classifiers.append(clf)
+        return clf
+
+    class _FakePool:
+        def __init__(self, max_workers=None, **_kw):
+            self.max_workers = max_workers
+            self.shutdown_calls = 0
+
+        def shutdown(self, wait=True, cancel_futures=False):
+            self.shutdown_calls += 1
+
+    fake_pools: list[_FakePool] = []
+
+    def _make_pool(*args, **kwargs):
+        p = _FakePool(*args, **kwargs)
+        fake_pools.append(p)
+        return p
+
+    fake_project_cls = mock.MagicMock(return_value=fake_project)
+    fake_project_cls.is_valid_project_directory.return_value = True
+
+    monkeypatch.setattr(cv_cli, "ProcessPoolManager", _make_pool)
+    monkeypatch.setattr(cv_cli, "Project", fake_project_cls)
+    monkeypatch.setattr(cv_cli, "Classifier", _make_classifier)
+
+    report_path = tmp_path / "walk_report.md"
+    cv_cli.run_cross_validation(
+        project_dir=tmp_path,
+        behavior="Walk",
+        classifier_type=ClassifierType.RANDOM_FOREST,
+        grouping_strategy=CrossValidationGroupingStrategy.INDIVIDUAL,
+        k=2,
+        report_file=report_path,
+        evaluate_postprocessing=False,
+        n_jobs=8,
+    )
+
+    fake_project.get_labeled_features.assert_called_once()
+    assert report_path.is_file()
+    assert fake_pools and fake_pools[0].shutdown_calls == 1
+    assert created_classifiers and created_classifiers[0]._n_jobs == 8
+    # Final train drops excluded group 2 (20 rows), leaving 40 rows.
+    assert train_row_counts[-1] == 40

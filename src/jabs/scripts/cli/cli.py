@@ -29,6 +29,15 @@ from .cross_validation import run_cross_validation
 from .evaluate import evaluate_command
 from .export_video import export_video_command
 from .link_nwb_video import link_nwb_video_command
+from .llm_commands import (
+    config_command,
+    explore_labels_command,
+    labels_command,
+    predict_command,
+    search_command,
+    status_command,
+    train_command,
+)
 from .merge_projects import merge_projects_command
 from .postprocessing import apply_postprocessing_command
 from .sample_frames import sample_frames_command
@@ -65,6 +74,13 @@ cli.add_command(sample_pose_intervals_command)
 cli.add_command(sample_frames_command)
 cli.add_command(export_video_command)
 cli.add_command(link_nwb_video_command)
+cli.add_command(status_command)
+cli.add_command(config_command)
+cli.add_command(labels_command)
+cli.add_command(train_command)
+cli.add_command(predict_command)
+cli.add_command(search_command)
+cli.add_command(explore_labels_command)
 
 
 @cli.command(name="export-training")
@@ -376,6 +392,15 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
     "Defaults to the behavior's saved project setting.",
 )
 @click.option(
+    "-j",
+    "--n-jobs",
+    "n_jobs",
+    type=int,
+    default=-1,
+    show_default=True,
+    help="Number of parallel worker threads/processes (-1 for all available cores).",
+)
+@click.option(
     "--mlflow",
     "mlflow_env",
     is_flag=False,
@@ -434,6 +459,7 @@ def cross_validation(
     classifier: str,
     report_file: Path | None,
     evaluate_postprocessing: bool | None,
+    n_jobs: int,
     mlflow_env: str | None,
     mlflow_experiment: str | None,
     mlflow_tags: tuple[str, ...],
@@ -497,6 +523,7 @@ def cross_validation(
             report_file,
             grouping_regex=grouping_pattern,
             evaluate_postprocessing=evaluate_postprocessing,
+            n_jobs=n_jobs,
             mlflow_enabled=mlflow_enabled,
             mlflow_env_file=mlflow_env_file,
             mlflow_experiment=mlflow_experiment,

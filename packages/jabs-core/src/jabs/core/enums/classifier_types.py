@@ -7,3 +7,6 @@ class ClassifierType(str, Enum):
     RANDOM_FOREST = "Random Forest"
     CATBOOST = "CatBoost"
     XGBOOST = "XGBoost"
+    LIGHT_GBM = "LightGBM"
+    HIST_GRADIENT_BOOSTING = "HistGradientBoosting"
+    CALIBRATED_ENSEMBLE = "Calibrated Ensemble"

@@ -1,7 +1,9 @@
 """Cross-validation utilities for JABS classifier training."""
 
 import logging
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import numpy as np
@@ -12,6 +14,8 @@ from sklearn.metrics import precision_recall_fscore_support
 
 from jabs.behavior.postprocessing import PostprocessingPipeline
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import ClassifierType
+from jabs.core.utils.process_pool_manager import resolve_worker_count
 from jabs.project.track_labels import TrackLabels
 
 from . import classifier_utils
@@ -230,11 +234,20 @@ def _build_multiclass_cv_result(
 ) -> MultiClassCVResult:
     """Construct a multi-class CV iteration result from prediction outputs."""
     class_idx = np.arange(len(class_names))
+    full_confusion = sk_confusion_matrix(data["test_labels"], predictions, labels=class_idx)
     precision, recall, f1, support = precision_recall_fscore_support(
         data["test_labels"], predictions, labels=class_idx, zero_division=0
     )
+    # Macro-average only over classes that have ground-truth support in this
+    # held-out test group so that a single-animal fold missing one or more
+    # behaviors is not penalized with 0.0 F1 for absent classes.
+    present_labels = np.unique(data["test_labels"])
     precision_macro, recall_macro, f1_macro, _ = precision_recall_fscore_support(
-        data["test_labels"], predictions, average="macro", zero_division=0
+        data["test_labels"],
+        predictions,
+        labels=present_labels if len(present_labels) > 0 else None,
+        average="macro",
+        zero_division=0,
     )
     precision_micro, recall_micro, f1_micro, _ = precision_recall_fscore_support(
         data["test_labels"], predictions, average="micro", zero_division=0
@@ -253,7 +266,7 @@ def _build_multiclass_cv_result(
         iteration=iteration,
         test_label=test_label,
         accuracy=accuracy,
-        confusion_matrix=confusion,
+        confusion_matrix=full_confusion,
         top_features=top_features,
         class_names=class_names,
         class_support=[int(x) for x in support],
@@ -513,6 +526,166 @@ def run_leave_one_group_out_cv(
         if evaluate_postprocessing
         else None
     )
+
+    total_threads = (
+        resolve_worker_count(getattr(classifier, "_n_jobs", 1))
+        if hasattr(classifier, "_n_jobs")
+        else 1
+    )
+    can_parallel_folds = (
+        type(classifier).__name__ in ("Classifier", "MultiClassClassifier")
+        and hasattr(classifier, "_classifier_type")
+        and hasattr(classifier, "_n_jobs")
+        and classifier._n_jobs != 1
+        and k >= 2
+        and total_threads >= 8
+    )
+
+    if can_parallel_folds:
+        from .classifier import Classifier
+        from .multi_class_classifier import MultiClassClassifier
+
+        fold_workers = min(int(k), max(2, min(8, total_threads // 6)))
+        threads_per_fold = max(1, total_threads // fold_workers)
+
+        emit_status("Generating train/test splits")
+        x = classifier.combine_data(features["per_frame"], features["window"])
+        feature_names = x.columns.to_list()
+        label_threshold = getattr(classifier, "LABEL_THRESHOLD", classifier_utils.LABEL_THRESHOLD)
+        min_test_classes = 2 if is_multiclass else None
+
+        selected_splits: list[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], object]] = []
+        for idx_split, split_tuple in enumerate(
+            classifier_utils.iter_valid_logo_split_indices(
+                len(x),
+                labels,
+                features["groups"],
+                label_threshold=label_threshold,
+                min_test_classes=min_test_classes,
+                excluded_groups=excluded_groups,
+            )
+        ):
+            if idx_split + 1 > k:
+                break
+            selected_splits.append(split_tuple)
+
+        if not is_multiclass:
+            assert isinstance(classifier, Classifier)
+            classifier.behavior_name = behavior
+            classifier.set_project_settings(project, behavior)
+            binary_settings = dict(classifier.project_settings)
+        else:
+            binary_settings = {}
+            if multiclass_settings is None:
+                raise RuntimeError("Internal error: multiclass settings were not initialized")
+
+        cb_lock = threading.Lock()
+
+        def _locked_emit_status(msg: str) -> None:
+            with cb_lock:
+                emit_status(msg)
+
+        def _locked_terminate() -> None:
+            if terminate_callback:
+                with cb_lock:
+                    terminate_callback()
+
+        def _run_one_fold(
+            iteration: int,
+            train_idx: npt.NDArray[np.intp],
+            test_idx: npt.NDArray[np.intp],
+            test_group: object,
+        ) -> tuple[int, CrossValidationResult]:
+            _locked_terminate()
+            _locked_emit_status(f"cross validation iteration {iteration} of {k}")
+            data = {
+                "training_data": x.iloc[train_idx],
+                "training_labels": labels[train_idx],
+                "training_idx": train_idx,
+                "test_data": x.iloc[test_idx],
+                "test_labels": labels[test_idx],
+                "test_idx": test_idx,
+                "test_group": test_group,
+                "feature_names": feature_names,
+            }
+
+            if is_multiclass and class_names is not None:
+                assert isinstance(classifier, MultiClassClassifier)
+                fold_clf: Classifier | MultiClassClassifier = MultiClassClassifier(
+                    list(classifier.behavior_names),
+                    classifier_type=classifier._classifier_type,
+                    n_jobs=threads_per_fold,
+                )
+                fold_clf.set_dict_settings(dict(multiclass_settings))
+                _train_multiclass_fold(fold_clf, data, features, dict(multiclass_settings))
+            else:
+                fold_clf = Classifier(
+                    classifier=classifier._classifier_type,
+                    n_jobs=threads_per_fold,
+                )
+                fold_clf.behavior_name = behavior
+                fold_clf.set_dict_settings(dict(binary_settings))
+                fold_clf.train(data)
+
+            predictions = fold_clf.predict(data["test_data"])
+            fold_labels = data["test_labels"]
+            accuracy = classifier_utils.accuracy_score(fold_labels, predictions)
+            confusion = classifier_utils.confusion_matrix(fold_labels, predictions)
+            top_features = fold_clf.get_feature_importance(limit=10)
+            test_label = _test_label_from_group(group_mapping[test_group])
+
+            if is_multiclass and class_names is not None:
+                res: CrossValidationResult = _build_multiclass_cv_result(
+                    iteration,
+                    test_label,
+                    accuracy,
+                    confusion,
+                    top_features,
+                    data,
+                    predictions,
+                    class_names,
+                )
+                del data
+            else:
+                binary_result = _build_binary_cv_result(
+                    iteration,
+                    test_label,
+                    accuracy,
+                    confusion,
+                    top_features,
+                    data,
+                    predictions,
+                )
+                del data
+                if postprocessing_context is not None:
+                    binary_result.postprocessed = _evaluate_fold_postprocessing(
+                        classifier=fold_clf,
+                        project=project,
+                        behavior=behavior,
+                        group_info=group_mapping[test_group],
+                        context=postprocessing_context,
+                        fold_labels=fold_labels,
+                        fold_predictions=predictions,
+                        emit_status=_locked_emit_status,
+                        terminate_callback=_locked_terminate if terminate_callback else None,
+                    )
+                res = binary_result
+
+            with cb_lock:
+                emit_progress()
+            return iteration, res
+
+        results_by_iter: dict[int, CrossValidationResult] = {}
+        with ThreadPoolExecutor(max_workers=fold_workers) as fold_pool:
+            futures = [
+                fold_pool.submit(_run_one_fold, idx + 1, tr_i, te_i, tg)
+                for idx, (tr_i, te_i, tg) in enumerate(selected_splits)
+            ]
+            for fut in as_completed(futures):
+                it, res = fut.result()
+                results_by_iter[it] = res
+
+        return [results_by_iter[it] for it in sorted(results_by_iter)]
 
     emit_status("Generating train/test splits")
     data_generator = classifier.leave_one_group_out(

@@ -1076,6 +1076,9 @@ class Project:
         path = self._paths.classifier_dir / f"{safe_behavior}.pickle"
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+        if self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
+            with contextlib.suppress(FileNotFoundError):
+                self._classifier_path().unlink()
 
         # archive labels and unfragmented_labels
         archived_labels: dict[str, dict] = {}
@@ -1418,6 +1421,10 @@ class Project:
         for video in videos:
             if should_terminate_callable:
                 should_terminate_callable()
+            if not self._annotation_store.has_document(video):
+                if progress_callable:
+                    progress_callable()
+                continue
             job: BinaryFeatureLoadJobSpec = {
                 **self._build_feature_load_job_base(video, behavior_settings),
                 "behavior_name": behavior,
@@ -1513,7 +1520,13 @@ class Project:
         """
         behavior_names = list(self.settings_manager.behavior_names)
         if behavior_settings is None:
-            behavior_settings = self.get_project_defaults()
+            defaults = self.get_project_defaults()
+            if behavior_names and hasattr(self.settings_manager, "get_behavior"):
+                candidate = self.settings_manager.get_behavior(behavior_names[0])
+                if isinstance(candidate, dict) and candidate:
+                    behavior_settings = {**defaults, **candidate}
+            if behavior_settings is None:
+                behavior_settings = defaults
         videos = list(self._video_manager.videos)
         if grouping_strategy is None:
             grouping_strategy = self.settings_manager.cv_grouping_strategy
@@ -1533,6 +1546,10 @@ class Project:
         for video in videos:
             if should_terminate_callable:
                 should_terminate_callable()
+            if not self._annotation_store.has_document(video):
+                if progress_callable:
+                    progress_callable()
+                continue
             job: MulticlassFeatureLoadJobSpec = {
                 **self._build_feature_load_job_base(video, behavior_settings),
                 "behavior_names": behavior_names,

@@ -499,3 +499,52 @@ def test_timeline_annotation_search_query_none():
     project = _make_project(videos=["video1"])
     hits = list(_search_behaviors_gen(project, None))
     assert hits == []
+
+
+def test_multiclass_prediction_search_positive_and_probability_range():
+    """Multi-class prediction search loads multiclass predictions and matches class index."""
+    from jabs.core.enums import ClassifierMode
+
+    project = _make_project(
+        videos=["video1"],
+        project_settings={"behavior": {"Walk": {}, "Run": {}}},
+    )
+    project.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    # class_names = ["None", "Walk", "Run"]: frames 0-1 Walk (class 1), frame 2 None (0), frames 3-4 Run (class 2)
+    mc_preds = {0: np.array([1, 1, 0, 2, 2], dtype=np.int8)}
+    mc_probs = {
+        0: np.array(
+            [
+                [0.05, 0.90, 0.05],
+                [0.10, 0.80, 0.10],
+                [0.85, 0.10, 0.05],
+                [0.05, 0.10, 0.85],
+                [0.02, 0.03, 0.95],
+            ],
+            dtype=np.float32,
+        )
+    }
+    project.prediction_manager.load_multiclass_predictions.return_value = (
+        mc_preds,
+        mc_probs,
+        {},
+        ["None", "Walk", "Run"],
+    )
+
+    query_walk = PredictionBehaviorSearchQuery(
+        search_kind=PredictionSearchKind.POSITIVE_PREDICTION,
+        behavior_label="Walk",
+    )
+    assert list(_search_behaviors_gen(project, query_walk)) == [
+        SearchHit(file="video1", identity="0", behavior="Walk", start_frame=0, end_frame=1)
+    ]
+
+    query_run_prob = PredictionBehaviorSearchQuery(
+        search_kind=PredictionSearchKind.PROBABILITY_RANGE,
+        behavior_label="Run",
+        prob_greater_value=0.80,
+    )
+    assert list(_search_behaviors_gen(project, query_run_prob)) == [
+        SearchHit(file="video1", identity="0", behavior="Run", start_frame=3, end_frame=4)
+    ]
+

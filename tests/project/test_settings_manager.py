@@ -368,3 +368,47 @@ def test_evaluate_postprocessing_in_cv(mock_project, stored: dict, expected: boo
     settings_manager = SettingsManager(mock_project.project_paths)
 
     assert settings_manager.evaluate_postprocessing_in_cv("Walking") is expected
+
+
+def test_save_project_file_concurrent_threads_and_no_leftover_tmp(mock_project):
+    """Concurrent save_project_file calls never corrupt JSON or leave .tmp files."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    project_file = mock_project.project_paths.project_file
+    with project_file.open("w") as f:
+        json.dump({"behavior": {}}, f)
+
+    def _save(idx: int) -> None:
+        sm = SettingsManager(mock_project.project_paths)
+        sm.save_behavior(f"Beh_{idx}", {"window_size": idx + 1})
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        list(ex.map(_save, range(12)))
+
+    loaded = json.loads(project_file.read_text(encoding="utf-8"))
+    assert "behavior" in loaded and len(loaded["behavior"]) >= 1
+    assert list(project_file.parent.glob("*.tmp")) == []
+
+
+def test_save_project_file_cleans_up_tmp_on_replace_failure(mock_project, monkeypatch):
+    """Failed atomic rename cleans up the temporary file and leaves project.json intact."""
+    from pathlib import Path
+
+    project_file = mock_project.project_paths.project_file
+    initial = {"behavior": {"Walking": {"window_size": 5}}}
+    project_file.write_text(json.dumps(initial), encoding="utf-8")
+
+    orig_replace = Path.replace
+
+    def _fail_tmp_replace(self: Path, target: Path) -> Path:
+        if self.name.endswith(".tmp"):
+            raise OSError("simulated rename failure")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _fail_tmp_replace)
+    sm = SettingsManager(mock_project.project_paths)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        sm.save_behavior("Walking", {"window_size": 10})
+
+    assert json.loads(project_file.read_text(encoding="utf-8")) == initial
+    assert list(project_file.parent.glob("*.tmp")) == []

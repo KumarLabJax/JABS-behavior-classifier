@@ -1,4 +1,6 @@
 import logging
+import os
+import uuid
 from pathlib import Path
 
 import h5py
@@ -235,40 +237,51 @@ class PoseEstimationV4(IdentityIndexedPoseMixin, PoseEstimation):
             None
         """
         cache_file_path = self._cache_file_path()
+        if cache_file_path is None:
+            return
 
-        with h5py.File(cache_file_path, "w") as cache_h5:
-            cache_h5.attrs["cache_file_version"] = self._CACHE_FILE_VERSION
-            cache_h5.attrs["source_pose_hash"] = self.hash
-            cache_h5.attrs["num_identities"] = self._num_identities
-            cache_h5.attrs["num_frames"] = self._num_frames
-            group = cache_h5.create_group("poseest")
-            if self._cm_per_pixel is not None:
-                group.attrs["cm_per_pixel"] = self._cm_per_pixel
+        cache_file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_file_path.with_name(
+            f"{cache_file_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            with h5py.File(tmp_path, "w") as cache_h5:
+                cache_h5.attrs["cache_file_version"] = self._CACHE_FILE_VERSION
+                cache_h5.attrs["source_pose_hash"] = self.hash
+                cache_h5.attrs["num_identities"] = self._num_identities
+                cache_h5.attrs["num_frames"] = self._num_frames
+                group = cache_h5.create_group("poseest")
+                if self._cm_per_pixel is not None:
+                    group.attrs["cm_per_pixel"] = self._cm_per_pixel
 
-            if self._num_identities > 0:
-                if self._external_identities:
-                    # Always store external identities as strings in the cache
-                    string_dt = h5py.string_dtype(encoding="utf-8")
+                if self._num_identities > 0:
+                    if self._external_identities:
+                        # Always store external identities as strings in the cache
+                        string_dt = h5py.string_dtype(encoding="utf-8")
+                        group.create_dataset(
+                            "external_identity_mapping",
+                            data=np.array(self._external_identities, dtype=object),
+                            dtype=string_dt,
+                        )
                     group.create_dataset(
-                        "external_identity_mapping",
-                        data=np.array(self._external_identities, dtype=object),
-                        dtype=string_dt,
+                        "points",
+                        data=self._points,
+                        compression=COMPRESSION,
+                        compression_opts=COMPRESSION_OPTS_DEFAULT,
                     )
-                group.create_dataset(
-                    "points",
-                    data=self._points,
-                    compression=COMPRESSION,
-                    compression_opts=COMPRESSION_OPTS_DEFAULT,
-                )
-                group.create_dataset(
-                    "point_mask",
-                    data=self._point_mask,
-                    compression=COMPRESSION,
-                    compression_opts=COMPRESSION_OPTS_DEFAULT,
-                )
-                group.create_dataset(
-                    "identity_mask",
-                    data=self._identity_mask,
-                    compression=COMPRESSION,
-                    compression_opts=COMPRESSION_OPTS_DEFAULT,
-                )
+                    group.create_dataset(
+                        "point_mask",
+                        data=self._point_mask,
+                        compression=COMPRESSION,
+                        compression_opts=COMPRESSION_OPTS_DEFAULT,
+                    )
+                    group.create_dataset(
+                        "identity_mask",
+                        data=self._identity_mask,
+                        compression=COMPRESSION,
+                        compression_opts=COMPRESSION_OPTS_DEFAULT,
+                    )
+            os.replace(tmp_path, cache_file_path)
+        except OSError as exc:
+            logger.debug("Skipping pose cache write for %s: %s", cache_file_path, exc)
+            tmp_path.unlink(missing_ok=True)

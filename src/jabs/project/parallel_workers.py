@@ -9,7 +9,7 @@ import logging
 import multiprocessing
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import h5py
 import numpy as np
@@ -223,6 +223,9 @@ def _load_video_labels(annotations_path: Path, pose_est: "PoseEstimation") -> Vi
     return VideoLabels.load(document, pose_est)
 
 
+_default_load_video_labels = _load_video_labels
+
+
 def _apply_macos_fork_lapack_workaround() -> None:
     """Avoid Accelerate LAPACK segfaults in forked children on macOS.
 
@@ -263,13 +266,24 @@ def _warn_on_frame_count_mismatch(
 
 def _open_pose_and_labels(
     job: _BaseFeatureLoadJobSpec,
-) -> "tuple[PoseEstimation, VideoLabels | None, float]":
+) -> "tuple[PoseEstimation | None, VideoLabels | None, float]":
     """Set up the macOS workaround and open pose + label resources for a job."""
+    document = None
+    if _load_video_labels is _default_load_video_labels:
+        document = read_document(job["annotations_path"])
+        if document is None:
+            return None, None, 0.0
     _apply_macos_fork_lapack_workaround()
     pose_est = open_pose_file(job["pose_path"], job["cache_dir"])
     fps, video_frame_count = get_fps_and_nframes(str(job["video_path"]))
     _warn_on_frame_count_mismatch(job["video"], video_frame_count, pose_est.num_frames)
-    labels_obj = _load_video_labels(job["annotations_path"], pose_est)
+    if _load_video_labels is _default_load_video_labels:
+        assert document is not None
+        labels_obj = VideoLabels.load(document, pose_est)
+    else:
+        labels_obj = _load_video_labels(job["annotations_path"], pose_est)
+        if labels_obj is None:
+            return None, None, 0.0
     return pose_est, labels_obj, fps
 
 
@@ -337,7 +351,7 @@ def collect_binary_labeled_features(job: BinaryFeatureLoadJobSpec) -> BinaryFeat
         group keys for the video.
     """
     pose_est, labels_obj, fps = _open_pose_and_labels(job)
-    if labels_obj is None:
+    if pose_est is None or labels_obj is None:
         return {"per_frame": [], "window": [], "labels": [], "group_keys": []}
 
     video = job["video"]
@@ -397,7 +411,7 @@ def collect_multiclass_labeled_features(
         per-identity group keys for the video.
     """
     pose_est, labels_obj, fps = _open_pose_and_labels(job)
-    if labels_obj is None:
+    if pose_est is None or labels_obj is None:
         return {"per_frame": [], "window": [], "labels_by_behavior": [], "group_keys": []}
 
     behavior_names = job["behavior_names"]
@@ -450,3 +464,60 @@ def collect_multiclass_labeled_features(
         "labels_by_behavior": labels_by_behavior_list,
         "group_keys": group_keys,
     }
+
+
+def collect_postprocessing_video_features(job: dict[str, Any]) -> dict[str, Any]:
+    """Load full-track features and ground-truth masks for one video's postprocessing eval.
+
+    Stateless and picklable for execution inside :class:`~jabs.core.utils.process_pool_manager.ProcessPoolManager`.
+    """
+    video: str = job["video"]
+    annotations_path: Path = job["annotations_path"]
+    document = read_document(annotations_path)
+    if document is None:
+        return {"video": video, "missing_annotations": True, "items": []}
+
+    _apply_macos_fork_lapack_workaround()
+    pose_est = open_pose_file(job["pose_path"], job["cache_dir"])
+    labels_obj = VideoLabels.load(document, pose_est)
+
+    behavior: str = job["behavior"]
+    feature_dir: Path = job["feature_dir"]
+    behavior_settings: dict[str, Any] = job["behavior_settings"]
+    window_size: int = int(job["window_size"])
+    cache_format = CacheFormat(job["cache_format"])
+
+    items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, pd.DataFrame | None]] = []
+    for identity in job["identities"]:
+        labels = labels_obj.get_track_labels(
+            str(identity), behavior
+        ).labels_masked_to_identity(pose_est.identity_mask(identity))
+        labeled = labels != TrackLabels.Label.NONE
+        if not labeled.any():
+            continue
+
+        features = fe.IdentityFeatures(
+            video,
+            identity,
+            feature_dir,
+            pose_est,
+            fps=pose_est.fps,
+            op_settings=behavior_settings,
+            cache_format=cache_format,
+        )
+        fv = features.get_features(window_size)
+        del features
+        per_frame_df = pd.DataFrame(fv["per_frame"])
+        window_df = pd.DataFrame(fv["window"])
+        data = pd.concat([per_frame_df, window_df], axis=1)
+        items.append(
+            (
+                int(identity),
+                labels,
+                labeled,
+                fv["frame_indexes"],
+                None if data.shape[0] == 0 else data,
+            )
+        )
+
+    return {"video": video, "missing_annotations": False, "items": items}

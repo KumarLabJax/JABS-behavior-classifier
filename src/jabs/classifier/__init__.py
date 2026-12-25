@@ -16,6 +16,12 @@ from .cv_postprocessing import (
     enabled_stage_configs,
     evaluate_group_with_postprocessing,
 )
+from .factories import (
+    CalibratedEnsembleClassifier,
+    JabsHistGradientBoostingWrapper,
+    JabsLightGBMWrapper,
+    choose_auto_calibration_method,
+)
 from .inference import IdentityPrediction, predict_identity
 from .mlflow_logging import (
     MlflowLoggingError,
@@ -39,16 +45,20 @@ from .training_report import (
 __all__ = [
     "NO_VALID_SPLITS_WARNING",
     "BinaryCVResult",
+    "CalibratedEnsembleClassifier",
     "Classifier",
     "ClassifierProtocol",
     "CrossValidationResult",
     "FoldPostprocessingEvaluation",
     "IdentityPrediction",
+    "JabsHistGradientBoostingWrapper",
+    "JabsLightGBMWrapper",
     "MlflowLoggingError",
     "MultiClassCVResult",
     "MultiClassClassifier",
     "PostprocessedMetrics",
     "TrainingReportData",
+    "choose_auto_calibration_method",
     "enabled_stage_configs",
     "evaluate_group_with_postprocessing",
     "generate_markdown_report",

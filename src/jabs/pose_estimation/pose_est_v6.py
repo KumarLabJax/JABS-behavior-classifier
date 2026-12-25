@@ -1,4 +1,5 @@
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -35,43 +36,61 @@ class PoseEstimationV6(PoseEstimationV5):
     def __init__(self, file_path: Path, cache_dir: Path | None = None, fps: int = 30):
         super().__init__(file_path, cache_dir, fps)
 
-        # v6 properties
-        # Image segmentation data read from pose v6 files.
-        self._segmentation_dict: dict[str, np.ndarray | None] = {
+        # v6 properties: segmentation arrays can be gigabytes for long videos, so inspect
+        # presence lazily in __init__ and defer reading/sorting until accessed.
+        self._seg_lock = threading.Lock()
+        self._seg_loaded = False
+        self._seg_dict_store: dict[str, np.ndarray | None] = {
             "instance_seg_id": None,
             "longterm_seg_id": None,
             "seg_external_flag": None,
             "seg_data": None,
         }
-
-        # open the hdf5 pose file and extract segmentation data, this is not cached
-        logger.debug("Opening v6 pose file for segmentation data: %s", self._path)
         with h5py.File(self._path, "r") as pose_h5:
-            available_keys = set(pose_h5["poseest"].keys()) & set(self._segmentation_dict.keys())
-            logger.debug("Segmentation keys found in file: %s", sorted(available_keys))
-            for seg_key in available_keys:
-                self._segmentation_dict[seg_key] = pose_h5[f"poseest/{seg_key}"][:]
-                logger.debug(
-                    "Loaded %s: shape=%s dtype=%s",
-                    seg_key,
-                    self._segmentation_dict[seg_key].shape,
-                    self._segmentation_dict[seg_key].dtype,
-                )
-            # transpose seg_data similar to the way the points are transposed.
+            self._has_segmentation = bool(
+                "poseest" in pose_h5 and "seg_data" in pose_h5["poseest"]
+            )
 
-        # sort the segmentation data
-        if self._segmentation_dict["seg_data"] is not None:
-            logger.debug("Sorting seg_data...")
-            self._segmentation_dict["seg_data"] = self._segmentation_sort(
-                self._segmentation_dict["seg_data"],
-                self._segmentation_dict["longterm_seg_id"],
-            )
-        if self._segmentation_dict["seg_external_flag"] is not None:
-            logger.debug("Sorting seg_external_flag...")
-            self._segmentation_dict["seg_external_flag"] = self._segmentation_sort(
-                self._segmentation_dict["seg_external_flag"],
-                self._segmentation_dict["longterm_seg_id"],
-            )
+    def _ensure_segmentation_loaded(self) -> dict[str, np.ndarray | None]:
+        """Lazily load and sort segmentation data from the source pose HDF5 file."""
+        if self._seg_loaded:
+            return self._seg_dict_store
+        with self._seg_lock:
+            if self._seg_loaded:
+                return self._seg_dict_store
+            logger.debug("Opening v6 pose file for segmentation data: %s", self._path)
+            with h5py.File(self._path, "r") as pose_h5:
+                available_keys = set(pose_h5["poseest"].keys()) & set(self._seg_dict_store.keys())
+                logger.debug("Segmentation keys found in file: %s", sorted(available_keys))
+                for seg_key in available_keys:
+                    self._seg_dict_store[seg_key] = pose_h5[f"poseest/{seg_key}"][:]
+                    logger.debug(
+                        "Loaded %s: shape=%s dtype=%s",
+                        seg_key,
+                        self._seg_dict_store[seg_key].shape,
+                        self._seg_dict_store[seg_key].dtype,
+                    )
+
+            if self._seg_dict_store["seg_data"] is not None:
+                logger.debug("Sorting seg_data...")
+                self._seg_dict_store["seg_data"] = self._segmentation_sort(
+                    self._seg_dict_store["seg_data"],
+                    self._seg_dict_store["longterm_seg_id"],
+                )
+            if self._seg_dict_store["seg_external_flag"] is not None:
+                logger.debug("Sorting seg_external_flag...")
+                self._seg_dict_store["seg_external_flag"] = self._segmentation_sort(
+                    self._seg_dict_store["seg_external_flag"],
+                    self._seg_dict_store["longterm_seg_id"],
+                )
+            self._has_segmentation = self._seg_dict_store["seg_data"] is not None
+            self._seg_loaded = True
+            return self._seg_dict_store
+
+    @property
+    def _segmentation_dict(self) -> dict[str, np.ndarray | None]:
+        """Return loaded segmentation arrays, loading them lazily on first access."""
+        return self._ensure_segmentation_loaded()
 
     def get_seg_id(self, frame_index: int, identity: int) -> np.ndarray[Any, Any] | None:
         """get segmentation for a given frame and identity."""
@@ -206,4 +225,6 @@ class PoseEstimationV6(PoseEstimationV5):
     @property
     def has_segmentation(self) -> bool:
         """Returns True if segmentation data is available."""
-        return self._segmentation_dict["seg_data"] is not None
+        if self._seg_loaded:
+            return self._seg_dict_store["seg_data"] is not None
+        return self._has_segmentation

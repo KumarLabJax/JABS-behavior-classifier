@@ -409,62 +409,62 @@ def _make_multiclass_prediction(
     )
 
 
-def test_run_multiclass_predictions_raises(tmp_path: Path) -> None:
-    """A multi-class prediction file is refused with an explanatory message.
-
-    The stages label frames behavior/not-behavior, so they have no meaning for
-    multi-class predictions. Previously this reached the write step and died with an
-    opaque "probabilities shape ... does not match expected shape" ValueError.
-    """
-    import click
-
-    pred_file = tmp_path / "predictions.h5"
-    io.save(_make_multiclass_prediction("multiclass", ["None", "walking", "grooming"]), pred_file)
-
-    config = [{"stage_name": "BoutDurationFilterStage", "parameters": {"min_duration": 3}}]
-
-    with pytest.raises(click.ClickException, match="binary predictions only"):
-        run_apply_postprocessing(pred_file, config, "multiclass", pred_file)
-
-
-def test_run_multiclass_refusal_leaves_the_file_untouched(tmp_path: Path) -> None:
-    """The refusal happens before any output is written."""
-    import click
-
+def test_run_applies_postprocessing_to_multiclass_record_via_alias(tmp_path: Path) -> None:
+    """Multi-class prediction files support duration + confidence postprocessing cleanly."""
     pred_file = tmp_path / "predictions.h5"
     out_file = tmp_path / "out.h5"
-    io.save(_make_multiclass_prediction("multiclass", ["None", "walking"]), pred_file)
-    before = pred_file.read_bytes()
+    classes = np.array([[-1, 1, 1, 0, 2, 2, 2, 0, 2, 2, 2]], dtype=np.int8)
+    probs = np.zeros((1, 11, 3), dtype=np.float32)
+    probs[0, 1:3, 1] = 0.92  # class 1 dur 2 -> dropped by duration < 3
+    probs[0, 4:7, 2] = 0.70  # class 2 dur 3, mean P=0.70 -> dropped by confidence < 0.85
+    probs[0, 8:11, 2] = 0.91  # class 2 dur 3, mean P=0.91 -> kept
 
-    config = [{"stage_name": "BoutDurationFilterStage", "parameters": {"min_duration": 3}}]
+    pred = BehaviorPrediction(
+        behavior="__multiclass__",
+        predicted_class=classes,
+        probabilities=probs,
+        classifier=_CLASSIFIER,
+        pose_file="pose.h5",
+        pose_hash="p",
+        class_names=["None", "Turn_Left", "Turn_Right"],
+    )
+    io.save(pred, pred_file)
 
-    with pytest.raises(click.ClickException, match="binary predictions only"):
-        run_apply_postprocessing(pred_file, config, "multiclass", out_file)
+    config = [
+        {"stage_name": "BoutDurationFilterStage", "parameters": {"min_duration": 3}},
+        {"stage_name": "BoutConfidenceFilterStage", "parameters": {"min_mean_prob": 0.85}},
+    ]
+    processed = run_apply_postprocessing(pred_file, config, "multiclass", out_file)
 
-    assert not out_file.exists()
-    assert pred_file.read_bytes() == before
+    assert processed == ["multiclass"]
+    loaded: BehaviorPrediction = io.load(out_file, BehaviorPrediction, behavior="__multiclass__")
+    assert loaded.class_names == ["None", "Turn_Left", "Turn_Right"]
+    np.testing.assert_array_equal(loaded.predicted_class, classes)
+    np.testing.assert_array_equal(loaded.probabilities, probs)
+    expected_pp = np.array([[-1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2]], dtype=np.int8)
+    np.testing.assert_array_equal(loaded.predicted_class_postprocessed, expected_pp)
+
+    # Also accept "__multiclass__" alias pointing at the stored "multiclass" group
+    out_alias = tmp_path / "out_alias.h5"
+    processed_alias = run_apply_postprocessing(pred_file, config, "__multiclass__", out_alias)
+    assert processed_alias == ["multiclass"]
 
 
-def test_run_multiclass_behavior_named_alongside_binary_ones_raises(tmp_path: Path) -> None:
-    """A multi-class behavior in a multi-behavior config stops the whole run.
-
-    Failing before the output file is created keeps a partially processed result
-    from being written.
-    """
-    import click
-
+def test_run_multiclass_config_dict_key_alias_works_with_binary_sibling(tmp_path: Path) -> None:
+    """Both binary and multi-class keys in one dict config postprocess independently."""
     pred_file = tmp_path / "predictions.h5"
     out_file = tmp_path / "out.h5"
     _write_prediction_file(pred_file, "grooming")
-    io.save(_make_multiclass_prediction("multiclass", ["None", "walking"]), pred_file)
+    io.save(_make_multiclass_prediction("__multiclass__", ["None", "walking"]), pred_file)
 
     stages = [{"stage_name": "BoutDurationFilterStage", "parameters": {"min_duration": 3}}]
     config = {"grooming": stages, "multiclass": stages}
+    processed = run_apply_postprocessing(pred_file, config, None, out_file)
 
-    with pytest.raises(click.ClickException, match="multiclass"):
-        run_apply_postprocessing(pred_file, config, None, out_file)
-
-    assert not out_file.exists()
+    assert set(processed) == {"grooming", "multiclass"}
+    mc: BehaviorPrediction = io.load(out_file, BehaviorPrediction, behavior="__multiclass__")
+    assert mc.predicted_class_postprocessed is not None
+    assert mc.class_names == ["None", "walking"]
 
 
 def test_run_binary_behavior_in_a_file_that_also_has_multiclass(tmp_path: Path) -> None:

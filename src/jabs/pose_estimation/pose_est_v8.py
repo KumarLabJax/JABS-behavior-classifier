@@ -1,3 +1,6 @@
+import os
+import shutil
+import uuid
 from pathlib import Path
 
 import h5py
@@ -45,17 +48,8 @@ class PoseEstimationV8(PoseEstimationV7):
             ds = pose_h5.get("poseest/bbox")
             if ds is None or not ds.attrs.get("bboxes_generated", False):
                 # No bounding box data
-                # Update cache to reflect absence of bboxes
                 if cache_file_path is not None:
-                    try:
-                        with h5py.File(cache_file_path, "a") as cache_h5:
-                            grp = cache_h5.require_group("poseest")
-                            if "bboxes" in grp:
-                                del grp["bboxes"]
-                            empty_ds = grp.create_dataset("bboxes", shape=(0,), dtype=np.float32)
-                            empty_ds.attrs["bboxes_generated"] = False
-                    except OSError:
-                        pass
+                    self._update_bbox_cache(cache_file_path, bboxes_data=None, generated=False)
                 return
 
             bboxes = ds[:]
@@ -100,20 +94,45 @@ class PoseEstimationV8(PoseEstimationV7):
 
             self._has_bounding_boxes = True
 
-            # Write reorganized bboxes to cache for faster future loads
+            # Write reorganized bboxes to cache atomically for faster future loads
             if cache_file_path is not None:
-                with h5py.File(cache_file_path, "a") as cache_h5:
-                    cache_h5.attrs["cache_file_version"] = self._CACHE_FILE_VERSION
-                    grp = cache_h5.require_group("poseest")
-                    if "bboxes" in grp:
-                        del grp["bboxes"]
+                self._update_bbox_cache(cache_file_path, bboxes_data=self._bboxes, generated=True)
+
+    def _update_bbox_cache(
+        self, cache_file_path: Path, *, bboxes_data: np.ndarray | None, generated: bool
+    ) -> None:
+        """Atomically persist bounding-box cache entries into ``cache_file_path``."""
+        cache_file_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_file_path.with_name(
+            f"{cache_file_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            mode = "w"
+            if cache_file_path.exists():
+                try:
+                    shutil.copy2(cache_file_path, tmp_path)
+                    mode = "a"
+                except FileNotFoundError:
+                    mode = "w"
+            with h5py.File(tmp_path, mode) as cache_h5:
+                cache_h5.attrs["cache_file_version"] = self._CACHE_FILE_VERSION
+                grp = cache_h5.require_group("poseest")
+                if "bboxes" in grp:
+                    del grp["bboxes"]
+                if generated and bboxes_data is not None:
                     ds_out = grp.create_dataset(
                         "bboxes",
-                        data=self._bboxes,
+                        data=bboxes_data,
                         compression=COMPRESSION,
                         compression_opts=COMPRESSION_OPTS_DEFAULT,
                     )
                     ds_out.attrs["bboxes_generated"] = True
+                else:
+                    empty_ds = grp.create_dataset("bboxes", shape=(0,), dtype=np.float32)
+                    empty_ds.attrs["bboxes_generated"] = False
+            os.replace(tmp_path, cache_file_path)
+        except OSError:
+            tmp_path.unlink(missing_ok=True)
 
     def _load_bboxes_from_cache(self) -> bool:
         """Attempt to load bounding boxes from cache.

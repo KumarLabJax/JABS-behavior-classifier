@@ -148,7 +148,7 @@ class PoseEstimation(ABC):
             cache_file = self._cache_file_path()
             if cache_file and cache_file.exists():
                 try:
-                    cache_file.unlink()
+                    cache_file.unlink(missing_ok=True)
                 except Exception:
                     logger.warning("Unable to delete old cache file %s", cache_file)
 

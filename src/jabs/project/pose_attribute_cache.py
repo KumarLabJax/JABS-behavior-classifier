@@ -13,6 +13,9 @@ cache simply triggers a full rescan, and a failed write is logged and ignored.
 
 import json
 import logging
+import os
+import socket
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -82,11 +85,15 @@ def save(cache_path: Path | None, videos: dict[str, dict]) -> None:
     if cache_path is None:
         return
     payload = {"schema_version": SCHEMA_VERSION, "videos": videos}
-    tmp = cache_path.with_suffix(".json.tmp")
+    tmp = cache_path.with_name(f"{cache_path.name}.{socket.gethostname()}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        with tmp.open("w") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
-        tmp.replace(cache_path)
+        try:
+            with tmp.open("w") as f:
+                json.dump(payload, f, indent=2, sort_keys=True)
+            tmp.replace(cache_path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     except OSError:
         logger.warning("Could not write pose attribute cache %s", cache_path, exc_info=True)

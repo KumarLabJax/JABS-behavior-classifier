@@ -464,6 +464,81 @@ def _format_iteration_table(cv_results: list[CrossValidationResult]) -> str:
     return tabulate(rows, headers=headers, tablefmt="github")
 
 
+def _format_multiclass_per_class_table(cv_results: list[CrossValidationResult]) -> str | None:
+    """Return a markdown table summarizing per-class precision, recall, F1, and support across CV folds."""
+    mc_results = [r for r in cv_results if isinstance(r, MultiClassCVResult) and r.class_names]
+    if not mc_results:
+        return None
+    class_names = mc_results[0].class_names
+    n_classes = len(class_names)
+    if n_classes == 0:
+        return None
+
+    # Prefer exact pooled out-of-fold confusion matrix when all folds have shape (n_classes, n_classes)
+    can_pool_cm = all(
+        isinstance(r.confusion_matrix, np.ndarray)
+        and r.confusion_matrix.shape == (n_classes, n_classes)
+        for r in mc_results
+    )
+    rows: list[list[str | int]] = []
+    if can_pool_cm:
+        total_cm = np.sum([r.confusion_matrix for r in mc_results], axis=0)
+        for idx, name in enumerate(class_names):
+            tp = float(total_cm[idx, idx])
+            pred_pos = float(np.sum(total_cm[:, idx]))
+            actual_pos = float(np.sum(total_cm[idx, :]))
+            support = (
+                int(sum(r.class_support[idx] for r in mc_results if len(r.class_support) > idx))
+                if all(len(r.class_support) == n_classes for r in mc_results)
+                else int(actual_pos)
+            )
+            prec = tp / pred_pos if pred_pos > 0 else 0.0
+            rec = tp / actual_pos if actual_pos > 0 else 0.0
+            f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+            rows.append(
+                [
+                    _escape_markdown(name),
+                    f"{prec:.4f}",
+                    f"{rec:.4f}",
+                    f"{f1:.4f}",
+                    f"{support:,}",
+                ]
+            )
+    else:
+        for idx, name in enumerate(class_names):
+            precs = [
+                float(r.per_class_metrics[idx]["precision"])
+                for r in mc_results
+                if len(r.per_class_metrics) > idx and int(r.per_class_metrics[idx]["support"]) > 0
+            ]
+            recs = [
+                float(r.per_class_metrics[idx]["recall"])
+                for r in mc_results
+                if len(r.per_class_metrics) > idx and int(r.per_class_metrics[idx]["support"]) > 0
+            ]
+            f1s = [
+                float(r.per_class_metrics[idx]["f1"])
+                for r in mc_results
+                if len(r.per_class_metrics) > idx and int(r.per_class_metrics[idx]["support"]) > 0
+            ]
+            support = int(
+                sum(r.class_support[idx] for r in mc_results if len(r.class_support) > idx)
+            )
+            rows.append(
+                [
+                    _escape_markdown(name),
+                    f"{np.mean(precs):.4f}" if precs else "0.0000",
+                    f"{np.mean(recs):.4f}" if recs else "0.0000",
+                    f"{np.mean(f1s):.4f}" if f1s else "0.0000",
+                    f"{support:,}",
+                ]
+            )
+
+    headers = ["Class", "Precision", "Recall", "F1 Score", "Test Support"]
+    return tabulate(rows, headers=headers, tablefmt="github")
+
+
+
 def generate_markdown_report(data: TrainingReportData) -> str:
     """Generate a markdown-formatted training report.
 
@@ -475,14 +550,32 @@ def generate_markdown_report(data: TrainingReportData) -> str:
     """
     lines: list[str] = []
 
-    lines.append(f"# Training Report: {data.behavior_name}")
+    behaviors_only: list[str] = []
+    if data.class_frame_counts:
+        behaviors_only = [c for c in data.class_frame_counts.keys() if c != "None"]
+
+    if len(behaviors_only) > 1 and data.behavior_name in data.class_frame_counts:
+        report_title_name = f"Multi-Class ({', '.join(behaviors_only)})"
+    else:
+        report_title_name = data.behavior_name
+
+    lines.append(f"# Training Report: {report_title_name}")
     lines.append("")
     lines.append(f"**Date:** {data.timestamp.strftime('%B %d, %Y at %I:%M:%S %p')}")
     lines.append("")
 
     lines.append("## Training Summary")
     lines.append("")
-    lines.append(f"- **Behavior:** {data.behavior_name}")
+    if data.class_frame_counts:
+        if behaviors_only:
+            behaviors_str = ", ".join(_escape_markdown(b) for b in behaviors_only)
+            lines.append(f"- **Behaviors:** {behaviors_str}")
+        else:
+            lines.append(f"- **Behavior:** {data.behavior_name}")
+        classes_str = ", ".join(_escape_markdown(c) for c in data.class_frame_counts.keys())
+        lines.append(f"- **Classes:** {classes_str}")
+    else:
+        lines.append(f"- **Behavior:** {data.behavior_name}")
     lines.append(f"- **Classifier:** {data.classifier_type}")
     lines.append(f"- **Window Size:** {data.window_size}")
     lines.append(
@@ -512,6 +605,14 @@ def generate_markdown_report(data: TrainingReportData) -> str:
         lines.append("")
         lines.extend(_format_performance_summary(data.cv_results))
         lines.append("")
+
+        if _is_multiclass_cv(data.cv_results):
+            per_class_table = _format_multiclass_per_class_table(data.cv_results)
+            if per_class_table:
+                lines.append("### Per-Class Performance Summary")
+                lines.append("")
+                lines.append(per_class_table)
+                lines.append("")
 
         lines.append("### Iteration Details")
         lines.append(f"CV Grouping Strategy: {data.cv_grouping_strategy.value}")

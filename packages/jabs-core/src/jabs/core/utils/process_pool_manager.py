@@ -13,6 +13,50 @@ logger = logging.getLogger(__name__)
 MAX_POOL_WORKERS = 6
 
 
+def resolve_worker_count(n_jobs: int | None = None, *, max_cap: int | None = None) -> int:
+    """Resolve an effective worker count respecting SLURM and CPU affinity limits.
+
+    Args:
+        n_jobs: Requested workers. Values ``<= 0`` or ``None`` select all available
+            CPUs for the current process/allocation.
+        max_cap: Optional upper bound on the returned worker count.
+
+    Returns:
+        Positive integer worker count.
+    """
+    slurm_cpus_raw = os.environ.get("SLURM_CPUS_PER_TASK")
+    slurm_cpus: int | None = None
+    if slurm_cpus_raw:
+        try:
+            parsed = int(slurm_cpus_raw)
+            if parsed > 0:
+                slurm_cpus = parsed
+        except ValueError:
+            slurm_cpus = None
+
+    if slurm_cpus is not None:
+        avail = slurm_cpus
+    elif hasattr(os, "sched_getaffinity"):
+        try:
+            affinity = len(os.sched_getaffinity(0))
+            avail = affinity if affinity > 0 else (os.cpu_count() or 1)
+        except OSError:
+            avail = os.cpu_count() or 1
+    else:
+        avail = os.cpu_count() or 1
+
+    if n_jobs is None or int(n_jobs) <= 0:
+        workers = avail
+    elif slurm_cpus is not None:
+        workers = min(int(n_jobs), slurm_cpus)
+    else:
+        workers = int(n_jobs)
+
+    if max_cap is not None:
+        workers = min(workers, max_cap)
+    return max(1, workers)
+
+
 def _noop() -> None:
     """No-op function for warming up worker processes.
 
@@ -54,10 +98,14 @@ class ProcessPoolManager:
         initializer: Callable[..., object] | None = None,
         initargs: tuple[object, ...] = (),
         name: str = "ProcessPoolManager",
+        cap_to_default: bool = True,
     ) -> None:
         logger.debug(f"PPM __init__ name={name} id={id(self)}")
-        requested_workers = max_workers or (os.cpu_count() or 1)
-        self._max_workers: int = max(1, min(requested_workers, MAX_POOL_WORKERS))
+        if cap_to_default:
+            requested_workers = max_workers or (os.cpu_count() or 1)
+            self._max_workers: int = max(1, min(requested_workers, MAX_POOL_WORKERS))
+        else:
+            self._max_workers = resolve_worker_count(max_workers)
         self._initializer = initializer
         self._initargs = initargs
         self._name = name

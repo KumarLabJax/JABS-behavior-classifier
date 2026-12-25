@@ -1,4 +1,5 @@
 import abc
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,6 +73,32 @@ class PostprocessingStage(abc.ABC):
             raise ValueError(f"{name} must be a positive integer.")
 
         return value
+
+    def _require_probability(self, kwargs: dict[str, Any], name: str) -> float:
+        """Return a required probability threshold in ``(0.0, 1.0]``.
+
+        Args:
+            kwargs: The keyword arguments the stage was constructed with.
+            name: Name of the keyword argument to read.
+
+        Returns:
+            The validated probability threshold as a float.
+
+        Raises:
+            ValueError: If ``name`` is absent from ``kwargs``, is a boolean, or
+                is not a finite number in ``(0.0, 1.0]``.
+        """
+        if name not in kwargs:
+            raise ValueError(f"{name} must be specified for {type(self).__name__}.")
+
+        value = kwargs[name]
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError(f"{name} must be a number in (0.0, 1.0].")
+        num = float(value)
+        if not math.isfinite(num) or num <= 0.0 or num > 1.0:
+            raise ValueError(f"{name} must be a number in (0.0, 1.0].")
+
+        return num
 
     @abc.abstractmethod
     def apply(self, classes: np.ndarray, probabilities: np.ndarray) -> np.ndarray:

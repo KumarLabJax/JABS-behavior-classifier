@@ -42,7 +42,7 @@ class BoutStitchingStage(PostprocessingStage):
         flanked_by_behavior = np.zeros(len(states), dtype=bool)
         if len(states) > 2:
             flanked_by_behavior[1:-1] = np.logical_and(
-                states[:-2] == ClassLabels.BEHAVIOR, states[2:] == ClassLabels.BEHAVIOR
+                states[:-2] >= ClassLabels.BEHAVIOR, states[:-2] == states[2:]
             )
 
         # find short bouts of NOT_BEHAVIOR -- we can stitch across these gaps

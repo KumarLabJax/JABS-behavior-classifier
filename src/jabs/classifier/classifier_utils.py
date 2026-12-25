@@ -6,6 +6,7 @@ These free functions are used by both binary and multi-class classifiers.
 import random
 import re
 from collections.abc import Generator
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
@@ -38,12 +39,48 @@ def clean_features(features: pd.DataFrame, classifier_type: ClassifierType) -> p
     Returns:
         Cleaned DataFrame with missing and infinite values handled.
     """
-    if classifier_type in (ClassifierType.XGBOOST, ClassifierType.CATBOOST):
-        # these classifiers can handle NaN, just replace infinities
-        return features.replace([np.inf, -np.inf], np.nan)
-    else:
-        # Random forests can't handle NAs & infs, so fill them with 0s
+    nan_native = classifier_type in (
+        ClassifierType.XGBOOST,
+        ClassifierType.CATBOOST,
+        ClassifierType.LIGHT_GBM,
+        ClassifierType.HIST_GRADIENT_BOOSTING,
+        ClassifierType.CALIBRATED_ENSEMBLE,
+    )
+    if features.shape[1] == 0 or not all(dt.kind in "fbiu" for dt in features.dtypes):
+        if nan_native:
+            return features.replace([np.inf, -np.inf], np.nan)
         return features.replace([np.inf, -np.inf], 0).fillna(0)
+
+    unique_dtypes = set(features.dtypes)
+    if len(unique_dtypes) == 1:
+        vals = features.to_numpy(copy=False)
+        if vals.dtype.kind in "biu":
+            return features
+        if nan_native:
+            if not np.isinf(vals).any():
+                return features
+            arr = vals.copy()
+            arr[np.isinf(arr)] = np.nan
+            return pd.DataFrame(arr, index=features.index, columns=features.columns)
+        bad = ~np.isfinite(vals)
+        if not bad.any():
+            return features
+        arr = vals.copy()
+        arr[bad] = 0
+        return pd.DataFrame(arr, index=features.index, columns=features.columns)
+
+    float_df = features.select_dtypes(include=[np.floating])
+    if float_df.shape[1] == 0:
+        return features
+    if len(set(float_df.dtypes)) == 1:
+        f_vals = float_df.to_numpy(copy=False)
+        has_bad = bool(np.isinf(f_vals).any()) if nan_native else bool((~np.isfinite(f_vals)).any())
+        if not has_bad:
+            return features
+
+    if nan_native:
+        return features.replace([np.inf, -np.inf], np.nan)
+    return features.replace([np.inf, -np.inf], 0).fillna(0)
 
 
 def combine_data(per_frame: pd.DataFrame, window: pd.DataFrame) -> pd.DataFrame:
@@ -79,14 +116,36 @@ def augment_symmetric(
         Tuple of (augmented features DataFrame, augmented label array),
         each twice the length of the inputs.
     """
-    lowercase_features = np.array([x.lower() for x in features.columns.to_list()])
-    reflected_feature_names = [re.sub(r"left", random_str, x) for x in lowercase_features]
-    reflected_feature_names = [re.sub(r"right", "left", x) for x in reflected_feature_names]
-    reflected_feature_names = [re.sub(random_str, "right", x) for x in reflected_feature_names]
-    reflected_idxs = [
-        np.where(lowercase_features == x)[0][0] if x in lowercase_features else i
-        for i, x in enumerate(reflected_feature_names)
-    ]
+    lowercase_features = [str(x).lower() for x in features.columns.to_list()]
+    first_idx: dict[str, int] = {}
+    for idx, name in enumerate(lowercase_features):
+        first_idx.setdefault(name, idx)
+
+    reflected_idxs: list[int] = []
+    for i, name in enumerate(lowercase_features):
+        swapped = re.sub(r"left", random_str, name)
+        swapped = re.sub(r"right", "left", swapped)
+        swapped = re.sub(random_str, "right", swapped)
+        reflected_idxs.append(first_idx.get(swapped, i))
+
+    if (
+        features.columns.is_unique
+        and len(set(reflected_idxs)) == len(reflected_idxs)
+        and len(set(features.dtypes)) == 1
+    ):
+        inv_perm = np.empty(len(reflected_idxs), dtype=np.intp)
+        inv_perm[np.asarray(reflected_idxs, dtype=np.intp)] = np.arange(
+            len(reflected_idxs), dtype=np.intp
+        )
+        vals = features.to_numpy(copy=False)
+        aug_vals = np.concatenate([vals, vals[:, inv_perm]], axis=0)
+        idx_arr = features.index.to_numpy()
+        aug_idx = pd.Index(np.concatenate([idx_arr, idx_arr]))
+        return (
+            pd.DataFrame(aug_vals, index=aug_idx, columns=features.columns),
+            np.concatenate([labels, labels]),
+        )
+
     features_duplicate = features.copy()
     features_duplicate.columns = features.columns.to_numpy()[np.asarray(reflected_idxs)]
     features = pd.concat([features, features_duplicate])
@@ -167,6 +226,37 @@ def logo_split_is_valid(
     return n_test_classes >= min_test_classes
 
 
+def iter_valid_logo_split_indices(
+    n_samples: int,
+    labels: npt.NDArray,
+    groups: npt.NDArray,
+    label_threshold: int = LABEL_THRESHOLD,
+    min_test_classes: int | None = None,
+    excluded_groups: set[int] | None = None,
+) -> Generator[tuple[npt.NDArray[np.intp], npt.NDArray[np.intp], Any], None, None]:
+    """Yield valid shuffled ``(train_idx, test_idx, test_group)`` tuples for LOGO CV."""
+    if min_test_classes is not None and min_test_classes < 1:
+        raise ValueError(f"min_test_classes must be None or >= 1, got {min_test_classes}")
+
+    excluded = list(excluded_groups) if excluded_groups else []
+    logo = LeaveOneGroupOut()
+    splits = list(logo.split(np.empty((n_samples, 0), dtype=np.int8), labels, groups))
+    all_classes = np.unique(labels)
+    random.shuffle(splits)
+    count = 0
+    for train_idx, test_idx in splits:
+        if excluded:
+            train_idx = train_idx[~np.isin(groups[train_idx], excluded)]
+        if not logo_split_is_valid(
+            labels[test_idx], labels[train_idx], all_classes, label_threshold, min_test_classes
+        ):
+            continue
+        count += 1
+        yield train_idx, test_idx, groups[test_idx][0]
+    if count == 0:
+        raise ValueError("unable to split data")
+
+
 def leave_one_group_out(
     per_frame_features: pd.DataFrame,
     window_features: pd.DataFrame,
@@ -205,26 +295,16 @@ def leave_one_group_out(
         ValueError: If no valid split satisfying the threshold can be found.
         ValueError: If ``min_test_classes`` is not ``None`` and is less than 1.
     """
-    if min_test_classes is not None and min_test_classes < 1:
-        raise ValueError(f"min_test_classes must be None or >= 1, got {min_test_classes}")
-
-    excluded = list(excluded_groups) if excluded_groups else []
-    logo = LeaveOneGroupOut()
     x = combine_data(per_frame_features, window_features)
-    splits = list(logo.split(x, labels, groups))
-    all_classes = np.unique(labels)
-    random.shuffle(splits)
-    count = 0
-    for train_idx, test_idx in splits:
-        # excluded groups never contribute to a training fold (but the held-out
-        # group itself may be an excluded group)
-        if excluded:
-            train_idx = train_idx[~np.isin(groups[train_idx], excluded)]
-        if not logo_split_is_valid(
-            labels[test_idx], labels[train_idx], all_classes, label_threshold, min_test_classes
-        ):
-            continue
-        count += 1
+    feature_names = x.columns.to_list()
+    for train_idx, test_idx, test_group in iter_valid_logo_split_indices(
+        len(x),
+        labels,
+        groups,
+        label_threshold=label_threshold,
+        min_test_classes=min_test_classes,
+        excluded_groups=excluded_groups,
+    ):
         yield {
             "training_data": x.iloc[train_idx],
             "training_labels": labels[train_idx],
@@ -232,11 +312,9 @@ def leave_one_group_out(
             "test_data": x.iloc[test_idx],
             "test_labels": labels[test_idx],
             "test_idx": test_idx,
-            "test_group": groups[test_idx][0],
-            "feature_names": x.columns.to_list(),
+            "test_group": test_group,
+            "feature_names": feature_names,
         }
-    if count == 0:
-        raise ValueError("unable to split data")
 
 
 def count_valid_logo_splits(

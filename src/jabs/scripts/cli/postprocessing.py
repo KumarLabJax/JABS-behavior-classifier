@@ -15,6 +15,7 @@ defaults to true. Available stages:
 
 \b
   BoutDurationFilterStage    min_duration (int)           Remove bouts shorter than N frames.
+  BoutConfidenceFilterStage  min_mean_prob (float)        Remove bouts below mean probability.
   GapInterpolationStage      max_interpolation_gap (int)  Fill no-prediction gaps up to N frames.
   BoutStitchingStage         max_stitch_gap (int)         Stitch bouts with gaps up to N frames.
 
@@ -27,7 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ _STAGE_ORDER: list[str] = [
     "GapInterpolationStage",
     "BoutStitchingStage",
     "BoutDurationFilterStage",
+    "BoutConfidenceFilterStage",
 ]
 
 
@@ -287,35 +289,6 @@ def _list_behaviors(prediction_path: Path) -> list[str]:
         raise click.ClickException(f"Cannot open prediction file: {exc}") from exc
 
 
-def _multiclass_behaviors(prediction_path: Path, behaviors: Iterable[str]) -> list[str]:
-    """Return which of the given behaviors hold multi-class predictions.
-
-    A behavior group carries a ``class_names`` dataset only for multi-class
-    predictions, so its presence is what distinguishes them from binary ones.
-
-    Args:
-        prediction_path: Path to the JABS prediction HDF5 file.
-        behaviors: Behavior names (safe-name HDF5 group keys) to check.
-
-    Returns:
-        The subset of ``behaviors`` whose predictions are multi-class, in the
-        order given.
-
-    Raises:
-        click.ClickException: If the file cannot be opened.
-    """
-    try:
-        with h5py.File(prediction_path, "r") as h5:
-            prediction_group = h5["predictions"]
-            return [
-                behavior
-                for behavior in behaviors
-                if behavior in prediction_group and "class_names" in prediction_group[behavior]
-            ]
-    except OSError as exc:
-        raise click.ClickException(f"Cannot open prediction file: {exc}") from exc
-
-
 def run_apply_postprocessing(
     prediction_file: Path,
     config: list[dict[str, Any]] | _BehaviorConfigMap,
@@ -327,6 +300,9 @@ def run_apply_postprocessing(
 
     Reads the raw predicted classes, applies the configured pipeline stages,
     and writes ``predicted_class_postprocessed`` back to *output_path*.
+
+    Supports both binary prediction records and multi-class records
+    (keyed by ``__multiclass__`` or its ``multiclass`` alias).
 
     Args:
         prediction_file: Path to the source JABS prediction HDF5 file.
@@ -346,6 +322,17 @@ def run_apply_postprocessing(
         click.ClickException: On invalid config, missing behaviors, or I/O
             errors.
     """
+    available_in_file = _list_behaviors(prediction_file)
+
+    def _normalize_target(name: str) -> str:
+        if (
+            name == "__multiclass__"
+            and "__multiclass__" not in available_in_file
+            and "multiclass" in available_in_file
+        ):
+            return "multiclass"
+        return name
+
     # --- Resolve per-behavior pipeline config map ----------------------------
     if isinstance(config, list):
         if behavior_name is None:
@@ -353,44 +340,39 @@ def run_apply_postprocessing(
                 "The config file contains a list of stages (single-behavior format). "
                 "Use --behavior to specify which behavior to apply the pipeline to."
             )
-        behavior_configs: _BehaviorConfigMap = {behavior_name: config}
+        resolved_behavior = _normalize_target(behavior_name)
+        behavior_configs: _BehaviorConfigMap = {resolved_behavior: config}
     elif isinstance(config, dict):
         if behavior_name is not None:
-            if behavior_name not in config:
+            resolved_behavior = _normalize_target(behavior_name)
+            lookup_key = (
+                behavior_name
+                if behavior_name in config
+                else ("__multiclass__" if behavior_name == "multiclass" and "__multiclass__" in config else (
+                    "multiclass" if behavior_name == "__multiclass__" and "multiclass" in config else None
+                ))
+            )
+            if lookup_key is None:
                 available = ", ".join(f"'{b}'" for b in config)
                 raise click.ClickException(
                     f"Behavior '{behavior_name}' not found in config file. "
                     f"Available behaviors in config: {available}"
                 )
-            behavior_configs = {behavior_name: config[behavior_name]}
+            behavior_configs = {resolved_behavior: config[lookup_key]}
         else:
-            behavior_configs = config
+            behavior_configs = {_normalize_target(b): cfg for b, cfg in config.items()}
     else:
         raise click.ClickException(
             "Config file must contain a JSON/YAML list or object at the top level."
         )
 
     # --- Validate behaviors against the prediction file ----------------------
-    available_in_file = _list_behaviors(prediction_file)
     missing = [b for b in behavior_configs if b not in available_in_file]
     if missing:
         raise click.ClickException(
             f"The following behavior(s) were not found in the prediction file: "
             f"{', '.join(repr(b) for b in missing)}. "
             f"Available behaviors: {', '.join(repr(b) for b in available_in_file)}"
-        )
-
-    # The stages classify each frame as behavior or not behavior (see
-    # ClassLabels), so they have no meaning for multi-class predictions. The GUI
-    # gates on this too: MultiClassClassifyStrategy.postprocess_identity returns
-    # None. Refuse here, before the output file is created, rather than writing
-    # results that treat one class as "the behavior" and the rest as background.
-    multiclass = _multiclass_behaviors(prediction_file, behavior_configs)
-    if multiclass:
-        raise click.ClickException(
-            f"Post-processing supports binary predictions only, but the following "
-            f"behavior(s) hold multi-class predictions: "
-            f"{', '.join(repr(b) for b in multiclass)}."
         )
 
     # --- Prepare output file -------------------------------------------------

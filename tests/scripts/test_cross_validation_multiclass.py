@@ -255,3 +255,26 @@ def test_multiclass_class_counts_cover_every_class() -> None:
     expected = dict.fromkeys(classifier.get_class_names(), 3 * ROWS_PER_CLASS_PER_GROUP)
     assert frames == expected
     assert bouts == dict.fromkeys(classifier.get_class_names(), 5)
+
+
+def test_multiclass_uses_configured_behavior_settings(tmp_path: Path, patch_project) -> None:
+    """Multi-class CLI CV resolves behavior-level window/balance/social settings over hardcoded defaults."""
+    project = _make_project(_make_features(n_groups=3))
+    configured = {
+        "window_size": 10,
+        "balance_labels": True,
+        "social": False,
+        "symmetric_behavior": False,
+    }
+    project.settings_manager.get_behavior = lambda _name: dict(configured)
+    patch_project(project)
+
+    report = _run(tmp_path)
+
+    bs = project.get_multiclass_labeled_features.call_args.kwargs["behavior_settings"]
+    assert bs["window_size"] == 10
+    assert bs["balance_labels"] is True
+    assert bs["social"] is False
+    text = report.read_text()
+    assert "- **Window Size:** 10" in text
+    assert "- **Balanced Training Labels:** Yes" in text

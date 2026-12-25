@@ -27,13 +27,31 @@ class BoutDurationFilterStage(PostprocessingStage):
         keep a bout this filter rejected, and would make the result depend on
         whether other frames happened to be present.
 
+        In multi-class mode (2-D probabilities or class indices > 1), short
+        positive-class bouts are reassigned directly to NOT_BEHAVIOR (0) so
+        adjoining missing-pose (-1) or distinct behavior bouts never absorb
+        them.
+
         Args:
             classes (np.ndarray): The predicted classes.
-            probabilities (np.ndarray): The predicted probabilities. (Not used in this stage.)
+            probabilities (np.ndarray): The predicted probabilities.
 
         Returns:
             np.ndarray: classes after applying the filter.
         """
+        classes_arr = np.asarray(classes)
+        probs_arr = np.asarray(probabilities)
+        if probs_arr.ndim == 2 or np.any(classes_arr > ClassLabels.BEHAVIOR):
+            out = classes_arr.copy()
+            if out.size == 0:
+                return out
+            min_dur = int(self._config["min_duration"])
+            rle_data = BehaviorEvents.from_vector(out)
+            for start, dur, state in zip(rle_data.starts, rle_data.durations, rle_data.states, strict=True):
+                if int(state) >= ClassLabels.BEHAVIOR and int(dur) < min_dur:
+                    out[int(start) : int(start + dur)] = ClassLabels.NOT_BEHAVIOR
+            return out
+
         rle_data = BehaviorEvents.from_vector(classes)
 
         bouts_to_remove = np.logical_and(

@@ -94,7 +94,14 @@ class TrackLabels:
             A new label array of the same length as the stored labels.
         """
         labels = self._labels.copy()
-        labels[~np.asarray(identity_mask, dtype=bool)] = self.Label.NONE
+        mask = np.asarray(identity_mask, dtype=bool)
+        if len(mask) < len(labels):
+            padded = np.zeros(len(labels), dtype=bool)
+            padded[: len(mask)] = mask
+            mask = padded
+        elif len(mask) > len(labels):
+            mask = mask[: len(labels)]
+        labels[~mask] = self.Label.NONE
         return labels
 
     def get_frame_label(self, frame_index):

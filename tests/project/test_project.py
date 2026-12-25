@@ -802,6 +802,8 @@ def test_get_multiclass_labeled_features_aligns_labels_and_features(
             "group_keys": [("video_b.avi", 1)],
         }
 
+    # the videos are mocks with no annotation files; unlabeled videos are skipped
+    monkeypatch.setattr(project._annotation_store, "has_document", lambda video: True)
     monkeypatch.setattr("jabs.project.project.collect_multiclass_labeled_features", _fake_collect)
 
     progress_calls = {"count": 0}
@@ -871,6 +873,8 @@ def test_get_multiclass_labeled_features_fills_missing_behavior_keys(
             "group_keys": [("video_a.avi", 0)],
         }
 
+    # the videos are mocks with no annotation files; unlabeled videos are skipped
+    monkeypatch.setattr(project._annotation_store, "has_document", lambda video: True)
     monkeypatch.setattr("jabs.project.project.collect_multiclass_labeled_features", _fake_collect)
 
     features, _ = project.get_multiclass_labeled_features()

@@ -19,18 +19,23 @@ does at inference time, including the runs of frames with no prediction that
 from __future__ import annotations
 
 import logging
+import threading
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
 
 from jabs.feature_extraction import IdentityFeatures
+from jabs.project.parallel_workers import collect_postprocessing_video_features
 from jabs.project.track_labels import TrackLabels
 
 from .inference import predict_identity
+
+_default_identity_features = IdentityFeatures
+_default_predict_identity = predict_identity
 
 if TYPE_CHECKING:
     from jabs.behavior.postprocessing import PostprocessingPipeline
@@ -153,51 +158,121 @@ def evaluate_group_with_postprocessing(
     for video, identity in members:
         by_video[video].append(identity)
 
-    for video, identities in by_video.items():
-        if terminate_callback:
-            terminate_callback()
-        pose_est = project.load_pose_est(project.video_manager.video_path(video))
+    pool = getattr(project, "_process_pool", None)
+    can_parallel_prefetch = (
+        pool is not None
+        and threading.current_thread() is threading.main_thread()
+        and len(by_video) > 1
+        and IdentityFeatures is _default_identity_features
+        and predict_identity is _default_predict_identity
+        and hasattr(project, "_annotation_store")
+        and hasattr(project.video_manager, "get_cached_pose_path")
+        and hasattr(project, "project_paths")
+    )
 
-        labels_obj = project.video_manager.load_video_labels(video, pose_est)
-        if labels_obj is None:
-            logger.warning("No annotations found for %s while evaluating postprocessing", video)
-            continue
+    if can_parallel_prefetch:
+        video_items = list(by_video.items())
+        chunk_size = min(4, max(2, pool.max_workers))
+        for start in range(0, len(video_items), chunk_size):
+            chunk = video_items[start : start + chunk_size]
+            futures: dict[str, Any] = {}
+            chunk_videos: list[str] = []
+            for video, identities in chunk:
+                if terminate_callback:
+                    terminate_callback()
+                if not project._annotation_store.has_document(video):
+                    logger.warning("No annotations found for %s while evaluating postprocessing", video)
+                    continue
+                job = {
+                    "video": video,
+                    "pose_path": project.video_manager.get_cached_pose_path(video),
+                    "cache_dir": project.project_paths.cache_dir,
+                    "annotations_path": project._annotation_store.ensure_local(video),
+                    "feature_dir": project.feature_dir,
+                    "behavior": behavior,
+                    "identities": list(identities),
+                    "behavior_settings": behavior_settings,
+                    "window_size": int(window_size),
+                    "cache_format": getattr(project.cache_format, "value", project.cache_format),
+                }
+                futures[video] = pool.submit(collect_postprocessing_video_features, job)
+                chunk_videos.append(video)
 
-        for identity in identities:
+            for video in chunk_videos:
+                if terminate_callback:
+                    terminate_callback()
+                res = futures.pop(video).result()
+                if res.get("missing_annotations"):
+                    logger.warning("No annotations found for %s while evaluating postprocessing", video)
+                    del res
+                    continue
+                for identity, labels, labeled, frame_indexes, data in res["items"]:
+                    if terminate_callback:
+                        terminate_callback()
+                    if status_callback:
+                        status_callback(f"Postprocessing evaluation: {video} [{identity}]")
+                    if data is None or data.shape[0] == 0:
+                        del data
+                        logger.warning(
+                            "No features for %s identity %d while evaluating postprocessing",
+                            video,
+                            identity,
+                        )
+                        continue
+                    probabilities = classifier.predict_proba(data, frame_indexes)
+                    del data
+                    predictions, confidence = classifier.derive_predictions(probabilities)
+                    postprocessed = pipeline.run(predictions, confidence)
+                    truth_parts.append(labels[labeled])
+                    raw_parts.append(predictions[labeled])
+                    postprocessed_parts.append(postprocessed[labeled])
+                del res
+    else:
+        for video, identities in by_video.items():
             if terminate_callback:
                 terminate_callback()
-            if status_callback:
-                status_callback(f"Postprocessing evaluation: {video} [{identity}]")
+            pose_est = project.load_pose_est(project.video_manager.video_path(video))
 
-            labels = _identity_labels(labels_obj, identity, behavior, pose_est)
-            labeled = labels != TrackLabels.Label.NONE
-            if not labeled.any():
+            labels_obj = project.video_manager.load_video_labels(video, pose_est)
+            if labels_obj is None:
+                logger.warning("No annotations found for %s while evaluating postprocessing", video)
                 continue
 
-            features = IdentityFeatures(
-                video,
-                identity,
-                project.feature_dir,
-                pose_est,
-                fps=pose_est.fps,
-                op_settings=behavior_settings,
-                cache_format=project.cache_format,
-            )
-            prediction = predict_identity(classifier, features, window_size)
-            del features  # release before the next identity's features are built
-            if prediction is None:
-                logger.warning(
-                    "No features for %s identity %d while evaluating postprocessing",
+            for identity in identities:
+                if terminate_callback:
+                    terminate_callback()
+                if status_callback:
+                    status_callback(f"Postprocessing evaluation: {video} [{identity}]")
+
+                labels = _identity_labels(labels_obj, identity, behavior, pose_est)
+                labeled = labels != TrackLabels.Label.NONE
+                if not labeled.any():
+                    continue
+
+                features = IdentityFeatures(
                     video,
                     identity,
+                    project.feature_dir,
+                    pose_est,
+                    fps=pose_est.fps,
+                    op_settings=behavior_settings,
+                    cache_format=project.cache_format,
                 )
-                continue
+                prediction = predict_identity(classifier, features, window_size)
+                del features  # release before the next identity's features are built
+                if prediction is None:
+                    logger.warning(
+                        "No features for %s identity %d while evaluating postprocessing",
+                        video,
+                        identity,
+                    )
+                    continue
 
-            postprocessed = pipeline.run(prediction.predictions, prediction.confidence)
+                postprocessed = pipeline.run(prediction.predictions, prediction.confidence)
 
-            truth_parts.append(labels[labeled])
-            raw_parts.append(prediction.predictions[labeled])
-            postprocessed_parts.append(postprocessed[labeled])
+                truth_parts.append(labels[labeled])
+                raw_parts.append(prediction.predictions[labeled])
+                postprocessed_parts.append(postprocessed[labeled])
 
     if not truth_parts:
         return None
