@@ -8365,9 +8365,20 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
     rep = run_bale(proj, "Grooming", include_predictions=True, space="classifier")
     vrep = summarize_project_videos(proj, "Grooming")
 
+    win_events: list[str] = []
+
+    class _SpyMainWindow(QtWidgets.QWidget):
+        def raise_(self) -> None:
+            win_events.append("raise_")
+
+        def activateWindow(self) -> None:
+            win_events.append("activateWindow")
+
+    spy_main_win = _SpyMainWindow()
     cw = MagicMock()
     cw.behavior = "Grooming"
     cw.loaded_video = Path(proj_dir / "cage_00.mp4")
+    cw.window.return_value = spy_main_win
 
     captured_actions: list[dict[str, QtGui.QAction]] = []
     _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
@@ -8423,6 +8434,90 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
                 assert cw.seek_to_bout.call_count == 1
                 assert records[nbr_idx].bout_id not in dlg._reviewed_bout_ids
 
+        # 1b. Single-click defers raising JABS until doubleClickInterval so click 2 reaches BALE
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        win_events.clear()
+        dlg._pending_bring_main_window_to_front = False
+        cw.seek_to_bout.reset_mock()
+        it_prev = dlg.closest_bouts_table.item(0, 0)
+        assert it_prev is not None
+        prev_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_prev).center())
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    prev_pos,
+                    prev_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        assert win_events == []
+
+        # Firing the deferred preview timer raises JABS after the double-click window passes
+        dlg._on_closest_preview_raise_timeout()
+        QtWidgets.QApplication.processEvents()
+        assert "raise_" in win_events
+        assert "activateWindow" in win_events
+
+        # Double-clicking while the preview raise timer is active cancels it, recenters, and raises
+        win_events.clear()
+        dlg._pending_bring_main_window_to_front = False
+        cw.seek_to_bout.reset_mock()
+        it_dbl = dlg.closest_bouts_table.item(0, 0)
+        assert it_dbl is not None
+        dbl_target_idx = dlg.closest_bouts_panel.bout_idx_at_row(0)
+        assert dbl_target_idx is not None
+        dbl_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_dbl).center())
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    dbl_pos,
+                    dbl_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        assert win_events == []
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    dbl_pos,
+                    dbl_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._closest_preview_raise_timer.isActive() is False
+        assert dlg._selected_bout_idx == dbl_target_idx
+        assert "raise_" in win_events
+        assert "activateWindow" in win_events
+
         # 2. Context menu exposes "Select and Recenter on Bout #<id>" only in Closest Bouts
         dlg.mode_audit_btn.setChecked(True)
         dlg._on_mode_pill_clicked(0)
@@ -8453,7 +8548,7 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
         assert len(captured_actions) == 1
         assert not any(lbl.startswith("Select and Recenter") for lbl in captured_actions[0])
 
-        # 3. Deleted bout safety: recenter and double-click no-op cleanly
+        # 3. Deleted bout safety: recenter, double-click, and context menu no-op cleanly
         safe_anchor = dlg._selected_bout_idx
         safe_nbrs = _current_neighbor_indices(dlg)
         dead_idx = safe_nbrs[0]
@@ -8461,16 +8556,23 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
         dlg._deleted_bout_ids.add(dead_id)
         try:
             cw.seek_to_bout.reset_mock()
+            captured_actions.clear()
+            dead_pos = dlg.closest_bouts_table.visualItemRect(
+                dlg.closest_bouts_table.item(0, 0)
+            ).center()
             dlg._recenter_on_closest_bout(dead_idx)
             dlg._on_closest_bout_idx_double_clicked(dead_idx)
+            dlg._on_closest_bouts_context_menu(dead_pos)
             QtWidgets.QApplication.processEvents()
             assert dlg._selected_bout_idx == safe_anchor
             assert _current_neighbor_indices(dlg) == safe_nbrs
             assert cw.seek_to_bout.call_count == 0
+            assert captured_actions == []
         finally:
             dlg._deleted_bout_ids.discard(dead_id)
 
         # 4. Opt-in Settings toggle updates tooltips and makes single-click recenter
+        # without double-jumping A -> B -> C when double-clicked
         dlg.recenter_closest_bouts_action.setChecked(True)
         QtWidgets.QApplication.processEvents()
         for mode_btn, mode_id in ((dlg.mode_audit_btn, 0), (dlg.mode_subtypes_btn, 2)):
@@ -8483,11 +8585,43 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
             nbrs_opt = _current_neighbor_indices(dlg)
             pick_idx = nbrs_opt[0]
             cw.seek_to_bout.reset_mock()
-            dlg._on_closest_bout_clicked(0, 1)
+            pos_opt = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it0).center())
+            for ev_type, buttons in (
+                (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            ):
+                QtWidgets.QApplication.sendEvent(
+                    dlg.closest_bouts_table.viewport(),
+                    QtGui.QMouseEvent(
+                        ev_type,
+                        pos_opt,
+                        pos_opt,
+                        Qt.MouseButton.LeftButton,
+                        buttons,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+            QtWidgets.QApplication.processEvents()
+            assert dlg._selected_bout_idx == pick_idx
+            for ev_type, buttons in (
+                (QtCore.QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+                (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            ):
+                QtWidgets.QApplication.sendEvent(
+                    dlg.closest_bouts_table.viewport(),
+                    QtGui.QMouseEvent(
+                        ev_type,
+                        pos_opt,
+                        pos_opt,
+                        Qt.MouseButton.LeftButton,
+                        buttons,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
             QtWidgets.QApplication.processEvents()
             assert dlg._selected_bout_idx == pick_idx
             assert pick_idx not in _current_neighbor_indices(dlg)
-            assert cw.seek_to_bout.call_count >= 1
+            assert cw.seek_to_bout.call_count == 1
 
         # 5. Even with toggle ON, Predictions labeled reference rows never switch working bout
         dlg.mode_predict_btn.setChecked(True)
@@ -8519,6 +8653,24 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
         assert cw.seek_to_bout.call_count == 2
         assert records[ref_idx].bout_id not in dlg._reviewed_bout_ids
 
+        # 5b. Cleared manual labels (_unlabeled_bout_ids) are excluded from Predictions refs
+        # and stale rows suppress both click actions and context menus
+        ref_id = records[ref_idx].bout_id
+        dlg._unlabeled_bout_ids.add(ref_id)
+        try:
+            captured_actions.clear()
+            cw.seek_to_bout.reset_mock()
+            dlg._on_closest_bouts_context_menu(ref_pos)
+            dlg._show_closest_ref_context_menu(QtCore.QPoint(10, 10), ref_idx)
+            dlg._on_closest_bout_idx_clicked(ref_idx)
+            dlg._on_closest_bout_idx_double_clicked(ref_idx)
+            assert captured_actions == []
+            assert cw.seek_to_bout.call_count == 0
+            dlg._update_closest_bouts_panel(pred_anchor)
+            assert ref_idx not in _current_neighbor_indices(dlg)
+        finally:
+            dlg._unlabeled_bout_ids.discard(ref_id)
+
         # 6. Videos mode disables recenter_closest_bouts_action
         dlg.mode_videos_btn.setChecked(True)
         dlg._on_mode_pill_clicked(3)
@@ -8528,5 +8680,6 @@ def test_closest_bouts_pinned_preview_and_recenter_options(
         assert dlg.recenter_closest_bouts_action.isEnabled() is False
     finally:
         dlg.close()
+        spy_main_win.close()
         QtCore.QThreadPool.globalInstance().waitForDone(5_000)
         QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)

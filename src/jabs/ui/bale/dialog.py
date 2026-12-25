@@ -1960,6 +1960,10 @@ class BaleDialog(QtWidgets.QDialog):
         self._auto_advance_timer = QtCore.QTimer(self)
         self._auto_advance_timer.setSingleShot(True)
         self._auto_advance_timer.timeout.connect(self._on_auto_advance_timeout)
+        self._closest_recenter_dblclick_block_until: float = 0.0
+        self._closest_preview_raise_timer = QtCore.QTimer(self)
+        self._closest_preview_raise_timer.setSingleShot(True)
+        self._closest_preview_raise_timer.timeout.connect(self._on_closest_preview_raise_timeout)
         self._busy_spinner_frame: int = 0
         self._busy_spinner_timer = QtCore.QTimer(self)
         self._busy_spinner_timer.setInterval(80)
@@ -3196,6 +3200,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._init_refresh_timer.stop()
         self._auto_advance_timer.stop()
         self._pending_auto_advance = None
+        self._closest_preview_raise_timer.stop()
         self._busy_spinner_timer.stop()
         self._scatter_redraw_timer.stop()
         self._bout_search_timer.stop()
@@ -3469,6 +3474,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Stop any pending post-edit auto-advance dwell timer and clear its target."""
         self._auto_advance_timer.stop()
         self._pending_auto_advance = None
+        self._closest_preview_raise_timer.stop()
 
     def _schedule_auto_advance(
         self,
@@ -3822,6 +3828,7 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         self._cancel_pending_auto_advance()
+        self._closest_recenter_dblclick_block_until = 0.0
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
         self._pinned_todo_video_names.clear()
@@ -8163,6 +8170,7 @@ class BaleDialog(QtWidgets.QDialog):
                 for gi, rec in enumerate(records)
                 if gi != anchor_b_idx
                 and rec.bout_id not in self._deleted_bout_ids
+                and rec.bout_id not in self._unlabeled_bout_ids
                 and getattr(rec, "origin_source", rec.source) == "labeled"
                 and rec.source == "labeled"
                 and (
@@ -8310,6 +8318,33 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             self._update_closest_bouts_panel(self._selected_bout_idx)
 
+    def _on_closest_preview_raise_timeout(self) -> None:
+        """Raise the main JABS window after the double-click window passes for a preview click."""
+        if (
+            self._is_closing
+            or self._mode == "videos"
+            or not self.bring_jabs_to_front_action.isChecked()
+        ):
+            return
+        self._request_bring_main_window_to_front()
+
+    def _validate_closest_bout_row(self, b_idx: int) -> tuple[BoutRecord, bool] | None:
+        """Validate a Closest Bouts index and return ``(record, is_eligible)`` or ``None``."""
+        if self._report is None:
+            return None
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return None
+        rec = records[b_idx]
+        if rec.bout_id in self._deleted_bout_ids:
+            return None
+        is_eligible = b_idx in set(self._mode_eligible_indices())
+        if not is_eligible and (
+            rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids
+        ):
+            return None
+        return rec, is_eligible
+
     def _on_closest_bout_clicked(self, row: int, _col: int) -> None:
         """Inspect or jump JABS to the bout at ``row`` in Closest Bouts."""
         b_idx = self.closest_bouts_panel.bout_idx_at_row(row)
@@ -8318,15 +8353,20 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _preview_closest_bout(self, b_idx: int, *, is_eligible: bool) -> None:
         """Preview a neighbor bout in JABS without changing the working bout or list."""
-        if self._report is None:
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
             return
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
-            return
-        rec = records[b_idx]
-        if rec.bout_id in self._deleted_bout_ids:
-            return
-        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True)
+        rec, _ = validated
+        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False)
+        if (
+            not self._is_closing
+            and self._central_widget is not None
+            and self.bring_jabs_to_front_action.isChecked()
+        ):
+            interval_ms = QtWidgets.QApplication.doubleClickInterval()
+            self._closest_preview_raise_timer.start(max(1, int(interval_ms)))
+        else:
+            self._closest_preview_raise_timer.stop()
         verb = "Previewing" if is_eligible else "Comparing labeled"
         self.status_summary_label.setText(
             f"{verb} Bout #{rec.bout_id} ({rec.class_name}) in JABS - working bout unchanged"
@@ -8334,55 +8374,45 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _recenter_on_closest_bout(self, b_idx: int) -> None:
         """Select an eligible Closest Bouts neighbor as the working bout and recenter."""
-        if self._report is None:
-            return
+        self._closest_preview_raise_timer.stop()
         self._cancel_pending_auto_advance()
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
-            return
-        rec = records[b_idx]
-        if rec.bout_id in self._deleted_bout_ids:
-            return
-        if b_idx not in set(self._mode_eligible_indices()):
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None or not validated[1]:
             return
         self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
 
     def _on_closest_bout_idx_clicked(self, b_idx: int) -> None:
         """Preview a clicked neighbor in JABS, or recenter if the opt-in setting is enabled."""
-        if self._report is None:
-            return
         self._cancel_pending_auto_advance()
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
             return
-        rec = records[b_idx]
-        if rec.bout_id in self._deleted_bout_ids:
-            return
-        if b_idx in set(self._mode_eligible_indices()):
+        _rec, is_eligible = validated
+        if is_eligible:
             if self.recenter_closest_bouts_action.isChecked():
+                self._closest_preview_raise_timer.stop()
+                interval_ms = QtWidgets.QApplication.doubleClickInterval()
+                self._closest_recenter_dblclick_block_until = time.monotonic() + (
+                    max(0, int(interval_ms)) / 1000.0
+                )
                 self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
                 return
             self._preview_closest_bout(b_idx, is_eligible=True)
-            return
-        if rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids:
             return
         self._preview_closest_bout(b_idx, is_eligible=False)
 
     def _on_closest_bout_idx_double_clicked(self, b_idx: int) -> None:
         """Select and recenter on an eligible neighbor, or preview a labeled reference."""
-        if self._report is None:
+        self._closest_preview_raise_timer.stop()
+        if time.monotonic() < self._closest_recenter_dblclick_block_until:
             return
         self._cancel_pending_auto_advance()
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
             return
-        rec = records[b_idx]
-        if rec.bout_id in self._deleted_bout_ids:
-            return
-        if b_idx in set(self._mode_eligible_indices()):
+        _rec, is_eligible = validated
+        if is_eligible:
             self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
-            return
-        if rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids:
             return
         self._preview_closest_bout(b_idx, is_eligible=False)
 
@@ -8754,18 +8784,21 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_closest_bouts_context_menu(self, local_pos: QtCore.QPoint) -> None:
         """Open context menu for a row in Closest Bouts without changing working bout."""
+        self._closest_preview_raise_timer.stop()
         if self._report is None:
             return
         row = self.closest_bouts_table.rowAt(local_pos.y())
         if row < 0:
             return
-        it = self.closest_bouts_table.item(row, 0)
-        raw_idx = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-        if raw_idx is None:
+        b_idx = self.closest_bouts_panel.bout_idx_at_row(row)
+        if b_idx is None:
             return
-        b_idx = int(raw_idx)
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
+            return
+        _rec, is_eligible = validated
         global_pos = self.closest_bouts_table.viewport().mapToGlobal(local_pos)
-        if b_idx not in set(self._mode_eligible_indices()):
+        if not is_eligible:
             self._show_closest_ref_context_menu(global_pos, b_idx)
             return
         self._show_bout_context_menu(
@@ -8774,12 +8807,12 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _show_closest_ref_context_menu(self, global_pos: QtCore.QPoint, b_idx: int) -> None:
         """Show safe read-only actions for a labeled reference row in Predictions mode."""
-        if self._report is None:
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
             return
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
+        rec, is_eligible = validated
+        if is_eligible:
             return
-        rec = records[b_idx]
         menu = QtWidgets.QMenu(self)
 
         act_jump = menu.addAction(f"Jump JABS to Reference Bout #{rec.bout_id}")

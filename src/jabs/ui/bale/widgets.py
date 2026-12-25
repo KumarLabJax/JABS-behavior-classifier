@@ -366,23 +366,73 @@ class ClosestBoutsPanel(QtWidgets.QFrame):
         cb_col_hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
         cb_col_hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         cb_col_hdr.setSectionResizeMode(3, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self._last_click_button: Qt.MouseButton | None = None
+        self._last_dblclick_button: Qt.MouseButton | None = None
+        self._last_left_press_bout_idx: int | None = None
+        self._suppress_next_release: bool = False
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu_requested.emit)
+        self.table.viewport().installEventFilter(self)
         self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         cb_lay.addWidget(self.table, 1)
 
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        """Track mouse buttons and block non-left or replaced-row double-click sequences."""
+        if watched is self.table.viewport() and isinstance(event, QtGui.QMouseEvent):
+            etype = event.type()
+            btn = event.button()
+            if etype == QtCore.QEvent.Type.MouseButtonPress:
+                self._suppress_next_release = False
+                self._last_click_button = btn
+                if btn == Qt.MouseButton.LeftButton:
+                    row = self.table.rowAt(int(event.position().y()))
+                    self._last_left_press_bout_idx = (
+                        self.bout_idx_at_row(row) if row >= 0 else None
+                    )
+                else:
+                    self._last_left_press_bout_idx = None
+            elif etype == QtCore.QEvent.Type.MouseButtonDblClick:
+                self._last_dblclick_button = btn
+                row = self.table.rowAt(int(event.position().y()))
+                curr_idx = self.bout_idx_at_row(row) if row >= 0 else None
+                if btn != Qt.MouseButton.LeftButton or (
+                    self._last_left_press_bout_idx is not None
+                    and curr_idx != self._last_left_press_bout_idx
+                ):
+                    self._last_dblclick_button = None
+                    self._last_left_press_bout_idx = None
+                    self._suppress_next_release = True
+                    return True
+            elif etype == QtCore.QEvent.Type.MouseButtonRelease and self._suppress_next_release:
+                self._suppress_next_release = False
+                return True
+        return super().eventFilter(watched, event)
+
     def _on_cell_clicked(self, row: int, _col: int) -> None:
-        """Emit bout_clicked for the clicked closest-bout row when an index is stored."""
+        """Emit bout_clicked for a left-clicked closest-bout row when an index is stored."""
+        btn = self._last_click_button
+        self._last_click_button = None
+        if btn not in (None, Qt.MouseButton.LeftButton):
+            return
         b_idx = self.bout_idx_at_row(row)
         if b_idx is not None:
             self.bout_clicked.emit(b_idx)
 
     def _on_cell_double_clicked(self, row: int, _col: int) -> None:
-        """Emit bout_double_clicked for the double-clicked row when an index is stored."""
+        """Emit bout_double_clicked for a left double-click on the same pressed bout."""
+        btn = self._last_dblclick_button
+        press_idx = self._last_left_press_bout_idx
+        self._last_dblclick_button = None
+        self._last_left_press_bout_idx = None
+        if btn not in (None, Qt.MouseButton.LeftButton):
+            return
         b_idx = self.bout_idx_at_row(row)
-        if b_idx is not None:
-            self.bout_double_clicked.emit(b_idx)
+        if b_idx is None:
+            return
+        if press_idx is not None and b_idx != press_idx:
+            return
+        self.bout_double_clicked.emit(b_idx)
 
     def bout_idx_at_row(self, row: int) -> int | None:
         """Return stored global bout index for ``row``, or ``None`` if absent.
