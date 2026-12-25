@@ -8887,7 +8887,24 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
             QtWidgets.QApplication, "activeModalWidget", staticmethod(lambda: None)
         )
 
-        # Ensure timer cancels on table menu, scatter menu, nearest select, and behavior change
+        # Suppress raise when preview index is cleared or a QLineEdit holds focus
+        dlg._previewed_closest_bout_idx = None
+        win_events.clear()
+        dlg._on_closest_preview_raise_timeout()
+        assert win_events == []
+
+        dlg._previewed_closest_bout_idx = pred_idx
+        orig_focus_widget = dlg.focusWidget
+        monkeypatch.setattr(dlg, "focusWidget", lambda: dlg.search_input)
+        try:
+            win_events.clear()
+            dlg._on_closest_preview_raise_timeout()
+            assert win_events == []
+        finally:
+            monkeypatch.setattr(dlg, "focusWidget", orig_focus_widget)
+
+        # Ensure timer cancels on table/scatter menus, nearest select, behavior change,
+        # non-popup controls, search typing, WindowDeactivate, and direct JABS seeks
         dlg.mode_audit_btn.setChecked(True)
         dlg._on_mode_pill_clicked(0)
         QtWidgets.QApplication.processEvents()
@@ -8899,11 +8916,22 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
                 lambda: dlg._on_scatter_context_menu(QtCore.QPoint(5, 5), -1),
                 lambda: dlg._select_nearest_similar_bouts(5),
                 lambda: dlg._on_behavior_combo_changed(),
+                lambda: dlg._on_bout_search_text_changed("a"),
+                lambda: dlg._toggle_diagnosis_details(True),
+                lambda: dlg._on_inspector_view_pill_clicked(1),
+                lambda: dlg._reset_scatter_zoom(),
+                lambda: dlg._toggle_expand_map(True),
+                lambda: dlg.changeEvent(QtCore.QEvent(QtCore.QEvent.Type.WindowDeactivate)),
+                lambda: dlg._seek_bout_in_main_window(
+                    dlg._report.feature_matrix.records[0], mark_viewed=False
+                ),
             ):
                 dlg._closest_preview_raise_timer.start(500)
                 assert dlg._closest_preview_raise_timer.isActive() is True
                 cancel_fn()
                 assert dlg._closest_preview_raise_timer.isActive() is False
+            dlg._toggle_expand_map(False)
+            dlg.search_input.setText("")
         finally:
             monkeypatch.setattr(dlg, "refresh_analysis", orig_refresh)
 

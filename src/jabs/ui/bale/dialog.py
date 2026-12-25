@@ -3192,6 +3192,12 @@ class BaleDialog(QtWidgets.QDialog):
         if self._mode == "videos" and self.video_table.rowCount() > 0:
             self._fit_video_table_columns()
 
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        """Cancel any deferred Closest Bouts raise when the BALE dialog loses activation."""
+        if event.type() == QtCore.QEvent.Type.WindowDeactivate:
+            self._closest_preview_raise_timer.stop()
+        super().changeEvent(event)
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Cancel pending background scans, release caches, and close the explorer dialog safely."""
         self._is_closing = True
@@ -3990,6 +3996,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _toggle_diagnosis_details(self, expanded: bool) -> None:
         """Expand or collapse the secondary diagnostic paragraph inside the triage card."""
+        self._closest_preview_raise_timer.stop()
         want = bool(expanded)
         self._diagnosis_details_expanded = want
         self.diagnosis_lbl.setVisible(want)
@@ -4707,6 +4714,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._update_inspector_card()
 
     def _on_inspector_view_pill_clicked(self, pill_id: int) -> None:
+        self._closest_preview_raise_timer.stop()
         view: InspectorViewMode = (
             "prob"
             if pill_id == 0
@@ -5533,6 +5541,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_bout_search_text_changed(self, text: str) -> None:
         """Debounce live typing in `search_input` (120 ms); flush immediately when empty or programmatic."""
+        self._closest_preview_raise_timer.stop()
         if not text or not self.search_input.hasFocus():
             self._bout_search_timer.stop()
             self._on_bout_search_applied()
@@ -6365,6 +6374,7 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         if self._central_widget is None or self._report is None:
             return
+        self._closest_preview_raise_timer.stop()
         self._previewed_closest_bout_idx = None
         self._bout_seek_epoch += 1
         beh_target = self._bout_display_behavior(rec)
@@ -7864,6 +7874,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._apply_scatter_zoom_limits((x0, x1), (y0, y1), fast_preview=True)
 
     def _reset_scatter_zoom(self) -> None:
+        self._closest_preview_raise_timer.stop()
         if self._scatter_view_limits is None:
             return
         self._scatter_view_limits = None
@@ -7876,6 +7887,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._draw_scatter()
 
     def _toggle_expand_map(self, checked: bool | None = None) -> None:
+        self._closest_preview_raise_timer.stop()
         target = (not self._map_expanded) if checked is None else bool(checked)
         self._map_expanded = target
         self.expand_map_btn.blockSignals(True)
@@ -8345,9 +8357,12 @@ class BaleDialog(QtWidgets.QDialog):
         if (
             self._is_closing
             or self._mode == "videos"
+            or self._previewed_closest_bout_idx is None
             or not self.bring_jabs_to_front_action.isChecked()
             or QtWidgets.QApplication.activePopupWidget() is not None
             or QtWidgets.QApplication.activeModalWidget() is not None
+            or isinstance(self.focusWidget(), QtWidgets.QLineEdit)
+            or isinstance(QtWidgets.QApplication.focusWidget(), QtWidgets.QLineEdit)
         ):
             return
         self._request_bring_main_window_to_front()
