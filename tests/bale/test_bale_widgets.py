@@ -55,7 +55,9 @@ def test_closest_bouts_panel_populates_emits_and_clears() -> None:
     try:
         panel = ClosestBoutsPanel(host)
         clicked_ids: list[int] = []
+        double_clicked_ids: list[int] = []
         panel.bout_clicked.connect(clicked_ids.append)
+        panel.bout_double_clicked.connect(double_clicked_ids.append)
         panel.set_neighbors(
             [
                 ClosestBoutRowDisplay(
@@ -79,6 +81,12 @@ def test_closest_bouts_panel_populates_emits_and_clears() -> None:
         assert panel.bout_idx_at_row(0) == 7
         panel._on_cell_clicked(0, 0)
         assert clicked_ids == [7]
+        panel._on_cell_double_clicked(0, 0)
+        assert double_clicked_ids == [7]
+        panel._on_cell_clicked(99, 0)
+        panel._on_cell_double_clicked(99, 0)
+        assert clicked_ids == [7]
+        assert double_clicked_ids == [7]
         panel.set_empty(summary="Cleared", filter_enabled=False)
         assert panel.table.rowCount() == 0
     finally:

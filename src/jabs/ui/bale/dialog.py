@@ -2839,6 +2839,9 @@ class BaleDialog(QtWidgets.QDialog):
             self._on_closest_bouts_context_menu
         )
         self.closest_bouts_panel.bout_clicked.connect(self._on_closest_bout_idx_clicked)
+        self.closest_bouts_panel.bout_double_clicked.connect(
+            self._on_closest_bout_idx_double_clicked
+        )
         card_panel.add_bottom_widget(self.closest_bouts_panel, stretch=11)
 
         self._video_bottom_spacer = QtWidgets.QWidget()
@@ -3025,6 +3028,17 @@ class BaleDialog(QtWidgets.QDialog):
             "After you label, confirm (Z), mark Not-Behavior (C), trim (T), split, or clear a bout in BALE or in the JABS window, pauses briefly (~0.4 s) so you see the updated label on the ethogram before automatically selecting the next bout and seeking JABS to it (applies on Labels, Predictions, and Groups tabs)."
         )
 
+        self.recenter_closest_bouts_action = menu.addAction("Recenter Closest Bouts on Click")
+        self.recenter_closest_bouts_action.setCheckable(True)
+        self.recenter_closest_bouts_action.setChecked(False)
+        self.recenter_closest_bouts_action.toggled.connect(self._on_recenter_closest_bouts_toggled)
+        self.recenter_closest_bouts_action.setToolTip(
+            "By default, clicking a row in Closest Bouts previews that bout in JABS while keeping "
+            "the Closest Bouts list pinned to your current working bout. Turn this on to make "
+            "single-clicking an eligible neighbor switch your active working bout and recenter the "
+            "list around it."
+        )
+
         self.pair_opposite_action = menu.addAction(
             "Auto-Pair Opposite Class on Single-Class Tracks (Dual-Class CV)"
         )
@@ -3108,6 +3122,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.show_pred_backdrop_action.setEnabled(is_bout)
         self.sync_plot_to_queue_tab_action.setEnabled(is_bout)
         self.auto_advance_action.setEnabled(is_bout)
+        self.recenter_closest_bouts_action.setEnabled(is_bout)
         if self._send_queue_action is not None:
             self._send_queue_action.setEnabled(self._central_widget is not None)
         if self._export_action is not None:
@@ -8241,6 +8256,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         cmap = self._behavior_color_hex_map()
         display_rows: list[ClosestBoutRowDisplay] = []
+        recenter_on_click = self.recenter_closest_bouts_action.isChecked()
         for gi, sim_pct in neighbors:
             rec = records[gi]
             cls_hex = cmap.get(
@@ -8252,13 +8268,21 @@ class BaleDialog(QtWidgets.QDialog):
             m_cage = _CAGE_DATE_RE.search(rec.video)
             if m_cage:
                 short_clip = f"{m_cage.group(1)} • {m_cage.group(3)}"
+            if is_labeled_ref:
+                click_hint = "click to compare in JABS"
+            elif recenter_on_click:
+                click_hint = "click to select and recenter"
+            else:
+                click_hint = (
+                    "click to preview in JABS (double-click or right-click to select and recenter)"
+                )
             display_rows.append(
                 ClosestBoutRowDisplay(
                     bout_idx=gi,
                     class_name=rec.class_name,
                     class_hex=cls_hex,
                     class_tooltip=(
-                        f"Bout #{rec.bout_id} - {rec.class_name} ({rec.source}) - click to inspect"
+                        f"Bout #{rec.bout_id} - {rec.class_name} ({rec.source}) - {click_hint}"
                     ),
                     clip_text=f"{short_clip} • {anim_lbl}",
                     clip_tooltip=(
@@ -8277,14 +8301,75 @@ class BaleDialog(QtWidgets.QDialog):
             filter_enabled=True,
         )
 
+    def _on_recenter_closest_bouts_toggled(self, _checked: bool) -> None:
+        """Refresh Closest Bouts row tooltips when the recenter-on-click option changes."""
+        if (
+            self._report is not None
+            and self._mode != "videos"
+            and self._selected_bout_idx is not None
+        ):
+            self._update_closest_bouts_panel(self._selected_bout_idx)
+
     def _on_closest_bout_clicked(self, row: int, _col: int) -> None:
         """Inspect or jump JABS to the bout at ``row`` in Closest Bouts."""
         b_idx = self.closest_bouts_panel.bout_idx_at_row(row)
         if b_idx is not None:
             self._on_closest_bout_idx_clicked(b_idx)
 
+    def _preview_closest_bout(self, b_idx: int, *, is_eligible: bool) -> None:
+        """Preview a neighbor bout in JABS without changing the working bout or list."""
+        if self._report is None:
+            return
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
+        rec = records[b_idx]
+        if rec.bout_id in self._deleted_bout_ids:
+            return
+        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True)
+        verb = "Previewing" if is_eligible else "Comparing labeled"
+        self.status_summary_label.setText(
+            f"{verb} Bout #{rec.bout_id} ({rec.class_name}) in JABS - working bout unchanged"
+        )
+
+    def _recenter_on_closest_bout(self, b_idx: int) -> None:
+        """Select an eligible Closest Bouts neighbor as the working bout and recenter."""
+        if self._report is None:
+            return
+        self._cancel_pending_auto_advance()
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
+        rec = records[b_idx]
+        if rec.bout_id in self._deleted_bout_ids:
+            return
+        if b_idx not in set(self._mode_eligible_indices()):
+            return
+        self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
+
     def _on_closest_bout_idx_clicked(self, b_idx: int) -> None:
-        """Inspect a clicked neighbor bout index, or jump JABS to a labeled reference neighbor."""
+        """Preview a clicked neighbor in JABS, or recenter if the opt-in setting is enabled."""
+        if self._report is None:
+            return
+        self._cancel_pending_auto_advance()
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
+        rec = records[b_idx]
+        if rec.bout_id in self._deleted_bout_ids:
+            return
+        if b_idx in set(self._mode_eligible_indices()):
+            if self.recenter_closest_bouts_action.isChecked():
+                self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
+                return
+            self._preview_closest_bout(b_idx, is_eligible=True)
+            return
+        if rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids:
+            return
+        self._preview_closest_bout(b_idx, is_eligible=False)
+
+    def _on_closest_bout_idx_double_clicked(self, b_idx: int) -> None:
+        """Select and recenter on an eligible neighbor, or preview a labeled reference."""
         if self._report is None:
             return
         self._cancel_pending_auto_advance()
@@ -8299,11 +8384,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids:
             return
-        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True)
-        self.status_summary_label.setText(
-            f"Comparing labeled Bout #{rec.bout_id} ({rec.class_name}) in JABS - "
-            "working bout unchanged"
-        )
+        self._preview_closest_bout(b_idx, is_eligible=False)
 
     def _select_cluster_cohort(self, cluster_id: int) -> None:
         if self._report is None:
@@ -8687,7 +8768,9 @@ class BaleDialog(QtWidgets.QDialog):
         if b_idx not in set(self._mode_eligible_indices()):
             self._show_closest_ref_context_menu(global_pos, b_idx)
             return
-        self._show_bout_context_menu(global_pos, b_idx, from_scatter=False)
+        self._show_bout_context_menu(
+            global_pos, b_idx, from_scatter=False, from_closest_bouts=True
+        )
 
     def _show_closest_ref_context_menu(self, global_pos: QtCore.QPoint, b_idx: int) -> None:
         """Show safe read-only actions for a labeled reference row in Predictions mode."""
@@ -8972,6 +9055,7 @@ class BaleDialog(QtWidgets.QDialog):
         b_idx: int | None,
         *,
         from_scatter: bool = False,
+        from_closest_bouts: bool = False,
     ) -> None:
         """Build and show context actions for the bout table or 2D scatter map."""
         if self._report is None:
@@ -8985,6 +9069,13 @@ class BaleDialog(QtWidgets.QDialog):
             rec = records[b_idx]
             cid = int(emb.cluster_labels[b_idx])
             anim_lbl = self._animal_display_text(rec.video, rec.identity)
+
+            if from_closest_bouts:
+                act_recenter = menu.addAction(f"Select and Recenter on Bout #{rec.bout_id}")
+                act_recenter.triggered.connect(
+                    lambda _c=False, idx=b_idx: self._recenter_on_closest_bout(idx)
+                )
+                menu.addSeparator()
 
             act_k15 = menu.addAction(f"Select 15 Nearest Similar to #{rec.bout_id} (N)")
             act_k15.triggered.connect(lambda: self._select_nearest_similar_bouts(15, b_idx))

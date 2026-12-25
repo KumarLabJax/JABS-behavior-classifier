@@ -309,6 +309,7 @@ class ClosestBoutsPanel(QtWidgets.QFrame):
     """Bottom-right comparison table listing the kinematically nearest bouts."""
 
     bout_clicked = QtCore.Signal(int)
+    bout_double_clicked = QtCore.Signal(int)
     filter_similar_clicked = QtCore.Signal()
     context_menu_requested = QtCore.Signal(QtCore.QPoint)
 
@@ -368,17 +369,20 @@ class ClosestBoutsPanel(QtWidgets.QFrame):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.context_menu_requested.emit)
         self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.cellDoubleClicked.connect(self._on_cell_double_clicked)
         cb_lay.addWidget(self.table, 1)
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         """Emit bout_clicked for the clicked closest-bout row when an index is stored."""
-        item = self.table.item(row, 0)
-        if item is None:
-            return
-        raw_idx = item.data(Qt.ItemDataRole.UserRole)
-        if raw_idx is None:
-            return
-        self.bout_clicked.emit(int(raw_idx))
+        b_idx = self.bout_idx_at_row(row)
+        if b_idx is not None:
+            self.bout_clicked.emit(b_idx)
+
+    def _on_cell_double_clicked(self, row: int, _col: int) -> None:
+        """Emit bout_double_clicked for the double-clicked row when an index is stored."""
+        b_idx = self.bout_idx_at_row(row)
+        if b_idx is not None:
+            self.bout_double_clicked.emit(b_idx)
 
     def bout_idx_at_row(self, row: int) -> int | None:
         """Return stored global bout index for ``row``, or ``None`` if absent.
