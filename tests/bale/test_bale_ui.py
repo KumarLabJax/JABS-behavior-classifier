@@ -9111,6 +9111,32 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
         )
         assert dlg._previewed_closest_bout_idx is None
 
+        # Same-track preview + probability-curve click snaps JABS back to working bout
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        cw.seek_to_bout.reset_mock()
+        dlg._inspector_view = "prob"
+        dlg._on_prob_curve_frame_clicked(float(rec_a.start_frame + 2))
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert cw.seek_to_bout.call_args.args[:4] == (
+            rec_a.video,
+            rec_a.identity,
+            rec_a.start_frame,
+            rec_a.end_frame,
+        )
+        assert dlg._previewed_closest_bout_idx is None
+        assert dlg._closest_preview_raise_timer.isActive() is False
+
+        # Play clip clears any pending preview state and deferred raise timer
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        dlg._on_play_clip_clicked()
+        assert dlg._previewed_closest_bout_idx is None
+        assert dlg._closest_preview_raise_timer.isActive() is False
+
         # 5. Off-table recenter clears stale multi-select chips and restores JABS raising
         dlg._on_filter_reset_all()
         dlg.mode_audit_btn.setChecked(True)

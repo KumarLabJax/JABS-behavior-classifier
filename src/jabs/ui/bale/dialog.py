@@ -6404,6 +6404,8 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if self._report is None or self._selected_bout_idx is None or self._central_widget is None:
             return
+        self._closest_preview_raise_timer.stop()
+        self._previewed_closest_bout_idx = None
         b_idx = self._selected_bout_idx
         rec = self._report.feature_matrix.records[b_idx]
         beh = self._bout_display_behavior(rec)
@@ -6438,6 +6440,11 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         b_idx = self._selected_bout_idx
+        self._closest_preview_raise_timer.stop()
+        previewed_other = (
+            self._previewed_closest_bout_idx is not None
+            and self._previewed_closest_bout_idx != b_idx
+        )
         rec = self._report.feature_matrix.records[b_idx]
         target_f = max(rec.start_frame, min(round(x_frame), rec.end_frame))
         self._scrubbed_frame = target_f
@@ -6461,14 +6468,19 @@ class BaleDialog(QtWidgets.QDialog):
                 or loaded_name != Path(rec.video).name
                 or ident_mismatch
                 or beh_mismatch
+                or previewed_other
             ):
                 self._seek_bout_in_main_window(rec, b_idx=b_idx)
+            self._previewed_closest_bout_idx = None
             if hasattr(self._central_widget, "seek_to_frame_only"):
                 self._central_widget.seek_to_frame_only(target_f)
             self._mark_bout_auto_examined(b_idx)
             self._request_bring_main_window_to_front()
         elif self.auto_mark_viewed_action.isChecked():
+            self._previewed_closest_bout_idx = None
             self._mark_bout_auto_examined(b_idx)
+        else:
+            self._previewed_closest_bout_idx = None
         self._draw_inspector_plot()
 
     # ------------------------------------------------------------------
