@@ -14,11 +14,11 @@ Clicking the "Select Frames" button again or pressing the Escape key will desele
 
 ## Applying Labels
 
-The label **Behavior** button will mark the selected interval of frames as showing the current behavior. The label **Not Behavior** button will mark all the frames in the selected interval as not showing the behavior. The **New Timeline Annotation** button will open the Timeline Annotation Editor dialog to create a new timeline annotation for the selected interval. Finally, the "Clear Labels" button will remove all labels from the currently selected frames.
+The label **Behavior** button will mark the selected interval of frames as showing the current behavior. The label **Not Behavior** button will mark all the frames in the selected interval as not showing the behavior. The **New Timeline Annotation** button (shortcut `#`) opens the Timeline Annotation Editor dialog for the selected interval, or for the current single frame when no frame range is selected. Finally, the "Clear Labels" button will remove all labels from the currently selected frames.
 
 ## Timeline Annotations
 
-Timeline annotations mark frame intervals that are not tied to a behavior label. They are never used for training and can apply to the entire video or to a specific animal (via an identity). Each annotation includes a short tag, an optional description (which can include inline `#hashtags`), and a display color.
+Timeline annotations mark frame intervals that are not tied to a behavior label. They are never used for training and can apply to the entire video or to a specific animal (via an identity). Each annotation includes a short tag, an optional description (which can include inline `#hashtags`), and a display color. Press `#` or click **New Timeline Annotation** anytime a video is loaded to annotate the current frame (or the active frame selection); both the Tag field and `#hashtag` tokens in the Description field autocomplete from tags already used in the project.
 
 Animal-specific annotations appear as colored marks along the top edge of that animal's manual label track (with 1-second ticks along the bottom edge), and whole-video annotations appear in a compact strip above the frame ruler that stays visible even in Predictions-only view. Clicking any mark on the timeline or tag overlay on the video opens the **Annotation Details** dialog, where you can edit or delete the annotation or click any `#hashtag` link to search for matching annotations across the project.
 
@@ -97,6 +97,7 @@ Keyboard controls are the fastest way to label behaviors. The most commonly used
     - **c** - Apply "not behavior" label to selected frames.
 - **← / →** - Navigate one frame backward/forward
 - **↑ / ↓** - Skip 10 frames backward/forward
+- **#** - Add a new timeline annotation at the current frame (or active selection)
 - **Esc** - Exit select mode without applying labels
 
 For a complete list of all keyboard shortcuts, see the [Keyboard Shortcuts Reference](keyboard-shortcuts.md).

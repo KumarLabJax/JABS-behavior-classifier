@@ -260,6 +260,8 @@ class AnnotationInfoDialog(QDialog):
                 display_identity=data.get("display_identity"),
                 annotation_id=original_key["id"],
                 edit_mode=True,
+                available_tags=central_widget.current_video_annotation_tags(),
+                project=central_widget.project,
                 parent=parent,
             )
             dialog.annotation_deleted.connect(_on_deleted)
@@ -271,6 +273,8 @@ class AnnotationInfoDialog(QDialog):
                         central_widget.on_annotation_edited(original_key, updated)
             except Exception:
                 logger.exception("error during annotation edit flow")
+            finally:
+                dialog.deleteLater()
 
         # Close this dialog's modal session cleanly, then schedule the editor
         self.accept()
