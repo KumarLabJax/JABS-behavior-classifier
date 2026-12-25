@@ -9735,10 +9735,12 @@ class BaleDialog(QtWidgets.QDialog):
         row_present = self._find_table_row_for_bout(b_idx) is not None
         new_filtered = set(self._filtered_bout_indices())
         should_be_present = b_idx in new_filtered
+        card_refreshed = False
         if row_present != should_be_present:
             prev_selected_bouts = set(self._selected_table_bout_indices())
             prev_working = self._selected_bout_idx
             prev_preview = self._previewed_closest_bout_idx
+            prev_scrub = self._scrubbed_frame
             vbar = self.table.verticalScrollBar()
             prev_scroll = vbar.value() if vbar is not None else 0
             working_off_table = prev_working is not None and prev_working not in new_filtered
@@ -9746,13 +9748,20 @@ class BaleDialog(QtWidgets.QDialog):
                 self._selected_bout_idx = None
                 self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
                 self._selected_bout_idx = prev_working
-                self._update_inspector_card(sync_mc_target=False, redraw_plot=False)
+                self._scrubbed_frame = prev_scrub
+                self._update_inspector_card(sync_mc_target=False, redraw_plot=True)
+                card_refreshed = True
             else:
                 self._populate_table(
                     redraw_scatter_on_change=False,
                     preserve_none_selection=(prev_working is None),
                 )
                 self._selected_bout_idx = prev_working
+                self._scrubbed_frame = prev_scrub
+                if prev_working is not None:
+                    card_refreshed = True
+                    if prev_scrub is not None:
+                        self._draw_inspector_plot()
             if len(prev_selected_bouts) >= 2:
                 sel_model = self.table.selectionModel()
                 model = self.table.model()
@@ -9786,7 +9795,7 @@ class BaleDialog(QtWidgets.QDialog):
                 vbar.setValue(min(prev_scroll, vbar.maximum()))
         elif row_present:
             self._update_table_rows_in_place([b_idx])
-        if self._selected_bout_idx is not None:
+        if not card_refreshed and self._selected_bout_idx is not None:
             self._update_closest_bouts_panel(self._selected_bout_idx)
         self._schedule_scatter_redraw()
 

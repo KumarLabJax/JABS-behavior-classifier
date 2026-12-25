@@ -8978,6 +8978,37 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
         assert dlg._queue_filter == "reviewed"
         assert dlg._find_table_row_for_bout(row_b_idx) is not None
 
+        # 3a-iii. Off-table working bout preserves inspector plot & _scrubbed_frame across
+        # unselected neighbor Done toggle and Undo
+        dlg._reviewed_bout_ids.discard(recs[row_a_idx].bout_id)
+        dlg._reviewed_bout_ids.add(recs[row_b_idx].bout_id)
+        dlg._pinned_needs_review_bout_ids.clear()
+        dlg._set_queue_filter("reviewed")
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_table_row_for_bout(row_a_idx) is None
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+        dlg._on_scatter_point_clicked(row_a_idx, seek_and_mark=False)
+        scrub_target = int(recs[row_a_idx].start_frame) + 2
+        dlg._scrubbed_frame = scrub_target
+        dlg._draw_inspector_plot()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg.insp_ax.axison is True
+        assert len(dlg.insp_ax.lines) > 0
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._scrubbed_frame == scrub_target
+        assert dlg.insp_ax.axison is True
+        assert len(dlg.insp_ax.lines) > 0
+        assert dlg._find_table_row_for_bout(row_b_idx) is None
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._scrubbed_frame == scrub_target
+        assert dlg.insp_ax.axison is True
+        assert len(dlg.insp_ax.lines) > 0
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+
         # To Do tab restores previously-Seen off-table flagged neighbor when unmarked
         dlg._report.diagnostics.confusion_scores[row_a_idx] = 0.80
         dlg._report.diagnostics.confusion_scores[row_b_idx] = 0.85
