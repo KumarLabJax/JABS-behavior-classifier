@@ -5796,37 +5796,86 @@ def test_look2_layout_svg_icons_unbiased_buttons_and_closest_bouts(tmp_path: Pat
             " are " in dlg.closest_bouts_summary_lbl.text()
         )
 
-        # Clicking a neighbor in Labels via real viewport mouse click selects it & seeks JABS
-        cw.seek_to_bout.reset_mock()
+        # Single-clicking neighbors in Labels previews in JABS while keeping Closest Bouts pinned
+        assert not dlg.recenter_closest_bouts_action.isChecked()
         target_neighbor = neighbor_indices[0]
-        it_nbr = dlg.closest_bouts_table.item(0, 0)
-        assert it_nbr is not None
-        nbr_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_nbr).center())
-        QtWidgets.QApplication.sendEvent(
-            dlg.closest_bouts_table.viewport(),
-            QtGui.QMouseEvent(
-                QtCore.QEvent.Type.MouseButtonPress,
-                nbr_pos,
-                nbr_pos,
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.LeftButton,
-                Qt.KeyboardModifier.NoModifier,
-            ),
-        )
-        QtWidgets.QApplication.sendEvent(
-            dlg.closest_bouts_table.viewport(),
-            QtGui.QMouseEvent(
-                QtCore.QEvent.Type.MouseButtonRelease,
-                nbr_pos,
-                nbr_pos,
-                Qt.MouseButton.LeftButton,
-                Qt.MouseButton.NoButton,
-                Qt.KeyboardModifier.NoModifier,
-            ),
-        )
+        for nbr_row in (0, 1):
+            exp_idx = neighbor_indices[nbr_row]
+            exp_rec = dlg._report.feature_matrix.records[exp_idx]
+            dlg._reviewed_bout_ids.discard(exp_rec.bout_id)
+            cw.seek_to_bout.reset_mock()
+            it_nbr = dlg.closest_bouts_table.item(nbr_row, 0)
+            assert it_nbr is not None
+            nbr_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_nbr).center())
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonPress,
+                    nbr_pos,
+                    nbr_pos,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    QtCore.QEvent.Type.MouseButtonRelease,
+                    nbr_pos,
+                    nbr_pos,
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+            QtWidgets.QApplication.processEvents()
+            assert dlg._selected_bout_idx == anchor_idx
+            assert [
+                dlg.closest_bouts_panel.bout_idx_at_row(r)
+                for r in range(dlg.closest_bouts_table.rowCount())
+            ] == neighbor_indices
+            assert cw.seek_to_bout.call_count == 1
+            seek_args = cw.seek_to_bout.call_args.args
+            assert seek_args[:4] == (
+                exp_rec.video,
+                exp_rec.identity,
+                exp_rec.start_frame,
+                exp_rec.end_frame,
+            )
+            assert exp_rec.bout_id not in dlg._reviewed_bout_ids
+            assert "working bout unchanged" in dlg.status_summary_label.text()
+
+        # Double-clicking row 0 (press, release, dblclick, release) selects and recenters
+        cw.seek_to_bout.reset_mock()
+        it_nbr0 = dlg.closest_bouts_table.item(0, 0)
+        assert it_nbr0 is not None
+        nbr0_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_nbr0).center())
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            (QtCore.QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    nbr0_pos,
+                    nbr0_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
         QtWidgets.QApplication.processEvents()
         assert dlg._selected_bout_idx == target_neighbor
         assert cw.seek_to_bout.call_count >= 1
+        recentered_indices = [
+            dlg.closest_bouts_panel.bout_idx_at_row(r)
+            for r in range(dlg.closest_bouts_table.rowCount())
+        ]
+        assert target_neighbor not in recentered_indices
 
         # Relabeling updates Closest Bouts summary/panel cleanly, and Undo restores it
         orig_cls = dlg._report.feature_matrix.records[target_neighbor].class_name
@@ -8290,3 +8339,840 @@ def test_bale_undo_blocked_on_external_conflict_clears_history(
         assert dlg.undo_btn.isEnabled() is False
     finally:
         dlg.close()
+
+
+def test_closest_bouts_pinned_preview_and_recenter_options(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify pinned preview default, double-click, context menu, and opt-in recenter toggle."""
+    import jabs.ui.bale.dialog as _bale_dialog_mod
+    from jabs.bale import summarize_project_videos
+
+    _ensure_qapp()
+    proj, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    (proj_dir / "jabs" / "predictions" / "cage_00.h5").write_bytes(b"stub")
+    preds_raw = np.zeros(600, dtype=np.int32)
+    preds_post = np.zeros(600, dtype=np.int32)
+    probs = np.full(600, 0.05, dtype=np.float32)
+    preds_raw[490:536] = 1
+    preds_post[490:536] = 1
+    probs[490:536] = 0.62
+    proj.prediction_manager.load_predictions.side_effect = lambda vid, _beh: (
+        ({0: preds_raw}, {0: probs}, {0: preds_post}) if vid == "cage_00.mp4" else ({}, {}, {})
+    )
+
+    rep = run_bale(proj, "Grooming", include_predictions=True, space="classifier")
+    vrep = summarize_project_videos(proj, "Grooming")
+
+    win_events: list[str] = []
+
+    class _SpyMainWindow(QtWidgets.QWidget):
+        def raise_(self) -> None:
+            win_events.append("raise_")
+
+        def activateWindow(self) -> None:
+            win_events.append("activateWindow")
+
+    spy_main_win = _SpyMainWindow()
+    cw = MagicMock()
+    cw.behavior = "Grooming"
+    cw.loaded_video = Path(proj_dir / "cage_00.mp4")
+    cw.window.return_value = spy_main_win
+
+    captured_actions: list[dict[str, QtGui.QAction]] = []
+    _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
+
+    class _SpyMenu(_OrigQMenu):
+        def exec(self, *_args: object, **_kwargs: object) -> None:
+            captured_actions.append({a.text(): a for a in self.actions() if a.text()})
+
+    monkeypatch.setattr(_bale_dialog_mod.QtWidgets, "QMenu", _SpyMenu)
+
+    def _current_neighbor_indices(dialog: BaleDialog) -> list[int]:
+        out: list[int] = []
+        for r in range(dialog.closest_bouts_table.rowCount()):
+            idx = dialog.closest_bouts_panel.bout_idx_at_row(r)
+            assert idx is not None
+            out.append(idx)
+        return out
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1360, 840)
+        dlg.show()
+        dlg._on_analysis_finished(rep, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+        records = dlg._report.feature_matrix.records
+
+        # Toggle defaults off and is enabled on bout tabs, disabled on Videos
+        assert dlg.recenter_closest_bouts_action.isChecked() is False
+        dlg._sync_options_menu_state()
+        assert dlg.recenter_closest_bouts_action.isEnabled() is True
+
+        # 1. Default single-click across rows 0, 1, 2 in Labels and Groups keeps list pinned
+        for mode_btn, mode_id in ((dlg.mode_audit_btn, 0), (dlg.mode_subtypes_btn, 2)):
+            mode_btn.setChecked(True)
+            dlg._on_mode_pill_clicked(mode_id)
+            QtWidgets.QApplication.processEvents()
+            anchor = dlg._selected_bout_idx
+            assert anchor is not None
+            initial_nbrs = _current_neighbor_indices(dlg)
+            assert len(initial_nbrs) >= 3
+            it0 = dlg.closest_bouts_table.item(0, 0)
+            assert it0 is not None
+            assert "click to preview in JABS" in it0.toolTip()
+            for r in (0, 1, 2):
+                nbr_idx = initial_nbrs[r]
+                dlg._reviewed_bout_ids.discard(records[nbr_idx].bout_id)
+                cw.seek_to_bout.reset_mock()
+                dlg._on_closest_bout_clicked(r, 1)
+                QtWidgets.QApplication.processEvents()
+                assert dlg._selected_bout_idx == anchor
+                assert _current_neighbor_indices(dlg) == initial_nbrs
+                assert cw.seek_to_bout.call_count == 1
+                assert records[nbr_idx].bout_id not in dlg._reviewed_bout_ids
+
+        # 1b. Single-click defers raising JABS until doubleClickInterval so click 2 reaches BALE
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        win_events.clear()
+        dlg._pending_bring_main_window_to_front = False
+        cw.seek_to_bout.reset_mock()
+        it_prev = dlg.closest_bouts_table.item(0, 0)
+        assert it_prev is not None
+        prev_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_prev).center())
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    prev_pos,
+                    prev_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        assert win_events == []
+
+        # Firing the deferred preview timer raises JABS after the double-click window passes
+        dlg._on_closest_preview_raise_timeout()
+        QtWidgets.QApplication.processEvents()
+        assert "raise_" in win_events
+        assert "activateWindow" in win_events
+
+        # Double-clicking while the preview raise timer is active cancels it, recenters, and raises
+        win_events.clear()
+        dlg._pending_bring_main_window_to_front = False
+        cw.seek_to_bout.reset_mock()
+        it_dbl = dlg.closest_bouts_table.item(0, 0)
+        assert it_dbl is not None
+        dbl_target_idx = dlg.closest_bouts_panel.bout_idx_at_row(0)
+        assert dbl_target_idx is not None
+        dbl_pos = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it_dbl).center())
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    dbl_pos,
+                    dbl_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        assert win_events == []
+        for ev_type, buttons in (
+            (QtCore.QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+            (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+        ):
+            QtWidgets.QApplication.sendEvent(
+                dlg.closest_bouts_table.viewport(),
+                QtGui.QMouseEvent(
+                    ev_type,
+                    dbl_pos,
+                    dbl_pos,
+                    Qt.MouseButton.LeftButton,
+                    buttons,
+                    Qt.KeyboardModifier.NoModifier,
+                ),
+            )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._closest_preview_raise_timer.isActive() is False
+        assert dlg._selected_bout_idx == dbl_target_idx
+        assert "raise_" in win_events
+        assert "activateWindow" in win_events
+
+        # 2. Context menu exposes "Select and Recenter on Bout #<id>" only in Closest Bouts
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        anchor_before = dlg._selected_bout_idx
+        nbrs_before = _current_neighbor_indices(dlg)
+        target_idx = nbrs_before[0]
+        target_id = records[target_idx].bout_id
+        expected_recenter_lbl = f"Select and Recenter on Bout #{target_id}"
+
+        captured_actions.clear()
+        cb_pos = dlg.closest_bouts_table.visualItemRect(
+            dlg.closest_bouts_table.item(0, 0)
+        ).center()
+        dlg._on_closest_bouts_context_menu(cb_pos)
+        assert len(captured_actions) == 1
+        assert expected_recenter_lbl in captured_actions[0]
+        captured_actions[0][expected_recenter_lbl].trigger()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == target_idx
+        assert target_idx != anchor_before
+        assert target_idx not in _current_neighbor_indices(dlg)
+
+        # Normal main-table row context menu does NOT show Select and Recenter
+        captured_actions.clear()
+        main_pos = dlg.table.visualItemRect(dlg.table.item(0, 0)).center()
+        dlg._on_table_context_menu(main_pos)
+        assert len(captured_actions) == 1
+        assert not any(lbl.startswith("Select and Recenter") for lbl in captured_actions[0])
+
+        # 3. Deleted bout safety: recenter, double-click, and context menu no-op cleanly
+        safe_anchor = dlg._selected_bout_idx
+        safe_nbrs = _current_neighbor_indices(dlg)
+        dead_idx = safe_nbrs[0]
+        dead_id = records[dead_idx].bout_id
+        dlg._deleted_bout_ids.add(dead_id)
+        try:
+            cw.seek_to_bout.reset_mock()
+            captured_actions.clear()
+            dead_pos = dlg.closest_bouts_table.visualItemRect(
+                dlg.closest_bouts_table.item(0, 0)
+            ).center()
+            dlg._recenter_on_closest_bout(dead_idx)
+            dlg._on_closest_bout_idx_double_clicked(dead_idx)
+            dlg._on_closest_bouts_context_menu(dead_pos)
+            QtWidgets.QApplication.processEvents()
+            assert dlg._selected_bout_idx == safe_anchor
+            assert _current_neighbor_indices(dlg) == safe_nbrs
+            assert cw.seek_to_bout.call_count == 0
+            assert captured_actions == []
+        finally:
+            dlg._deleted_bout_ids.discard(dead_id)
+
+        # 4. Opt-in Settings toggle updates tooltips and makes single-click recenter
+        # without double-jumping A -> B -> C when double-clicked
+        dlg.recenter_closest_bouts_action.setChecked(True)
+        QtWidgets.QApplication.processEvents()
+        for mode_btn, mode_id in ((dlg.mode_audit_btn, 0), (dlg.mode_subtypes_btn, 2)):
+            mode_btn.setChecked(True)
+            dlg._on_mode_pill_clicked(mode_id)
+            QtWidgets.QApplication.processEvents()
+            it0 = dlg.closest_bouts_table.item(0, 0)
+            assert it0 is not None
+            assert "click to select and recenter" in it0.toolTip()
+            nbrs_opt = _current_neighbor_indices(dlg)
+            pick_idx = nbrs_opt[0]
+            cw.seek_to_bout.reset_mock()
+            pos_opt = QtCore.QPointF(dlg.closest_bouts_table.visualItemRect(it0).center())
+            for ev_type, buttons in (
+                (QtCore.QEvent.Type.MouseButtonPress, Qt.MouseButton.LeftButton),
+                (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            ):
+                QtWidgets.QApplication.sendEvent(
+                    dlg.closest_bouts_table.viewport(),
+                    QtGui.QMouseEvent(
+                        ev_type,
+                        pos_opt,
+                        pos_opt,
+                        Qt.MouseButton.LeftButton,
+                        buttons,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+            QtWidgets.QApplication.processEvents()
+            assert dlg._selected_bout_idx == pick_idx
+            for ev_type, buttons in (
+                (QtCore.QEvent.Type.MouseButtonDblClick, Qt.MouseButton.LeftButton),
+                (QtCore.QEvent.Type.MouseButtonRelease, Qt.MouseButton.NoButton),
+            ):
+                QtWidgets.QApplication.sendEvent(
+                    dlg.closest_bouts_table.viewport(),
+                    QtGui.QMouseEvent(
+                        ev_type,
+                        pos_opt,
+                        pos_opt,
+                        Qt.MouseButton.LeftButton,
+                        buttons,
+                        Qt.KeyboardModifier.NoModifier,
+                    ),
+                )
+            QtWidgets.QApplication.processEvents()
+            assert dlg._selected_bout_idx == pick_idx
+            assert pick_idx not in _current_neighbor_indices(dlg)
+            assert cw.seek_to_bout.call_count == 1
+
+        # 5. Even with toggle ON, Predictions labeled reference rows never switch working bout
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+        dlg._sync_options_menu_state()
+        assert dlg.recenter_closest_bouts_action.isEnabled() is True
+        assert dlg.closest_bouts_table.rowCount() >= 1
+        pred_anchor = dlg._selected_bout_idx
+        pred_nbrs = _current_neighbor_indices(dlg)
+        ref_idx = pred_nbrs[0]
+        assert records[ref_idx].source == "labeled"
+        it_ref = dlg.closest_bouts_table.item(0, 0)
+        assert it_ref is not None
+        assert "click to compare in JABS" in it_ref.toolTip()
+
+        captured_actions.clear()
+        ref_pos = dlg.closest_bouts_table.visualItemRect(it_ref).center()
+        dlg._on_closest_bouts_context_menu(ref_pos)
+        assert len(captured_actions) == 1
+        assert not any(lbl.startswith("Select and Recenter") for lbl in captured_actions[0])
+
+        cw.seek_to_bout.reset_mock()
+        dlg._on_closest_bout_idx_clicked(ref_idx)
+        dlg._on_closest_bout_idx_double_clicked(ref_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == pred_anchor
+        assert _current_neighbor_indices(dlg) == pred_nbrs
+        assert cw.seek_to_bout.call_count == 2
+        assert records[ref_idx].bout_id not in dlg._reviewed_bout_ids
+
+        # 5b. Cleared manual labels (_unlabeled_bout_ids) are excluded from Predictions refs
+        # and stale rows suppress both click actions and context menus
+        ref_id = records[ref_idx].bout_id
+        dlg._unlabeled_bout_ids.add(ref_id)
+        try:
+            captured_actions.clear()
+            cw.seek_to_bout.reset_mock()
+            dlg._on_closest_bouts_context_menu(ref_pos)
+            dlg._show_closest_ref_context_menu(QtCore.QPoint(10, 10), ref_idx)
+            dlg._on_closest_bout_idx_clicked(ref_idx)
+            dlg._on_closest_bout_idx_double_clicked(ref_idx)
+            assert captured_actions == []
+            assert cw.seek_to_bout.call_count == 0
+            dlg._update_closest_bouts_panel(pred_anchor)
+            assert ref_idx not in _current_neighbor_indices(dlg)
+        finally:
+            dlg._unlabeled_bout_ids.discard(ref_id)
+
+        # 6. Videos mode disables recenter_closest_bouts_action
+        dlg.mode_videos_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(3)
+        dlg._on_video_summary_finished(vrep, dlg._active_video_scope_key())
+        QtWidgets.QApplication.processEvents()
+        dlg._sync_options_menu_state()
+        assert dlg.recenter_closest_bouts_action.isEnabled() is False
+    finally:
+        dlg.close()
+        spy_main_win.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)
+
+
+def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify labeled-ref filter parity, raise-timer guards, and unselected Seen toggle."""
+    from dataclasses import replace as dc_replace
+
+    import jabs.ui.bale.dialog as _bale_dialog_mod
+
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path / "closest_parity")
+    cw.behavior = "Turn_Left"
+    win_events: list[str] = []
+
+    class _SpyMainWindow(QtWidgets.QWidget):
+        def raise_(self) -> None:
+            win_events.append("raise_")
+
+        def activateWindow(self) -> None:
+            win_events.append("activateWindow")
+
+    spy_main_win = _SpyMainWindow()
+    cw.window = lambda: spy_main_win
+
+    captured_actions: list[dict[str, QtGui.QAction]] = []
+    _OrigQMenu = _bale_dialog_mod.QtWidgets.QMenu
+
+    class _SpyMenu(_OrigQMenu):
+        def exec(self, *_args: object, **_kwargs: object) -> None:
+            captured_actions.append({a.text(): a for a in self.actions() if a.text()})
+
+    monkeypatch.setattr(_bale_dialog_mod.QtWidgets, "QMenu", _SpyMenu)
+
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg.resize(1360, 840)
+        dlg.show()
+        dlg._on_analysis_finished(report, included_preds=True)
+        QtWidgets.QApplication.processEvents()
+        recs = list(dlg._report.feature_matrix.records)
+
+        # Ensure at least one predicted bout and one labeled bout of a second behavior exist
+        pred_idx = next(i for i, r in enumerate(recs) if r.source == "predicted")
+        labeled_idxs = [i for i, r in enumerate(recs) if r.source == "labeled"]
+        assert len(labeled_idxs) >= 2
+        other_beh = next(
+            b for b in proj.settings_manager.behavior_names if b != recs[labeled_idxs[0]].behavior
+        )
+        promoted_idx = labeled_idxs[0]
+        other_beh_idx = labeled_idxs[1]
+        recs[promoted_idx] = dc_replace(
+            recs[promoted_idx], origin_source="predicted", source="labeled"
+        )
+        recs[other_beh_idx] = dc_replace(
+            recs[other_beh_idx],
+            origin_source="labeled",
+            source="labeled",
+            behavior=other_beh,
+            class_name=other_beh,
+        )
+        dlg._report = dc_replace(
+            dlg._report,
+            feature_matrix=dc_replace(dlg._report.feature_matrix, records=recs),
+        )
+
+        # 1a. Outside Predictions mode (audit & subtypes), ineligible refs fail validation
+        for mode_btn, mode_id in ((dlg.mode_audit_btn, 0), (dlg.mode_subtypes_btn, 2)):
+            mode_btn.setChecked(True)
+            dlg._on_mode_pill_clicked(mode_id)
+            QtWidgets.QApplication.processEvents()
+            assert pred_idx not in set(dlg._mode_eligible_indices())
+            assert dlg._validate_closest_bout_row(pred_idx) is None
+            # Make an unrelated labeled bout ineligible via class filter override check
+            orig_elig = dlg._mode_eligible_indices
+            monkeypatch.setattr(dlg, "_mode_eligible_indices", lambda idx=other_beh_idx: [idx])
+            try:
+                assert dlg._validate_closest_bout_row(promoted_idx) is None
+                cw.seek_to_bout.reset_mock()
+                captured_actions.clear()
+                dlg._on_closest_bout_idx_clicked(promoted_idx)
+                dlg._show_closest_ref_context_menu(QtCore.QPoint(10, 10), promoted_idx)
+                assert cw.seek_to_bout.call_count == 0
+                assert captured_actions == []
+            finally:
+                monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig)
+
+        # 1b. In Predictions mode, origin_source="predicted" and out-of-scope MC behavior rejected
+        dlg.mode_predict_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(1)
+        QtWidgets.QApplication.processEvents()
+        beh_idx_first = dlg.behavior_combo.findData(recs[labeled_idxs[0]].behavior)
+        if beh_idx_first >= 0:
+            dlg.behavior_combo.blockSignals(True)
+            dlg.behavior_combo.setCurrentIndex(beh_idx_first)
+            dlg.behavior_combo.blockSignals(False)
+        assert dlg._is_closest_labeled_ref(recs[promoted_idx]) is False
+        cb_idxs, _ = dlg._compute_closest_bouts(pred_idx, limit=10)
+        assert promoted_idx not in [gi for gi, _ in cb_idxs]
+        orig_elig_pred = dlg._mode_eligible_indices
+        monkeypatch.setattr(dlg, "_mode_eligible_indices", lambda: [pred_idx])
+        try:
+            assert dlg._validate_closest_bout_row(promoted_idx) is None
+        finally:
+            monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig_pred)
+
+        # Switching behavior_combo immediately rejects stale refs from prior behavior
+        # (including in-session 'None' rows and binary multi-behavior stale reports)
+        assert dlg._validate_closest_bout_row(other_beh_idx) is None
+        beh_idx_other = dlg.behavior_combo.findData(other_beh)
+        assert beh_idx_other >= 0
+        # Single-behavior MC report rejects out-of-scope behavior AND in-session 'None'
+        none_idx = next(i for i, r in enumerate(recs) if r.class_name == "None")
+        none_rec_orig = recs[none_idx]
+        recs_with_none = list(recs)
+        recs_with_none[none_idx] = dc_replace(none_rec_orig, behavior="None")
+        orig_report = dlg._report
+        try:
+            dlg._report = dc_replace(
+                orig_report,
+                include_all_multiclass=False,
+                behavior=recs[labeled_idxs[0]].behavior,
+                feature_matrix=dc_replace(orig_report.feature_matrix, records=recs_with_none),
+            )
+            dlg.behavior_combo.blockSignals(True)
+            dlg.behavior_combo.setCurrentIndex(beh_idx_other)
+            dlg.behavior_combo.blockSignals(False)
+            assert dlg._is_closest_labeled_ref(recs_with_none[other_beh_idx]) is False
+            assert dlg._is_closest_labeled_ref(recs_with_none[none_idx]) is False
+
+            # All-classes MC report allows the newly selected behavior and rejects the old one
+            dlg._report = dc_replace(
+                orig_report,
+                include_all_multiclass=True,
+                behavior=recs[labeled_idxs[0]].behavior,
+                feature_matrix=dc_replace(orig_report.feature_matrix, records=recs_with_none),
+            )
+            assert dlg._is_closest_labeled_ref(recs_with_none[other_beh_idx]) is True
+            assert dlg._is_closest_labeled_ref(recs_with_none[none_idx]) is True
+
+            # Binary multi-behavior report rejects stale refs when behavior_combo changes
+            dlg._report = dc_replace(
+                orig_report,
+                is_multiclass=False,
+                include_all_multiclass=False,
+                behavior=recs[labeled_idxs[0]].behavior,
+            )
+            bin_ref = dc_replace(
+                recs[other_beh_idx],
+                origin_source="labeled",
+                source="labeled",
+                behavior=recs[labeled_idxs[0]].behavior,
+                origin_behavior=recs[labeled_idxs[0]].behavior,
+            )
+            assert dlg._is_closest_labeled_ref(bin_ref) is False
+        finally:
+            dlg._report = orig_report
+            dlg.behavior_combo.blockSignals(True)
+            dlg.behavior_combo.setCurrentIndex(beh_idx_first)
+            dlg.behavior_combo.blockSignals(False)
+        assert dlg._validate_closest_bout_row(other_beh_idx) is None
+
+        # Empty-eligible Predictions state keeps Similar Preds (15) disabled
+        orig_elig_empty = dlg._mode_eligible_indices
+        monkeypatch.setattr(dlg, "_mode_eligible_indices", lambda: [])
+        try:
+            dlg._update_closest_bouts_panel(pred_idx)
+            assert dlg.closest_bouts_filter_btn.isEnabled() is False
+            assert dlg.closest_bouts_filter_btn.text() == "Similar Preds (15)"
+        finally:
+            monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig_empty)
+
+        # 2. _closest_preview_raise_timer respects activePopupWidget / activeModalWidget
+        # and stops across transition/menu/select calls
+        dlg._closest_preview_raise_timer.stop()
+        dummy_popup = QtWidgets.QWidget()
+        try:
+            monkeypatch.setattr(
+                QtWidgets.QApplication, "activePopupWidget", staticmethod(lambda: dummy_popup)
+            )
+            win_events.clear()
+            dlg._on_closest_preview_raise_timeout()
+            assert win_events == []
+        finally:
+            dummy_popup.close()
+        dummy_modal = QtWidgets.QWidget()
+        try:
+            monkeypatch.setattr(
+                QtWidgets.QApplication, "activePopupWidget", staticmethod(lambda: None)
+            )
+            monkeypatch.setattr(
+                QtWidgets.QApplication, "activeModalWidget", staticmethod(lambda: dummy_modal)
+            )
+            win_events.clear()
+            dlg._on_closest_preview_raise_timeout()
+            assert win_events == []
+        finally:
+            dummy_modal.close()
+        monkeypatch.setattr(
+            QtWidgets.QApplication, "activeModalWidget", staticmethod(lambda: None)
+        )
+
+        # Suppress raise when preview index is cleared or a QLineEdit holds focus
+        dlg._previewed_closest_bout_idx = None
+        win_events.clear()
+        dlg._on_closest_preview_raise_timeout()
+        assert win_events == []
+
+        dlg._previewed_closest_bout_idx = pred_idx
+        orig_focus_widget = dlg.focusWidget
+        monkeypatch.setattr(dlg, "focusWidget", lambda: dlg.search_input)
+        try:
+            win_events.clear()
+            dlg._on_closest_preview_raise_timeout()
+            assert win_events == []
+        finally:
+            monkeypatch.setattr(dlg, "focusWidget", orig_focus_widget)
+
+        # Ensure timer cancels on table/scatter menus, nearest select, behavior change,
+        # non-popup controls, search typing, WindowDeactivate, and direct JABS seeks
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        orig_refresh = dlg.refresh_analysis
+        monkeypatch.setattr(dlg, "refresh_analysis", lambda: None)
+        try:
+            for cancel_fn in (
+                lambda: dlg._on_table_context_menu(QtCore.QPoint(5, 5)),
+                lambda: dlg._on_scatter_context_menu(QtCore.QPoint(5, 5), -1),
+                lambda: dlg._select_nearest_similar_bouts(5),
+                lambda: dlg._on_behavior_combo_changed(),
+                lambda: dlg._on_bout_search_text_changed("a"),
+                lambda: dlg._toggle_diagnosis_details(True),
+                lambda: dlg._on_inspector_view_pill_clicked(1),
+                lambda: dlg._reset_scatter_zoom(),
+                lambda: dlg._toggle_expand_map(True),
+                lambda: dlg.changeEvent(QtCore.QEvent(QtCore.QEvent.Type.WindowDeactivate)),
+                lambda: dlg._seek_bout_in_main_window(
+                    dlg._report.feature_matrix.records[0], mark_viewed=False
+                ),
+            ):
+                dlg._closest_preview_raise_timer.start(500)
+                assert dlg._closest_preview_raise_timer.isActive() is True
+                cancel_fn()
+                assert dlg._closest_preview_raise_timer.isActive() is False
+            dlg._toggle_expand_map(False)
+            dlg.search_input.setText("")
+        finally:
+            monkeypatch.setattr(dlg, "refresh_analysis", orig_refresh)
+
+        # 3. Unselected neighbor Mark as Seen keeps selection, multi-sel, JABS & Auto-Advance safe
+        dlg._on_clear_box_filter()
+        dlg._on_filter_reset_all()
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        dlg.auto_advance_action.setChecked(True)
+        dlg.auto_mark_viewed_action.setChecked(True)
+        assert dlg.table.rowCount() >= 2
+        row_a_idx = int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
+        row_b_idx = int(dlg.table.item(1, 0).data(Qt.ItemDataRole.UserRole))
+        row_c_idx = other_beh_idx  # Filtered out of the visible table for single behavior
+        recs = dlg._report.feature_matrix.records
+        for idx in (row_a_idx, row_b_idx, row_c_idx):
+            dlg._reviewed_bout_ids.discard(recs[idx].bout_id)
+
+        # Select rows 0 and 1 (multi-selection) with active working bout row_a_idx
+        dlg._selected_bout_idx = row_a_idx
+        dlg.table.blockSignals(True)
+        dlg.table.clearSelection()
+        sel_model = dlg.table.selectionModel()
+        for r in (0, 1):
+            sel_model.select(
+                dlg.table.model().index(r, 0),
+                QtCore.QItemSelectionModel.SelectionFlag.Select
+                | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+            )
+        dlg.table.blockSignals(False)
+        assert dlg._selected_bout_idx == row_a_idx
+        assert len(dlg._selected_table_bout_indices()) == 2
+
+        # 3a. Visible unselected neighbor B: preserves multi-selection, no seek, no auto-advance
+        cw.seek_to_bout.reset_mock()
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert len(dlg._selected_table_bout_indices()) == 2
+        assert recs[row_b_idx].bout_id in dlg._reviewed_bout_ids
+        assert recs[row_a_idx].bout_id not in dlg._reviewed_bout_ids
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # Undoing unselected neighbor Seen toggle keeps working bout, multi-sel, tab, and JABS
+        queue_tab_before = dlg._queue_filter
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert len(dlg._selected_table_bout_indices()) == 2
+        assert recs[row_b_idx].bout_id not in dlg._reviewed_bout_ids
+        assert dlg._queue_filter == queue_tab_before
+        assert cw.seek_to_bout.call_count == 0
+
+        # 3a-ii. Done/To Do membership sync when toggling Seen on unselected neighbor
+        dlg._reviewed_bout_ids.add(recs[row_a_idx].bout_id)
+        dlg._reviewed_bout_ids.add(recs[row_b_idx].bout_id)
+        dlg._pinned_needs_review_bout_ids.clear()
+        dlg._set_queue_filter("reviewed")
+        dlg._selected_bout_idx = row_a_idx
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._queue_filter == "reviewed"
+        assert dlg._find_table_row_for_bout(row_b_idx) is None
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._queue_filter == "reviewed"
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+
+        # 3a-iii. Off-table working bout preserves inspector plot & _scrubbed_frame across
+        # unselected neighbor Done toggle and Undo
+        dlg._reviewed_bout_ids.discard(recs[row_a_idx].bout_id)
+        dlg._reviewed_bout_ids.add(recs[row_b_idx].bout_id)
+        dlg._pinned_needs_review_bout_ids.clear()
+        dlg._set_queue_filter("reviewed")
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_table_row_for_bout(row_a_idx) is None
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+        dlg._on_scatter_point_clicked(row_a_idx, seek_and_mark=False)
+        scrub_target = int(recs[row_a_idx].start_frame) + 2
+        dlg._scrubbed_frame = scrub_target
+        dlg._draw_inspector_plot()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg.insp_ax.axison is True
+        assert len(dlg.insp_ax.lines) > 0
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._scrubbed_frame == scrub_target
+        assert dlg.insp_ax.axison is True
+        assert len(dlg.insp_ax.lines) > 0
+        assert dlg._find_table_row_for_bout(row_b_idx) is None
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._scrubbed_frame == scrub_target
+        assert dlg.insp_ax.axison is True
+        assert len(dlg.insp_ax.lines) > 0
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+
+        # To Do tab restores previously-Seen off-table flagged neighbor when unmarked
+        dlg._report.diagnostics.confusion_scores[row_a_idx] = 0.80
+        dlg._report.diagnostics.confusion_scores[row_b_idx] = 0.85
+        dlg._pinned_needs_review_bout_ids.clear()
+        dlg._set_queue_filter("needs_review")
+        dlg._selected_bout_idx = row_a_idx
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_table_row_for_bout(row_b_idx) is None
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+        dlg._reviewed_bout_ids.discard(recs[row_a_idx].bout_id)
+        dlg._reviewed_bout_ids.discard(recs[row_b_idx].bout_id)
+
+        # 3b. Filtered-out unselected neighbor C: no jump back to A, no auto-advance, A unseen
+        dlg._queue_filter = "all"
+        dlg.table.setRowCount(0)
+        dlg._selected_bout_idx = row_a_idx
+        cw.seek_to_bout.reset_mock()
+        dlg._toggle_bout_examined(row_c_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert recs[row_c_idx].bout_id in dlg._reviewed_bout_ids
+        assert recs[row_a_idx].bout_id not in dlg._reviewed_bout_ids
+        assert cw.seek_to_bout.call_count == 0
+        assert dlg._auto_advance_timer.isActive() is False
+
+        # 4. Same-track pinned preview + edit working bout snaps JABS back to working bout
+        from types import SimpleNamespace
+
+        dlg._on_filter_reset_all()
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        dlg.auto_advance_action.setChecked(False)
+        dlg.auto_seek_action.setChecked(True)
+        recs = dlg._report.feature_matrix.records
+        rec_a = recs[row_a_idx]
+        rec_b = recs[row_b_idx]
+        assert rec_a.video == rec_b.video and int(rec_a.identity) == int(rec_b.identity)
+        cw.loaded_video = Path(proj.dir) / rec_a.video
+        cw.controls = SimpleNamespace(current_identity_index=int(rec_a.identity))
+        dlg._selected_bout_idx = row_a_idx
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        cw.seek_to_bout.reset_mock()
+        dlg._reviewed_bout_ids.discard(rec_a.bout_id)
+        dlg._on_toggle_examined_v_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert cw.seek_to_bout.call_args.args[:4] == (
+            rec_a.video,
+            rec_a.identity,
+            rec_a.start_frame,
+            rec_a.end_frame,
+        )
+        assert dlg._previewed_closest_bout_idx is None
+
+        # Same-track preview + Undo also snaps JABS back to the working bout and clears preview
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        cw.seek_to_bout.reset_mock()
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert cw.seek_to_bout.call_args.args[:4] == (
+            rec_a.video,
+            rec_a.identity,
+            rec_a.start_frame,
+            rec_a.end_frame,
+        )
+        assert dlg._previewed_closest_bout_idx is None
+
+        # Same-track preview + probability-curve click snaps JABS back to working bout
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        cw.seek_to_bout.reset_mock()
+        dlg._inspector_view = "prob"
+        dlg._on_prob_curve_frame_clicked(float(rec_a.start_frame + 2))
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert cw.seek_to_bout.call_args.args[:4] == (
+            rec_a.video,
+            rec_a.identity,
+            rec_a.start_frame,
+            rec_a.end_frame,
+        )
+        assert dlg._previewed_closest_bout_idx is None
+        assert dlg._closest_preview_raise_timer.isActive() is False
+
+        # Play clip clears any pending preview state and deferred raise timer
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        assert dlg._closest_preview_raise_timer.isActive() is True
+        dlg._on_play_clip_clicked()
+        assert dlg._previewed_closest_bout_idx is None
+        assert dlg._closest_preview_raise_timer.isActive() is False
+
+        # 5. Off-table recenter clears stale multi-select chips and restores JABS raising
+        dlg._on_filter_reset_all()
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.table.rowCount() >= 2
+        sel_model = dlg.table.selectionModel()
+        dlg.table.clearSelection()
+        for r in (0, 1):
+            sel_model.select(
+                dlg.table.model().index(r, 0),
+                QtCore.QItemSelectionModel.SelectionFlag.Select
+                | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+            )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._last_table_multi_sel_count == 2
+        dlg._last_table_multi_sel_rows = (0, 1)
+        off_table_idx = other_beh_idx
+        orig_elig_off = dlg._mode_eligible_indices
+        monkeypatch.setattr(
+            dlg, "_mode_eligible_indices", lambda: [row_a_idx, row_b_idx, off_table_idx]
+        )
+        win_events.clear()
+        dlg._pending_bring_main_window_to_front = False
+        try:
+            dlg._recenter_on_closest_bout(off_table_idx)
+            QtWidgets.QApplication.processEvents()
+        finally:
+            monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig_off)
+        assert dlg._selected_bout_idx == off_table_idx
+        assert dlg._last_table_multi_sel_count == 0
+        assert dlg._last_table_multi_sel_rows == ()
+        assert "raise_" in win_events
+        assert "activateWindow" in win_events
+    finally:
+        dlg.close()
+        spy_main_win.close()
+        QtCore.QThreadPool.globalInstance().waitForDone(5_000)
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)

@@ -1960,6 +1960,11 @@ class BaleDialog(QtWidgets.QDialog):
         self._auto_advance_timer = QtCore.QTimer(self)
         self._auto_advance_timer.setSingleShot(True)
         self._auto_advance_timer.timeout.connect(self._on_auto_advance_timeout)
+        self._closest_recenter_dblclick_block_until: float = 0.0
+        self._previewed_closest_bout_idx: int | None = None
+        self._closest_preview_raise_timer = QtCore.QTimer(self)
+        self._closest_preview_raise_timer.setSingleShot(True)
+        self._closest_preview_raise_timer.timeout.connect(self._on_closest_preview_raise_timeout)
         self._busy_spinner_frame: int = 0
         self._busy_spinner_timer = QtCore.QTimer(self)
         self._busy_spinner_timer.setInterval(80)
@@ -2839,6 +2844,9 @@ class BaleDialog(QtWidgets.QDialog):
             self._on_closest_bouts_context_menu
         )
         self.closest_bouts_panel.bout_clicked.connect(self._on_closest_bout_idx_clicked)
+        self.closest_bouts_panel.bout_double_clicked.connect(
+            self._on_closest_bout_idx_double_clicked
+        )
         card_panel.add_bottom_widget(self.closest_bouts_panel, stretch=11)
 
         self._video_bottom_spacer = QtWidgets.QWidget()
@@ -3025,6 +3033,17 @@ class BaleDialog(QtWidgets.QDialog):
             "After you label, confirm (Z), mark Not-Behavior (C), trim (T), split, or clear a bout in BALE or in the JABS window, pauses briefly (~0.4 s) so you see the updated label on the ethogram before automatically selecting the next bout and seeking JABS to it (applies on Labels, Predictions, and Groups tabs)."
         )
 
+        self.recenter_closest_bouts_action = menu.addAction("Recenter Closest Bouts on Click")
+        self.recenter_closest_bouts_action.setCheckable(True)
+        self.recenter_closest_bouts_action.setChecked(False)
+        self.recenter_closest_bouts_action.toggled.connect(self._on_recenter_closest_bouts_toggled)
+        self.recenter_closest_bouts_action.setToolTip(
+            "By default, clicking a row in Closest Bouts previews that bout in JABS while keeping "
+            "the Closest Bouts list pinned to your current working bout. Turn this on to make "
+            "single-clicking an eligible neighbor switch your active working bout and recenter the "
+            "list around it."
+        )
+
         self.pair_opposite_action = menu.addAction(
             "Auto-Pair Opposite Class on Single-Class Tracks (Dual-Class CV)"
         )
@@ -3108,6 +3127,7 @@ class BaleDialog(QtWidgets.QDialog):
         self.show_pred_backdrop_action.setEnabled(is_bout)
         self.sync_plot_to_queue_tab_action.setEnabled(is_bout)
         self.auto_advance_action.setEnabled(is_bout)
+        self.recenter_closest_bouts_action.setEnabled(is_bout)
         if self._send_queue_action is not None:
             self._send_queue_action.setEnabled(self._central_widget is not None)
         if self._export_action is not None:
@@ -3172,6 +3192,12 @@ class BaleDialog(QtWidgets.QDialog):
         if self._mode == "videos" and self.video_table.rowCount() > 0:
             self._fit_video_table_columns()
 
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        """Cancel any deferred Closest Bouts raise when the BALE dialog loses activation."""
+        if event.type() == QtCore.QEvent.Type.WindowDeactivate:
+            self._closest_preview_raise_timer.stop()
+        super().changeEvent(event)
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         """Cancel pending background scans, release caches, and close the explorer dialog safely."""
         self._is_closing = True
@@ -3181,6 +3207,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._init_refresh_timer.stop()
         self._auto_advance_timer.stop()
         self._pending_auto_advance = None
+        self._closest_preview_raise_timer.stop()
         self._busy_spinner_timer.stop()
         self._scatter_redraw_timer.stop()
         self._bout_search_timer.stop()
@@ -3454,6 +3481,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Stop any pending post-edit auto-advance dwell timer and clear its target."""
         self._auto_advance_timer.stop()
         self._pending_auto_advance = None
+        self._closest_preview_raise_timer.stop()
 
     def _schedule_auto_advance(
         self,
@@ -3780,6 +3808,7 @@ class BaleDialog(QtWidgets.QDialog):
             self.refresh_analysis()
 
     def _on_behavior_combo_changed(self) -> None:
+        self._closest_preview_raise_timer.stop()
         self._video_report_key = None
         self._pinned_todo_video_names.clear()
         self._selected_class_filters = None
@@ -3807,6 +3836,8 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         self._cancel_pending_auto_advance()
+        self._closest_recenter_dblclick_block_until = 0.0
+        self._previewed_closest_bout_idx = None
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
         self._pinned_todo_video_names.clear()
@@ -3965,6 +3996,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _toggle_diagnosis_details(self, expanded: bool) -> None:
         """Expand or collapse the secondary diagnostic paragraph inside the triage card."""
+        self._closest_preview_raise_timer.stop()
         want = bool(expanded)
         self._diagnosis_details_expanded = want
         self.diagnosis_lbl.setVisible(want)
@@ -4682,6 +4714,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._update_inspector_card()
 
     def _on_inspector_view_pill_clicked(self, pill_id: int) -> None:
+        self._closest_preview_raise_timer.stop()
         view: InspectorViewMode = (
             "prob"
             if pill_id == 0
@@ -4695,6 +4728,8 @@ class BaleDialog(QtWidgets.QDialog):
     def refresh_analysis(self) -> None:
         """Run `run_bale` off the GUI thread and refresh all views."""
         self._init_refresh_timer.stop()
+        self._closest_preview_raise_timer.stop()
+        self._previewed_closest_bout_idx = None
         if self._is_closing:
             return
         if self._spatial_worker is not None and hasattr(self._spatial_worker, "cancel_event"):
@@ -4772,6 +4807,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._cancel_pending_auto_advance()
         self._init_refresh_timer.stop()
+        self._previewed_closest_bout_idx = None
         self._active_worker = None
         if self._queued_refresh:
             self._queued_refresh = False
@@ -5505,6 +5541,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_bout_search_text_changed(self, text: str) -> None:
         """Debounce live typing in `search_input` (120 ms); flush immediately when empty or programmatic."""
+        self._closest_preview_raise_timer.stop()
         if not text or not self.search_input.hasFocus():
             self._bout_search_timer.stop()
             self._on_bout_search_applied()
@@ -6169,6 +6206,7 @@ class BaleDialog(QtWidgets.QDialog):
                 self._refresh_active_filter_chips()
             return
         self._cancel_pending_auto_advance()
+        self._previewed_closest_bout_idx = None
         sel_rows = sorted({it.row() for it in sel})
         cur_row = self.table.currentRow()
         row = cur_row if cur_row in sel_rows else sel_rows[0]
@@ -6336,6 +6374,8 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         if self._central_widget is None or self._report is None:
             return
+        self._closest_preview_raise_timer.stop()
+        self._previewed_closest_bout_idx = None
         self._bout_seek_epoch += 1
         beh_target = self._bout_display_behavior(rec)
         self._ignoring_self_seek_signal = True
@@ -6364,6 +6404,8 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if self._report is None or self._selected_bout_idx is None or self._central_widget is None:
             return
+        self._closest_preview_raise_timer.stop()
+        self._previewed_closest_bout_idx = None
         b_idx = self._selected_bout_idx
         rec = self._report.feature_matrix.records[b_idx]
         beh = self._bout_display_behavior(rec)
@@ -6398,6 +6440,11 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         b_idx = self._selected_bout_idx
+        self._closest_preview_raise_timer.stop()
+        previewed_other = (
+            self._previewed_closest_bout_idx is not None
+            and self._previewed_closest_bout_idx != b_idx
+        )
         rec = self._report.feature_matrix.records[b_idx]
         target_f = max(rec.start_frame, min(round(x_frame), rec.end_frame))
         self._scrubbed_frame = target_f
@@ -6421,14 +6468,19 @@ class BaleDialog(QtWidgets.QDialog):
                 or loaded_name != Path(rec.video).name
                 or ident_mismatch
                 or beh_mismatch
+                or previewed_other
             ):
                 self._seek_bout_in_main_window(rec, b_idx=b_idx)
+            self._previewed_closest_bout_idx = None
             if hasattr(self._central_widget, "seek_to_frame_only"):
                 self._central_widget.seek_to_frame_only(target_f)
             self._mark_bout_auto_examined(b_idx)
             self._request_bring_main_window_to_front()
         elif self.auto_mark_viewed_action.isChecked():
+            self._previewed_closest_bout_idx = None
             self._mark_bout_auto_examined(b_idx)
+        else:
+            self._previewed_closest_bout_idx = None
         self._draw_inspector_plot()
 
     # ------------------------------------------------------------------
@@ -7834,6 +7886,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._apply_scatter_zoom_limits((x0, x1), (y0, y1), fast_preview=True)
 
     def _reset_scatter_zoom(self) -> None:
+        self._closest_preview_raise_timer.stop()
         if self._scatter_view_limits is None:
             return
         self._scatter_view_limits = None
@@ -7846,6 +7899,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._draw_scatter()
 
     def _toggle_expand_map(self, checked: bool | None = None) -> None:
+        self._closest_preview_raise_timer.stop()
         target = (not self._map_expanded) if checked is None else bool(checked)
         self._map_expanded = target
         self.expand_map_btn.blockSignals(True)
@@ -7992,6 +8046,10 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
         self.table.blockSignals(False)
+        if self._last_table_multi_sel_count > 0 or self._last_table_multi_sel_rows:
+            self._last_table_multi_sel_count = 0
+            self._last_table_multi_sel_rows = ()
+            self._refresh_active_filter_chips()
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
         self._emit_external_bout_focus(b_idx)
@@ -8095,6 +8153,7 @@ class BaleDialog(QtWidgets.QDialog):
         anchor_b_idx: int | None = None,
     ) -> None:
         """Select ``anchor_b_idx`` + its ``k - 1`` nearest kinematic neighbors in ``< 1 ms``."""
+        self._closest_preview_raise_timer.stop()
         if self._report is None:
             return
         anchor = self._selected_bout_idx if anchor_b_idx is None else int(anchor_b_idx)
@@ -8127,6 +8186,24 @@ class BaleDialog(QtWidgets.QDialog):
             preserve_order=True,
         )
 
+    def _is_closest_labeled_ref(self, rec: BoutRecord) -> bool:
+        """Return True when ``rec`` is a valid labeled reference row in Predictions mode."""
+        if self._report is None or self._mode != "predict":
+            return False
+        if rec.bout_id in self._deleted_bout_ids or rec.bout_id in self._unlabeled_bout_ids:
+            return False
+        if getattr(rec, "origin_source", rec.source) != "labeled" or rec.source != "labeled":
+            return False
+        single_beh = self._selected_single_behavior()
+        if single_beh is None:
+            return True
+        if not self._report.is_multiclass:
+            orig_beh = getattr(rec, "origin_behavior", "") or rec.behavior
+            return self._report.behavior == single_beh and orig_beh == single_beh
+        if not self._report.include_all_multiclass and self._report.behavior != single_beh:
+            return False
+        return rec.behavior in (single_beh, MULTICLASS_NONE_BEHAVIOR)
+
     def _compute_closest_bouts(
         self,
         anchor_b_idx: int,
@@ -8142,19 +8219,10 @@ class BaleDialog(QtWidgets.QDialog):
 
         is_labeled_ref = False
         if self._mode == "predict":
-            single_beh = self._selected_single_behavior()
             pool = [
                 gi
                 for gi, rec in enumerate(records)
-                if gi != anchor_b_idx
-                and rec.bout_id not in self._deleted_bout_ids
-                and getattr(rec, "origin_source", rec.source) == "labeled"
-                and rec.source == "labeled"
-                and (
-                    single_beh is None
-                    or not self._report.is_multiclass
-                    or rec.behavior in (single_beh, MULTICLASS_NONE_BEHAVIOR)
-                )
+                if gi != anchor_b_idx and self._is_closest_labeled_ref(rec)
             ]
             if pool:
                 is_labeled_ref = True
@@ -8200,9 +8268,10 @@ class BaleDialog(QtWidgets.QDialog):
             anchor_b_idx, limit=MAX_CLOSEST_BOUTS
         )
         eyebrow = "CLOSEST LABELED BOUTS" if is_labeled_ref else "CLOSEST BOUTS"
+        eligible_count = len(self._mode_eligible_indices())
         n_btn = (
-            min(DEFAULT_NEAREST_BOUTS_LIMIT, len(self._mode_eligible_indices()))
-            if neighbors
+            min(DEFAULT_NEAREST_BOUTS_LIMIT, eligible_count)
+            if (neighbors and eligible_count > 0)
             else DEFAULT_NEAREST_BOUTS_LIMIT
         )
         if self._mode == "predict":
@@ -8241,6 +8310,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         cmap = self._behavior_color_hex_map()
         display_rows: list[ClosestBoutRowDisplay] = []
+        recenter_on_click = self.recenter_closest_bouts_action.isChecked()
         for gi, sim_pct in neighbors:
             rec = records[gi]
             cls_hex = cmap.get(
@@ -8252,13 +8322,21 @@ class BaleDialog(QtWidgets.QDialog):
             m_cage = _CAGE_DATE_RE.search(rec.video)
             if m_cage:
                 short_clip = f"{m_cage.group(1)} • {m_cage.group(3)}"
+            if is_labeled_ref:
+                click_hint = "click to compare in JABS"
+            elif recenter_on_click:
+                click_hint = "click to select and recenter"
+            else:
+                click_hint = (
+                    "click to preview in JABS (double-click or right-click to select and recenter)"
+                )
             display_rows.append(
                 ClosestBoutRowDisplay(
                     bout_idx=gi,
                     class_name=rec.class_name,
                     class_hex=cls_hex,
                     class_tooltip=(
-                        f"Bout #{rec.bout_id} - {rec.class_name} ({rec.source}) - click to inspect"
+                        f"Bout #{rec.bout_id} - {rec.class_name} ({rec.source}) - {click_hint}"
                     ),
                     clip_text=f"{short_clip} • {anim_lbl}",
                     clip_tooltip=(
@@ -8274,8 +8352,47 @@ class BaleDialog(QtWidgets.QDialog):
             summary=summary,
             filter_text=filter_text,
             filter_tooltip=filter_tooltip,
-            filter_enabled=True,
+            filter_enabled=eligible_count > 0,
         )
+
+    def _on_recenter_closest_bouts_toggled(self, _checked: bool) -> None:
+        """Refresh Closest Bouts row tooltips when the recenter-on-click option changes."""
+        if (
+            self._report is not None
+            and self._mode != "videos"
+            and self._selected_bout_idx is not None
+        ):
+            self._update_closest_bouts_panel(self._selected_bout_idx)
+
+    def _on_closest_preview_raise_timeout(self) -> None:
+        """Raise the main JABS window after the double-click window passes for a preview click."""
+        if (
+            self._is_closing
+            or self._mode == "videos"
+            or self._previewed_closest_bout_idx is None
+            or not self.bring_jabs_to_front_action.isChecked()
+            or QtWidgets.QApplication.activePopupWidget() is not None
+            or QtWidgets.QApplication.activeModalWidget() is not None
+            or isinstance(self.focusWidget(), QtWidgets.QLineEdit)
+            or isinstance(QtWidgets.QApplication.focusWidget(), QtWidgets.QLineEdit)
+        ):
+            return
+        self._request_bring_main_window_to_front()
+
+    def _validate_closest_bout_row(self, b_idx: int) -> tuple[BoutRecord, bool] | None:
+        """Validate a Closest Bouts index and return ``(record, is_eligible)`` or ``None``."""
+        if self._report is None:
+            return None
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return None
+        rec = records[b_idx]
+        if rec.bout_id in self._deleted_bout_ids:
+            return None
+        is_eligible = b_idx in set(self._mode_eligible_indices())
+        if not is_eligible and not self._is_closest_labeled_ref(rec):
+            return None
+        return rec, is_eligible
 
     def _on_closest_bout_clicked(self, row: int, _col: int) -> None:
         """Inspect or jump JABS to the bout at ``row`` in Closest Bouts."""
@@ -8283,27 +8400,71 @@ class BaleDialog(QtWidgets.QDialog):
         if b_idx is not None:
             self._on_closest_bout_idx_clicked(b_idx)
 
+    def _preview_closest_bout(self, b_idx: int, *, is_eligible: bool) -> None:
+        """Preview a neighbor bout in JABS without changing the working bout or list."""
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
+            return
+        rec, _ = validated
+        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False)
+        self._previewed_closest_bout_idx = b_idx
+        if (
+            not self._is_closing
+            and self._central_widget is not None
+            and self.bring_jabs_to_front_action.isChecked()
+        ):
+            interval_ms = QtWidgets.QApplication.doubleClickInterval()
+            self._closest_preview_raise_timer.start(max(1, int(interval_ms)))
+        else:
+            self._closest_preview_raise_timer.stop()
+        verb = "Previewing" if is_eligible else "Comparing labeled"
+        self.status_summary_label.setText(
+            f"{verb} Bout #{rec.bout_id} ({rec.class_name}) in JABS - working bout unchanged"
+        )
+
+    def _recenter_on_closest_bout(self, b_idx: int) -> None:
+        """Select an eligible Closest Bouts neighbor as the working bout and recenter."""
+        self._closest_preview_raise_timer.stop()
+        self._cancel_pending_auto_advance()
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None or not validated[1]:
+            return
+        self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
+
     def _on_closest_bout_idx_clicked(self, b_idx: int) -> None:
-        """Inspect a clicked neighbor bout index, or jump JABS to a labeled reference neighbor."""
-        if self._report is None:
+        """Preview a clicked neighbor in JABS, or recenter if the opt-in setting is enabled."""
+        self._cancel_pending_auto_advance()
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
+            return
+        _rec, is_eligible = validated
+        if is_eligible:
+            if self.recenter_closest_bouts_action.isChecked():
+                self._closest_preview_raise_timer.stop()
+                interval_ms = QtWidgets.QApplication.doubleClickInterval()
+                self._closest_recenter_dblclick_block_until = time.monotonic() + (
+                    max(0, int(interval_ms)) / 1000.0
+                )
+                self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
+                return
+            self._preview_closest_bout(b_idx, is_eligible=True)
+            return
+        self._preview_closest_bout(b_idx, is_eligible=False)
+
+    def _on_closest_bout_idx_double_clicked(self, b_idx: int) -> None:
+        """Select and recenter on an eligible neighbor, or preview a labeled reference."""
+        self._closest_preview_raise_timer.stop()
+        if time.monotonic() < self._closest_recenter_dblclick_block_until:
             return
         self._cancel_pending_auto_advance()
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
             return
-        rec = records[b_idx]
-        if rec.bout_id in self._deleted_bout_ids:
-            return
-        if b_idx in set(self._mode_eligible_indices()):
+        _rec, is_eligible = validated
+        if is_eligible:
             self._on_scatter_point_clicked(b_idx, seek_and_mark=True)
             return
-        if rec.source != "labeled" or rec.bout_id in self._unlabeled_bout_ids:
-            return
-        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True)
-        self.status_summary_label.setText(
-            f"Comparing labeled Bout #{rec.bout_id} ({rec.class_name}) in JABS - "
-            "working bout unchanged"
-        )
+        self._preview_closest_bout(b_idx, is_eligible=False)
 
     def _select_cluster_cohort(self, cluster_id: int) -> None:
         if self._report is None:
@@ -8632,6 +8793,7 @@ class BaleDialog(QtWidgets.QDialog):
         act_vids.triggered.connect(self._switch_to_videos_mode)
 
     def _on_scatter_context_menu(self, global_pos: QtCore.QPoint, hit_b_idx: int) -> None:
+        self._closest_preview_raise_timer.stop()
         if self._mode == "videos":
             if 0 <= hit_b_idx < len(self._video_scatter_names):
                 vname = self._video_scatter_names[hit_b_idx]
@@ -8649,6 +8811,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._show_bout_context_menu(global_pos, None, from_scatter=True)
 
     def _on_table_context_menu(self, local_pos: QtCore.QPoint) -> None:
+        self._closest_preview_raise_timer.stop()
         self._clear_table_mouse_press_state()
         if self._report is None:
             return
@@ -8673,30 +8836,35 @@ class BaleDialog(QtWidgets.QDialog):
 
     def _on_closest_bouts_context_menu(self, local_pos: QtCore.QPoint) -> None:
         """Open context menu for a row in Closest Bouts without changing working bout."""
+        self._closest_preview_raise_timer.stop()
         if self._report is None:
             return
         row = self.closest_bouts_table.rowAt(local_pos.y())
         if row < 0:
             return
-        it = self.closest_bouts_table.item(row, 0)
-        raw_idx = it.data(Qt.ItemDataRole.UserRole) if it is not None else None
-        if raw_idx is None:
+        b_idx = self.closest_bouts_panel.bout_idx_at_row(row)
+        if b_idx is None:
             return
-        b_idx = int(raw_idx)
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
+            return
+        _rec, is_eligible = validated
         global_pos = self.closest_bouts_table.viewport().mapToGlobal(local_pos)
-        if b_idx not in set(self._mode_eligible_indices()):
+        if not is_eligible:
             self._show_closest_ref_context_menu(global_pos, b_idx)
             return
-        self._show_bout_context_menu(global_pos, b_idx, from_scatter=False)
+        self._show_bout_context_menu(
+            global_pos, b_idx, from_scatter=False, from_closest_bouts=True
+        )
 
     def _show_closest_ref_context_menu(self, global_pos: QtCore.QPoint, b_idx: int) -> None:
         """Show safe read-only actions for a labeled reference row in Predictions mode."""
-        if self._report is None:
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
             return
-        records = self._report.feature_matrix.records
-        if not (0 <= b_idx < len(records)):
+        rec, is_eligible = validated
+        if is_eligible:
             return
-        rec = records[b_idx]
         menu = QtWidgets.QMenu(self)
 
         act_jump = menu.addAction(f"Jump JABS to Reference Bout #{rec.bout_id}")
@@ -8972,6 +9140,7 @@ class BaleDialog(QtWidgets.QDialog):
         b_idx: int | None,
         *,
         from_scatter: bool = False,
+        from_closest_bouts: bool = False,
     ) -> None:
         """Build and show context actions for the bout table or 2D scatter map."""
         if self._report is None:
@@ -8985,6 +9154,13 @@ class BaleDialog(QtWidgets.QDialog):
             rec = records[b_idx]
             cid = int(emb.cluster_labels[b_idx])
             anim_lbl = self._animal_display_text(rec.video, rec.identity)
+
+            if from_closest_bouts:
+                act_recenter = menu.addAction(f"Select and Recenter on Bout #{rec.bout_id}")
+                act_recenter.triggered.connect(
+                    lambda _c=False, idx=b_idx: self._recenter_on_closest_bout(idx)
+                )
+                menu.addSeparator()
 
             act_k15 = menu.addAction(f"Select 15 Nearest Similar to #{rec.bout_id} (N)")
             act_k15.triggered.connect(lambda: self._select_nearest_similar_bouts(15, b_idx))
@@ -9400,6 +9576,10 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         """Update table rows, inspector, and scatter in `< 5 ms` without rebuilding all rows."""
         assert self._report is not None
+        previewed_other = (
+            self._previewed_closest_bout_idx is not None
+            and self._previewed_closest_bout_idx != edited_b_idx
+        )
         self._cancel_pending_auto_advance()
         records = self._report.feature_matrix.records
         rec = records[edited_b_idx]
@@ -9462,14 +9642,22 @@ class BaleDialog(QtWidgets.QDialog):
 
         if self.auto_seek_action.isChecked():
             if removed_from_table:
-                if not self._is_main_window_on_bout_track(rec):
+                if not self._is_main_window_on_bout_track(rec) or previewed_other:
                     self._seek_bout_in_main_window(rec, select_span=False, mark_viewed=False)
-            elif not self._is_main_window_on_bout_track(rec) or force_seek_same_track:
+            elif (
+                not self._is_main_window_on_bout_track(rec)
+                or force_seek_same_track
+                or previewed_other
+            ):
                 self._seek_bout_in_main_window(
                     rec,
                     select_span=select_span_on_seek,
                     mark_viewed=False,
                 )
+            else:
+                self._previewed_closest_bout_idx = None
+        else:
+            self._previewed_closest_bout_idx = None
 
         if auto_adv and next_b_idx is not None:
             self._schedule_auto_advance(
@@ -9482,6 +9670,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Verify and keep an existing human label as-is (`< 2 ms`, persists Examined flag, Undoable)."""
         if self._report is None or self._selected_bout_idx is None:
             return
+        self._closest_preview_raise_timer.stop()
         b_idx = self._selected_bout_idx
         rec = self._report.feature_matrix.records[b_idx]
         self._ensure_origin_snapshot(rec)
@@ -9522,6 +9711,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Mark an unlabeled/predicted bout as intentionally No Label (`< 2 ms`, persists Examined flag)."""
         if self._report is None or self._selected_bout_idx is None:
             return
+        self._closest_preview_raise_timer.stop()
         b_idx = self._selected_bout_idx
         rec = self._report.feature_matrix.records[b_idx]
         self._ensure_origin_snapshot(rec)
@@ -9564,6 +9754,78 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._toggle_bout_examined(self._selected_bout_idx)
 
+    def _refresh_unselected_bout_membership(self, b_idx: int) -> None:
+        """Resync counts, table membership, and Closest Bouts without moving the working bout."""
+        self._update_queue_filter_counts()
+        self._refresh_category_filter_buttons()
+        self._refresh_active_filter_chips()
+        row_present = self._find_table_row_for_bout(b_idx) is not None
+        new_filtered = set(self._filtered_bout_indices())
+        should_be_present = b_idx in new_filtered
+        card_refreshed = False
+        if row_present != should_be_present:
+            prev_selected_bouts = set(self._selected_table_bout_indices())
+            prev_working = self._selected_bout_idx
+            prev_preview = self._previewed_closest_bout_idx
+            prev_scrub = self._scrubbed_frame
+            vbar = self.table.verticalScrollBar()
+            prev_scroll = vbar.value() if vbar is not None else 0
+            working_off_table = prev_working is not None and prev_working not in new_filtered
+            if working_off_table:
+                self._selected_bout_idx = None
+                self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
+                self._selected_bout_idx = prev_working
+                self._scrubbed_frame = prev_scrub
+                self._update_inspector_card(sync_mc_target=False, redraw_plot=True)
+                card_refreshed = True
+            else:
+                self._populate_table(
+                    redraw_scatter_on_change=False,
+                    preserve_none_selection=(prev_working is None),
+                )
+                self._selected_bout_idx = prev_working
+                self._scrubbed_frame = prev_scrub
+                if prev_working is not None:
+                    card_refreshed = True
+                    if prev_scrub is not None:
+                        self._draw_inspector_plot()
+            if len(prev_selected_bouts) >= 2:
+                sel_model = self.table.selectionModel()
+                model = self.table.model()
+                surviving_rows: list[int] = []
+                if sel_model is not None and model is not None:
+                    self.table.blockSignals(True)
+                    try:
+                        self.table.clearSelection()
+                        for r in range(self.table.rowCount()):
+                            it = self.table.item(r, 0)
+                            if it is None:
+                                continue
+                            if int(it.data(Qt.ItemDataRole.UserRole)) in prev_selected_bouts:
+                                sel_model.select(
+                                    model.index(r, 0),
+                                    QtCore.QItemSelectionModel.SelectionFlag.Select
+                                    | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+                                )
+                                surviving_rows.append(r)
+                    finally:
+                        self.table.blockSignals(False)
+                if len(surviving_rows) >= 2:
+                    self._last_table_multi_sel_count = len(surviving_rows)
+                    self._last_table_multi_sel_rows = tuple(surviving_rows)
+                else:
+                    self._last_table_multi_sel_count = 0
+                    self._last_table_multi_sel_rows = ()
+                self._refresh_active_filter_chips()
+            self._previewed_closest_bout_idx = prev_preview
+            if vbar is not None:
+                vbar.setValue(min(prev_scroll, vbar.maximum()))
+        elif row_present:
+            self._update_table_rows_in_place([b_idx])
+        if not card_refreshed and self._selected_bout_idx is not None:
+            self._update_closest_bouts_panel(self._selected_bout_idx)
+        self._schedule_scatter_redraw()
+
     def _toggle_bout_examined(self, b_idx: int) -> None:
         if self._report is None:
             return
@@ -9573,7 +9835,8 @@ class BaleDialog(QtWidgets.QDialog):
         rec = records[b_idx]
         self._ensure_origin_snapshot(rec)
         diag = self._report.diagnostics
-        next_b_idx = self._peek_next_bout_after_current(b_idx)
+        is_selected = b_idx == self._selected_bout_idx
+        next_b_idx = self._peek_next_bout_after_current(b_idx) if is_selected else None
         prev_examined_entry = self._examined_store.find_match(rec)
         was_rev = rec.bout_id in self._reviewed_bout_ids
 
@@ -9586,6 +9849,7 @@ class BaleDialog(QtWidgets.QDialog):
             "prev_track_count": None,
             "paired_overlap_ids": [],
             "paired_pinned_ids": [],
+            "preserve_selection_on_undo": not is_selected,
         }
         push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
@@ -9607,13 +9871,16 @@ class BaleDialog(QtWidgets.QDialog):
             self._examined_store.mark(rec, action="examined", note=note)
             status_txt = "✓ Marked Seen"
 
-        self._finish_fast_inplace_triage_ui(
-            b_idx,
-            [b_idx],
-            next_b_idx=next_b_idx if not was_rev else None,
-            removed_from_table=False,
-            redraw_inspector_plot=False,
-        )
+        if is_selected:
+            self._finish_fast_inplace_triage_ui(
+                b_idx,
+                [b_idx],
+                next_b_idx=next_b_idx if not was_rev else None,
+                removed_from_table=False,
+                redraw_inspector_plot=False,
+            )
+        else:
+            self._refresh_unselected_bout_membership(b_idx)
         anim_lbl = self._animal_display_text(rec.video, rec.identity)
         self.status_summary_label.setText(
             f"{status_txt} on {_short_video_name(rec.video)} ({anim_lbl}) — Undo [⌘Z]"
@@ -9710,6 +9977,7 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         if self._report is None or self._selected_bout_idx is None:
             return
+        self._closest_preview_raise_timer.stop()
         b_idx = self._selected_bout_idx
         rec = self._report.feature_matrix.records[b_idx]
         self._ensure_origin_snapshot(rec)
@@ -10169,6 +10437,7 @@ class BaleDialog(QtWidgets.QDialog):
             sel_before = ui_snap.get("selected_before")
             self._selected_bout_idx = int(sel_before) if sel_before is not None else None
             self._last_card_bout_idx = None
+            self._previewed_closest_bout_idx = None
             self._last_table_multi_sel_count = 0
             self._last_table_multi_sel_rows = ()
             n_undone = len(item_snaps)
@@ -10208,6 +10477,18 @@ class BaleDialog(QtWidgets.QDialog):
                     fallback_counts=prev_tc,
                 )
 
+            if ui_snap.get("preserve_selection_on_undo") and b_idx != self._selected_bout_idx:
+                self._refresh_unselected_bout_membership(b_idx)
+                anim_lbl = self._animal_display_text(rec_before.video, rec_before.identity)
+                self.status_summary_label.setText(
+                    f"Undid step on {_short_video_name(rec_before.video)} ({anim_lbl})"
+                )
+                return
+
+            previewed_other = (
+                self._previewed_closest_bout_idx is not None
+                and self._previewed_closest_bout_idx != b_idx
+            )
             self._selected_bout_idx = b_idx
             self._last_card_bout_idx = None
             filter_switched = False
@@ -10258,9 +10539,11 @@ class BaleDialog(QtWidgets.QDialog):
             if (
                 self.auto_seek_action.isChecked()
                 and self._selected_bout_idx == b_idx
-                and not self._is_main_window_on_bout_track(rec_before)
+                and (not self._is_main_window_on_bout_track(rec_before) or previewed_other)
             ):
                 self._seek_bout_in_main_window(rec_before, mark_viewed=False)
+            else:
+                self._previewed_closest_bout_idx = None
             anim_lbl = self._animal_display_text(rec_before.video, rec_before.identity)
             self.status_summary_label.setText(
                 f"Undid step on {_short_video_name(rec_before.video)} ({anim_lbl})"
