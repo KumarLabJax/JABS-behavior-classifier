@@ -8908,6 +8908,7 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
             monkeypatch.setattr(dlg, "refresh_analysis", orig_refresh)
 
         # 3. Unselected neighbor Mark as Seen keeps selection, multi-sel, JABS & Auto-Advance safe
+        dlg._on_clear_box_filter()
         dlg._on_filter_reset_all()
         dlg.mode_audit_btn.setChecked(True)
         dlg._on_mode_pill_clicked(0)
@@ -8948,6 +8949,50 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
         assert cw.seek_to_bout.call_count == 0
         assert dlg._auto_advance_timer.isActive() is False
 
+        # Undoing unselected neighbor Seen toggle keeps working bout, multi-sel, tab, and JABS
+        queue_tab_before = dlg._queue_filter
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert len(dlg._selected_table_bout_indices()) == 2
+        assert recs[row_b_idx].bout_id not in dlg._reviewed_bout_ids
+        assert dlg._queue_filter == queue_tab_before
+        assert cw.seek_to_bout.call_count == 0
+
+        # 3a-ii. Done/To Do membership sync when toggling Seen on unselected neighbor
+        dlg._reviewed_bout_ids.add(recs[row_a_idx].bout_id)
+        dlg._reviewed_bout_ids.add(recs[row_b_idx].bout_id)
+        dlg._pinned_needs_review_bout_ids.clear()
+        dlg._set_queue_filter("reviewed")
+        dlg._selected_bout_idx = row_a_idx
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._queue_filter == "reviewed"
+        assert dlg._find_table_row_for_bout(row_b_idx) is None
+        dlg._on_undo_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._queue_filter == "reviewed"
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+
+        # To Do tab restores previously-Seen off-table flagged neighbor when unmarked
+        dlg._report.diagnostics.confusion_scores[row_a_idx] = 0.80
+        dlg._report.diagnostics.confusion_scores[row_b_idx] = 0.85
+        dlg._pinned_needs_review_bout_ids.clear()
+        dlg._set_queue_filter("needs_review")
+        dlg._selected_bout_idx = row_a_idx
+        QtWidgets.QApplication.processEvents()
+        assert dlg._find_table_row_for_bout(row_b_idx) is None
+        dlg._toggle_bout_examined(row_b_idx)
+        QtWidgets.QApplication.processEvents()
+        assert dlg._selected_bout_idx == row_a_idx
+        assert dlg._find_table_row_for_bout(row_b_idx) is not None
+        dlg._reviewed_bout_ids.discard(recs[row_a_idx].bout_id)
+        dlg._reviewed_bout_ids.discard(recs[row_b_idx].bout_id)
+
         # 3b. Filtered-out unselected neighbor C: no jump back to A, no auto-advance, A unseen
         dlg._queue_filter = "all"
         dlg.table.setRowCount(0)
@@ -8982,6 +9027,21 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
         cw.seek_to_bout.reset_mock()
         dlg._reviewed_bout_ids.discard(rec_a.bout_id)
         dlg._on_toggle_examined_v_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert cw.seek_to_bout.call_args.args[:4] == (
+            rec_a.video,
+            rec_a.identity,
+            rec_a.start_frame,
+            rec_a.end_frame,
+        )
+        assert dlg._previewed_closest_bout_idx is None
+
+        # Same-track preview + Undo also snaps JABS back to the working bout and clears preview
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        cw.seek_to_bout.reset_mock()
+        dlg._on_undo_clicked()
         QtWidgets.QApplication.processEvents()
         assert cw.seek_to_bout.call_count == 1
         assert cw.seek_to_bout.call_args.args[:4] == (

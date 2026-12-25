@@ -9549,6 +9549,10 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         """Update table rows, inspector, and scatter in `< 5 ms` without rebuilding all rows."""
         assert self._report is not None
+        previewed_other = (
+            self._previewed_closest_bout_idx is not None
+            and self._previewed_closest_bout_idx != edited_b_idx
+        )
         self._cancel_pending_auto_advance()
         records = self._report.feature_matrix.records
         rec = records[edited_b_idx]
@@ -9610,10 +9614,6 @@ class BaleDialog(QtWidgets.QDialog):
         self._schedule_scatter_redraw()
 
         if self.auto_seek_action.isChecked():
-            previewed_other = (
-                self._previewed_closest_bout_idx is not None
-                and self._previewed_closest_bout_idx != edited_b_idx
-            )
             if removed_from_table:
                 if not self._is_main_window_on_bout_track(rec) or previewed_other:
                     self._seek_bout_in_main_window(rec, select_span=False, mark_viewed=False)
@@ -9627,6 +9627,10 @@ class BaleDialog(QtWidgets.QDialog):
                     select_span=select_span_on_seek,
                     mark_viewed=False,
                 )
+            else:
+                self._previewed_closest_bout_idx = None
+        else:
+            self._previewed_closest_bout_idx = None
 
         if auto_adv and next_b_idx is not None:
             self._schedule_auto_advance(
@@ -9723,6 +9727,69 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._toggle_bout_examined(self._selected_bout_idx)
 
+    def _refresh_unselected_bout_membership(self, b_idx: int) -> None:
+        """Resync counts, table membership, and Closest Bouts without moving the working bout."""
+        self._update_queue_filter_counts()
+        self._refresh_category_filter_buttons()
+        self._refresh_active_filter_chips()
+        row_present = self._find_table_row_for_bout(b_idx) is not None
+        new_filtered = set(self._filtered_bout_indices())
+        should_be_present = b_idx in new_filtered
+        if row_present != should_be_present:
+            prev_selected_bouts = set(self._selected_table_bout_indices())
+            prev_working = self._selected_bout_idx
+            prev_preview = self._previewed_closest_bout_idx
+            vbar = self.table.verticalScrollBar()
+            prev_scroll = vbar.value() if vbar is not None else 0
+            working_off_table = prev_working is not None and prev_working not in new_filtered
+            if working_off_table:
+                self._selected_bout_idx = None
+                self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
+                self._selected_bout_idx = prev_working
+                self._update_inspector_card(sync_mc_target=False, redraw_plot=False)
+            else:
+                self._populate_table(
+                    redraw_scatter_on_change=False,
+                    preserve_none_selection=(prev_working is None),
+                )
+                self._selected_bout_idx = prev_working
+            if len(prev_selected_bouts) >= 2:
+                sel_model = self.table.selectionModel()
+                model = self.table.model()
+                surviving_rows: list[int] = []
+                if sel_model is not None and model is not None:
+                    self.table.blockSignals(True)
+                    try:
+                        self.table.clearSelection()
+                        for r in range(self.table.rowCount()):
+                            it = self.table.item(r, 0)
+                            if it is None:
+                                continue
+                            if int(it.data(Qt.ItemDataRole.UserRole)) in prev_selected_bouts:
+                                sel_model.select(
+                                    model.index(r, 0),
+                                    QtCore.QItemSelectionModel.SelectionFlag.Select
+                                    | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+                                )
+                                surviving_rows.append(r)
+                    finally:
+                        self.table.blockSignals(False)
+                if len(surviving_rows) >= 2:
+                    self._last_table_multi_sel_count = len(surviving_rows)
+                    self._last_table_multi_sel_rows = tuple(surviving_rows)
+                else:
+                    self._last_table_multi_sel_count = 0
+                    self._last_table_multi_sel_rows = ()
+                self._refresh_active_filter_chips()
+            self._previewed_closest_bout_idx = prev_preview
+            if vbar is not None:
+                vbar.setValue(min(prev_scroll, vbar.maximum()))
+        elif row_present:
+            self._update_table_rows_in_place([b_idx])
+        if self._selected_bout_idx is not None:
+            self._update_closest_bouts_panel(self._selected_bout_idx)
+        self._schedule_scatter_redraw()
+
     def _toggle_bout_examined(self, b_idx: int) -> None:
         if self._report is None:
             return
@@ -9746,6 +9813,7 @@ class BaleDialog(QtWidgets.QDialog):
             "prev_track_count": None,
             "paired_overlap_ids": [],
             "paired_pinned_ids": [],
+            "preserve_selection_on_undo": not is_selected,
         }
         push_undo_entry(self._ui_undo_history, ui_snap)
         self._update_undo_button()
@@ -9776,17 +9844,7 @@ class BaleDialog(QtWidgets.QDialog):
                 redraw_inspector_plot=False,
             )
         else:
-            self._update_queue_filter_counts()
-            self._refresh_active_filter_chips()
-            if self._find_table_row_for_bout(b_idx) is not None:
-                self._update_table_rows_in_place([b_idx])
-            elif (
-                self._queue_filter == "reviewed" and len(self._selected_table_bout_indices()) <= 1
-            ):
-                self._populate_table(redraw_scatter_on_change=False)
-            if self._selected_bout_idx is not None:
-                self._update_closest_bouts_panel(self._selected_bout_idx)
-            self._schedule_scatter_redraw()
+            self._refresh_unselected_bout_membership(b_idx)
         anim_lbl = self._animal_display_text(rec.video, rec.identity)
         self.status_summary_label.setText(
             f"{status_txt} on {_short_video_name(rec.video)} ({anim_lbl}) — Undo [⌘Z]"
@@ -10343,6 +10401,7 @@ class BaleDialog(QtWidgets.QDialog):
             sel_before = ui_snap.get("selected_before")
             self._selected_bout_idx = int(sel_before) if sel_before is not None else None
             self._last_card_bout_idx = None
+            self._previewed_closest_bout_idx = None
             self._last_table_multi_sel_count = 0
             self._last_table_multi_sel_rows = ()
             n_undone = len(item_snaps)
@@ -10382,6 +10441,18 @@ class BaleDialog(QtWidgets.QDialog):
                     fallback_counts=prev_tc,
                 )
 
+            if ui_snap.get("preserve_selection_on_undo") and b_idx != self._selected_bout_idx:
+                self._refresh_unselected_bout_membership(b_idx)
+                anim_lbl = self._animal_display_text(rec_before.video, rec_before.identity)
+                self.status_summary_label.setText(
+                    f"Undid step on {_short_video_name(rec_before.video)} ({anim_lbl})"
+                )
+                return
+
+            previewed_other = (
+                self._previewed_closest_bout_idx is not None
+                and self._previewed_closest_bout_idx != b_idx
+            )
             self._selected_bout_idx = b_idx
             self._last_card_bout_idx = None
             filter_switched = False
@@ -10432,9 +10503,11 @@ class BaleDialog(QtWidgets.QDialog):
             if (
                 self.auto_seek_action.isChecked()
                 and self._selected_bout_idx == b_idx
-                and not self._is_main_window_on_bout_track(rec_before)
+                and (not self._is_main_window_on_bout_track(rec_before) or previewed_other)
             ):
                 self._seek_bout_in_main_window(rec_before, mark_viewed=False)
+            else:
+                self._previewed_closest_bout_idx = None
             anim_lbl = self._animal_display_text(rec_before.video, rec_before.identity)
             self.status_summary_label.setText(
                 f"Undid step on {_short_video_name(rec_before.video)} ({anim_lbl})"
