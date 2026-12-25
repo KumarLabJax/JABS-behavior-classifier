@@ -8792,17 +8792,70 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
             monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig_pred)
 
         # Switching behavior_combo immediately rejects stale refs from prior behavior
+        # (including in-session 'None' rows and binary multi-behavior stale reports)
         assert dlg._validate_closest_bout_row(other_beh_idx) is None
         beh_idx_other = dlg.behavior_combo.findData(other_beh)
         assert beh_idx_other >= 0
-        dlg.behavior_combo.blockSignals(True)
-        dlg.behavior_combo.setCurrentIndex(beh_idx_other)
-        dlg.behavior_combo.blockSignals(False)
-        assert dlg._validate_closest_bout_row(other_beh_idx) is not None
-        dlg.behavior_combo.blockSignals(True)
-        dlg.behavior_combo.setCurrentIndex(beh_idx_first)
-        dlg.behavior_combo.blockSignals(False)
+        # Single-behavior MC report rejects out-of-scope behavior AND in-session 'None'
+        none_idx = next(i for i, r in enumerate(recs) if r.class_name == "None")
+        none_rec_orig = recs[none_idx]
+        recs_with_none = list(recs)
+        recs_with_none[none_idx] = dc_replace(none_rec_orig, behavior="None")
+        orig_report = dlg._report
+        try:
+            dlg._report = dc_replace(
+                orig_report,
+                include_all_multiclass=False,
+                behavior=recs[labeled_idxs[0]].behavior,
+                feature_matrix=dc_replace(orig_report.feature_matrix, records=recs_with_none),
+            )
+            dlg.behavior_combo.blockSignals(True)
+            dlg.behavior_combo.setCurrentIndex(beh_idx_other)
+            dlg.behavior_combo.blockSignals(False)
+            assert dlg._is_closest_labeled_ref(recs_with_none[other_beh_idx]) is False
+            assert dlg._is_closest_labeled_ref(recs_with_none[none_idx]) is False
+
+            # All-classes MC report allows the newly selected behavior and rejects the old one
+            dlg._report = dc_replace(
+                orig_report,
+                include_all_multiclass=True,
+                behavior=recs[labeled_idxs[0]].behavior,
+                feature_matrix=dc_replace(orig_report.feature_matrix, records=recs_with_none),
+            )
+            assert dlg._is_closest_labeled_ref(recs_with_none[other_beh_idx]) is True
+            assert dlg._is_closest_labeled_ref(recs_with_none[none_idx]) is True
+
+            # Binary multi-behavior report rejects stale refs when behavior_combo changes
+            dlg._report = dc_replace(
+                orig_report,
+                is_multiclass=False,
+                include_all_multiclass=False,
+                behavior=recs[labeled_idxs[0]].behavior,
+            )
+            bin_ref = dc_replace(
+                recs[other_beh_idx],
+                origin_source="labeled",
+                source="labeled",
+                behavior=recs[labeled_idxs[0]].behavior,
+                origin_behavior=recs[labeled_idxs[0]].behavior,
+            )
+            assert dlg._is_closest_labeled_ref(bin_ref) is False
+        finally:
+            dlg._report = orig_report
+            dlg.behavior_combo.blockSignals(True)
+            dlg.behavior_combo.setCurrentIndex(beh_idx_first)
+            dlg.behavior_combo.blockSignals(False)
         assert dlg._validate_closest_bout_row(other_beh_idx) is None
+
+        # Empty-eligible Predictions state keeps Similar Preds (15) disabled
+        orig_elig_empty = dlg._mode_eligible_indices
+        monkeypatch.setattr(dlg, "_mode_eligible_indices", lambda: [])
+        try:
+            dlg._update_closest_bouts_panel(pred_idx)
+            assert dlg.closest_bouts_filter_btn.isEnabled() is False
+            assert dlg.closest_bouts_filter_btn.text() == "Similar Preds (15)"
+        finally:
+            monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig_empty)
 
         # 2. _closest_preview_raise_timer respects activePopupWidget / activeModalWidget
         # and stops across transition/menu/select calls
@@ -8907,6 +8960,72 @@ def test_closest_bouts_ref_parity_raise_guards_and_unselected_seen_toggle(
         assert recs[row_a_idx].bout_id not in dlg._reviewed_bout_ids
         assert cw.seek_to_bout.call_count == 0
         assert dlg._auto_advance_timer.isActive() is False
+
+        # 4. Same-track pinned preview + edit working bout snaps JABS back to working bout
+        from types import SimpleNamespace
+
+        dlg._on_filter_reset_all()
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        dlg.auto_advance_action.setChecked(False)
+        dlg.auto_seek_action.setChecked(True)
+        recs = dlg._report.feature_matrix.records
+        rec_a = recs[row_a_idx]
+        rec_b = recs[row_b_idx]
+        assert rec_a.video == rec_b.video and int(rec_a.identity) == int(rec_b.identity)
+        cw.loaded_video = Path(proj.dir) / rec_a.video
+        cw.controls = SimpleNamespace(current_identity_index=int(rec_a.identity))
+        dlg._selected_bout_idx = row_a_idx
+        dlg._preview_closest_bout(row_b_idx, is_eligible=True)
+        assert dlg._previewed_closest_bout_idx == row_b_idx
+        cw.seek_to_bout.reset_mock()
+        dlg._reviewed_bout_ids.discard(rec_a.bout_id)
+        dlg._on_toggle_examined_v_clicked()
+        QtWidgets.QApplication.processEvents()
+        assert cw.seek_to_bout.call_count == 1
+        assert cw.seek_to_bout.call_args.args[:4] == (
+            rec_a.video,
+            rec_a.identity,
+            rec_a.start_frame,
+            rec_a.end_frame,
+        )
+        assert dlg._previewed_closest_bout_idx is None
+
+        # 5. Off-table recenter clears stale multi-select chips and restores JABS raising
+        dlg._on_filter_reset_all()
+        dlg.mode_audit_btn.setChecked(True)
+        dlg._on_mode_pill_clicked(0)
+        QtWidgets.QApplication.processEvents()
+        assert dlg.table.rowCount() >= 2
+        sel_model = dlg.table.selectionModel()
+        dlg.table.clearSelection()
+        for r in (0, 1):
+            sel_model.select(
+                dlg.table.model().index(r, 0),
+                QtCore.QItemSelectionModel.SelectionFlag.Select
+                | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+            )
+        QtWidgets.QApplication.processEvents()
+        assert dlg._last_table_multi_sel_count == 2
+        dlg._last_table_multi_sel_rows = (0, 1)
+        off_table_idx = other_beh_idx
+        orig_elig_off = dlg._mode_eligible_indices
+        monkeypatch.setattr(
+            dlg, "_mode_eligible_indices", lambda: [row_a_idx, row_b_idx, off_table_idx]
+        )
+        win_events.clear()
+        dlg._pending_bring_main_window_to_front = False
+        try:
+            dlg._recenter_on_closest_bout(off_table_idx)
+            QtWidgets.QApplication.processEvents()
+        finally:
+            monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig_off)
+        assert dlg._selected_bout_idx == off_table_idx
+        assert dlg._last_table_multi_sel_count == 0
+        assert dlg._last_table_multi_sel_rows == ()
+        assert "raise_" in win_events
+        assert "activateWindow" in win_events
     finally:
         dlg.close()
         spy_main_win.close()

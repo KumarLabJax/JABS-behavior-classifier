@@ -1961,6 +1961,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._auto_advance_timer.setSingleShot(True)
         self._auto_advance_timer.timeout.connect(self._on_auto_advance_timeout)
         self._closest_recenter_dblclick_block_until: float = 0.0
+        self._previewed_closest_bout_idx: int | None = None
         self._closest_preview_raise_timer = QtCore.QTimer(self)
         self._closest_preview_raise_timer.setSingleShot(True)
         self._closest_preview_raise_timer.timeout.connect(self._on_closest_preview_raise_timeout)
@@ -3830,6 +3831,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._cancel_pending_auto_advance()
         self._closest_recenter_dblclick_block_until = 0.0
+        self._previewed_closest_bout_idx = None
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
         self._pinned_todo_video_names.clear()
@@ -4719,6 +4721,7 @@ class BaleDialog(QtWidgets.QDialog):
         """Run `run_bale` off the GUI thread and refresh all views."""
         self._init_refresh_timer.stop()
         self._closest_preview_raise_timer.stop()
+        self._previewed_closest_bout_idx = None
         if self._is_closing:
             return
         if self._spatial_worker is not None and hasattr(self._spatial_worker, "cancel_event"):
@@ -4796,6 +4799,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._cancel_pending_auto_advance()
         self._init_refresh_timer.stop()
+        self._previewed_closest_bout_idx = None
         self._active_worker = None
         if self._queued_refresh:
             self._queued_refresh = False
@@ -6193,6 +6197,7 @@ class BaleDialog(QtWidgets.QDialog):
                 self._refresh_active_filter_chips()
             return
         self._cancel_pending_auto_advance()
+        self._previewed_closest_bout_idx = None
         sel_rows = sorted({it.row() for it in sel})
         cur_row = self.table.currentRow()
         row = cur_row if cur_row in sel_rows else sel_rows[0]
@@ -6360,6 +6365,7 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         if self._central_widget is None or self._report is None:
             return
+        self._previewed_closest_bout_idx = None
         self._bout_seek_epoch += 1
         beh_target = self._bout_display_behavior(rec)
         self._ignoring_self_seek_signal = True
@@ -8016,6 +8022,10 @@ class BaleDialog(QtWidgets.QDialog):
         self.table.clearSelection()
         self.table.setCurrentCell(-1, -1)
         self.table.blockSignals(False)
+        if self._last_table_multi_sel_count > 0 or self._last_table_multi_sel_rows:
+            self._last_table_multi_sel_count = 0
+            self._last_table_multi_sel_rows = ()
+            self._refresh_active_filter_chips()
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
         self._emit_external_bout_focus(b_idx)
@@ -8161,11 +8171,14 @@ class BaleDialog(QtWidgets.QDialog):
         if getattr(rec, "origin_source", rec.source) != "labeled" or rec.source != "labeled":
             return False
         single_beh = self._selected_single_behavior()
-        return (
-            single_beh is None
-            or not self._report.is_multiclass
-            or rec.behavior in (single_beh, MULTICLASS_NONE_BEHAVIOR)
-        )
+        if single_beh is None:
+            return True
+        if not self._report.is_multiclass:
+            orig_beh = getattr(rec, "origin_behavior", "") or rec.behavior
+            return self._report.behavior == single_beh and orig_beh == single_beh
+        if not self._report.include_all_multiclass and self._report.behavior != single_beh:
+            return False
+        return rec.behavior in (single_beh, MULTICLASS_NONE_BEHAVIOR)
 
     def _compute_closest_bouts(
         self,
@@ -8231,9 +8244,10 @@ class BaleDialog(QtWidgets.QDialog):
             anchor_b_idx, limit=MAX_CLOSEST_BOUTS
         )
         eyebrow = "CLOSEST LABELED BOUTS" if is_labeled_ref else "CLOSEST BOUTS"
+        eligible_count = len(self._mode_eligible_indices())
         n_btn = (
-            min(DEFAULT_NEAREST_BOUTS_LIMIT, len(self._mode_eligible_indices()))
-            if neighbors
+            min(DEFAULT_NEAREST_BOUTS_LIMIT, eligible_count)
+            if (neighbors and eligible_count > 0)
             else DEFAULT_NEAREST_BOUTS_LIMIT
         )
         if self._mode == "predict":
@@ -8314,7 +8328,7 @@ class BaleDialog(QtWidgets.QDialog):
             summary=summary,
             filter_text=filter_text,
             filter_tooltip=filter_tooltip,
-            filter_enabled=True,
+            filter_enabled=eligible_count > 0,
         )
 
     def _on_recenter_closest_bouts_toggled(self, _checked: bool) -> None:
@@ -8366,6 +8380,7 @@ class BaleDialog(QtWidgets.QDialog):
             return
         rec, _ = validated
         self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False)
+        self._previewed_closest_bout_idx = b_idx
         if (
             not self._is_closing
             and self._central_widget is not None
@@ -9595,10 +9610,18 @@ class BaleDialog(QtWidgets.QDialog):
         self._schedule_scatter_redraw()
 
         if self.auto_seek_action.isChecked():
+            previewed_other = (
+                self._previewed_closest_bout_idx is not None
+                and self._previewed_closest_bout_idx != edited_b_idx
+            )
             if removed_from_table:
-                if not self._is_main_window_on_bout_track(rec):
+                if not self._is_main_window_on_bout_track(rec) or previewed_other:
                     self._seek_bout_in_main_window(rec, select_span=False, mark_viewed=False)
-            elif not self._is_main_window_on_bout_track(rec) or force_seek_same_track:
+            elif (
+                not self._is_main_window_on_bout_track(rec)
+                or force_seek_same_track
+                or previewed_other
+            ):
                 self._seek_bout_in_main_window(
                     rec,
                     select_span=select_span_on_seek,
