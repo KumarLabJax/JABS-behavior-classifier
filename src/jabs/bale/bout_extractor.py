@@ -341,6 +341,13 @@ def requires_social_columns(project: Project, settings: Mapping[str, Any] | None
     them, a cache without social columns was written with social features turned off
     (``IdentityFeatures`` skips them for one-mouse videos then) and is stale for this
     behavior: aligning it with caches that have them would zero-fill the columns.
+
+    Args:
+        project: Project whose caches are read.
+        settings: The behavior's resolved settings.
+
+    Returns:
+        True if a cache without social columns is stale.
     """
     feature_manager = getattr(project, "feature_manager", None)
     # compared with ``is True`` so duck-typed stand-ins (e.g. mocks) never require it
@@ -656,7 +663,15 @@ def _load_track_per_frame_array_with_status(
     if not result.data.features:
         return None, "missing"
 
-    track = _to_track_array(result.data)
+    try:
+        track = _to_track_array(result.data)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Feature cache in %s has a column that is not numeric; treating it as stale",
+            identity_dir,
+            exc_info=True,
+        )
+        return None, "stale"
     if stamp is not None:
         _cache_put_track_array(cache_key, track)
     return track, "ok"

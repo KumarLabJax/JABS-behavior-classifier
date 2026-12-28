@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import h5py
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -344,3 +345,29 @@ def test_hdf5_read_per_frame_selected_columns(
     assert list(result.features) == ["mod feat_3", "mod feat_1"]
     np.testing.assert_array_equal(result.features["mod feat_3"], data.features["mod feat_3"])
     np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
+
+
+@pytest.mark.parametrize(
+    ("dataset", "shape"),
+    [
+        ("frame_valid", (_N_FRAMES - 1,)),
+        ("features/per_frame/mod feat_0", (_N_FRAMES - 1,)),
+        ("features/per_frame/mod feat_0", (_N_FRAMES, 1)),
+    ],
+    ids=["frame_valid_short", "feature_short", "feature_2d"],
+)
+def test_hdf5_per_frame_array_of_the_wrong_shape_is_unreadable(
+    tmp_path,
+    writer: HDF5FeatureCacheWriter,
+    reader: HDF5FeatureCacheReader,
+    dataset: str,
+    shape: tuple[int, ...],
+) -> None:
+    """Every per-frame array must hold one value for each frame the metadata records."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(25)))
+    with h5py.File(tmp_path / "features.h5", "r+") as f:
+        del f[dataset]
+        f[dataset] = np.ones(shape)
+
+    with pytest.raises(OSError, match="shape"):
+        reader.read_per_frame(tmp_path)

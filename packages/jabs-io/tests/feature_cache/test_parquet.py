@@ -638,7 +638,7 @@ def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
 def test_parquet_read_per_frame_columns_does_not_delete_on_error(
     tmp_path, reader: ParquetFeatureCacheReader
 ) -> None:
-    """An unreadable file raises and is left in place, unlike read_per_frame."""
+    """An unreadable file raises and is left in place."""
     identity_dir = tmp_path / "identity_0"
     identity_dir.mkdir()
     bad = identity_dir / "per_frame.parquet"
@@ -683,3 +683,39 @@ def test_parquet_unreadable_per_frame_is_left_alone(
 
     assert (tmp_path / "per_frame.parquet").read_bytes() == b"damaged"
     assert (tmp_path / "metadata.json").exists()
+
+
+def test_parquet_per_frame_row_count_must_match_metadata(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A per-frame file with another number of rows than the metadata records is unreadable."""
+    data = _per_frame_data(np.random.default_rng(22))
+    writer.write_per_frame(tmp_path, _metadata(num_frames=_N_FRAMES + 1), data)
+
+    with pytest.raises(OSError, match=f"expected {_N_FRAMES + 1} rows, got {_N_FRAMES}"):
+        reader.read_per_frame(tmp_path)
+
+
+def test_parquet_per_frame_without_frame_valid_is_unreadable(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A problem found while converting the columns is reported like any other damage."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(23)))
+    path = tmp_path / "per_frame.parquet"
+    pq.write_table(pq.read_table(path).drop_columns(["_jabs_frame_valid"]), path)
+
+    with pytest.raises(OSError, match="Unreadable per-frame cache"):
+        reader.read_per_frame(tmp_path)
+
+
+def test_parquet_selector_error_is_not_reported_as_an_unreadable_cache(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A bug in the caller's selector surfaces as itself, so nobody deletes a good cache."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(24)))
+
+    def select(columns: list[str]) -> list[str]:
+        raise RuntimeError("selector bug")
+
+    with pytest.raises(RuntimeError, match="selector bug"):
+        reader.read_per_frame(tmp_path, select)

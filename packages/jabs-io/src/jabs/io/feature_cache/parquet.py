@@ -482,23 +482,40 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
                 mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If ``per_frame.parquet`` is missing or unreadable.
+            OSError: If ``per_frame.parquet`` is missing or unreadable, or its row
+                count is not the metadata's ``num_frames``.
         """
-        self.read_metadata(identity_dir)  # validate before touching data files
+        metadata = self.read_metadata(identity_dir)  # validate before touching data files
         parquet_path = identity_dir / _PER_FRAME_FILENAME
         logger.info("Loading Parquet per-frame feature cache from %s", parquet_path)
 
         try:
-            with pq.ParquetFile(parquet_path) as parquet_file:
-                names = parquet_file.schema_arrow.names
-                feature_names = [n for n in names if not n.startswith(_AUXILIARY_PREFIX)]
-                if select_columns is not None:
-                    feature_names = select_columns(feature_names)
-                auxiliary_names = [n for n in names if n.startswith(_AUXILIARY_PREFIX)]
-                table = parquet_file.read(columns=auxiliary_names + feature_names)
+            parquet_file = pq.ParquetFile(parquet_path)
         except Exception as exc:
-            raise OSError(f"Unreadable per-frame cache at {parquet_path}") from exc
+            raise OSError(f"Unreadable per-frame cache at {parquet_path}: {exc}") from exc
+        with parquet_file:
+            names = parquet_file.schema_arrow.names
+            feature_names = [n for n in names if not n.startswith(_AUXILIARY_PREFIX)]
+            if select_columns is not None:
+                # not in a try block: a bug in the selector is not a damaged cache
+                feature_names = select_columns(feature_names)
+            auxiliary_names = [n for n in names if n.startswith(_AUXILIARY_PREFIX)]
+            try:
+                table = parquet_file.read(columns=auxiliary_names + feature_names)
+                if table.num_rows != metadata.num_frames:
+                    raise ValueError(f"expected {metadata.num_frames} rows, got {table.num_rows}")
+                data = self._per_frame_data(table, feature_names)
+            except Exception as exc:
+                raise OSError(f"Unreadable per-frame cache at {parquet_path}: {exc}") from exc
 
+        logger.debug(
+            "Loaded %d per-frame feature columns from %s", len(data.features), parquet_path
+        )
+        return data
+
+    @staticmethod
+    def _per_frame_data(table: pa.Table, feature_names: list[str]) -> PerFrameCacheData:
+        """Convert the columns read from ``per_frame.parquet`` to arrays."""
         col_names: set[str] = set(table.schema.names)
 
         frame_valid: npt.NDArray[np.uint8] = (
@@ -545,7 +562,6 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             name: table.column(name).to_numpy(zero_copy_only=False) for name in feature_names
         }
 
-        logger.debug("Loaded %d per-frame feature columns from %s", len(features), parquet_path)
         return PerFrameCacheData(
             frame_valid=frame_valid,
             features=features,

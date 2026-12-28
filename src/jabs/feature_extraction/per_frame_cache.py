@@ -179,9 +179,8 @@ def load_cached_per_frame(
         data = reader.read_per_frame(identity_dir, select)
     except tuple(_STALE_REASONS) as exc:
         return PerFrameCacheResult(CacheStatus.STALE, reason=_STALE_REASONS[type(exc)], error=exc)
-    except (OSError, KeyError, ValueError, TypeError, AssertionError) as exc:
-        # a damaged HDF5 cache raises more than OSError: missing attributes or datasets, or
-        # columns of the wrong length
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        # a damaged HDF5 cache raises more than OSError, for missing attributes or datasets
         return PerFrameCacheResult(CacheStatus.UNREADABLE, reason="unreadable cache", error=exc)
 
     if expected.require_social and not has_social_columns(cached_columns):

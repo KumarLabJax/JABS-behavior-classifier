@@ -93,7 +93,8 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
             FeatureVersionException: ``feature_version`` mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If ``features.h5`` cannot be opened.
+            OSError: If ``features.h5`` cannot be opened, or an array does not hold
+                one value for each of the metadata's ``num_frames``.
         """
         path = identity_dir / self._FILENAME
         logger.info("Loading HDF5 per-frame feature cache from %s", path)
@@ -103,7 +104,7 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
             self._validate(metadata)
 
             frame_valid: npt.NDArray[np.uint8] = f["frame_valid"][:]
-            assert len(frame_valid) == metadata.num_frames
+            self._check_shape("frame_valid", frame_valid, metadata.num_frames)
 
             closest_identities: npt.NDArray[np.int64] | None = None
             closest_fov_identities: npt.NDArray[np.int64] | None = None
@@ -129,7 +130,7 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
                 feature_keys = select_columns(feature_keys)
             for feature_key in feature_keys:
                 values = f[f"features/per_frame/{feature_key}"][:]
-                assert len(values) == metadata.num_frames
+                self._check_shape(feature_key, values, metadata.num_frames)
                 features[feature_key] = values
 
         logger.debug("Loaded %d per-frame feature columns from %s", len(features), path)
@@ -142,6 +143,12 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
             closest_lixit=closest_lixit,
             wall_distances=wall_distances,
         )
+
+    @staticmethod
+    def _check_shape(name: str, values: npt.NDArray[np.generic], num_frames: int) -> None:
+        """Raise ``OSError`` unless ``values`` holds one value per frame."""
+        if values.shape != (num_frames,):
+            raise OSError(f"{name} has shape {values.shape}, expected ({num_frames},)")
 
     def read_window(
         self, identity_dir: Path, window_size: int
