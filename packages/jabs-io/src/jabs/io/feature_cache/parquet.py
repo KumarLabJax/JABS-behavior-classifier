@@ -491,10 +491,10 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
 
         try:
             parquet_file = pq.ParquetFile(parquet_path)
+            names = parquet_file.schema_arrow.names
         except Exception as exc:
             raise OSError(f"Unreadable per-frame cache at {parquet_path}: {exc}") from exc
         with parquet_file:
-            names = parquet_file.schema_arrow.names
             feature_names = [n for n in names if not n.startswith(_AUXILIARY_PREFIX)]
             if select_columns is not None:
                 # not in a try block: a bug in the selector is not a damaged cache

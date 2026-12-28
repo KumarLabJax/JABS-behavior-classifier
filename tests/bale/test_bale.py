@@ -3026,7 +3026,7 @@ def test_pr608_round2_core_bugs_and_warnings(
     monkeypatch.setattr(
         HDF5FeatureCacheReader,
         "read_per_frame",
-        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("simulated cache mismatch")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated damaged cache")),
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):

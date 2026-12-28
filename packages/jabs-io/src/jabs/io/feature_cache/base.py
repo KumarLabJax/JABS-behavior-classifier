@@ -134,13 +134,14 @@ class FeatureCacheReader(ABC):
         Args:
             identity_dir: Directory for this identity's cache.
             select_columns: Chooses which feature columns to read; None reads
-                them all. The auxiliary arrays are always read.
+                them all. The auxiliary arrays are always read. An error it raises
+                is passed on as it is.
 
         Raises:
             FeatureVersionException: ``feature_version`` mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If the cache files cannot be opened.
+            OSError: If the cache files cannot be read, whatever is wrong with them.
         """
 
     @abstractmethod

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import h5py
@@ -18,6 +20,18 @@ from jabs.io.feature_cache.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _damage_as_oserror(path: Path) -> Iterator[None]:
+    """Report any problem reading the open file at ``path`` as an ``OSError``.
+
+    A damaged file raises other types too, e.g. ``KeyError`` for a missing dataset.
+    """
+    try:
+        yield
+    except Exception as exc:
+        raise OSError(f"Unreadable feature cache at {path}: {exc}") from exc
 
 
 class HDF5FeatureCacheReader(FeatureCacheReader):
@@ -93,45 +107,51 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
             FeatureVersionException: ``feature_version`` mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If ``features.h5`` cannot be opened, or an array does not hold
+            OSError: If ``features.h5`` cannot be read, or an array does not hold
                 one value for each of the metadata's ``num_frames``.
         """
         path = identity_dir / self._FILENAME
         logger.info("Loading HDF5 per-frame feature cache from %s", path)
 
         with h5py.File(path, "r") as f:
-            metadata = self._read_attrs(f)
+            with _damage_as_oserror(path):
+                metadata = self._read_attrs(f)
             self._validate(metadata)
-
-            frame_valid: npt.NDArray[np.uint8] = f["frame_valid"][:]
-            self._check_shape("frame_valid", frame_valid, metadata.num_frames)
-
-            closest_identities: npt.NDArray[np.int64] | None = None
-            closest_fov_identities: npt.NDArray[np.int64] | None = None
-            if "closest_identities" in f:
-                closest_identities = f["closest_identities"][:]
-                closest_fov_identities = f["closest_fov_identities"][:]
-
-            closest_corners: npt.NDArray[np.float64] | None = None
-            if "closest_corners" in f:
-                closest_corners = f["closest_corners"][:]
-
-            wall_distances: dict[str, npt.NDArray[np.float64]] = {}
-            if "wall_distances" in f:
-                wall_distances = {key: f["wall_distances"][key][:] for key in f["wall_distances"]}
-
-            closest_lixit: npt.NDArray[np.uint8] | None = None
-            if "closest_lixit" in f:
-                closest_lixit = f["closest_lixit"][:]
-
-            features: dict[str, npt.NDArray[np.generic]] = {}
-            feature_keys = list(f["features/per_frame"])
+            with _damage_as_oserror(path):
+                feature_keys = list(f["features/per_frame"])
             if select_columns is not None:
+                # not reported as damage: a bug in the selector says nothing about the cache
                 feature_keys = select_columns(feature_keys)
-            for feature_key in feature_keys:
-                values = f[f"features/per_frame/{feature_key}"][:]
-                self._check_shape(feature_key, values, metadata.num_frames)
-                features[feature_key] = values
+
+            with _damage_as_oserror(path):
+                frame_valid: npt.NDArray[np.uint8] = f["frame_valid"][:]
+                self._check_shape("frame_valid", frame_valid, metadata.num_frames)
+
+                closest_identities: npt.NDArray[np.int64] | None = None
+                closest_fov_identities: npt.NDArray[np.int64] | None = None
+                if "closest_identities" in f:
+                    closest_identities = f["closest_identities"][:]
+                    closest_fov_identities = f["closest_fov_identities"][:]
+
+                closest_corners: npt.NDArray[np.float64] | None = None
+                if "closest_corners" in f:
+                    closest_corners = f["closest_corners"][:]
+
+                wall_distances: dict[str, npt.NDArray[np.float64]] = {}
+                if "wall_distances" in f:
+                    wall_distances = {
+                        key: f["wall_distances"][key][:] for key in f["wall_distances"]
+                    }
+
+                closest_lixit: npt.NDArray[np.uint8] | None = None
+                if "closest_lixit" in f:
+                    closest_lixit = f["closest_lixit"][:]
+
+                features: dict[str, npt.NDArray[np.generic]] = {}
+                for feature_key in feature_keys:
+                    values = f[f"features/per_frame/{feature_key}"][:]
+                    self._check_shape(feature_key, values, metadata.num_frames)
+                    features[feature_key] = values
 
         logger.debug("Loaded %d per-frame feature columns from %s", len(features), path)
         return PerFrameCacheData(

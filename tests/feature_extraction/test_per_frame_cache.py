@@ -6,11 +6,13 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 
 from jabs.core.enums import CacheFormat
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
+from jabs.feature_extraction import per_frame_cache
 from jabs.feature_extraction.per_frame_cache import (
     CacheExpectation,
     CacheStatus,
@@ -203,6 +205,35 @@ def test_damaged_cache_is_unreadable_and_left_alone(
     assert result.status is CacheStatus.UNREADABLE
     assert result.data is None
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("error", [KeyError, ValueError, TypeError])
+def test_selection_bug_is_not_reported_as_a_damaged_cache(
+    tmp_path: Path,
+    cache_format: CacheFormat,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    """A bug while choosing columns surfaces as itself, or a good cache would be deleted."""
+    _write_cache(tmp_path, cache_format)
+
+    def broken(_column: str) -> str:
+        raise error("selection bug")
+
+    monkeypatch.setattr(per_frame_cache, "module_of", broken)
+
+    with pytest.raises(error, match="selection bug"):
+        load_cached_per_frame(tmp_path, _EXPECTED)
+
+
+@pytest.mark.parametrize("missing", ["version", "num_frames", "frame_valid", "features/per_frame"])
+def test_hdf5_cache_missing_a_part_is_unreadable(tmp_path: Path, missing: str) -> None:
+    """An HDF5 cache without an attribute or dataset every cache has is damaged."""
+    _write_cache(tmp_path, CacheFormat.HDF5)
+    with h5py.File(tmp_path / "features.h5", "r+") as f:
+        del (f.attrs if missing in f.attrs else f)[missing]
+
+    assert load_cached_per_frame(tmp_path, _EXPECTED).status is CacheStatus.UNREADABLE
 
 
 def test_stamp_changes_with_every_file_a_load_reads(
