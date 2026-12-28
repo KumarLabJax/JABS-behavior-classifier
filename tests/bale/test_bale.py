@@ -16,6 +16,7 @@ import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
+import sklearn.ensemble
 from scipy.spatial.distance import mahalanobis
 from sklearn.decomposition import PCA
 
@@ -70,6 +71,7 @@ from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_det
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.core.types import PerFrameCacheData
 from jabs.core.utils.utilities import hash_file
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.feature_extraction.social_features import SocialFeatureGroup
@@ -5214,23 +5216,77 @@ def test_prediction_synthesis_leaves_out_disabled_landmarks(tmp_path: Path) -> N
     assert records
 
 
-def test_prediction_synthesis_aligns_tracks_with_different_columns(tmp_path: Path) -> None:
-    """Corners seen in only some videos don't break synthesis when their setting is on."""
+_CORNER_COLUMN = "corner_distances distance to corner"
+
+
+def _add_corners_to_one_track(proj_dir: Path, video: str, identity: int) -> None:
+    """Give one track of the synthetic project a corner distance column of 1s."""
+    per_frame = proj_dir / "jabs" / "features" / video / str(identity) / "per_frame.parquet"
+    with_corners = pd.read_parquet(per_frame).assign(
+        **{_CORNER_COLUMN: np.ones(600, dtype=np.float32)}
+    )
+    _write_synthetic_parquet_cache(per_frame.parent, with_corners, identity=identity)
+
+
+@pytest.mark.parametrize(
+    ("video", "identity"), [("cage_00", 0), ("cage_05", 2)], ids=["first-track", "later-track"]
+)
+def test_prediction_synthesis_aligns_tracks_with_different_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, video: str, identity: int
+) -> None:
+    """Corners seen in only some videos are used, whichever track has them."""
     from jabs.bale.prediction_extractor import _synthesize_unlabeled_predictions_from_tracks
 
+    fitted: list[sklearn.ensemble.ExtraTreesClassifier] = []
+
+    class _RecordingExtraTrees(sklearn.ensemble.ExtraTreesClassifier):
+        """Keeps each fitted model to check the features it was trained on."""
+
+        def fit(
+            self, X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None
+        ) -> _RecordingExtraTrees:
+            fitted.append(self)
+            return super().fit(X, y, sample_weight)
+
+    monkeypatch.setattr(sklearn.ensemble, "ExtraTreesClassifier", _RecordingExtraTrees)
     project, proj_dir = _build_synthetic_explorer_project(tmp_path)
     project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": True}}
-    per_frame = proj_dir / "jabs" / "features" / "cage_00" / "0" / "per_frame.parquet"
-    with_corners = pd.read_parquet(per_frame).assign(
-        **{"corner_distances distance to corner": np.ones(600, dtype=np.float32)}
-    )
-    _write_synthetic_parquet_cache(per_frame.parent, with_corners)
+    _add_corners_to_one_track(proj_dir, video, identity)
 
     records, _, _ = _synthesize_unlabeled_predictions_from_tracks(
         project, behavior="Grooming", is_multiclass=False, annotated_spans={}
     )
 
     assert records
+    # the six synthetic features plus the corner distance
+    assert [model.n_features_in_ for model in fitted] == [7]
+
+
+@pytest.mark.parametrize(
+    ("video", "identity"), [("cage_00", 0), ("cage_05", 2)], ids=["first-track", "later-track"]
+)
+def test_bout_feature_matrix_aligns_tracks_with_different_columns(
+    tmp_path: Path, video: str, identity: int
+) -> None:
+    """Every bout has every track's columns, with 0 where its track has no corners."""
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": True}}
+    _add_corners_to_one_track(proj_dir, video, identity)
+    records = be.collect_labeled_bout_records(project, "Grooming")
+
+    fm = be.extract_bout_feature_matrix(project, records, "Grooming")
+
+    assert _CORNER_COLUMN in fm.base_feature_names
+    n_columns = len(fm.base_feature_names)
+    assert n_columns == 7
+    assert fm.X_bout.shape == (len(fm.records), len(be.STAT_SUFFIXES) * n_columns + 2)
+    corner = fm.base_feature_names.index(_CORNER_COLUMN)
+    median = fm.stat_names.index(f"{_CORNER_COLUMN}_median")
+    for i, rec in enumerate(fm.records):
+        expected = 1.0 if (Path(rec.video).stem, rec.identity) == (video, identity) else 0.0
+        assert fm.X_bout[i, median] == expected
+        assert fm.frame_features_by_bout[i].shape[1] == n_columns
+        assert np.all(fm.frame_features_by_bout[i][:, corner] == expected)
 
 
 def test_align_track_columns_matches_by_name() -> None:
@@ -5243,11 +5299,11 @@ def test_align_track_columns_matches_by_name() -> None:
     assert be.align_track_columns(track, ["a", "b", "c"], ["a", "b", "c"]) is track
 
 
-def test_track_values_beyond_float32_are_clipped() -> None:
-    """A finite value too large for float32 becomes the largest one; missing and infinite are 0."""
-    from jabs.core.types import PerFrameCacheData
+def test_track_values_beyond_float32_are_zero() -> None:
+    """Values too large for float32 are 0, like missing and infinite ones.
 
-    largest = np.finfo(np.float32).max
+    Clipped to the largest float32, they would overflow BALE's bout statistics.
+    """
     data = PerFrameCacheData(
         frame_valid=np.ones(5, dtype=np.uint8),
         features={"mod x": np.array([1e39, -1e39, np.nan, np.inf, 1.5])},
@@ -5255,9 +5311,7 @@ def test_track_values_beyond_float32_are_clipped() -> None:
 
     matrix, _, _ = be._to_track_array(data)
 
-    np.testing.assert_array_equal(
-        matrix[:, 0], np.array([largest, -largest, 0, 0, 1.5], dtype=np.float32)
-    )
+    np.testing.assert_array_equal(matrix[:, 0], np.array([0, 0, 0, 0, 1.5], dtype=np.float32))
 
 
 @pytest.mark.parametrize(
