@@ -613,6 +613,66 @@ def test_rename_behavior_binary_with_an_unreadable_classifier(
         assert list(hf["predictions"]) == ["Stroll"]
 
 
+def test_rename_behavior_binary_with_a_classifier_that_cannot_be_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed save is logged and does not stop the rename half way.
+
+    The predictions still name the classifier file, which was renamed but not rewritten.
+    """
+    project, path = _binary_project_with_predictions(tmp_path, "Walk")
+    contents = path.read_bytes()
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(project, "save_classifier", refuse)
+    with caplog.at_level("WARNING", logger="jabs.project.project"):
+        project.rename_behavior("Walk", "Stroll")
+
+    assert "could not be saved" in caplog.text
+    assert project.settings_manager.behavior_names == ["Stroll"]
+    new_path = project.classifier_dir / "Stroll.h5"
+    assert new_path.read_bytes() == contents
+    with h5py.File(project.project_paths.prediction_dir / "current.h5", "r") as hf:
+        attrs = hf["predictions/Stroll"].attrs
+        assert (attrs["classifier_file"], attrs["classifier_hash"]) == (
+            "Stroll.h5",
+            hash_file(new_path),
+        )
+
+
+def test_rename_behavior_binary_leaves_another_behaviors_classifier_alone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Names with the same file name share a classifier file; its model isn't relabeled."""
+    project, _ = _binary_project_with_predictions(tmp_path, "Walk_fast")
+    project.settings_manager.save_behavior("Walk fast", {})
+
+    with caplog.at_level("WARNING", logger="jabs.project.project"):
+        project.rename_behavior("Walk fast", "Stroll")
+
+    assert "which was trained for 'Walk_fast'" in caplog.text
+    assert Classifier.from_file(project.classifier_dir / "Stroll.h5").behavior_name == "Walk_fast"
+
+
+def test_rename_behavior_binary_repoints_a_hash_stored_as_bytes(tmp_path: Path) -> None:
+    """A classifier hash written as a byte string by another tool still matches."""
+    project, path = _binary_project_with_predictions(tmp_path, "Walk")
+    with h5py.File(project.project_paths.prediction_dir / "current.h5", "r+") as hf:
+        hf["predictions/Walk"].attrs["classifier_hash"] = np.bytes_(hash_file(path))
+
+    project.rename_behavior("Walk", "Stroll")
+
+    new_path = project.classifier_dir / "Stroll.h5"
+    with h5py.File(project.project_paths.prediction_dir / "current.h5", "r") as hf:
+        attrs = hf["predictions/Stroll"].attrs
+        assert (attrs["classifier_file"], attrs["classifier_hash"]) == (
+            "Stroll.h5",
+            hash_file(new_path),
+        )
+
+
 @pytest.mark.parametrize("pickled", [False, True], ids=["newer-pickle", "newer-h5"])
 def test_rename_behavior_binary_keeps_a_newer_classifier_that_cannot_be_loaded(
     tmp_path: Path, pickled: bool
@@ -631,7 +691,12 @@ def test_rename_behavior_binary_keeps_a_newer_classifier_that_cannot_be_loaded(
     renamed = {path.name: path.read_bytes() for path in project.classifier_dir.iterdir()}
     assert renamed == {f"Stroll{suffix}": content for suffix, content in contents.items()}
     with h5py.File(project.project_paths.prediction_dir / "current.h5", "r") as hf:
-        assert hf["predictions/Stroll"].attrs["classifier_hash"] == old_hash
+        attrs = hf["predictions/Stroll"].attrs
+        # the file that made them was renamed but not rewritten
+        assert (attrs["classifier_file"], attrs["classifier_hash"]) == (
+            f"Stroll{older.suffix}",
+            old_hash,
+        )
 
 
 @pytest.mark.parametrize(
