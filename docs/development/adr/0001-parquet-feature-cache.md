@@ -333,7 +333,8 @@ explicit user action.
   write, schema mismatch at the data level — is handled the same way as a corrupt `features.h5`:
   log a warning, delete the stale files, and recompute. This is consistent with existing HDF5
   behavior and avoids surfacing low-level I/O errors to the user for a condition that can be
-  silently self-healed.
+  silently self-healed. For per-frame features the reader only raises; `IdentityFeatures` deletes
+  and recomputes, so a caller that only reads, such as BALE, never deletes a cache.
   - `per_frame.parquet` missing or unreadable → total cache loss; delete all cache files
     (including `metadata.json`) and recompute from pose.
   - `window_{size}.parquet` missing or unreadable → partial loss; `per_frame.parquet` and other

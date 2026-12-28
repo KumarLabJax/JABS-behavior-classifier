@@ -516,9 +516,9 @@ def _synthesize_unlabeled_predictions_from_tracks(
     behavior_names = list(project.settings_manager.behavior_names)
     active_beh = behavior or (behavior_names[0] if behavior_names else "")
     beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = uses_social_features(project, beh_settings)
-    require_social = requires_social_columns(project, use_social)
-    use_segmentation = bool(beh_settings.get("segmentation", True))
+    # multi-class features use the project defaults for social (see uses_social_features)
+    beh_settings = {**beh_settings, "social": uses_social_features(project, beh_settings)}
+    require_social = requires_social_columns(project, beh_settings)
 
     labeled_bouts = collect_labeled_bout_records(
         project,
@@ -548,8 +548,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
             project_dir,
             vid,
             ident,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
+            settings=beh_settings,
             expected_pose_hash=exp_pose_hash,
             expected_distance_scale_factor=exp_scale,
             expected_converter_revision=exp_conv_rev,
