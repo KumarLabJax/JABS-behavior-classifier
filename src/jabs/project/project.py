@@ -1015,7 +1015,8 @@ class Project:
 
         Includes:
           - all files under features/<video base name>/** (recursive)
-          - all files under cache/convex_hulls/<video base name>/** (recursive)
+          - all files under cache/convex_hulls/<video base name>/** (recursive; written
+            by older JABS versions)
           - cache/<video base name>_pose_est_v*_cache.h5 (old pose reader caches)
           - cache/converted/<video base name>.<hash>-<version>.h5 (converted
             legacy pose files in the project cache; the per-user cache is not
@@ -1043,7 +1044,8 @@ class Project:
                 if p.is_file():
                     paths.append(p)
 
-        # Cached convex hulls (recursive under cache/convex_hulls/<base>/)
+        # Convex hulls cached by older JABS versions (recursive under
+        # cache/convex_hulls/<base>/)
         if self._paths.cache_dir is not None:
             ch_root = self._paths.cache_dir / "convex_hulls" / base
             if ch_root.exists():

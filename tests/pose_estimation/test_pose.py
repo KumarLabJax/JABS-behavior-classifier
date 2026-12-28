@@ -8,17 +8,18 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pytest
-from shapely.geometry import Point
+from shapely.geometry import MultiPoint, Point
 
 import jabs.io.internal.pose_file as pose_file_package
+import jabs.pose_estimation.pose as pose_module
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import (
     FULL_CONNECTED_SEGMENTS,
     NVSN_CONNECTED_SEGMENTS,
+    TAIL_KEYPOINTS,
     KeypointIndex,
 )
 from jabs.io.internal.pose_file import reader as pose_file_reader
@@ -590,34 +591,48 @@ def test_model_metadata_from_the_convert_entry(pose_file_factory: Factory) -> No
         assert pose.model_metadata is None
 
 
-def test_convex_hulls_are_cached_by_source_hash(pose_file_factory: Factory, tmp_path) -> None:
-    """Hulls are cached under the source hash, so a new hash recomputes them."""
-    cache = tmp_path / "cache"
-    usable = np.ones((6, 2), dtype=bool)
-    usable[0, 0] = False
-    valid = _valid(6, 2)
-    valid[0, 0] = False
-    path = pose_file_factory(point_valid=valid, slot_usable=usable)
-    with Pose(path, source_hash="h1", cache_dir=cache) as pose:
+def test_convex_hulls_are_kept_in_memory(pose_file_factory: Factory) -> None:
+    """A second call returns the same list; callers ask for it once per frame."""
+    with Pose(pose_file_factory()) as pose:
+        assert pose.get_identity_convex_hulls(0) is pose.get_identity_convex_hulls(0)
+
+
+@pytest.mark.parametrize("chunk_frames", [10_000, 64], ids=["one_chunk", "several_chunks"])
+def test_convex_hulls_match_a_per_frame_computation(
+    pose_file_factory: Factory, monkeypatch: pytest.MonkeyPatch, chunk_frames: int
+) -> None:
+    """Each frame's hull is exactly the hull of its own valid body keypoints."""
+    monkeypatch.setattr(pose_module, "_HULL_CHUNK_FRAMES", chunk_frames)
+    rng = np.random.default_rng(seed=7)
+    frames = 200
+    # from no valid keypoints to all of them, so some frames have no hull
+    valid = rng.random((frames, 1, KEYPOINTS)) < rng.random((frames, 1, 1))
+    usable = np.ones((frames, 1), dtype=bool)
+    path = pose_file_factory(
+        frames=frames, slots=1, identity=1, point_valid=valid, slot_usable=usable
+    )
+    body = [k.value for k in KeypointIndex if k.name not in TAIL_KEYPOINTS]
+    with Pose(path) as pose:
+        points, mask = pose.get_identity_poses(0)
+        expected = [
+            MultiPoint(points[f, body][mask[f, body]]).convex_hull
+            if mask[f, body].sum() >= 3
+            else None
+            for f in range(frames)
+        ]
         hulls = pose.get_identity_convex_hulls(0)
-    assert len(hulls) == 6
-    assert hulls[0] is None
-    assert hulls[1] is not None
-    cached = cache / "convex_hulls" / "vid" / "h1" / "convex_hulls_0.pickle"
-    assert cached.exists()
+    assert None in expected
+    assert any(hull is not None for hull in expected)
+    assert [h and h.wkb for h in hulls] == [h and h.wkb for h in expected]
 
-    # a readable cache is used as is, under its own hash only
-    joblib.dump(["sentinel"] * 6, cached)
-    with Pose(path, source_hash="h1", cache_dir=cache) as pose:
-        assert pose.get_identity_convex_hulls(0) == ["sentinel"] * 6
-    with Pose(path, source_hash="h2", cache_dir=cache) as pose:
-        assert pose.get_identity_convex_hulls(0)[1] is not None
-    assert (cache / "convex_hulls" / "vid" / "h2" / "convex_hulls_0.pickle").exists()
 
-    # an unreadable cache is recomputed
-    cached.write_bytes(b"not a pickle")
-    with Pose(path, source_hash="h1", cache_dir=cache) as pose:
-        assert pose.get_identity_convex_hulls(0)[1] is not None
+def test_convex_hulls_without_enough_keypoints(pose_file_factory: Factory) -> None:
+    """An identity that never has three valid body keypoints has no hulls."""
+    valid = np.zeros((6, 1, KEYPOINTS), dtype=bool)
+    valid[:, 0, :2] = True
+    path = pose_file_factory(slots=1, identity=1, point_valid=valid)
+    with Pose(path) as pose:
+        assert pose.get_identity_convex_hulls(0) == [None] * 6
 
 
 def test_convex_hull_algorithm_omits_the_tail(pose_file_factory: Factory) -> None:
@@ -663,24 +678,3 @@ def test_empty_lixit_is_not_a_static_object(pose_file_factory: Factory) -> None:
     with Pose(pose_file_factory(static_objects={"corners": corners, "lixit": lixit})) as pose:
         assert set(pose.static_objects) == {"corners"}
         assert pose.num_lixit_keypoints == 0
-
-
-@pytest.mark.parametrize(
-    ("source_name", "base"),
-    [
-        ("vid_pose.h5", "vid"),
-        ("vid_pose_est_v6.h5", "vid"),
-        ("a_pose_b_pose.h5", "a_pose_b"),
-        ("vid.0123abcd-r1.h5", "vid.0123abcd-r1"),
-    ],
-    ids=["unified", "legacy", "pose-in-stem", "cache-copy"],
-)
-def test_hull_cache_directory_is_the_pose_file_stem(
-    pose_file_factory: Factory, tmp_path: Path, source_name: str, base: str
-) -> None:
-    """Hulls are cached under the pose file's name less one pose suffix (pose_file_stem)."""
-    path = pose_file_factory()
-    cache = tmp_path / "cache"
-    with Pose(path, source_path=tmp_path / source_name, source_hash="h", cache_dir=cache) as p:
-        p.get_identity_convex_hulls(0)
-    assert (cache / "convex_hulls" / base / "h" / "convex_hulls_0.pickle").exists()
