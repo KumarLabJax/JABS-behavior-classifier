@@ -2,11 +2,13 @@
 
 import logging
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
 import h5py
 import numpy as np
+import pandas as pd
 import pytest
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
@@ -14,10 +16,13 @@ from jabs.core.enums import CacheFormat
 from jabs.io.annotations import LocalAnnotationStore, write_document
 from jabs.pose_estimation.conversion_cache import open_unified
 from jabs.project.parallel_workers import (
+    BinaryFeatureResult,
+    MulticlassFeatureResult,
     VideoScanJobSpec,
     VideoScanResult,
     _load_video_labels,
     _warn_on_frame_count_mismatch,
+    collect_binary_labeled_features,
     collect_multiclass_labeled_features,
     scan_video_metadata,
 )
@@ -131,6 +136,52 @@ def test_collect_labeled_features_multiclass_filters_and_aligns(
             dtype=np.int8,
         ),
     )
+
+
+@pytest.mark.parametrize("cache_format", list(CacheFormat))
+@pytest.mark.parametrize(
+    "collect",
+    [collect_binary_labeled_features, collect_multiclass_labeled_features],
+    ids=["binary", "multiclass"],
+)
+def test_collected_features_do_not_depend_on_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    collect: Callable[..., BinaryFeatureResult | MulticlassFeatureResult],
+    cache_format: CacheFormat,
+) -> None:
+    """Features computed on a first run and read back on the next give the same tables.
+
+    The column order matters as much as the values: it changes what some classifiers
+    learn from the same data and seed.
+    """
+    pose_path = Path(__file__).parents[1] / "data" / "sample_pose_est_v5.h5"
+    n_frames = 1800
+    labels = VideoLabels("sample.avi", n_frames)
+    labels.get_track_labels("0", "Walk").label_behavior(100, 120)
+    monkeypatch.setattr(
+        "jabs.project.parallel_workers.get_fps_and_nframes", lambda *_: (30, n_frames)
+    )
+    monkeypatch.setattr("jabs.project.parallel_workers._load_video_labels", lambda *_: labels)
+    job = {
+        "video": "sample.avi",
+        "video_path": tmp_path / "sample.avi",
+        "pose_path": pose_path,
+        "annotations_path": tmp_path / "sample.json",
+        "feature_dir": tmp_path / "features",
+        "cache_dir": tmp_path / "cache",
+        "behavior_settings": {"window_size": 5},
+        "behavior_name": "Walk",
+        "behavior_names": ["Walk"],
+        "cache_format": cache_format.value,
+    }
+
+    computed = collect(job)
+    cached = collect(job)
+
+    for table in ("per_frame", "window"):
+        assert len(computed[table]) == 1
+        pd.testing.assert_frame_equal(computed[table][0], cached[table][0])
 
 
 def test_collect_labeled_features_multiclass_requires_behavior_names(
