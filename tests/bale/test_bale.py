@@ -68,6 +68,7 @@ from jabs.bale.comment_tags import (
 )
 from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_details
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
+from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils.utilities import hash_file
@@ -5250,3 +5251,44 @@ def test_settings_are_the_ones_features_are_computed_with(
     settings = be.resolve_behavior_settings(project, "Walk")
 
     assert settings == (defaults if from_defaults else behavior)
+
+
+def test_multiclass_settings_are_the_saved_classifiers(tmp_path: Path) -> None:
+    """Multi-class features are computed with the saved classifier's settings if it has any.
+
+    The project defaults can change after training, e.g. when a pixel-only video is added.
+    Without a classifier, or with one that can't be loaded, the defaults are used.
+    """
+    trained_with = {
+        "cm_units": True,
+        "window_size": 30,
+        "social": True,
+        "segmentation": False,
+        "static_objects": {"corners": True},
+    }
+    defaults = {
+        "cm_units": False,
+        "window_size": 5,
+        "social": False,
+        "segmentation": True,
+        "static_objects": {"corners": False},
+    }
+    project = SimpleNamespace(
+        settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.MULTICLASS),
+        project_paths=SimpleNamespace(classifier_dir=tmp_path),
+        get_project_defaults=lambda: defaults,
+    )
+    path = tmp_path / "_multiclass.pickle"
+    assert be.resolve_behavior_settings(project, "Walk") == defaults
+
+    classifier = MultiClassClassifier(["Walk", "Run"])
+    classifier._feature_version = FEATURE_VERSION
+    classifier._project_settings = dict(trained_with)
+    classifier.save(path)
+    settings = be.resolve_behavior_settings(project, "Walk")
+    assert settings == trained_with
+    settings["static_objects"]["corners"] = False
+    assert be.resolve_behavior_settings(project, "Walk") == trained_with
+
+    path.write_bytes(b"not a classifier")
+    assert be.resolve_behavior_settings(project, "Walk") == defaults

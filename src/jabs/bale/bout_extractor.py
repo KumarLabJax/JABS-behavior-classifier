@@ -9,6 +9,8 @@ and `valid_pose_fraction` using vectorized C-level `np.sort` order statistics.
 
 from __future__ import annotations
 
+import copy
+import functools
 import logging
 import math
 import re
@@ -22,6 +24,7 @@ import h5py
 import numpy as np
 import numpy.typing as npt
 
+from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.enums.cv_grouping import compile_grouping_regex, filename_group_key
@@ -45,6 +48,7 @@ from jabs.feature_extraction.per_frame_cache import (
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
+from jabs.project.project import MULTICLASS_CLASSIFIER_FILENAME
 
 from .models import BoutFeatureMatrix, BoutRecord
 
@@ -169,7 +173,7 @@ def _resolve_cache_stem(video_name: str) -> str:
 
 
 def clear_bout_extractor_cache() -> None:
-    """Clear the in-memory track feature array cache, pose metadata caches, and video index."""
+    """Clear the in-memory track feature cache, pose metadata, video index and classifier settings."""
     global _TRACK_CACHE_BYTES
     with _TRACK_CACHE_LOCK:
         _TRACK_ARRAY_CACHE.clear()
@@ -178,6 +182,7 @@ def clear_bout_extractor_cache() -> None:
     with _POSE_PARAMS_LOCK:
         _POSE_HASH_CACHE.clear()
         _POSE_SCALE_CACHE.clear()
+    _load_classifier_settings.cache_clear()
 
 
 def invalidate_track_cache(
@@ -283,12 +288,49 @@ def resolve_project_video_name(
     return f"{target_stem}.mp4"
 
 
+def _saved_multiclass_settings(project: Project) -> dict[str, Any] | None:
+    """Return the settings of the project's saved multi-class classifier, if it has any."""
+    classifier_dir = getattr(getattr(project, "project_paths", None), "classifier_dir", None)
+    if not isinstance(classifier_dir, str | Path):
+        return None
+    path = Path(classifier_dir) / MULTICLASS_CLASSIFIER_FILENAME
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    settings = _load_classifier_settings(path, stat.st_mtime_ns, stat.st_size)
+    # a copy, so that callers can't change the cached settings
+    return copy.deepcopy(settings) if settings else None
+
+
+@functools.lru_cache(maxsize=4)
+def _load_classifier_settings(path: Path, mtime_ns: int, size: int) -> dict[str, Any] | None:
+    """Load a saved multi-class classifier's settings, cached per version of the file.
+
+    Args:
+        path: The classifier file.
+        mtime_ns: Its modification time, so a rewritten file is loaded again.
+        size: Its size, for the same reason.
+
+    Returns:
+        The settings, or None if the classifier can't be loaded (the app doesn't use it
+        then either).
+    """
+    try:
+        return MultiClassClassifier.from_pickle(path).project_settings
+    except Exception as e:
+        logger.warning("Using the project defaults; unable to load %s: %s", path, e)
+        return None
+
+
 def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[str, Any]:
     """Return the settings a behavior's features are computed with.
 
-    Multi-class mode computes every behavior's features with the project defaults, so there
-    a behavior's own settings don't count: following them, BALE could expect units or
-    columns the caches were never written with, or drop ones the classifier uses.
+    Multi-class mode computes every behavior's features with the saved multi-class
+    classifier's settings, or with the project defaults if there is no usable classifier
+    (as ``CentralWidget._feature_op_settings`` does), so there a behavior's own settings
+    don't count: following them, BALE could expect units or columns the caches were never
+    written with, or drop ones the classifier uses.
 
     Args:
         project: Project the behavior belongs to.
@@ -300,7 +342,7 @@ def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[st
     """
     sm = project.settings_manager
     if getattr(sm, "classifier_mode", None) == ClassifierMode.MULTICLASS:
-        return dict(project.get_project_defaults())
+        return _saved_multiclass_settings(project) or dict(project.get_project_defaults())
     behavior_names = list(getattr(sm, "behavior_names", []) or [])
     raw_proj_settings = getattr(sm, "project_settings", None)
     defaults: dict[str, Any] = {}
