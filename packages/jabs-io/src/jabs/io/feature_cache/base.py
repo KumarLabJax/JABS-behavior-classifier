@@ -138,7 +138,7 @@ class FeatureCacheReader(ABC):
         Args:
             identity_dir: Directory for this identity's cache.
             select_columns: Chooses which feature columns to read; None reads
-                them all.
+                them all. An error it raises is passed on as it is.
             include_auxiliary: Whether to read the auxiliary arrays. ``frame_valid``
                 is read either way.
 
@@ -146,7 +146,7 @@ class FeatureCacheReader(ABC):
             FeatureVersionException: ``feature_version`` mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If the cache files cannot be opened.
+            OSError: If the cache files cannot be read, whatever is wrong with them.
         """
 
     @abstractmethod
