@@ -6,6 +6,7 @@ of a training fold.
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from jabs.classifier import classifier_utils
 
@@ -97,3 +98,18 @@ def test_count_valid_logo_splits_ignores_excluded_rows_of_a_kept_group():
     assert (
         classifier_utils.count_valid_logo_splits(labels, groups, excluded_rows=excluded_rows) == 0
     )
+
+
+def test_an_excluded_row_mask_of_another_length_is_refused() -> None:
+    """A mask that doesn't have one entry per row would exclude the wrong rows."""
+    per_frame, window, labels, groups = _binary_logo_data()
+    short_mask = np.zeros(len(groups) - 1, dtype=bool)
+
+    with pytest.raises(ValueError, match="excluded_rows has 149 entries for 150 rows"):
+        classifier_utils.count_valid_logo_splits(labels, groups, excluded_rows=short_mask)
+    with pytest.raises(ValueError, match="excluded_rows has 149 entries for 150 rows"):
+        next(
+            classifier_utils.leave_one_group_out(
+                per_frame, window, labels, groups, excluded_rows=short_mask
+            )
+        )

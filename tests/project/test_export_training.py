@@ -1,6 +1,8 @@
 """Tests for the training data exporters."""
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import TypeAlias
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -12,7 +14,7 @@ import jabs.scripts.cli.cli as cli_module
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.project import export_training_data, export_training_data_multiclass
-from jabs.project.export_training import _feature_columns
+from jabs.project.export_training import _feature_columns, _without_excluded_rows
 from jabs.project.read_training import load_multiclass_training_data, load_training_data
 from jabs.scripts.cli.cli import cli
 
@@ -77,6 +79,9 @@ def _export_multiclass(project: MagicMock) -> Path:
     return export_training_data_multiclass(project, frozenset(), ClassifierType.RANDOM_FOREST)
 
 
+_Export: TypeAlias = Callable[[MagicMock], Path]
+_Load: TypeAlias = Callable[[Path], tuple[dict, dict]]
+
 _EXPORTERS = pytest.mark.parametrize(
     ("export", "load"),
     [
@@ -95,7 +100,9 @@ def _label_arrays(features: dict) -> list[np.ndarray]:
 
 
 @_EXPORTERS
-def test_export_leaves_out_videos_excluded_from_training(tmp_path: Path, export, load) -> None:
+def test_export_leaves_out_videos_excluded_from_training(
+    tmp_path: Path, export: _Export, load: _Load
+) -> None:
     """Rows and groups of excluded videos are not written, and the other rows stay aligned."""
     features, group_mapping = load(export(_project(tmp_path, excluded=[2, 3])))
 
@@ -110,7 +117,7 @@ def test_export_leaves_out_videos_excluded_from_training(tmp_path: Path, export,
 
 @_EXPORTERS
 def test_export_keeps_the_included_rows_of_a_partly_excluded_group(
-    tmp_path: Path, export, load
+    tmp_path: Path, export: _Export, load: _Load
 ) -> None:
     """A group with excluded and included videos keeps only the included videos' rows."""
     features, group_mapping = load(export(_project(tmp_path, excluded=[3])))
@@ -121,7 +128,9 @@ def test_export_keeps_the_included_rows_of_a_partly_excluded_group(
 
 
 @_EXPORTERS
-def test_export_keeps_every_row_when_nothing_is_excluded(tmp_path: Path, export, load) -> None:
+def test_export_keeps_every_row_when_nothing_is_excluded(
+    tmp_path: Path, export: _Export, load: _Load
+) -> None:
     """A project with no excluded videos exports all of its labeled rows."""
     features, group_mapping = load(export(_project(tmp_path, excluded=[])))
 
@@ -131,7 +140,9 @@ def test_export_keeps_every_row_when_nothing_is_excluded(tmp_path: Path, export,
 
 
 @_EXPORTERS
-def test_export_refuses_when_every_labeled_video_is_excluded(tmp_path: Path, export, load) -> None:
+def test_export_refuses_when_every_labeled_video_is_excluded(
+    tmp_path: Path, export: _Export, load: _Load
+) -> None:
     """An export with no rows left to train on raises instead of writing an unusable file."""
     with pytest.raises(ValueError, match="excluded from training"):
         export(_project(tmp_path, excluded=list(range(6))))
@@ -154,3 +165,12 @@ def test_cli_reports_an_export_with_nothing_to_train_on(
     assert result.exit_code == 1
     assert "Error: " in result.output
     assert "excluded from training" in result.output
+
+
+def test_filtered_features_mark_none_of_their_rows_excluded(tmp_path: Path) -> None:
+    """The returned mask has one entry per remaining row, so it can't misalign them."""
+    project = _project(tmp_path, excluded=[2, 3])
+
+    features, _ = _without_excluded_rows(*project.get_labeled_features("Walk"))
+
+    np.testing.assert_array_equal(features["excluded_rows"], np.zeros(4, dtype=bool))

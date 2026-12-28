@@ -226,6 +226,7 @@ def leave_one_group_out(
     if min_test_classes is not None and min_test_classes < 1:
         raise ValueError(f"min_test_classes must be None or >= 1, got {min_test_classes}")
 
+    _check_excluded_rows(excluded_rows, groups)
     logo = LeaveOneGroupOut()
     x = combine_data(per_frame_features, window_features)
     splits = list(logo.split(x, labels, groups))
@@ -254,6 +255,12 @@ def leave_one_group_out(
         }
     if count == 0:
         raise ValueError("unable to split data")
+
+
+def _check_excluded_rows(excluded_rows: npt.NDArray[np.bool_] | None, groups: npt.NDArray) -> None:
+    """Raise ValueError if the excluded-row mask doesn't have one entry per row."""
+    if excluded_rows is not None and len(excluded_rows) != len(groups):
+        raise ValueError(f"excluded_rows has {len(excluded_rows)} entries for {len(groups)} rows")
 
 
 def count_valid_logo_splits(
@@ -285,6 +292,7 @@ def count_valid_logo_splits(
     groups = np.asarray(groups)
     all_classes = np.unique(labels)
     unique_groups = np.unique(groups)
+    _check_excluded_rows(excluded_rows, groups)
     if excluded_rows is None:
         excluded_rows = np.zeros(len(groups), dtype=bool)
     count = 0

@@ -1894,11 +1894,18 @@ class Project:
         per_frame_df = pd.concat(all_per_frame, join="inner")
         labels_arr = np.concatenate(all_labels)
 
-        if not (len(labels_arr) == per_frame_df.shape[0] == window_df.shape[0] == groups.shape[0]):
+        if not (
+            len(labels_arr)
+            == per_frame_df.shape[0]
+            == window_df.shape[0]
+            == groups.shape[0]
+            == excluded_rows.shape[0]
+        ):
             raise RuntimeError(
-                "Mismatch among labels/per_frame/window/groups lengths: "
+                "Mismatch among labels/per_frame/window/groups/excluded_rows lengths: "
                 f"labels={len(labels_arr)}, per_frame={per_frame_df.shape[0]}, "
-                f"window={window_df.shape[0]}, groups={groups.shape[0]}"
+                f"window={window_df.shape[0]}, groups={groups.shape[0]}, "
+                f"excluded_rows={excluded_rows.shape[0]}"
             )
 
         return {
@@ -2051,10 +2058,11 @@ class Project:
                 n_rows, TrackLabels.Label.NONE, dtype=np.int8
             )
 
-        if not (n_rows == window_df.shape[0] == groups.shape[0]):
+        if not (n_rows == window_df.shape[0] == groups.shape[0] == excluded_rows.shape[0]):
             raise RuntimeError(
-                "Mismatch among per_frame/window/groups lengths in multiclass features: "
-                f"per_frame={n_rows}, window={window_df.shape[0]}, groups={groups.shape[0]}"
+                "Mismatch among per_frame/window/groups/excluded_rows lengths in multiclass "
+                f"features: per_frame={n_rows}, window={window_df.shape[0]}, "
+                f"groups={groups.shape[0]}, excluded_rows={excluded_rows.shape[0]}"
             )
         for name, arr in labels_by_behavior_arr.items():
             if arr.shape[0] != n_rows:

@@ -94,6 +94,8 @@ def _without_excluded_rows(
         included["labels_by_behavior"] = {
             name: labels[mask] for name, labels in features["labels_by_behavior"].items()
         }
+    # every remaining row is included
+    included["excluded_rows"] = np.zeros(int(mask.sum()), dtype=bool)
     remaining = set(included["groups"].tolist())
     return included, {gid: info for gid, info in group_mapping.items() if gid in remaining}
 

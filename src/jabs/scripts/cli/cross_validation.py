@@ -465,7 +465,7 @@ def run_cross_validation(
                 "metrics (no enabled stages, or no scorable held-out frames).[/yellow]"
             )
 
-    # train final model on all data for classifiers that expose feature importances
+    # train final model on all included data for classifiers that expose feature importances
     if not classifier.supports_feature_importance:
         final_top_features: list[tuple[str, float]] = []
         console.print(
@@ -474,7 +474,8 @@ def run_cross_validation(
         )
     else:
         with console.status(
-            "Training final model on all labeled data for feature importance...", spinner="dots"
+            "Training final model on all included labeled data for feature importance...",
+            spinner="dots",
         ):
             if is_multiclass:
                 # the features collected for cross-validation already cover every behavior
@@ -503,7 +504,7 @@ def run_cross_validation(
                 final_top_features = classifier.get_feature_importance(limit=10)
 
         # output final top features
-        console.print("\nTop 10 Features from Final Model Trained on All Data:")
+        console.print("\nTop 10 Features from Final Model Trained on All Included Data:")
         if final_top_features:
             feature_table = Table(title="Final Model Feature Importance")
             feature_table.add_column("Rank", justify="right")
