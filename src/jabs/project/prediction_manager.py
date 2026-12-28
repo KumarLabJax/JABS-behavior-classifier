@@ -7,11 +7,33 @@ import numpy as np
 
 from jabs import io
 from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
+from jabs.core.utils import to_safe_name
 from jabs.version import version_str
 
 logger = logging.getLogger(__name__)
 
 MULTICLASS_PREDICTION_KEY = "__multiclass__"
+
+
+def uses_multiclass_prediction_name(behavior: str) -> bool:
+    """Return whether a behavior's predictions would be stored as the multi-class ones.
+
+    Prediction files store each behavior's predictions under its safe name, and the
+    multi-class predictions under the safe name of ``MULTICLASS_PREDICTION_KEY``, so a
+    behavior with that safe name (such as "multiclass") would overwrite them.
+
+    Args:
+        behavior: behavior name
+
+    Returns:
+        True if the behavior can't be used without overwriting the multi-class predictions.
+    """
+    try:
+        return to_safe_name(behavior) == to_safe_name(MULTICLASS_PREDICTION_KEY)
+    except ValueError:
+        # no safe name at all, so it can't be the multi-class one
+        return False
+
 
 if typing.TYPE_CHECKING:
     from jabs.classifier import Classifier, MultiClassClassifier

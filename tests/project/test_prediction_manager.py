@@ -3,7 +3,11 @@ import numpy as np
 import pytest
 
 from jabs.core.utils import to_safe_name
-from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
+from jabs.project.prediction_manager import (
+    MULTICLASS_PREDICTION_KEY,
+    PredictionManager,
+    uses_multiclass_prediction_name,
+)
 
 
 class MockProjectPaths:
@@ -375,3 +379,24 @@ def test_load_predictions_infers_identity_count_when_unknown(
     assert np.array_equal(predictions[1], [0, 1, -1])
     assert np.array_equal(probabilities[0], [0.9, 0.8, -1])
     assert np.array_equal(probabilities[1], [0.7, 0.6, -1])
+
+
+@pytest.mark.parametrize(
+    ("behavior", "expected"),
+    [
+        ("multiclass", True),
+        ("__multiclass__", True),
+        ("multiclass ", True),
+        ("Multiclass", False),
+        ("multiclass grooming", False),
+        ("Walk", False),
+        ("!!!", False),
+    ],
+)
+def test_uses_multiclass_prediction_name(behavior: str, expected: bool) -> None:
+    """Only names stored as the multi-class predictions' group are flagged.
+
+    Prediction group names are case-sensitive, and a name with no safe name at all is
+    not the multi-class one.
+    """
+    assert uses_multiclass_prediction_name(behavior) is expected
