@@ -947,7 +947,7 @@ JABS finds a pose file by its name, so name the output after the video: `mice.mp
 |---|---|---|
 | `--video PATH` | - | The tracked video. Its frame count, frame rate, and frame size are recorded in the pose file. Recommended. |
 | `--num-animals INT` | - | Number of animals in the video. Needed when the file has more than one track, unless `--track-map` is given. |
-| `--keypoints NAME_OR_PATH` | detected | `jabs`, `mice_hc`, or a JSON file that maps JABS keypoints to SLEAP nodes. |
+| `--keypoints NAME_OR_PATH` | detected | `jabs`, `mice_hc`, `mice_hc_clip`, or a JSON file that maps JABS keypoints to SLEAP nodes. |
 | `--track-map PATH` | - | JSON file that says which SLEAP tracks are each animal. |
 | `--fps FLOAT` | from `--video` | Frame rate. |
 | `--num-frames INT` | from `--video` | Number of video frames. |
@@ -957,7 +957,7 @@ JABS finds a pose file by its name, so name the output after the video: `mice.mp
 ### Keypoints
 
 JABS uses 12 mouse keypoints. Nodes are matched by name, never by position. Skeletons that use the
-JABS names, and the SLEAP `mice_hc` skeleton, are detected. For any other skeleton, write a JSON file:
+JABS names, the SLEAP `mice_hc` skeleton, and the `mice_hc` example clip are detected. For any other skeleton, write a JSON file:
 
 ```json
 {"NOSE": "snout", "LEFT_EAR": "ear_l", "RIGHT_EAR": "ear_r", "BASE_TAIL": "tail_base"}

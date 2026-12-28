@@ -57,6 +57,14 @@ KEYPOINT_PRESETS: dict[str, dict[str, str]] = {
         "BASE_TAIL": "tailstart1",
         "TIP_TAIL": "tailend1",
     },
+    # the example clip published with mice_hc names the same nodes differently
+    "mice_hc_clip": {
+        "NOSE": "snout",
+        "LEFT_EAR": "earL",
+        "RIGHT_EAR": "earR",
+        "BASE_TAIL": "tb",
+        "TIP_TAIL": "tt",
+    },
 }
 """Named keypoint mappings, each from JABS keypoint name to SLEAP node name."""
 

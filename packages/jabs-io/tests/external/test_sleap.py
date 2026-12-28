@@ -126,6 +126,22 @@ def test_nodes_are_matched_by_name_not_order(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("preset", sorted(KEYPOINT_PRESETS))
+def test_presets_are_detected(tmp_path: Path, preset: str) -> None:
+    """Each preset is found from the node names alone."""
+    mapping = KEYPOINT_PRESETS[preset]
+    slp = _save(_labels(list(mapping.values()), {"a": range(1)}), tmp_path)
+    out = tmp_path / "mice_pose.h5"
+
+    report = convert_sleap(slp, out)
+
+    assert set(report.missing_keypoints) == set(NAMES) - set(mapping)
+    for node, keypoint in enumerate(mapping):
+        np.testing.assert_array_equal(
+            _points(out)[0, 0, NAMES.index(keypoint)], np.float32(_xy(node, 0, 0))
+        )
+
+
 def test_negative_coordinates_are_kept(tmp_path: Path) -> None:
     """A point just outside the image does not wrap around."""
     labels = _labels(MICE_HC, {"a": range(1)})
