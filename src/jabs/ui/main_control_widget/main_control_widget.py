@@ -18,7 +18,11 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 
 from jabs.classifier import Classifier
 from jabs.core.enums import ClassifierMode, ClassifierType
-from jabs.project.prediction_manager import uses_multiclass_prediction_name
+from jabs.core.utils import to_safe_name
+from jabs.project.prediction_manager import (
+    MULTICLASS_PREDICTION_KEY,
+    uses_multiclass_prediction_name,
+)
 
 from ..colors import (
     BEHAVIOR_BUTTON_COLOR_BRIGHT,
@@ -36,8 +40,16 @@ from .label_count_widget import FrameLabelCountWidget
 
 DEFAULT_CLASSIFIER = ClassifierType.RANDOM_FOREST
 
-# shown when a new behavior's name would overwrite the multi-class predictions
-_MULTICLASS_NAME_NOT_ALLOWED = "JABS stores multi-class predictions under the name {!r}."
+_MULTICLASS_PREDICTION_NAME = to_safe_name(MULTICLASS_PREDICTION_KEY)
+
+
+def _multiclass_name_not_allowed(name: str) -> str:
+    """Explain that a new behavior's name would overwrite the multi-class predictions."""
+    return (
+        f"{name!r} would be stored under the same name as the multi-class predictions "
+        f"({_MULTICLASS_PREDICTION_NAME!r})."
+    )
+
 
 logger = logging.getLogger(__name__)
 
@@ -668,7 +680,7 @@ class MainControlWidget(QtWidgets.QWidget):
             MessageDialog.warning(
                 self,
                 title="Behavior Name Not Allowed",
-                message=f"{_MULTICLASS_NAME_NOT_ALLOWED.format(text)} Please choose another name.",
+                message=f"{_multiclass_name_not_allowed(text)} Please choose another name.",
             )
             return
         if ok and text not in self._behaviors:
@@ -708,7 +720,7 @@ class MainControlWidget(QtWidgets.QWidget):
                 if not text:
                     dialog.setLabelText(f"The behavior name can't be blank. {prompt}")
                 elif uses_multiclass_prediction_name(text):
-                    dialog.setLabelText(f"{_MULTICLASS_NAME_NOT_ALLOWED.format(text)} {prompt}")
+                    dialog.setLabelText(f"{_multiclass_name_not_allowed(text)} {prompt}")
                 else:
                     break
                 continue

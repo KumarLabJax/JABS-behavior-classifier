@@ -438,7 +438,7 @@ def test_new_label_refuses_the_multiclass_prediction_name(
     monkeypatch.setattr(
         main_control_widget_module.QtWidgets.QInputDialog,
         "getText",
-        lambda *args, **kwargs: ("multiclass", True),
+        lambda *args, **kwargs: ("multiclass!", True),
     )
     warnings: list[str] = []
     monkeypatch.setattr(
@@ -454,4 +454,6 @@ def test_new_label_refuses_the_multiclass_prediction_name(
     assert controls.behaviors == ["Walk"]
     assert new_labels == []
     assert len(warnings) == 1
-    assert "multi-class predictions" in warnings[0]
+    # names both what was entered and the name it collides with
+    assert "'multiclass!'" in warnings[0]
+    assert "('multiclass')" in warnings[0]
