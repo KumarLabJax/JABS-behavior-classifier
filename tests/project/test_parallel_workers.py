@@ -2,6 +2,7 @@
 
 import logging
 import shutil
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,8 @@ from jabs.core.enums import CacheFormat
 from jabs.io.annotations import LocalAnnotationStore, write_document
 from jabs.pose_estimation.conversion_cache import open_unified
 from jabs.project.parallel_workers import (
+    BinaryFeatureResult,
+    MulticlassFeatureResult,
     VideoScanJobSpec,
     VideoScanResult,
     _load_video_labels,
@@ -142,7 +145,10 @@ def test_collect_labeled_features_multiclass_filters_and_aligns(
     ids=["binary", "multiclass"],
 )
 def test_collected_features_do_not_depend_on_the_cache(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, collect, cache_format: CacheFormat
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    collect: Callable[..., BinaryFeatureResult | MulticlassFeatureResult],
+    cache_format: CacheFormat,
 ) -> None:
     """Features computed on a first run and read back on the next give the same tables.
 
