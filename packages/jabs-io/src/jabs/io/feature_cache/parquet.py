@@ -192,7 +192,12 @@ class ParquetFeatureCacheWriter(FeatureCacheWriter):
 
         # The new metadata lists no window sizes, so nothing would read these again.
         for window_path in identity_dir.glob(_WINDOW_FILENAME_TEMPLATE.format(size="*")):
-            window_path.unlink(missing_ok=True)
+            try:
+                window_path.unlink(missing_ok=True)
+            except OSError as e:
+                # Only leaves an unread file behind, so the cache is still good. Windows
+                # refuses while another process has the file open.
+                logger.warning("Unable to delete the replaced %s: %s", window_path, e)
 
     def write_window(
         self,

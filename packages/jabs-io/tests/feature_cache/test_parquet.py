@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
@@ -177,6 +178,31 @@ def test_parquet_rewriting_per_frame_deletes_old_window_files(
         "per_frame.parquet",
     ]
     assert reader.read_metadata(tmp_path).cached_window_sizes == frozenset()
+
+
+def test_parquet_rewriting_per_frame_keeps_a_window_file_it_cannot_delete(
+    tmp_path,
+    writer: ParquetFeatureCacheWriter,
+    reader: ParquetFeatureCacheReader,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The new cache is written by then, so the file is only logged and left behind.
+
+    Windows refuses to delete a file another process has open.
+    """
+    rng = np.random.default_rng(27)
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+    writer.write_window(tmp_path, _metadata(), 5, _flat_features(rng))
+
+    def refuse(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "The process cannot access the file", str(self))
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+
+    assert reader.read_metadata(tmp_path).cached_window_sizes == frozenset()
+    assert "Unable to delete the replaced" in caplog.text
 
 
 # ---------------------------------------------------------------------------
