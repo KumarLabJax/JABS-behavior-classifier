@@ -2348,8 +2348,8 @@ class Project:
 
         Returns:
             The classifier's content hash before the change, and the classifier as it is
-            saved now. Both are None if there is no classifier, or if it cannot be loaded
-            here. It then keeps the old name inside, which is logged, rather than
+            saved now. Both are None if there is no classifier, or if the newest one cannot
+            be loaded here. It then keeps the old name inside, which is logged, rather than
             making the rename fail.
         """
         # Imported here rather than at module scope because jabs.classifier
@@ -2370,7 +2370,17 @@ class Project:
             return None, None
         if loaded is None:
             return None, None
-        classifier = loaded[1]
+        loaded_path, classifier, newer_error = loaded
+        if newer_error is not None:
+            # as in a multi-class rename: saving the older file would replace the newer
+            # one, which may load elsewhere
+            logger.warning(
+                "The saved classifier for %r still holds the old behavior name because a "
+                "newer file than %s could not be loaded",
+                new_name,
+                loaded_path,
+            )
+            return None, None
         old_hash = classifier.classifier_hash
         classifier.behavior_name = new_name
         classifier.reset_persistence_identity()

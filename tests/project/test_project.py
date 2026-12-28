@@ -613,6 +613,27 @@ def test_rename_behavior_binary_with_an_unreadable_classifier(
         assert list(hf["predictions"]) == ["Stroll"]
 
 
+@pytest.mark.parametrize("pickled", [False, True], ids=["newer-pickle", "newer-h5"])
+def test_rename_behavior_binary_keeps_a_newer_classifier_that_cannot_be_loaded(
+    tmp_path: Path, pickled: bool
+) -> None:
+    """The older classifier that does load neither replaces it nor gets its predictions."""
+    project, older = _binary_project_with_predictions(tmp_path, "Walk", pickled)
+    newer = older.with_suffix(".h5" if pickled else ".pickle")
+    newer.write_bytes(b"trained elsewhere")
+    os.utime(older, (100, 100))
+    os.utime(newer, (200, 200))
+    contents = {older.suffix: older.read_bytes(), newer.suffix: newer.read_bytes()}
+    old_hash = hash_file(older)
+
+    project.rename_behavior("Walk", "Stroll")
+
+    renamed = {path.name: path.read_bytes() for path in project.classifier_dir.iterdir()}
+    assert renamed == {f"Stroll{suffix}": content for suffix, content in contents.items()}
+    with h5py.File(project.project_paths.prediction_dir / "current.h5", "r") as hf:
+        assert hf["predictions/Stroll"].attrs["classifier_hash"] == old_hash
+
+
 @pytest.mark.parametrize(
     ("saved", "leftover"), [(".pickle", ".h5"), (".h5", ".pickle")], ids=["pickle", "h5"]
 )
