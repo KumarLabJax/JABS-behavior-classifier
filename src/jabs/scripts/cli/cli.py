@@ -219,7 +219,12 @@ def export_training(
 )
 @click.pass_context
 def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name: str) -> None:
-    """Rename a behavior in a JABS project."""
+    """Rename a behavior in a JABS project.
+
+    The new name is also written into the behavior's saved classifier. A classifier saved
+    as a pickle by an earlier JABS release is converted to HDF5, which that release can't
+    read.
+    """
     # Args:
     #    ctx: Click context.
     #    directory (Path): Path to the JABS project directory.
