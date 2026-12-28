@@ -53,8 +53,8 @@ every external store must know which pose its labels were made against.
 3. **The project records which store it uses. Each machine records where that store is.** If a
    machine cannot find the store, JABS asks. It never falls back to the project's own folder.
 4. **External stores require label format 2.** A v1 project is migrated in place first.
-5. **Every label file records the hash of the pose it was made against.** This adopts ADR 0004's
-   Open question 5. JABS checks it before using the labels.
+5. **Every label file records the hash of the pose it was made against**, in the header's `pose`
+   key, which ADR 0004 defines (its Open question 5). JABS checks it before using the labels.
 6. **Git sync is explicit.** Saving a label only writes a file. A *Sync Labels* action commits the
    project's directory, merges, and pushes.
 7. **A Hub store supplies pose and labels together.** JABS uses Hub's pinned pose files, never a
@@ -84,6 +84,15 @@ folder: `jabs/labels/`, or `jabs/annotations/` until it is migrated to format 2 
 ```json
 "label_store": {"type": "hub", "url": "https://hub.example.org", "project_id": "<uuid>"}
 ```
+
+```json
+"label_store": {"type": "project", "id": "<uuid>"}
+```
+
+The `project` type keeps the labels in the project's own folder, as a project without the key does.
+It exists only to give the project an `id` that label sets can name as their `parent` (see
+*Independent label sets and annotator agreement*), and JABS writes it when the first set is
+created. There is no manifest for it, so its `id` is checked only against the `parent` of a set.
 
 For a directory store, `id` matches the one in the store's manifest. The path is not in
 `project.json`, because the same project may be opened from several machines, each with its own
@@ -151,9 +160,13 @@ different values for the same key do, and the user chooses between them.
 
 **Behaviors.** On open and after each sync, JABS adds any behavior the manifest has and the project
 lacks, with default settings. Behavior settings such as window size stay in `project.json` and are
-not shared in this version. Renaming or deleting a behavior updates the manifest and the label
-files in one operation. If a name disappears from the manifest while the local project still has
-it, JABS reports it and asks. It does not guess that one name replaced another.
+not shared in this version. Connecting a project adds its behaviors to the manifest, and adding,
+renaming or deleting a behavior updates the manifest (and, for a rename or delete, the label files)
+in one operation. JABS keeps a copy of the manifest as it last read it, in the project's `jabs/`
+directory. A behavior counts as removed only if that copy has it and the current manifest does
+not. If one is removed while the local project still has it, JABS reports it and asks. It does not
+guess that one name replaced another. A behavior that the project has and neither copy lists is
+added to the manifest, not reported as removed.
 
 **Files that are not labels.** Lock files (`*.lock`) must sit beside the label file, because every
 writer has to find them, so `.gitignore` excludes them. Conflict copies go to the project's
@@ -183,10 +196,10 @@ distinct from everyone else's, so connecting to one adds a single step.
   JABS offers to change them, as `labels reassign` does.
 
 The answer is saved with the store's location in the user's JABS settings. For that store it
-replaces the *Labeler name* preference. ADR 0004's order becomes: explicit value, `JABS_EDITOR`,
-the ID for this store, the *Labeler name* preference, the OS user name. `jabs-cli` does not prompt.
-Its commands that write labels to a directory store stop with an error if only the last two are
-available.
+replaces the *Labeler name* preference. ADR 0004's order already places it: explicit value,
+`JABS_EDITOR`, the ID for this store, the *Labeler name* preference, the OS user name. `jabs-cli`
+does not prompt. Its commands that write labels to a directory store stop with an error if only the
+last two are available.
 
 Two people who choose the same new ID before either has synced are not detected. `labels reassign`
 cannot separate them afterward, but git history can.
@@ -241,37 +254,58 @@ When JABS opens a video whose labels name another pose:
 2. **An override is possible but explicit**, per video and pose, and is stored only on that
    machine. It does not change the recorded hash.
 
-A header without `pose` (labels migrated from v1) is accepted. The hash is written at the next
-save.
+A header without `pose` (labels migrated from v1) is accepted in the project's own folder, where
+the pose file sits beside the labels, and the hash is written at the next save. Labels never enter
+an external store that way: copying them into a store, or connecting a project to one, writes the
+hash of the pose they were paired with. In an external store, a header without `pose` (written by
+hand or by another tool) is treated as a mismatch until the user confirms that their pose is the
+one the labels were made with, which writes its hash. Otherwise the first person to save would
+record their own pose as the right one, whichever animals it puts the labels on.
 
 ### Git sync
 
 JABS runs the user's installed `git`, so existing credentials, SSH keys, hooks, and commit identity
 all apply. JABS stores no git credentials. Git runs outside the GUI thread with
-`GIT_TERMINAL_PROMPT=0`, so a missing credential is an error and not a hang.
+`GIT_TERMINAL_PROMPT=0`, which covers only git's own prompts. `ssh` asks for a key passphrase or an
+unknown host key on the terminal itself, so JABS also adds `-o BatchMode=yes` to the ssh command git
+would use, and gives every git command a timeout. A missing credential is then an error and not a
+hang.
 
 If the store is inside a git work tree, **Sync Labels** (and `jabs-cli labels sync`) does this:
 
-1. **Check.** Stop with an explanation if a merge or rebase is in progress, HEAD is detached, or
-   the branch has no upstream.
+1. **Check.** Stop with an explanation if a merge or rebase is in progress, HEAD is detached, the
+   branch has no upstream, or the index holds staged changes outside this store. `git merge`
+   refuses to start while the index differs from HEAD, so JABS asks the user to commit or unstage
+   those changes first rather than commit them itself.
 2. **Tidy, then commit.** Drop markers for cleared labels that were never in a commit (ADR 0004,
    `drop_unshared_clears`, compared with HEAD), because history holds nothing to recover for them.
    Commit only this store's directory, and the two root files if JABS changed them. Other
-   projects' changes, including staged ones, are left as they are. The default message names the
-   project and the number of videos changed. The user can edit it.
-3. **Fetch and merge** the upstream branch, with ADR 0004's merge driver supplied on the command
-   line, so a clone that never ran `labels git-setup` still merges correctly.
+   projects' unstaged changes are left as they are. The default message names the project and the
+   number of videos changed. The user can edit it.
+3. **Fetch and merge** the upstream branch with `--no-commit`, so that the merge is committed only
+   after step 5. ADR 0004's merge driver is supplied on the command line, so a clone that never ran
+   `labels git-setup` still merges correctly. `.gitattributes` applies the driver to every
+   project's label files, so JABS passes it this store's path, and for a file outside the store it
+   reports a conflict without resolving it.
 4. **Handle conflicts.** In this store, frames that truly conflict keep the local value, and the
-   other version is saved to `jabs/label-conflicts/`. If anything outside this store conflicts, the
-   merge is aborted and reported. JABS does not resolve another project's labels.
+   other version is saved to `jabs/label-conflicts/`. A file whose two sides name different poses
+   is never resolved that way, because keeping the local file would undo a collaborator's
+   `update-pose`: JABS takes the upstream file, saves the local one to `jabs/label-conflicts/`, and
+   reports it, so that the user can remap their edits. If anything outside this store conflicts,
+   the merge is aborted and reported. JABS does not resolve another project's labels.
 5. **Validate** every file the merge changed, as `labels check` does. A clean text merge can still
    be invalid, for example with two behaviors on one frame in a multi-class project. If validation
-   fails, stop before pushing.
-6. **Push.** If someone else pushed first, repeat from step 3, up to three times. Never force-push.
+   fails, JABS undoes the merge and returns the branch to the commit it started from
+   (`git merge --abort`, or `git reset --keep` after a fast-forward), so nothing invalid stays on
+   the branch to be pushed by a later sync. It reports the invalid files and does not reload the
+   GUI.
+6. **Commit and push.** Commit the merge, then push. If someone else pushed first, repeat from step
+   3, up to three times. Never force-push.
 7. **Reload** changed videos in the GUI, and report what was sent, received, and in conflict.
 
-Label saves that arrive during steps 3 to 5 are held until the merge finishes. They are then
-applied against the merged files through ADR 0004's compare-and-swap.
+Label saves that arrive during steps 3 to 5 are held until the merge is committed or undone. They
+are then applied, through ADR 0004's compare-and-swap, against the merged files or the files as
+they were before the merge.
 
 The status bar shows whether the store has unsynced changes. JABS does not commit on every save,
 because a save happens on every label edit. Users who prefer their own git workflow can ignore the
@@ -303,7 +337,8 @@ jabs/hub/
   pose/video1_pose.h5       pinned pose files; the project's pose_dir
   labels/video1.jsonl       working copy of the labels
   base/video1.jsonl         labels as last synced, the base for merge3
-  sync.json                 per video: Hub version, pose artifact id and hash, unsent changes
+  sync.json                 per video: Hub version, pose artifact id, artifact hash and pose hash,
+                            unsent changes
 ```
 
 These are not under `jabs/cache/`, which users may delete, because `labels/` can hold work that has
@@ -316,6 +351,15 @@ The name follows Hub's rule: the video's stem plus the artifact's `nameSuffix`, 
 `_pose_est_v{poseVersion}.h5` and then `_pose.h5`. `jabs/hub/pose/` becomes the project's
 `pose_dir`. Pose files beside the videos are left alone and not used.
 
+Both parts of the name come from the server, and a client must not write wherever a response tells
+it to. JABS refuses, rather than cleans, a `nameInProject` or `nameSuffix` that holds a path
+separator, a backslash, `..`, an absolute path, or a control character, and shows the video as
+unusable. Hub's own CLI checks the same way.
+
+When a video's pin changes, or its file name does, JABS deletes the video's other pose files in
+`jabs/hub/pose/` once the new one is in place. JABS picks a pose file by name and prefers
+`<stem>_pose.h5` to any `_pose_est_v*.h5`, so a stale file could otherwise still be the one used.
+
 A video is usable only when its pinned pose is present and verified. If Hub has no `READY` pose for
 it, or it is not in the Hub project, it is shown as unusable with the reason. JABS does not fall
 back to a local pose. Features and predictions stay local, and existing hash checks recompute them
@@ -323,7 +367,10 @@ if the pose changes.
 
 #### Matching local videos
 
-Videos are matched by filename against `nameInProject`. The right pose on the wrong video is still
+Videos are matched by filename against `nameInProject`. Hub allows a name with folders, such as
+`cohort-a/cage_4489.mp4`, but a JABS project keeps its videos in one directory, so such names are
+not supported in this version and those videos are shown as unusable. Matching them by file name
+alone could pair two Hub videos with one local file. The right pose on the wrong video is still
 wrong, so JABS also checks:
 
 - the video's content hash, where Hub has one. A mismatch makes the video unusable, because a
@@ -343,7 +390,8 @@ instead of last-write-wins.
   the last known version. It first drops cleared-label markers that `base/` shows were never sent.
 - On `409`, JABS fetches Hub's document, runs `merge3` with `base/`, sends the result, and shows
   it. Frames that truly conflict keep the local value, and Hub's version goes to
-  `jabs/label-conflicts/`.
+  `jabs/label-conflicts/`. If Hub's document names another pose, nothing is merged or sent: as in
+  git sync, JABS takes Hub's document and saves the local one to `jabs/label-conflicts/`.
 - If the `409` says that no document exists any more, JABS does not send the labels again. It keeps
   them locally and asks the user, because the video may have been re-linked with another pose.
 - Offline edits stay in `labels/`, are marked unsent, and are sent on reconnect.
@@ -457,8 +505,10 @@ not one behavior at a time. Changing grooming to rearing clears the grooming lab
 at rearing would never find it.
 
 The result is written to a new directory store, never over the shared labels. Labels keep their
-original attribution. The manifest records the source store, revision, and filter, so training on
-it with `--label-store` is reproducible. JABS opens it read-only.
+original attribution. The new store's manifest gets a new `id`, and a `parent` set to the id of the
+project's store, so `--label-store` accepts it as it does a label set. It also records the source
+store, revision, and filter, so training on it with `--label-store` is reproducible. JABS opens it
+read-only.
 
 **Limits.** The command reports how many frames each of these affects, where it can tell:
 
@@ -495,14 +545,21 @@ pose to the pinned one:
 | comparison | action |
 |---|---|
 | same pose hash | send the labels as they are |
-| different hash, equivalent identities | send the labels as they are, with Hub's pose hash |
+| different hash, equivalent identities | send the labels with the pinned pose's pose hash |
 | different identities | remap the labels, or stop and pin the local pose in Hub instead |
 
-The first row covers the common case. Hub accepts only unified pose files, so a legacy
-`pose_est_v*.h5` is converted before upload, and the pose hash above still matches. The second row
-covers files that came from the same pose without a usable conversion record. JABS compares the two
-files directly: they are equivalent if the number of frames and identities match and every identity
-has the same keypoints in every frame, within floating-point tolerance.
+The first row covers the common case. Hub accepts only unified pose files as uploads, so a legacy
+`pose_est_v*.h5` is converted before upload, and the pose hash above still matches. A pose that a
+pipeline registered can be a legacy `pose_est_v*.h5`, and its pose hash is the hash of the file
+itself, as for any file without a conversion record. The second row covers files that came from the
+same pose without a usable conversion record. JABS compares the two files directly: they are
+equivalent if the number of frames and identities match and every identity has the same keypoints
+in every frame, within floating-point tolerance.
+
+"Pose hash" here always means the hash that *The pose check* computes for the downloaded pinned
+file, not Hub's artifact hash. They differ for a converted unified file, whose pose hash is its
+source's. Writing the artifact hash would make every connected video a mismatch on the next open.
+`sync.json` keeps both: the artifact hash to verify downloads, and the pose hash for the check.
 
 Remapping uses the matching from `update-pose`. JABS writes the result to a staging directory and
 shows what could not be matched. The user accepts it before anything is sent.
@@ -528,10 +585,9 @@ also copies the Hub pose files beside the videos, after moving any existing ones
 ### Code that bypasses the store
 
 These use the project's own label directory and must change before a project can use an external
-store. ADR 0004 (Migration, step 0) already requires all but the last:
+store. ADR 0004 (Migration, step 0) already requires the first three. The last is new here:
 
-- `scripts/cli/update_pose.py` and `scripts/cli/update_labels.py` (already ADR 0004, Migration
-  step 0);
+- `scripts/cli/update_pose.py` and `scripts/cli/update_labels.py`;
 - `classifier/mlflow_logging.py`, which archives the annotations directory, through
   `cross_validation.py`;
 - pruning (`project/project_pruning.py`, `jabs-cli prune`, and the prune action in
