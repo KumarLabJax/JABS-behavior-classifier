@@ -463,7 +463,11 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         return features, frame_valid, feat_cols
 
     def read_per_frame(
-        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+        self,
+        identity_dir: Path,
+        select_columns: ColumnSelector | None = None,
+        *,
+        include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
         """Read per-frame features and auxiliary arrays from ``per_frame.parquet``.
 
@@ -475,7 +479,9 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         Args:
             identity_dir: Directory for this identity's cache.
             select_columns: Chooses which feature columns to read; None reads
-                them all. The auxiliary arrays are always read.
+                them all.
+            include_auxiliary: Whether to read the auxiliary arrays. ``frame_valid``
+                is read either way.
 
         Raises:
             FeatureVersionException: ``feature_version`` or ``format_version``
@@ -499,7 +505,11 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             if select_columns is not None:
                 # not in a try block: a bug in the selector is not a damaged cache
                 feature_names = select_columns(feature_names)
-            auxiliary_names = [n for n in names if n.startswith(_AUXILIARY_PREFIX)]
+            auxiliary_names = [
+                n
+                for n in names
+                if n == _COL_FRAME_VALID or (include_auxiliary and n.startswith(_AUXILIARY_PREFIX))
+            ]
             try:
                 table = parquet_file.read(columns=auxiliary_names + feature_names)
                 if table.num_rows != metadata.num_frames:

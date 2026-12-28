@@ -92,7 +92,8 @@ class PerFrameCacheResult:
 
     Attributes:
         status: Whether the cache could be used.
-        data: The features the settings keep, or None unless ``status`` is ``OK``.
+        data: The features the settings keep, without the auxiliary arrays, or None unless
+            ``status`` is ``OK``.
         reason: Why the cache could not be used, for log messages.
         error: The exception behind ``reason``, if there was one.
     """
@@ -172,11 +173,13 @@ def load_cached_per_frame(
     def select(columns: list[str]) -> list[str]:
         """Keep the columns the settings use, noting every column the cache holds."""
         cached_columns.extend(columns)
+        if expected.require_social and not has_social_columns(columns):
+            return []  # the cache is stale, so don't spend time reading its features
         return [column for column in columns if module_of(column) not in excluded]
 
     reader = make_cache_reader(cache_format, expected.feature_version, pose)
     try:
-        data = reader.read_per_frame(identity_dir, select)
+        data = reader.read_per_frame(identity_dir, select, include_auxiliary=False)
     except tuple(_STALE_REASONS) as exc:
         return PerFrameCacheResult(CacheStatus.STALE, reason=_STALE_REASONS[type(exc)], error=exc)
     except (OSError, KeyError, ValueError, TypeError) as exc:
@@ -188,28 +191,28 @@ def load_cached_per_frame(
     return PerFrameCacheResult(CacheStatus.OK, data=data)
 
 
-def per_frame_cache_stamp(identity_dir: Path) -> tuple[tuple[str, int], ...] | None:
-    """Return the name and modification time of each file a per-frame load would read.
+def per_frame_cache_stamp(identity_dir: Path) -> tuple[tuple[str, int, int, int], ...] | None:
+    """Return values that identify the current contents of the files a load would read.
 
     A caller that keeps loaded features in memory can use this to tell whether the cache
-    on disk has changed since it loaded them.
+    on disk has changed since it loaded them. The size and inode catch a file that was
+    replaced within the resolution of the file system's modification times.
 
     Args:
         identity_dir: The identity's cache directory.
 
     Returns:
-        ``(file name, mtime in ns)`` pairs, or None if there is no complete cache.
+        ``(file name, mtime in ns, size, inode)`` for each file, or None if there is no
+        complete cache.
     """
     cache_format = detect_cache_format(identity_dir)
     if cache_format is None:
         return None
     try:
-        return tuple(
-            (path.name, path.stat().st_mtime_ns)
-            for path in per_frame_files(identity_dir, cache_format)
-        )
+        stats = [(path.name, path.stat()) for path in per_frame_files(identity_dir, cache_format)]
     except OSError:
         return None
+    return tuple((name, stat.st_mtime_ns, stat.st_size, stat.st_ino) for name, stat in stats)
 
 
 def _recorded_pose(identity_dir: Path) -> PoseParams | None:

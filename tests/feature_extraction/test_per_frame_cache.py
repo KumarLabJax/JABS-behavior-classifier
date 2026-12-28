@@ -7,6 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from jabs.core.enums import CacheFormat
@@ -205,6 +207,30 @@ def test_damaged_cache_is_unreadable_and_left_alone(
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
+def test_only_what_is_used_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The auxiliary arrays are never read, nor are the features of a stale cache."""
+    _write_cache(tmp_path, CacheFormat.PARQUET, (_BASE, _SEGMENTATION))
+    path = tmp_path / "per_frame.parquet"
+    table = pq.read_table(path)
+    corners = pa.array(np.zeros(_N_FRAMES))
+    pq.write_table(table.append_column("_jabs_closest_corners", corners), path)
+    read: list[list[str]] = []
+    read_columns = pq.ParquetFile.read
+
+    def spy(self: pq.ParquetFile, columns: list[str]) -> pa.Table:
+        read.append(columns)
+        return read_columns(self, columns=columns)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", spy)
+
+    usable = load_cached_per_frame(tmp_path, _EXPECTED)
+    stale = load_cached_per_frame(tmp_path, replace(_EXPECTED, require_social=True))
+
+    assert usable.status is CacheStatus.OK
+    assert stale.status is CacheStatus.STALE
+    assert read == [["_jabs_frame_valid", _BASE, _SEGMENTATION], ["_jabs_frame_valid"]]
+
+
 def test_stamp_changes_with_every_file_a_load_reads(
     tmp_path: Path, cache_format: CacheFormat
 ) -> None:
@@ -219,3 +245,21 @@ def test_stamp_changes_with_every_file_a_load_reads(
         mtime = path.stat().st_mtime_ns + 1_000_000_000
         os.utime(path, ns=(mtime, mtime))
         assert per_frame_cache_stamp(tmp_path) != previous
+
+
+@pytest.mark.parametrize("same_size", [False, True], ids=["other_size", "other_file"])
+def test_stamp_changes_when_a_replaced_file_keeps_its_mtime(
+    tmp_path: Path, cache_format: CacheFormat, same_size: bool
+) -> None:
+    """A file replaced within the file system's time resolution is still noticed."""
+    _write_cache(tmp_path, cache_format)
+    stamp = per_frame_cache_stamp(tmp_path)
+    path = per_frame_files(tmp_path, cache_format)[-1]
+    before = path.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(path.read_bytes() + (b"" if same_size else b"more"))
+    replacement.replace(path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert per_frame_cache_stamp(tmp_path) != stamp

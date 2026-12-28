@@ -327,6 +327,24 @@ def test_hdf5_converter_revision_must_match(
             reader.read_per_frame(identity_dir)
 
 
+def test_hdf5_auxiliary_arrays_can_be_left_out(
+    tmp_path, writer: HDF5FeatureCacheWriter, reader: HDF5FeatureCacheReader
+) -> None:
+    """A caller that only uses the features skips the auxiliary arrays."""
+    data = _per_frame_data(np.random.default_rng(27), with_aux=True)
+    writer.write_per_frame(tmp_path, _metadata(avg_wall_length=10.0), data)
+
+    result = reader.read_per_frame(tmp_path, include_auxiliary=False)
+
+    np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
+    assert set(result.features) == set(data.features)
+    assert result.closest_identities is None
+    assert result.closest_fov_identities is None
+    assert result.closest_corners is None
+    assert result.closest_lixit is None
+    assert result.wall_distances == {}
+
+
 def test_hdf5_read_per_frame_selected_columns(
     tmp_path, writer: HDF5FeatureCacheWriter, reader: HDF5FeatureCacheReader
 ) -> None:

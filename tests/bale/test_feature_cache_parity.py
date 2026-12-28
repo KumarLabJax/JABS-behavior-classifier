@@ -8,6 +8,7 @@ never saw.
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -270,3 +271,24 @@ def test_bale_reports_a_column_that_is_not_numeric_as_stale(tmp_path: Path, pose
     pq.write_table(table.append_column("angles text", text), path)
 
     assert _load_with_bale(tmp_path, pose, {}) == (None, "stale")
+
+
+def test_bale_does_not_keep_a_track_that_changed_while_loading(
+    tmp_path: Path, pose: Pose, cache_format: CacheFormat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache rewritten during a load isn't kept in memory under the old files' stamp."""
+    identity_dir = _write_cache(tmp_path, pose, cache_format)
+    load = be.load_cached_per_frame
+
+    def load_then_rewrite(*args: Any, **kwargs: Any) -> Any:
+        result = load(*args, **kwargs)
+        path = per_frame_files(identity_dir, cache_format)[-1]
+        os.utime(path, ns=(0, path.stat().st_mtime_ns + 1_000_000_000))
+        return result
+
+    monkeypatch.setattr(be, "load_cached_per_frame", load_then_rewrite)
+
+    _, status = _load_with_bale(tmp_path, pose, {})
+
+    assert status == "ok"
+    assert not be._TRACK_ARRAY_CACHE
