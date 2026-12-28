@@ -448,6 +448,10 @@ def run_leave_one_group_out_cv(
         group_mapping: Mapping of cross-validation groups to labeled feature rows.
         behavior: Behavior label to train on (binary mode only).
         k: Number of cross-validation splits (int or ``np.inf`` for all splits).
+            A ``k`` below the number of valid splits scores a randomly chosen
+            subset of the groups, drawn afresh on each run, because
+            :func:`~jabs.classifier.classifier_utils.leave_one_group_out` yields
+            its splits in a random order.
         status_callback: Optional callback for status updates (str argument).
         progress_callback: Optional callback for progress updates (no arguments).
         terminate_callback: Optional callback to check for early termination
