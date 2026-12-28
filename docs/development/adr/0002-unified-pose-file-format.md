@@ -635,17 +635,35 @@ declaration.
   a `length` that bounds an axis before `point` (`.points`' `length` → `.counts` bounds `object`).
   `nan` is not allowed, since a NaN can fall on a single point. Every point of a valid object is
   also a finite number, which `validate()` checks against the values, not only the declared
-  policy: a component can declare `none` and still hold a NaN. For `.points`, the valid objects
-  are the first `.counts` of each sample; the padding after them may hold anything. Unlike vertex
+  policy: a component can declare `none` and still hold a NaN. The valid objects are those the
+  missing policy does not mark missing: every object for `none`, the objects a `mask` marks present,
+  and for `.points` the first `.counts` of each sample. The others may hold anything. Unlike vertex
   order, this is checked, since it is one cheap pass over the values and a non-finite vertex
   breaks every consumer of the outline. A `point` component may mark single points missing, as it
   may without `geometry`, since nothing joins them.
 - **Vertex order is the producer's obligation.** A `polygon`'s outline does not cross itself; its
-  orientation, clockwise or counterclockwise, is unspecified. Neither is validated: checking that
-  every outline is simple would cost a pass over every object.
+  orientation, clockwise or counterclockwise, is unspecified. Neither is validated: finiteness
+  looks at each point once, but checking that an outline is simple means testing its segments
+  against each other, which grows faster than its number of vertices.
 
 Of the objects this revision defines, `corners`, `lixit` and `fecal_boli` are `point` objects,
 and `food_hopper` is a `polygon` (`jabs.static_objects`).
+
+> **Note (2026-12, not yet implemented):** this revision of the format is ahead of the code. Until
+> the following land together, a file that follows it is refused or misread:
+>
+> - `jabs-io`'s manifest schema (`schemas/manifest-1.json`) has no `geometry` property and allows
+>   no unknown ones on a component, so `validate()` rejects a file that declares it;
+> - the converter still writes the legacy `food_hopper` layout with no `geometry`. It must fold the
+>   hopper (Conversion), with its revision bumped, and readers must fold files it already wrote
+>   (`jabs.static_objects`);
+> - `validate()` has none of the four geometry rows (Validation), and the geometry fixtures and
+>   their invalid files do not exist yet;
+> - JABS's `Pose` drops the `point` axis only from one-point objects, so the folded hopper reaches
+>   its consumers as 1×4×2, where the landmark overlay, BALE's trajectory plot and NWB export
+>   expect one point per row. `Pose` must give a single `polygon` object to them as P×2, or each of
+>   them must change;
+> - the rendering rules (Rendering) are not built.
 
 ### Rendering
 
@@ -663,11 +681,12 @@ A client that has no rule for an object draws it from its geometry:
 Missing points and objects are not drawn.
 
 A client may have its own style rules for objects it knows. `jabs-behavior-classifier` and its
-standalone viewer, `jabs-viewer`, build in rules for the objects this revision defines:
+standalone viewer, `jabs-viewer`, will build in rules for the objects this revision defines:
 `corners`, `lixit`, `food_hopper` and `fecal_boli`. A rule can draw an object differently from
-the default. Fecal boli, for example, are circled, large enough to enclose each bolus, rather than
-marked with a dot. A rule matches a whole component id, such as
+the default. Fecal boli, for example, will be circled, large enough to enclose each bolus, rather
+than marked with a dot. A rule matches a whole component id, such as
 `jabs.dynamic_objects.fecal_boli.points`, so a foreign object that shares a name gets the default.
+Today JABS draws `corners`, `lixit` and `food_hopper` by name, and does not draw `fecal_boli`.
 
 Rendering hints were left out of the file on purpose. A size has no single meaning across clients:
 JABS draws on screen at display scale, growing with zoom, and draws exports at the video's native
@@ -928,9 +947,18 @@ points are the hopper's corners in boundary order, and it declares `geometry: "p
 
 Legacy files store the hopper as four one-point objects, with its outline running across the
 `object` axis, which `geometry` does not describe; the converter folds them into one object
-(Conversion). Changing the layout of a `jabs.*` component breaks design goal 4 once files are
-released. None has been, so this revision fixes the hopper's layout now rather than leave it the
-one outline a reader knows only by name.
+(Conversion). That changes the layout of a released `jabs.*` component, which design goal 4
+otherwise rules out: since JABS 0.52.0, `jabs-pose-file convert` and JABS's conversion cache have
+written `food_hopper` as four one-point objects with no `geometry`. The layout changes anyway, so
+that the hopper is not the one outline a reader knows only by name, and two rules keep the files
+already written readable:
+
+- **Readers fold the old layout.** A `food_hopper` that declares no `geometry` and has shape
+  4×1×2 is read as one four-point `polygon`, in `object` order, as the converter now writes it.
+  Any other `food_hopper` without `geometry` is read as it is.
+- **The converter's revision is bumped** (`CONVERTER_REVISION`) with the fold, so JABS rebuilds the
+  conversions it has cached. A file written by `jabs-pose-file convert` is not rewritten; the
+  reader rule covers it.
 
 #### `jabs.dynamic_objects`
 
@@ -1295,7 +1323,7 @@ question, not a requirement of this revision.
 | a component that declares `geometry` has `object`, `point`, `coord` as its last three axes | error |
 | a `polyline`'s `point` axis has length at least 2, and a `polygon`'s at least 3 | error |
 | a `polyline` or `polygon` component has a missing policy of `none`, a `mask` whose axes stop before `point`, or a `length` that bounds an axis before `point` | error |
-| every point of a valid `polyline` or `polygon` object is finite; for `.points`, the valid objects are the first `.counts` of each sample | error |
+| every point of a valid `polyline` or `polygon` object is finite; the valid objects are those the missing policy does not mark missing (every object for `none`, those a `mask` marks present, and for `.points` the first `.counts` of each sample) | error |
 | offset datasets are `uint64`, as the encoding text requires; a float offset cannot index an array, a signed one admits negatives, and a narrower unsigned one is not the declared type | error |
 | a `mask` reference is boolean, and a `length` reference is a non-negative integer no larger than the axis it bounds | error |
 | dense segmentation's `contour_count` is a non-negative integer no larger than the `contour` axis of `jabs.segmentation.contours` — it is not a `length` reference, so the row above does not cover it | error |
@@ -1437,7 +1465,10 @@ plausible converter goes wrong:
 - **`point_valid`** is true where confidence is above 0.3. **`NaN`** is written only where confidence
   is 0 or the source coordinate is already `NaN` (`jabs.pose`). Raw confidences are always kept.
 - **`food_hopper`**'s four one-point objects become one four-point object, in their legacy
-  order, with `geometry: "polygon"` (`jabs.static_objects`).
+  order, with `geometry: "polygon"` (`jabs.static_objects`). The legacy dataset must be 4×2;
+  otherwise the object is malformed. The fold comes first, before the `geometry` attribute below
+  is read: on `food_hopper` that attribute describes the folded object, so it must be `"polygon"`,
+  and any other value is ignored.
 - **Object geometry** cannot otherwise be stated by a legacy file, so none is written, except from
   an optional `geometry` attribute (`"point"`, `"polyline"` or `"polygon"`) on a static object's
   dataset or a dynamic object's `points` dataset, which the converter copies as it reads
