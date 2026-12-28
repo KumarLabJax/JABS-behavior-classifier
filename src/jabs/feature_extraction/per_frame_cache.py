@@ -182,6 +182,8 @@ def load_cached_per_frame(
     except OSError as exc:  # the only error a reader raises for a damaged cache
         return PerFrameCacheResult(CacheStatus.UNREADABLE, reason="unreadable cache", error=exc)
 
+    if not cached_columns:
+        return PerFrameCacheResult(CacheStatus.UNREADABLE, reason="no features in the cache")
     if expected.require_social and not has_social_columns(cached_columns):
         return PerFrameCacheResult(CacheStatus.STALE, reason="computed without social features")
     return PerFrameCacheResult(CacheStatus.OK, data=data)

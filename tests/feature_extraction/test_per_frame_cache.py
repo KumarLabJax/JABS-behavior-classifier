@@ -169,6 +169,16 @@ def test_required_social_columns(tmp_path: Path, cache_format: CacheFormat) -> N
     assert load_cached_per_frame(tmp_path / "without", _EXPECTED).status is CacheStatus.OK
 
 
+def test_cache_without_features_is_unreadable(tmp_path: Path, cache_format: CacheFormat) -> None:
+    """JABS never writes a cache without features, so one that has none is damaged."""
+    _write_cache(tmp_path, cache_format, ())
+
+    result = load_cached_per_frame(tmp_path, _EXPECTED)
+
+    assert result.status is CacheStatus.UNREADABLE
+    assert result.data is None
+
+
 def test_missing_cache(tmp_path: Path) -> None:
     """A directory that is absent or empty holds no cache."""
     assert load_cached_per_frame(tmp_path / "none", _EXPECTED).status is CacheStatus.MISSING

@@ -129,7 +129,7 @@ class ParquetFeatureCacheWriter(FeatureCacheWriter):
         Creates ``identity_dir`` and any missing parents. Writes
         ``per_frame.parquet`` first, then ``metadata.json`` with an empty
         ``cached_window_sizes`` list so that an incomplete write leaves no
-        sentinel file.
+        sentinel file. Window files of the cache this replaces are deleted.
 
         Column ordering: ``_jabs_frame_valid`` first, then other ``_jabs_*``
         auxiliary columns, then feature columns sorted alphabetically.
@@ -189,6 +189,15 @@ class ParquetFeatureCacheWriter(FeatureCacheWriter):
         initial_metadata = replace(metadata, cached_window_sizes=frozenset())
         _write_metadata_json(identity_dir, initial_metadata)
         logger.debug("Wrote metadata.json for identity %d", metadata.identity)
+
+        # The new metadata lists no window sizes, so nothing would read these again.
+        for window_path in identity_dir.glob(_WINDOW_FILENAME_TEMPLATE.format(size="*")):
+            try:
+                window_path.unlink(missing_ok=True)
+            except OSError as e:
+                # Only leaves an unread file behind, so the cache is still good. Windows
+                # refuses while another process has the file open.
+                logger.warning("Unable to delete the replaced %s: %s", window_path, e)
 
     def write_window(
         self,
