@@ -716,6 +716,24 @@ def test_parquet_read_per_frame_selected_columns(
     assert set(result.wall_distances) == {"top", "bottom"}
 
 
+def test_parquet_auxiliary_arrays_can_be_left_out(
+    tmp_path: Path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A caller that only uses the features skips the auxiliary arrays."""
+    data = _per_frame_data(np.random.default_rng(27), with_aux=True)
+    writer.write_per_frame(tmp_path, _metadata(avg_wall_length=10.0), data)
+
+    result = reader.read_per_frame(tmp_path, include_auxiliary=False)
+
+    np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
+    assert set(result.features) == set(data.features)
+    assert result.closest_identities is None
+    assert result.closest_fov_identities is None
+    assert result.closest_corners is None
+    assert result.closest_lixit is None
+    assert result.wall_distances == {}
+
+
 def test_parquet_unreadable_per_frame_is_left_alone(
     tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
 ) -> None:

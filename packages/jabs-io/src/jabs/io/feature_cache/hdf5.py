@@ -94,14 +94,20 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
         return metadata
 
     def read_per_frame(
-        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+        self,
+        identity_dir: Path,
+        select_columns: ColumnSelector | None = None,
+        *,
+        include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
-        """Read per-frame features and auxiliary arrays.
+        """Read per-frame features, and the auxiliary arrays if ``include_auxiliary`` is True.
 
         Args:
             identity_dir: Directory for this identity's cache.
             select_columns: Chooses which feature columns to read; None reads
-                them all. The auxiliary arrays are always read.
+                them all.
+            include_auxiliary: Whether to read the auxiliary arrays. ``frame_valid``
+                is read either way.
 
         Raises:
             FeatureVersionException: ``feature_version`` mismatch.
@@ -127,24 +133,26 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
                 frame_valid: npt.NDArray[np.uint8] = f["frame_valid"][:]
                 self._check_shape("frame_valid", frame_valid, metadata.num_frames)
 
+                auxiliary = set(f) if include_auxiliary else set()
+
                 closest_identities: npt.NDArray[np.int64] | None = None
                 closest_fov_identities: npt.NDArray[np.int64] | None = None
-                if "closest_identities" in f:
+                if "closest_identities" in auxiliary:
                     closest_identities = f["closest_identities"][:]
                     closest_fov_identities = f["closest_fov_identities"][:]
 
                 closest_corners: npt.NDArray[np.float64] | None = None
-                if "closest_corners" in f:
+                if "closest_corners" in auxiliary:
                     closest_corners = f["closest_corners"][:]
 
                 wall_distances: dict[str, npt.NDArray[np.float64]] = {}
-                if "wall_distances" in f:
+                if "wall_distances" in auxiliary:
                     wall_distances = {
                         key: f["wall_distances"][key][:] for key in f["wall_distances"]
                     }
 
                 closest_lixit: npt.NDArray[np.uint8] | None = None
-                if "closest_lixit" in f:
+                if "closest_lixit" in auxiliary:
                     closest_lixit = f["closest_lixit"][:]
 
                 features: dict[str, npt.NDArray[np.generic]] = {}

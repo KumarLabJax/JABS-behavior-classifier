@@ -125,17 +125,22 @@ class FeatureCacheReader(ABC):
 
     @abstractmethod
     def read_per_frame(
-        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+        self,
+        identity_dir: Path,
+        select_columns: ColumnSelector | None = None,
+        *,
+        include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
-        """Read per-frame features and auxiliary arrays.
+        """Read per-frame features, and the auxiliary arrays if ``include_auxiliary`` is True.
 
         Reading never changes the cache on disk, even when it cannot be read.
 
         Args:
             identity_dir: Directory for this identity's cache.
             select_columns: Chooses which feature columns to read; None reads
-                them all. The auxiliary arrays are always read. An error it raises
-                is passed on as it is.
+                them all. An error it raises is passed on as it is.
+            include_auxiliary: Whether to read the auxiliary arrays. ``frame_valid``
+                is read either way.
 
         Raises:
             FeatureVersionException: ``feature_version`` mismatch.

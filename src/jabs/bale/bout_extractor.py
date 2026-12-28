@@ -720,7 +720,8 @@ def _load_track_per_frame_array_with_status(
             exc_info=True,
         )
         return None, "stale"
-    if stamp is not None:
+    # not if the files changed while they were read: the track may be from either version
+    if stamp is not None and per_frame_cache_stamp(identity_dir) == stamp:
         _cache_put_track_array(cache_key, track)
     return track, "ok"
 
