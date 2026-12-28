@@ -160,6 +160,25 @@ def test_parquet_multiple_window_sizes(
         np.testing.assert_array_almost_equal(result_10[key], data_10[key], err_msg=key)
 
 
+def test_parquet_rewriting_per_frame_deletes_old_window_files(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """Window features of the previous per-frame features don't stay behind on disk."""
+    rng = np.random.default_rng(26)
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+    for window_size in (5, 10):
+        writer.write_window(tmp_path, _metadata(), window_size, _flat_features(rng))
+    assert reader.read_metadata(tmp_path).cached_window_sizes == {5, 10}
+
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "metadata.json",
+        "per_frame.parquet",
+    ]
+    assert reader.read_metadata(tmp_path).cached_window_sizes == frozenset()
+
+
 # ---------------------------------------------------------------------------
 # Sentinel / write-ordering test
 # ---------------------------------------------------------------------------
