@@ -53,26 +53,26 @@ class CVFeatures(TypedDict):
     groups: np.ndarray
     labels: NotRequired[np.ndarray]
     labels_by_behavior: NotRequired[dict[str, np.ndarray]]
-    excluded_groups: NotRequired[set[int]]
+    excluded_rows: NotRequired[npt.NDArray[np.bool_]]
 
 
 def included_row_mask(features: CVFeatures) -> npt.NDArray[np.bool_] | None:
-    """Select the feature rows whose group is not excluded from training.
+    """Select the feature rows whose video is not excluded from training.
 
-    Videos excluded from training still appear in ``features`` so they can serve as
-    held-out cross-validation groups, but the final model must not train on them.
+    Videos excluded from training still appear in ``features`` so cross-validation can
+    test on them, but the final model must not train on them.
 
     Args:
         features: Feature payload from ``Project.get_*labeled_features``.
 
     Returns:
-        A boolean mask aligned to the feature rows, or None when no group is excluded
+        A boolean mask aligned to the feature rows, or None when no row is excluded
         (so callers can skip filtering entirely).
     """
-    excluded = features.get("excluded_groups")
-    if not excluded:
+    excluded = features.get("excluded_rows")
+    if excluded is None or not excluded.any():
         return None
-    return ~np.isin(features["groups"], list(excluded))
+    return ~excluded
 
 
 def _prepare_cv_labels(
@@ -112,7 +112,7 @@ def _resolve_k(
     groups: npt.NDArray,
     k: int | float,
     emit_status: Callable[[str], None],
-    excluded_groups: set[int] | None = None,
+    excluded_rows: npt.NDArray[np.bool_] | None = None,
     emit_warning: Callable[[str], None] | None = None,
 ) -> int:
     """Resolve the requested CV iteration count against available valid splits.
@@ -124,7 +124,7 @@ def _resolve_k(
     """
     if k <= 0:
         return 0
-    max_splits = classifier.get_leave_one_group_out_max(labels, groups, excluded_groups)
+    max_splits = classifier.get_leave_one_group_out_max(labels, groups, excluded_rows)
     if max_splits == 0:
         emit_status("No valid cross-validation splits found; skipping CV")
         if emit_warning is not None:
@@ -488,7 +488,7 @@ def run_leave_one_group_out_cv(
         classifier, features, project, is_multiclass
     )
 
-    excluded_groups = features.get("excluded_groups") or set()
+    excluded_rows = features.get("excluded_rows")
 
     cv_results: list[CrossValidationResult] = []
     k = _resolve_k(
@@ -497,7 +497,7 @@ def run_leave_one_group_out_cv(
         features["groups"],
         k,
         emit_status,
-        excluded_groups,
+        excluded_rows,
         emit_warning=emit_warning,
     )
     if k == 0:
@@ -519,7 +519,7 @@ def run_leave_one_group_out_cv(
         features["window"],
         labels,
         features["groups"],
-        excluded_groups=excluded_groups,
+        excluded_rows=excluded_rows,
     )
 
     for i, data in enumerate(data_generator):

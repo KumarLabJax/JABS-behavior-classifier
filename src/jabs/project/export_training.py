@@ -8,7 +8,7 @@ import logging
 from collections.abc import Set as AbstractSet
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import numpy.typing as npt
@@ -45,6 +45,59 @@ def _feature_columns(frame: "pd.DataFrame") -> dict[str, npt.NDArray[np.generic]
     return {name: np.asarray(column) for name, column in frame.items()}
 
 
+def _without_excluded_rows(
+    features: dict[str, Any], group_mapping: dict[int, dict[str, Any]]
+) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+    """Return the labeled features and group mapping without the rows excluded from training.
+
+    The project collects the rows of excluded videos so cross-validation can hold them
+    out, and leaves dropping them to whoever trains on the features. A training file is
+    only ever trained on, so they are dropped here, using the same row selection as the
+    final fit in the GUI and ``jabs-cli cross-validation``.
+
+    Args:
+        features: Feature payload from ``Project.get_*labeled_features``.
+        group_mapping: Mapping of group id to its source, from the same call.
+
+    Returns:
+        Tuple of ``(features, group_mapping)``; the inputs when nothing is excluded.
+        Groups left without any rows are dropped from the mapping.
+
+    Raises:
+        ValueError: If every labeled row is excluded.
+    """
+    # Imported here rather than at module scope because jabs.classifier
+    # imports jabs.project, so a top-level import would be circular.
+    from jabs.classifier import included_row_mask
+
+    mask = included_row_mask(features)
+    if mask is None:
+        return features, group_mapping
+    if not mask.any():
+        raise ValueError(
+            "No labeled frames to export: every labeled video is excluded from training."
+        )
+
+    logger.info(
+        "Leaving %d of %d labeled frames out of the export: their videos are excluded "
+        "from training",
+        np.count_nonzero(~mask),
+        len(mask),
+    )
+    included = {
+        **features,
+        **{key: features[key][mask] for key in ("per_frame", "window", "groups")},
+    }
+    if "labels" in features:
+        included["labels"] = features["labels"][mask]
+    if "labels_by_behavior" in features:
+        included["labels_by_behavior"] = {
+            name: labels[mask] for name, labels in features["labels_by_behavior"].items()
+        }
+    remaining = set(included["groups"].tolist())
+    return included, {gid: info for gid, info in group_mapping.items() if gid in remaining}
+
+
 def export_training_data(
     project: "Project",
     behavior: str,
@@ -58,7 +111,8 @@ def export_training_data(
 
     This function extracts features and labels for a specified behavior and writes them,
     along with relevant project and classifier metadata, to an HDF5 file. The exported
-    file can be used for retraining classifiers outside the current environment.
+    file can be used for retraining classifiers outside the current environment. Videos
+    excluded from training are left out.
 
     Args:
         project (Project): The JABS project to export data from.
@@ -75,9 +129,10 @@ def export_training_data(
 
     Raises:
         OSError: If the output file cannot be created or written.
+        ValueError: If every labeled video is excluded from training.
     """
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    features, group_mapping = project.get_labeled_features(behavior)
+    features, group_mapping = _without_excluded_rows(*project.get_labeled_features(behavior))
 
     if out_file is None:
         out_file = project.dir / f"{to_safe_name(behavior)}_training_{ts}.h5"
@@ -114,7 +169,8 @@ def export_training_data_multiclass(
 
     Collects per-frame and window features alongside per-behavior label arrays and writes
     them to an HDF5 file. The exported file can be used to retrain a ``MultiClassClassifier``
-    outside the current environment with a stable class-index mapping.
+    outside the current environment with a stable class-index mapping. Videos excluded
+    from training are left out.
 
     Args:
         project: The JABS project to export data from.
@@ -130,9 +186,10 @@ def export_training_data_multiclass(
 
     Raises:
         OSError: If the output file cannot be created or written.
+        ValueError: If every labeled video is excluded from training.
     """
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    features, group_mapping = project.get_multiclass_labeled_features()
+    features, group_mapping = _without_excluded_rows(*project.get_multiclass_labeled_features())
 
     if out_file is None:
         out_file = project.dir / f"multiclass_training_{ts}.h5"

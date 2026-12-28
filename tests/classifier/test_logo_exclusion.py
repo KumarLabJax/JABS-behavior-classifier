@@ -1,7 +1,7 @@
-"""Tests for excluded-group handling in leave-one-group-out cross-validation.
+"""Tests for excluded-video handling in leave-one-group-out cross-validation.
 
-Excluded videos (groups) may serve as the held-out test group but are never
-part of a training fold.
+Excluded videos' rows may be part of the held-out test group but are never part
+of a training fold.
 """
 
 import numpy as np
@@ -30,15 +30,18 @@ def test_count_valid_logo_splits_without_exclusion():
     assert classifier_utils.count_valid_logo_splits(labels, groups) == 3
 
 
-def test_count_valid_logo_splits_excluded_groups_drop_invalid_folds():
-    """Excluding groups removes their rows from training folds.
+def test_count_valid_logo_splits_excluded_rows_drop_invalid_folds():
+    """Excluding whole groups removes their rows from training folds.
 
     With groups 1 and 2 excluded, holding out group 0 leaves an empty training
     pool (its only other rows came from the excluded groups), so that fold is no
     longer valid; holding out group 1 or 2 still trains on group 0.
     """
     _, _, labels, groups = _binary_logo_data()
-    assert classifier_utils.count_valid_logo_splits(labels, groups, excluded_groups={1, 2}) == 2
+    excluded_rows = groups != 0
+    assert (
+        classifier_utils.count_valid_logo_splits(labels, groups, excluded_rows=excluded_rows) == 2
+    )
 
 
 def test_leave_one_group_out_excludes_rows_from_training_but_allows_test():
@@ -46,7 +49,7 @@ def test_leave_one_group_out_excludes_rows_from_training_but_allows_test():
     per_frame, window, labels, groups = _binary_logo_data()
     splits = list(
         classifier_utils.leave_one_group_out(
-            per_frame, window, labels, groups, excluded_groups={2}
+            per_frame, window, labels, groups, excluded_rows=groups == 2
         )
     )
 
@@ -58,3 +61,39 @@ def test_leave_one_group_out_excludes_rows_from_training_but_allows_test():
     for split in splits:
         train_groups = set(np.unique(groups[split["training_idx"]]).tolist())
         assert 2 not in train_groups
+
+
+def test_partly_excluded_group_trains_on_its_included_rows_only():
+    """Only the excluded rows of a group are kept out of training; all of it is tested on."""
+    per_frame, window, labels, groups = _binary_logo_data()
+    # the second half of group 1, e.g. one of two videos from the same cage
+    excluded_rows = np.zeros(len(groups), dtype=bool)
+    excluded_rows[75:100] = True
+
+    splits = {
+        split["test_group"]: split
+        for split in classifier_utils.leave_one_group_out(
+            per_frame, window, labels, groups, excluded_rows=excluded_rows
+        )
+    }
+
+    assert set(splits) == {0, 1, 2}
+    np.testing.assert_array_equal(splits[1]["test_idx"], np.flatnonzero(groups == 1))
+    for held_out in (0, 2):
+        np.testing.assert_array_equal(
+            np.sort(splits[held_out]["training_idx"]),
+            np.flatnonzero((groups != held_out) & ~excluded_rows),
+        )
+
+
+def test_count_valid_logo_splits_ignores_excluded_rows_of_a_kept_group():
+    """A fold whose training classes come only from excluded rows is not counted.
+
+    With groups 0 and 2 excluded entirely and group 1's negative rows excluded, no fold
+    has negative rows left to train on.
+    """
+    _, _, labels, groups = _binary_logo_data()
+    excluded_rows = (groups != 1) | (labels == 0)
+    assert (
+        classifier_utils.count_valid_logo_splits(labels, groups, excluded_rows=excluded_rows) == 0
+    )
