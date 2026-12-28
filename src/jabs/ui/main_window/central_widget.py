@@ -1809,7 +1809,10 @@ class CentralWidget(QtWidgets.QWidget):
             arr = self._predictions.get(i)
             if arr is None:
                 arr = np.full(n_frames, -1, dtype=np.int16)
-            overlay_labels.append(lut_indices[np.asarray(arr, dtype=np.int16) + 1])
+            # a class index outside the saved classes (bad saved predictions) draws as 0
+            idx = np.asarray(arr, dtype=np.int64) + 1
+            in_range = (idx >= 0) & (idx < len(lut_indices))
+            overlay_labels.append(np.where(in_range, lut_indices[np.where(in_range, idx, 0)], 0))
         return overlay_labels
 
     def _manual_overlay_labels(self, multiclass: bool) -> list[np.ndarray] | None:

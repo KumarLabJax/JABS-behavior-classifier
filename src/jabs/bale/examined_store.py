@@ -460,6 +460,9 @@ class ExaminedBoutStore:
             new_name: New behavior name.
         """
         old_name, new_name = str(old_name).strip(), str(new_name).strip()
+        if old_name == new_name:
+            # BALE strips behavior names, so its entries already have the new name
+            return
         entries: dict[str, dict[str, Any]] = {}
         videos: dict[str, dict[str, Any]] = {}
         changed = False

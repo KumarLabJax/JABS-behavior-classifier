@@ -175,3 +175,13 @@ def test_classifier_is_kept_when_only_the_order_of_behaviors_changed() -> None:
     )
     CentralWidget._ensure_classifier_for_mode(widget)
     assert widget._classifier is classifier
+
+
+def test_multiclass_overlay_ignores_class_indices_outside_the_saved_classes() -> None:
+    """Bad saved predictions draw nothing rather than raising or wrapping around."""
+    widget = _renamed_behavior_widget(["None", "Groom", "Rear", "Amble"])
+    widget._predictions = {0: np.array([-1, 0, 4, 7, -3], dtype=np.int8)}
+
+    overlay = CentralWidget._build_multiclass_overlay_labels(widget)
+
+    np.testing.assert_array_equal(overlay[0], [0, 1, 0, 0, 0])

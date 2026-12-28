@@ -60,3 +60,16 @@ def test_rename_behavior_without_reviews_writes_nothing(tmp_path: Path) -> None:
     store = ExaminedBoutStore(tmp_path)
     store.rename_behavior("Walk", "Stroll")
     assert not store.path.exists()
+
+
+def test_rename_behavior_to_the_same_stripped_name_keeps_reviews(tmp_path: Path) -> None:
+    """BALE strips behavior names, so a rename that only adds spaces is no rename."""
+    store = ExaminedBoutStore(tmp_path)
+    store.mark_many([_bout("Walk", 0)])
+    store.mark_video("video1.avi", "Walk")
+
+    store.rename_behavior("Walk", "Walk ")
+
+    for ledger in (store, ExaminedBoutStore(tmp_path)):
+        assert ledger.find_match(_bout("Walk", 0)) is not None
+        assert ledger.is_video_seen("video1.avi", "Walk")

@@ -1521,8 +1521,13 @@ class Project:
 
         self._save_annotation_documents(to_save)
 
-        # remove predictions
-        for video in self._video_manager.videos:
+        # remove predictions, but never the shared multi-class group, which a behavior
+        # named like it would point at
+        if safe_behavior == to_safe_name(MULTICLASS_PREDICTION_KEY):
+            videos_with_predictions = []
+        else:
+            videos_with_predictions = self._video_manager.videos
+        for video in videos_with_predictions:
             pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
             if not pred_file.exists():
                 continue
@@ -2196,8 +2201,9 @@ class Project:
             new_name (str): new behavior name
 
         Raises:
-            ValueError: If ``new_name`` is already a behavior, is reserved, or would
-                use the same classifier and prediction names as another behavior.
+            ValueError: If ``new_name`` is already a behavior or a class of the saved
+                multi-class classifier, is reserved, or would use the same classifier
+                and prediction names as another behavior or the multi-class predictions.
             KeyError: If any video already has labels named ``new_name``.
         """
         if new_name in self._settings_manager.behavior_names:
@@ -2207,6 +2213,11 @@ class Project:
         # can share, as can names that differ only in case on some file systems. The
         # rename would replace the other behavior's classifier and predictions.
         safe_new_name = to_safe_name(new_name).casefold()
+        if to_safe_name(new_name) == to_safe_name(MULTICLASS_PREDICTION_KEY):
+            raise ValueError(
+                f"Behavior {new_name} would use the same prediction names as the "
+                "multi-class predictions"
+            )
         for other in self._settings_manager.behavior_names:
             if other != old_name and to_safe_name(other).casefold() == safe_new_name:
                 raise ValueError(
@@ -2252,10 +2263,11 @@ class Project:
 
         # Classifier and prediction storage differs between modes. The project can hold
         # both kinds, because its mode can be switched, so update both. A binary project
-        # can use the name that is reserved in multi-class mode.
-        self._rename_behavior_binary_artifacts(old_name, new_name)
+        # can use the name that is reserved in multi-class mode. The multi-class classifier
+        # can refuse the rename, so it goes first, before anything is changed.
         if new_name != MULTICLASS_NONE_BEHAVIOR:
             self._rename_behavior_multiclass_artifacts(old_name, new_name)
+        self._rename_behavior_binary_artifacts(old_name, new_name)
 
         self._save_annotation_documents(to_save)
 
@@ -2281,6 +2293,9 @@ class Project:
         """
         safe_old_name = to_safe_name(old_name)
         safe_new_name = to_safe_name(new_name)
+        if safe_new_name == safe_old_name:
+            # the files are already named for the new name
+            return
 
         # rename pickled classifier
         old_path = self._paths.classifier_dir / f"{safe_old_name}.pickle"
@@ -2316,7 +2331,7 @@ class Project:
         """
         # Imported here rather than at module scope because jabs.classifier
         # imports jabs.project, so a top-level import would be circular.
-        from jabs.classifier import MultiClassClassifier
+        from jabs.classifier import ClassifierFeatureVersionError, MultiClassClassifier
 
         # update behavior name inside the saved multi-class classifier
         classifier_path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
@@ -2328,9 +2343,14 @@ class Project:
             try:
                 classifier = MultiClassClassifier.from_pickle(classifier_path)
             except Exception as e:
-                # A classifier that can't be loaded can't be used here anyway; leave it
-                # for the user to retrain rather than failing the rename. A binary project
-                # may not even be using it.
+                # A stale classifier can't be used anyway; leave it for the user to
+                # retrain rather than failing the rename. A binary project isn't using it,
+                # so it may also be one that can't be loaded here.
+                if (
+                    self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+                    and not isinstance(e, ClassifierFeatureVersionError)
+                ):
+                    raise
                 logger.warning(
                     "Not renaming %r in %s, which must be retrained: %s",
                     old_name,
