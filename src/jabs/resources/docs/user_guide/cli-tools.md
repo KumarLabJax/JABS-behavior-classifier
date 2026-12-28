@@ -180,8 +180,9 @@ jabs-classify classify --classifier Grooming.h5 \
 
 This works for every classifier type, binary and multi-class. The other computer can have
 a different operating system, processor, Python version, library versions or JABS release.
-Two things must match:
+Three things must match:
 
+- **File format.** JABS releases that save classifiers as `.pickle` files cannot read these `.h5` files. Update JABS there.
 - **Feature version.** Both JABS installations must compute the same [feature version](features.md). Otherwise the classifier is refused and has to be retrained.
 - **Classifier type.** CatBoost and LightGBM classifiers need JABS installed with the `extra-classifiers` extra on both computers.
 

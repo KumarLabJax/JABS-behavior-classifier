@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -14,7 +15,7 @@ from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY
 from jabs.scripts.classify import load_classifier_file
 
 
-def describe_classifier(info: TrainedClassifierInfo) -> dict:
+def describe_classifier(info: TrainedClassifierInfo) -> dict[str, Any]:
     """Return the description the command prints.
 
     Args:
@@ -27,6 +28,10 @@ def describe_classifier(info: TrainedClassifierInfo) -> dict:
         prediction_key = next(iter(info.behavior_names), None)
         class_names = ["not_behavior", "behavior"]
     training = info.training
+    settings = dict(info.settings)
+    if "cm_units" in settings:
+        # a classifier from an old training file can hold a ProjectDistanceUnit here
+        settings["cm_units"] = bool(settings["cm_units"])
     return {
         "behavior_names": info.behavior_names,
         "prediction_name": None if prediction_key is None else to_safe_name(prediction_key),
@@ -34,7 +39,7 @@ def describe_classifier(info: TrainedClassifierInfo) -> dict:
         "classifier_type": info.classifier_type,
         "feature_version": info.feature_version,
         "jabs_feature_version": FEATURE_VERSION,
-        "settings": info.settings,
+        "settings": settings,
         "training": {
             "seed": training.seed,
             "labeled_frames": None
@@ -70,12 +75,12 @@ def classifier_info_command(classifier: Path, verify: bool) -> None:
     trained with, equals jabs_feature_version, the one this JABS installation computes.
     """
     try:
-        info = read_classifier_info(classifier)
-    except (OSError, ValueError) as e:
+        description = describe_classifier(read_classifier_info(classifier))
+    except (KeyError, OSError, ValueError) as e:  # KeyError: part of the file is missing
         raise click.ClickException(f"Unable to read {classifier}: {e}") from e
     if verify:
         try:
             load_classifier_file(classifier, allow_pickle=False)
         except Exception as e:
             raise click.ClickException(f"Unable to use {classifier}: {e}") from e
-    click.echo(json.dumps(describe_classifier(info), indent=2))
+    click.echo(json.dumps(description, indent=2))

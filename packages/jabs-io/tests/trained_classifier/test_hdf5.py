@@ -1,6 +1,7 @@
 """Tests for the saved classifier file format."""
 
 import dataclasses
+import os
 from pathlib import Path
 
 import h5py
@@ -13,6 +14,7 @@ from jabs.io.trained_classifier import (
     TrainedClassifierData,
     TrainedClassifierFormatError,
     TrainingSummary,
+    hdf5,
     read_classifier_info,
     read_trained_classifier,
     write_trained_classifier,
@@ -70,6 +72,19 @@ def test_info_does_not_need_the_model(data: TrainedClassifierData, tmp_path: Pat
     assert info.window_size == 5
 
 
+def test_training_details_of_a_later_release_are_ignored(
+    data: TrainedClassifierData, tmp_path: Path
+) -> None:
+    """A later release can record more about the training without a new format version."""
+    path = tmp_path / "classifier.h5"
+    write_trained_classifier(path, data)
+    with h5py.File(path, "r+") as h5:
+        h5["training"].attrs["added_later"] = 1
+
+    assert read_classifier_info(path).training == data.training
+    assert read_trained_classifier(path).training == data.training
+
+
 def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_path: Path) -> None:
     """A write that fails partway leaves the earlier export and nothing else."""
     path = tmp_path / "classifier.h5"
@@ -81,6 +96,60 @@ def test_failed_write_keeps_the_existing_file(data: TrainedClassifierData, tmp_p
         write_trained_classifier(path, broken)
 
     assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_read_only_file_is_not_replaced(data: TrainedClassifierData, tmp_path: Path) -> None:
+    """A classifier protected against writing is kept."""
+    path = tmp_path / "classifier.h5"
+    path.write_bytes(b"protected")
+    path.chmod(0o444)
+    if os.access(path, os.W_OK):
+        pytest.skip("this user can write to read-only files")
+
+    with pytest.raises(PermissionError, match=r"classifier\.h5"):
+        write_trained_classifier(path, data)
+
+    assert path.read_bytes() == b"protected"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX permissions and symbolic links")
+def test_replacing_a_file_keeps_its_mode_and_links(
+    data: TrainedClassifierData, tmp_path: Path
+) -> None:
+    """Saving through a symbolic link updates its target, which keeps its permissions."""
+    target = tmp_path / "shared" / "classifier.h5"
+    target.parent.mkdir()
+    target.touch()
+    target.chmod(0o660)
+    link = tmp_path / "classifier.h5"
+    link.symlink_to(target)
+
+    write_trained_classifier(link, data)
+
+    assert link.is_symlink()
+    assert read_classifier_info(target).app_version == data.app_version
+    assert target.stat().st_mode & 0o777 == 0o660
+
+
+def test_overlapping_writes_both_succeed(
+    data: TrainedClassifierData, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second write to the same path during the first one breaks neither."""
+    path = tmp_path / "classifier.h5"
+    write_settings = hdf5.write_project_settings
+
+    def write_during_write(*args) -> None:
+        monkeypatch.setattr(hdf5, "write_project_settings", write_settings)
+        write_trained_classifier(path, dataclasses.replace(data, app_version="second"))
+        assert read_classifier_info(path).app_version == "second"
+        write_settings(*args)
+
+    monkeypatch.setattr(hdf5, "write_project_settings", write_during_write)
+    write_trained_classifier(path, data)
+
+    assert read_trained_classifier(path).app_version == data.app_version
     assert list(tmp_path.iterdir()) == [path]
 
 

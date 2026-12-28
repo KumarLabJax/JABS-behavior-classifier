@@ -1,5 +1,6 @@
 """Binary behavior classifier (behavior vs. not-behavior)."""
 
+import copy
 import logging
 import warnings
 from pathlib import Path
@@ -194,7 +195,10 @@ class Classifier(BaseClassifier):
         return classifier_utils.augment_symmetric(features, labels, random_str)
 
     def set_project_settings(self, project: Project, behavior: str | None = None) -> None:
-        """Assign project settings to the classifier.
+        """Assign a copy of the project settings to the classifier.
+
+        It is a deep copy, because the project changes its settings in place: the
+        classifier has to keep the ones it is trained with.
 
         Args:
             project: Project to copy classifier-relevant settings from.
@@ -209,7 +213,9 @@ class Classifier(BaseClassifier):
         if effective_behavior is None:
             self._project_settings = project.get_project_defaults()
         else:
-            self._project_settings = project.settings_manager.get_behavior(effective_behavior)
+            self._project_settings = copy.deepcopy(
+                project.settings_manager.get_behavior(effective_behavior)
+            )
 
     def train(self, data: dict, random_seed: int | None = None) -> None:
         """Train the classifier.

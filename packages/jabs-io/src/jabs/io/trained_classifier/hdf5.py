@@ -32,10 +32,14 @@ release that computes the same features can use the file, and decides whether th
 survived the trip by replaying ``check``.
 """
 
+import errno
 import logging
+import os
+import shutil
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -136,14 +140,22 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
     """Save a trained classifier.
 
     The file is written beside ``path`` and moved into place once complete, so a
-    failed write leaves an existing file as it was.
+    failed write leaves an existing file as it was. Replacing a file keeps its
+    permissions, and a symbolic link keeps pointing to the file that is replaced.
 
     Args:
         path: File to write.
         data: The classifier to store.
+
+    Raises:
+        PermissionError: If ``path`` is an existing file that is not writable.
+        OSError: If the file cannot be written.
     """
-    path = Path(path)
-    partial = path.with_name(f".{path.name}.partial")
+    path = Path(path).resolve()
+    if path.exists() and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    # unique, so that overlapping writes to the same path don't share a temporary file
+    partial = path.with_name(f".{uuid.uuid4().hex}.partial")
     try:
         with h5py.File(partial, "w") as out_h5:
             out_h5.attrs["file_type"] = FILE_TYPE
@@ -167,6 +179,8 @@ def write_trained_classifier(path: Path, data: TrainedClassifierData) -> None:
             out_h5.create_group("training").attrs.update(
                 {name: value for name, value in asdict(data.training).items() if value is not None}
             )
+        if path.exists():
+            shutil.copymode(path, partial)
         partial.replace(path)
         logger.debug("Wrote trained classifier %s", path)
     finally:
@@ -216,6 +230,8 @@ def read_classifier_info(path: Path) -> TrainedClassifierInfo:
 
 def _read_info(in_h5: h5py.File) -> dict[str, Any]:
     """Return the fields of :class:`TrainedClassifierInfo` from an open file."""
+    # a later release may record more, without a new format version
+    known = {field.name for field in fields(TrainingSummary)}
     return {
         "classifier_mode": ClassifierMode(in_h5.attrs["classifier_mode"]),
         "classifier_type": in_h5.attrs["classifier_type"],
@@ -228,6 +244,7 @@ def _read_info(in_h5: h5py.File) -> dict[str, Any]:
             **{
                 name: value.tolist() if isinstance(value, np.generic | np.ndarray) else value
                 for name, value in in_h5["training"].attrs.items()
+                if name in known
             }
         ),
     }

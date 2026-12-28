@@ -122,8 +122,10 @@ def check_rebuilt_classifier(
         output = _check_output(classifier, data.check_features, data.feature_names)
     except Exception as e:
         raise ClassifierRebuildError(f"{_failure(data, path)}: {e}") from e
-    if output.shape != data.check_probabilities.shape or not np.allclose(
-        output, data.check_probabilities, rtol=0, atol=_CHECK_TOLERANCE
+    if (
+        len(output) == 0  # nothing to compare, so the model was not checked
+        or output.shape != data.check_probabilities.shape
+        or not np.allclose(output, data.check_probabilities, rtol=0, atol=_CHECK_TOLERANCE)
     ):
         raise ClassifierRebuildError(
             f"{_failure(data, path)}: its predictions differ from the original's."

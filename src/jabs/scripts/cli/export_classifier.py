@@ -6,6 +6,7 @@ from pathlib import Path
 import click
 import h5py
 
+from jabs.io.trained_classifier import read_classifier_info
 from jabs.scripts.classify import load_classifier_file
 
 logger = logging.getLogger(__name__)
@@ -32,6 +33,10 @@ def export_classifier_command(classifier: Path, outfile: Path | None) -> None:
     Run this where the pickle still loads: with the library versions that wrote it.
     """
     if h5py.is_hdf5(classifier):
+        try:
+            read_classifier_info(classifier)
+        except (KeyError, OSError, ValueError) as e:
+            raise click.ClickException(f"Unable to convert {classifier}: {e}") from e
         raise click.ClickException(
             f"{classifier} is not a pickle. Classifiers saved by this JABS release are "
             "already portable; copy the file instead."

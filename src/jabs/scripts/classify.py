@@ -86,7 +86,8 @@ def load_classifier_file(
         Exception: Other exceptions raised by joblib/pickle during deserialization
             (e.g. corrupt file).
     """
-    if not allow_pickle or h5py.is_hdf5(path):
+    # a missing file or a directory is not HDF5 either, but should be reported as such
+    if not allow_pickle or not Path(path).is_file() or h5py.is_hdf5(path):
         multiclass = read_classifier_info(path).classifier_mode == ClassifierMode.MULTICLASS
         classifier_class = MultiClassClassifier if multiclass else Classifier
         return classifier_class.from_file(path, allow_pickle=allow_pickle, n_jobs=n_jobs)
