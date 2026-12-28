@@ -588,13 +588,46 @@ def _resolve_video_cache_params_batch(
 
 
 def _to_track_array(data: PerFrameCacheData) -> _TrackArray:
-    """Stack cached per-frame features into a float32 matrix, with 0 for missing values."""
+    """Stack cached per-frame features into a float32 matrix, with 0 for missing values.
+
+    A finite value beyond float32's range is clipped to the largest float32, as it is for
+    classifiers (see ``classifier_utils.clean_features``).
+    """
     columns = list(data.features)
     X_track = np.empty((len(data.frame_valid), len(columns)), dtype=np.float32)
     for j, values in enumerate(data.features.values()):
-        X_track[:, j] = values
+        with np.errstate(over="ignore"):
+            X_track[:, j] = values
+        overflowed = np.isinf(X_track[:, j]) & np.isfinite(values)
+        X_track[overflowed, j] = np.copysign(np.finfo(np.float32).max, values[overflowed])
     np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     return X_track, np.asarray(data.frame_valid) > 0, columns
+
+
+def align_track_columns(
+    X_track: npt.NDArray[np.float32], columns: list[str], target_columns: list[str]
+) -> npt.NDArray[np.float32]:
+    """Arrange a track's feature columns to match another track's.
+
+    Tracks can have different columns, e.g. when only some videos have corners.
+
+    Args:
+        X_track: Feature matrix of shape ``(n_frames, len(columns))``.
+        columns: Names of its columns.
+        target_columns: Names of the columns to return, in order.
+
+    Returns:
+        A matrix of shape ``(n_frames, len(target_columns))``, with 0 for a column the
+        track does not have. It is ``X_track`` itself if the columns already match.
+    """
+    if columns == target_columns:
+        return X_track
+    col_to_idx = {c: i for i, c in enumerate(columns)}
+    aligned = np.zeros((X_track.shape[0], len(target_columns)), dtype=np.float32)
+    for j, c_name in enumerate(target_columns):
+        if c_name in col_to_idx:
+            aligned[:, j] = X_track[:, col_to_idx[c_name]]
+    return aligned
 
 
 def _load_track_per_frame_array_with_status(
@@ -896,13 +929,7 @@ def _consume_loaded_track(
     X_track, valid_mask, feat_cols = loaded
     if base_feature_names is None:
         base_feature_names = feat_cols
-    elif feat_cols != base_feature_names:
-        col_to_idx = {c: i for i, c in enumerate(feat_cols)}
-        aligned = np.zeros((X_track.shape[0], len(base_feature_names)), dtype=np.float32)
-        for j, c_name in enumerate(base_feature_names):
-            if c_name in col_to_idx:
-                aligned[:, j] = X_track[:, col_to_idx[c_name]]
-        X_track = aligned
+    X_track = align_track_columns(X_track, feat_cols, base_feature_names)
 
     n_frames_track = X_track.shape[0]
     for r_idx in rec_indices:

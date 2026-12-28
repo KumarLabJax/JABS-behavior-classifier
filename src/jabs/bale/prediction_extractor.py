@@ -505,6 +505,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
     from sklearn.ensemble import ExtraTreesClassifier
 
     from .bout_extractor import (
+        align_track_columns,
         collect_labeled_bout_records,
         expected_cache_params_for_video,
         load_track_per_frame_array,
@@ -538,6 +539,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
     X_train_list: list[np.ndarray] = []
     y_train_list: list[str] = []
     loaded_tracks: dict[tuple[str, int], np.ndarray] = {}
+    base_columns: list[str] | None = None
 
     video_cache_params: dict[str, tuple[str | None, float | None, int | None, bool]] = {}
     for (vid, ident), b_list in list(by_track.items())[:40]:
@@ -557,7 +559,10 @@ def _synthesize_unlabeled_predictions_from_tracks(
         )
         if loaded is None:
             continue
-        X_tr, _, _ = loaded
+        X_tr, _, columns = loaded
+        if base_columns is None:
+            base_columns = columns
+        X_tr = align_track_columns(X_tr, columns, base_columns)
         loaded_tracks[(vid, ident)] = X_tr
         n_f = X_tr.shape[0]
         for b in b_list:

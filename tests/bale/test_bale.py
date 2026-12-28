@@ -5214,6 +5214,52 @@ def test_prediction_synthesis_leaves_out_disabled_landmarks(tmp_path: Path) -> N
     assert records
 
 
+def test_prediction_synthesis_aligns_tracks_with_different_columns(tmp_path: Path) -> None:
+    """Corners seen in only some videos don't break synthesis when their setting is on."""
+    from jabs.bale.prediction_extractor import _synthesize_unlabeled_predictions_from_tracks
+
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": True}}
+    per_frame = proj_dir / "jabs" / "features" / "cage_00" / "0" / "per_frame.parquet"
+    with_corners = pd.read_parquet(per_frame).assign(
+        **{"corner_distances distance to corner": np.ones(600, dtype=np.float32)}
+    )
+    _write_synthetic_parquet_cache(per_frame.parent, with_corners)
+
+    records, _, _ = _synthesize_unlabeled_predictions_from_tracks(
+        project, behavior="Grooming", is_multiclass=False, annotated_spans={}
+    )
+
+    assert records
+
+
+def test_align_track_columns_matches_by_name() -> None:
+    """Columns move to their place by name; absent ones are 0 and extra ones are dropped."""
+    track = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32)
+
+    aligned = be.align_track_columns(track, ["a", "b", "c"], ["c", "missing", "a"])
+
+    np.testing.assert_array_equal(aligned, [[3, 0, 1], [6, 0, 4]])
+    assert be.align_track_columns(track, ["a", "b", "c"], ["a", "b", "c"]) is track
+
+
+def test_track_values_beyond_float32_are_clipped() -> None:
+    """A finite value too large for float32 becomes the largest one; missing and infinite are 0."""
+    from jabs.core.types import PerFrameCacheData
+
+    largest = np.finfo(np.float32).max
+    data = PerFrameCacheData(
+        frame_valid=np.ones(5, dtype=np.uint8),
+        features={"mod x": np.array([1e39, -1e39, np.nan, np.inf, 1.5])},
+    )
+
+    matrix, _, _ = be._to_track_array(data)
+
+    np.testing.assert_array_equal(
+        matrix[:, 0], np.array([largest, -largest, 0, 0, 1.5], dtype=np.float32)
+    )
+
+
 @pytest.mark.parametrize(
     ("mode", "behavior_social", "defaults_social", "expected"),
     [
