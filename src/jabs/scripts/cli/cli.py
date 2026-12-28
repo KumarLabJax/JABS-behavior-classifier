@@ -351,7 +351,9 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
     type=int,
     default=0,
     show_default=True,
-    help="Number of cross-validation splits (0 for all splits).",
+    help="Number of cross-validation splits (0 for all splits). A value below the number "
+    "of valid splits holds out a randomly chosen subset of the groups, drawn afresh on "
+    "each run.",
 )
 @click.option(
     "--behavior",
