@@ -1,6 +1,7 @@
 import enum
 import logging
 import shutil
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,10 +31,17 @@ def _report_progress(message: str) -> None:
     so a ``logger.info`` line is dropped before it reaches the user while the
     warnings and errors this module logs for failures still get through.
 
+    Characters stdout can't encode (a video name, on a non-UTF-8 stdout) are
+    escaped, because an exception here would end the merge partway through.
+
     Args:
         message: The line to show, without a trailing newline.
     """
-    print(message)
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding
+        print(message.encode(encoding, errors="backslashreplace").decode(encoding))
 
 
 def unique_behaviors(project1: "Project", project2: "Project") -> tuple[set[str], set[str]]:
