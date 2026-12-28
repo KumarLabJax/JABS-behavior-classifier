@@ -945,19 +945,23 @@ JABS finds a pose file by its name, so name the output after the video: `mice.mp
 
 | Option | Default | Description |
 |---|---|---|
-| `--video PATH` | - | The tracked video. Its frame count, frame rate, and frame size are recorded in the pose file. Recommended. |
+| `--video PATH` | - | The tracked video. Its frame count, frame rate, and frame size are recorded in the pose file. Without it, the details recorded in the SLEAP file are used, if it has them. Recommended. |
 | `--num-animals INT` | - | Number of animals in the video. Needed when the file has more than one track, unless `--track-map` is given. |
 | `--keypoints NAME_OR_PATH` | detected | `jabs`, `mice_hc`, `mice_hc_clip`, or a JSON file that maps JABS keypoints to SLEAP nodes. |
 | `--track-map PATH` | - | JSON file that says which SLEAP tracks are each animal. |
-| `--fps FLOAT` | from `--video` | Frame rate. |
-| `--num-frames INT` | from `--video` | Number of video frames. |
+| `--fps FLOAT` | from `--video` or the SLEAP file | Frame rate. |
+| `--num-frames INT` | from `--video` or the SLEAP file | Number of video frames. |
 | `--cm-per-pixel FLOAT` | - | Scale of the video. |
 | `--overwrite` | off | Replace an existing output file. |
+
+`--video` must be the video SLEAP tracked: a video of another size is refused, because the keypoints
+would not fit it. If SLEAP tracked a crop of a video, keypoints are moved to their place in the whole
+video.
 
 ### Keypoints
 
 JABS uses 12 mouse keypoints. Nodes are matched by name, never by position. Skeletons that use the
-JABS names, the SLEAP `mice_hc` skeleton, and the `mice_hc` example clip are detected. For any other skeleton, write a JSON file:
+JABS names, even if they lack some of them, the SLEAP `mice_hc` skeleton, and the `mice_hc` example clip are detected. For any other skeleton, write a JSON file:
 
 ```json
 {"NOSE": "snout", "LEFT_EAR": "ear_l", "RIGHT_EAR": "ear_r", "BASE_TAIL": "tail_base"}
@@ -979,6 +983,7 @@ a track map:
 ```
 
 Tracks that are not listed are dropped and reported. The tracks of one animal must not overlap in time.
+If there are fewer tracks than `--num-animals`, the file is converted with a warning.
 
 ### Example
 

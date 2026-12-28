@@ -1,8 +1,10 @@
 """Convert SLEAP tracking to a JABS pose file."""
 
+import logging
 from pathlib import Path
 
 import click
+import cv2
 
 from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.core.utils import is_unified_pose_file
@@ -17,6 +19,8 @@ from jabs.io.external.sleap import (
 from jabs.video_reader import VideoReader
 
 from .optional_extras import missing_extra_error
+
+logger = logging.getLogger(__name__)
 
 
 @click.command(name="convert-from-sleap")
@@ -48,12 +52,12 @@ from .optional_extras import missing_extra_error
 @click.option(
     "--fps",
     type=click.FloatRange(min=0, min_open=True),
-    help="Frame rate. Defaults to the one of --video.",
+    help="Frame rate. Defaults to the one of --video, or else of the SLEAP file.",
 )
 @click.option(
     "--num-frames",
     type=click.IntRange(min=1),
-    help="Number of video frames. Defaults to the one of --video.",
+    help="Number of video frames. Defaults to the one of --video, or else of the SLEAP file.",
 )
 @click.option(
     "--cm-per-pixel",
@@ -92,7 +96,8 @@ def convert_from_sleap_command(
         try:
             with VideoReader(video_path) as video:
                 num_frames = num_frames or video.num_frames
-                fps = fps or video.fps
+                # not video.fps, which is rounded to a whole number
+                fps = fps or video.stream.get(cv2.CAP_PROP_FPS)
                 frame_size = video.dimensions
         except (OSError, ValueError) as e:
             raise click.ClickException(f"cannot read {video_path}: {e}") from e
@@ -113,6 +118,8 @@ def convert_from_sleap_command(
         raise missing_extra_error(e) from e
     except SleapConversionError as e:
         raise click.ClickException(str(e)) from e
+    except OSError as e:
+        raise click.ClickException(f"cannot write {output_path}: {e}") from e
 
     _echo_report(report, output_path)
 

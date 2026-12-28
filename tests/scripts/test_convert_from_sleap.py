@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest import mock
 
 import cv2
+import h5py
 import numpy as np
 import pytest
 from click.testing import CliRunner
@@ -14,6 +15,7 @@ sleap_io = pytest.importorskip("sleap_io")
 from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.core.pose_skeleton import NVSN_CONNECTED_SEGMENTS
 from jabs.feature_extraction.features import IdentityFeatures
+from jabs.io.internal.pose_file import read_component, read_manifest
 from jabs.pose_estimation import Pose
 from jabs.scripts.cli.cli import cli
 
@@ -59,6 +61,7 @@ def video(tmp_path: Path) -> Path:
 
 
 def _run(*args: object) -> tuple[int, str]:
+    """Run the command and return its exit code and output."""
     result = CliRunner().invoke(cli, ["convert-from-sleap", *(str(a) for a in args)])
     return result.exit_code, result.output
 
@@ -110,6 +113,99 @@ def test_output_name_and_overwrite(slp: Path, tmp_path: Path) -> None:
 
     code, output = _run(slp, out, "--num-animals", 3, "--overwrite")
     assert code == 0, output
+
+
+def _label_video(video: "sleap_io.Video") -> "sleap_io.Labels":
+    """Labels of one untracked mouse on three frames of an open video."""
+    skeleton = sleap_io.Skeleton(nodes=[sleap_io.Node(n) for n in NODES], name="Skeleton-0")
+    frames = [
+        sleap_io.LabeledFrame(
+            video=video,
+            frame_idx=f,
+            instances=[sleap_io.Instance.from_numpy(SHAPE + 100, skeleton=skeleton)],
+        )
+        for f in (0, 10, 20)
+    ]
+    return sleap_io.Labels(frames, videos=[video], skeletons=[skeleton])
+
+
+@pytest.mark.parametrize("cropped", [False, True], ids=["whole", "cropped"])
+@pytest.mark.parametrize("embedded", [False, True], ids=["linked", "embedded"])
+def test_embedded_and_cropped_video(
+    video: Path, tmp_path: Path, embedded: bool, cropped: bool
+) -> None:
+    """The pose describes the whole source video, whatever SLEAP was shown of it."""
+    source = sleap_io.load_video(str(video))
+    labels = _label_video(source.crop((20, 10, 300, 230)) if cropped else source)
+    slp = tmp_path / ("mice.pkg.slp" if embedded else "mice.slp")
+    sleap_io.save_slp(labels, str(slp), embed=embedded)
+    out = tmp_path / "mice_pose.h5"
+
+    code, output = _run(slp, out)
+
+    assert code == 0, output
+    assert "Warning" not in output
+    manifest = read_manifest(out)["video"]
+    assert (manifest["frame_count"], manifest["fps"]) == (FRAMES + 2, 40)
+    assert (manifest["width"], manifest["height"]) == (320, 240)
+    assert manifest["filename"] == "mice.mp4"
+    nose = read_component(out, "jabs.pose.points")[10, 0, 0]
+    np.testing.assert_allclose(nose, SHAPE[0] + 100 + ((20, 10) if cropped else (0, 0)))
+
+
+def test_embedded_video_without_its_source(video: Path, tmp_path: Path) -> None:
+    """The number of embedded images is not taken for the length of the video."""
+    slp = tmp_path / "mice.pkg.slp"
+    sleap_io.save_slp(_label_video(sleap_io.load_video(str(video))), str(slp), embed=True)
+    with h5py.File(slp, "r+") as f:
+        del f["video0/source_video"]
+    out = tmp_path / "mice_pose.h5"
+
+    code, output = _run(slp, out)
+
+    assert code == 0, output
+    assert "frame count is unknown" in output
+    manifest = read_manifest(out)["video"]
+    assert (manifest["frame_count"], manifest["width"], manifest["height"]) == (21, 320, 240)
+    assert manifest.get("filename") is None
+
+
+def test_fractional_frame_rate(slp: Path, tmp_path: Path) -> None:
+    """The video's frame rate is not rounded."""
+    path = tmp_path / "slow.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 12.5, (320, 240))
+    for _ in range(FRAMES):
+        writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+    writer.release()
+    out = tmp_path / "mice_pose.h5"
+
+    code, output = _run(slp, out, "--video", path, "--num-animals", 3)
+
+    assert code == 0, output
+    assert read_manifest(out)["video"]["fps"] == 12.5
+
+
+def test_output_that_cannot_be_written(slp: Path, tmp_path: Path) -> None:
+    """A folder that does not exist is an error message, not a traceback."""
+    out = tmp_path / "missing" / "mice_pose.h5"
+
+    result = CliRunner().invoke(
+        cli, ["convert-from-sleap", str(slp), str(out), "--num-animals", "3"]
+    )
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert str(out) in result.output
+
+
+@pytest.mark.parametrize("option", ["--fps", "--cm-per-pixel"])
+@pytest.mark.parametrize("value", ["nan", "inf"])
+def test_unusable_number(slp: Path, tmp_path: Path, option: str, value: str) -> None:
+    """Values click accepts as numbers but the pose file cannot hold are refused."""
+    code, output = _run(slp, tmp_path / "mice_pose.h5", "--num-animals", 3, option, value)
+
+    assert code == 1
+    assert "finite and positive" in output
 
 
 def test_missing_extra(slp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

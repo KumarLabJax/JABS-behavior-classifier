@@ -11,6 +11,7 @@ with more tracks than animals, is refused with a message that says what to suppl
 
 import json
 import logging
+import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
@@ -107,6 +108,48 @@ class _Tracking:
     frames: tuple[dict[int, "sleap_io.Instance"], ...]
 
 
+@dataclass(frozen=True)
+class _Frame:
+    """The instances of one video frame.
+
+    Attributes:
+        index: Frame number, counting from 0.
+        user: Instances labeled by a person.
+        predicted: Instances SLEAP predicted.
+    """
+
+    index: int
+    user: tuple["sleap_io.Instance", ...]
+    predicted: tuple["sleap_io.Instance", ...]
+
+
+@dataclass(frozen=True)
+class _Recording:
+    """The whole video that was tracked, as far as the SLEAP file describes it.
+
+    SLEAP may have been given only part of it: some frames, embedded in the SLEAP
+    file, or a crop. This describes the video those came from.
+
+    Attributes:
+        path: Path of the video on the machine SLEAP ran on.
+        frame_count: Number of frames.
+        frame_size: Width and height in pixels.
+        fps: Frame rate.
+        origin: Position in the video of the point SLEAP calls (0, 0).
+    """
+
+    path: str | None
+    frame_count: int | None
+    frame_size: tuple[int, int] | None
+    fps: float | None
+    origin: tuple[int, int]
+
+    @property
+    def filename(self) -> str | None:
+        """The video's file name, without the folder it was in."""
+        return None if self.path is None else re.split(r"[\\/]", self.path)[-1]
+
+
 def convert_sleap(
     sleap_path: Path,
     output_path: Path,
@@ -126,16 +169,18 @@ def convert_sleap(
         output_path: The pose file to write. An existing file is replaced.
         keypoints: SLEAP node name for each JABS keypoint name. Keypoints left out
             are written as missing. When None, a mapping in ``KEYPOINT_PRESETS``
-            whose nodes are all in the skeleton is used.
+            whose nodes are all in the skeleton is used. The ``jabs`` preset, whose
+            nodes are the JABS names, also fits a skeleton that lacks some of them.
         num_animals: Number of animals in the video. Needed when there is more than
             one track and no track map.
         track_map: Track names for each animal name, for tracking that has more
             tracks than animals. Tracks not named are dropped.
         frame_count: Number of video frames. When None, the count the SLEAP file
             records, else the last labeled frame.
-        fps: Frame rate of the video, if known.
+        fps: Frame rate of the video. When None, the rate the SLEAP file records.
         cm_per_pixel: Scale of the video, if known.
-        frame_size: Video width and height in pixels, if known.
+        frame_size: Video width and height in pixels. When None, the size the SLEAP
+            file records. It must not differ from that size.
 
     Returns:
         What was written and what was left out.
@@ -143,20 +188,39 @@ def convert_sleap(
     Raises:
         MissingOptionalDependencyError: If sleap-io is not installed.
         SleapConversionError: If the file or the options cannot be used.
+        OSError: If the pose file cannot be written.
     """
+    for value, what in ((fps, "frame rate"), (cm_per_pixel, "scale")):
+        if value is not None and not _is_positive(value):
+            raise SleapConversionError(f"the {what} must be finite and positive, not {value}")
     labels = _load(sleap_path)
     warnings: list[str] = []
-    video, labeled_frames = _single_video(labels)
+    recording, labeled_frames = _single_video(labels)
     nodes = _single_skeleton(labeled_frames)
     mapping = _resolve_keypoints(keypoints, nodes)
-    tracking = _collect_tracks(labeled_frames)
+    tracking = _collect_tracks(_merge_frames(labeled_frames))
     groups, animal_names, dropped = _resolve_identities(tracking, num_animals, track_map)
+    if num_animals is not None and len(groups) < num_animals:
+        warnings.append(
+            f"there {'is' if len(groups) == 1 else 'are'} only {len(groups)} "
+            f"track{'' if len(groups) == 1 else 's'} for {num_animals} animals"
+        )
 
-    recorded_count, recorded_size = _recorded_shape(video)
-    frame_size = frame_size or recorded_size
+    if frame_size is None:
+        frame_size = recording.frame_size
+    elif recording.frame_size is not None and frame_size != recording.frame_size:
+        raise SleapConversionError(
+            f"the video is {frame_size[0]}x{frame_size[1]} pixels but the one SLEAP tracked is "
+            f"{recording.frame_size[0]}x{recording.frame_size[1]}, so the keypoints do not fit it. "
+            "Use the video that was tracked."
+        )
     last_frame = max(max(frames) for frames in tracking.frames)
     if frame_count is None:
-        frame_count = recorded_count
+        frame_count = recording.frame_count
+    elif recording.frame_count is not None and frame_count != recording.frame_count:
+        warnings.append(
+            f"the SLEAP file says the video has {recording.frame_count} frames; using {frame_count}"
+        )
     if frame_count is None:
         frame_count = last_frame + 1
         warnings.append(
@@ -169,9 +233,13 @@ def convert_sleap(
             f"{last_frame} (counting from 0)"
         )
     if fps is None:
+        fps = recording.fps
+    if fps is None:
         warnings.append("the frame rate is unknown; JABS will assume 30 frames per second")
 
-    points, confidence = _pose_arrays(tracking, groups, mapping, nodes, frame_count)
+    points, confidence = _pose_arrays(
+        tracking, groups, mapping, nodes, frame_count, recording.origin
+    )
     missing = tuple(name for name in _KEYPOINTS if name not in mapping)
     unused = tuple(node for node in nodes if node not in mapping.values())
     pose_file = _build_pose_file(
@@ -184,7 +252,7 @@ def convert_sleap(
             fps=fps,
             cm_per_pixel=cm_per_pixel,
             cm_per_pixel_source=None if cm_per_pixel is None else "manually_set",
-            filename=_video_name(video),
+            filename=recording.filename,
         ),
         animal_names=animal_names,
         provenance=_provenance(
@@ -227,47 +295,70 @@ def _load(path: Path) -> "sleap_io.Labels":
         raise SleapConversionError(f"cannot read {path.name} as a SLEAP file: {e}") from e
 
 
+def _is_positive(value: float) -> bool:
+    """Return whether a rate or scale is one a pose file can hold."""
+    return math.isfinite(value) and value > 0
+
+
 def _single_video(
     labels: "sleap_io.Labels",
-) -> tuple["sleap_io.Video", list["sleap_io.LabeledFrame"]]:
-    """Return the one video with instances, and its labeled frames."""
+) -> tuple[_Recording, list["sleap_io.LabeledFrame"]]:
+    """Return the one video with instances, and its labeled frames.
+
+    A file can list the same video more than once. Entries are the same video when they
+    have the same path and the same crop, since keypoints are relative to the crop.
+    """
     labeled = [frame for frame in labels if len(frame.instances) > 0]
     if not labeled:
         raise SleapConversionError("the SLEAP file has no instances")
-    videos = {id(frame.video): frame.video for frame in labeled}
+    videos: dict[tuple[object, ...], _Recording] = {}
+    for video in {id(frame.video): frame.video for frame in labeled}.values():
+        recording = _recording(video)
+        same = id(video) if recording.path is None else recording.path
+        videos.setdefault((same, recording.origin), recording)
     if len(videos) > 1:
-        names = ", ".join(sorted(str(_video_name(video)) for video in videos.values()))
+        names = ", ".join(sorted(str(video.filename) for video in videos.values()))
         raise SleapConversionError(
             f"the SLEAP file has tracking for {len(videos)} videos ({names}); a pose file "
             "describes one. Export each video to its own .slp file first."
         )
-    return labeled[0].video, labeled
+    return next(iter(videos.values())), labeled
 
 
 def _single_skeleton(frames: Sequence["sleap_io.LabeledFrame"]) -> list[str]:
-    """Return the node names of the one skeleton the instances use."""
+    """Return the node names of the one skeleton the instances use.
+
+    Skeletons with the same nodes in the same order are the same.
+    """
     skeletons = {
         id(instance.skeleton): instance.skeleton
         for frame in frames
         for instance in frame.instances
     }
-    if len(skeletons) > 1:
+    nodes = {tuple(skeleton.node_names) for skeleton in skeletons.values()}
+    if len(nodes) > 1:
         raise SleapConversionError("the instances use more than one skeleton")
-    return list(next(iter(skeletons.values())).node_names)
+    return list(nodes.pop())
 
 
 def _resolve_keypoints(
     keypoints: Mapping[str, str] | None, nodes: Sequence[str]
 ) -> dict[str, str]:
     """Return a checked mapping from JABS keypoint name to SLEAP node name."""
+    # with JABS names there is nothing to map, so a name that is absent is just missing
+    jabs_names = {name: name for name in _KEYPOINTS if name in nodes}
     if keypoints is None:
         for preset in KEYPOINT_PRESETS.values():
             if set(preset.values()) <= set(nodes):
                 return dict(preset)
+        if len(_body_keypoints(jabs_names)) >= _MIN_BODY_KEYPOINTS:
+            return jabs_names
         raise SleapConversionError(
             f"no built-in keypoint mapping fits this skeleton. Supply one from JABS keypoints "
             f"({', '.join(_KEYPOINTS)}) to its nodes ({', '.join(nodes)})."
         )
+    if keypoints == KEYPOINT_PRESETS["jabs"]:
+        keypoints = jabs_names
     unknown = sorted(set(keypoints) - set(_KEYPOINTS))
     if unknown:
         raise SleapConversionError(
@@ -282,7 +373,7 @@ def _resolve_keypoints(
     repeated = sorted(node for node, n in Counter(keypoints.values()).items() if n > 1)
     if repeated:
         raise SleapConversionError(f"mapped to more than one keypoint: {', '.join(repeated)}")
-    body = [name for name in keypoints if name not in TAIL_KEYPOINTS]
+    body = _body_keypoints(keypoints)
     if len(body) < _MIN_BODY_KEYPOINTS:
         raise SleapConversionError(
             f"only {len(body)} keypoints are mapped besides {' and '.join(TAIL_KEYPOINTS)}; JABS "
@@ -291,30 +382,55 @@ def _resolve_keypoints(
     return dict(keypoints)
 
 
-def _collect_tracks(frames: Sequence["sleap_io.LabeledFrame"]) -> _Tracking:
+def _body_keypoints(keypoints: Mapping[str, str]) -> list[str]:
+    """Return the mapped keypoints that count toward the minimum JABS needs."""
+    return [name for name in keypoints if name not in TAIL_KEYPOINTS]
+
+
+def _merge_frames(frames: Sequence["sleap_io.LabeledFrame"]) -> list[_Frame]:
+    """Return one entry per video frame, in order.
+
+    A file can hold several records of a frame, e.g. predictions and corrections that
+    were merged into it.
+    """
+    records: dict[int, list[sleap_io.LabeledFrame]] = {}
+    for frame in frames:
+        records.setdefault(int(frame.frame_idx), []).append(frame)
+    return [
+        _Frame(
+            index=index,
+            user=tuple(i for record in records[index] for i in record.user_instances),
+            predicted=tuple(i for record in records[index] for i in record.predicted_instances),
+        )
+        for index in sorted(records)
+    ]
+
+
+def _collect_tracks(frames: Sequence[_Frame]) -> _Tracking:
     """Group instances by track.
 
     A user-labeled instance replaces a predicted one of the same track, as in SLEAP.
     Untracked instances are accepted only when no frame has more than one instance,
     where they can only be one animal.
     """
-    if all(instance.track is None for frame in frames for instance in frame.instances):
+    if all(i.track is None for frame in frames for i in (*frame.user, *frame.predicted)):
         single: dict[int, sleap_io.Instance] = {}
         for frame in frames:
-            instances = frame.user_instances or frame.predicted_instances
-            if len(instances) > 1:
+            # one of each kind is a prediction and its correction
+            count = max(len(frame.user), len(frame.predicted))
+            if count > 1:
                 raise SleapConversionError(
-                    f"frame {frame.frame_idx} has {len(instances)} instances and none has a "
-                    "track. Run tracking in SLEAP first."
+                    f"frame {frame.index} has {count} instances and none has a track. Run "
+                    "tracking in SLEAP first."
                 )
-            single[frame.frame_idx] = instances[0]
+            single[frame.index] = (*frame.user, *frame.predicted)[0]
         return _Tracking(("untracked",), (single,))
 
     names: dict[int, str] = {}
     by_track: dict[int, dict[int, sleap_io.Instance]] = {}
     untracked = 0
     for frame in frames:
-        for instances in (frame.user_instances, frame.predicted_instances):
+        for instances in (frame.user, frame.predicted):
             seen: set[int] = set()
             for instance in instances:
                 if instance.track is None:
@@ -323,11 +439,11 @@ def _collect_tracks(frames: Sequence["sleap_io.LabeledFrame"]) -> _Tracking:
                 key = id(instance.track)
                 if key in seen:
                     raise SleapConversionError(
-                        f"frame {frame.frame_idx} has track {instance.track.name!r} twice"
+                        f"frame {frame.index} has track {instance.track.name!r} twice"
                     )
                 seen.add(key)
                 names[key] = str(instance.track.name)
-                by_track.setdefault(key, {}).setdefault(frame.frame_idx, instance)
+                by_track.setdefault(key, {}).setdefault(frame.index, instance)
     if untracked:
         raise SleapConversionError(
             f"{untracked} instances have no track. Assign or delete them in SLEAP first."
@@ -425,9 +541,11 @@ def _pose_arrays(
     mapping: Mapping[str, str],
     nodes: Sequence[str],
     frame_count: int,
+    origin: tuple[int, int],
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """Return points ``(frame, slot, 12, xy)`` and confidence ``(frame, slot, 12)``.
 
+    ``origin`` is added to every point (see :class:`_Recording`).
     A keypoint without a coordinate or with a score of 0 is NaN with confidence 0.
     Labels made by a person have no score and get confidence 1.
     """
@@ -439,7 +557,7 @@ def _pose_arrays(
     for slot, group in enumerate(groups):
         for track in group:
             for frame, instance in tracking.frames[track].items():
-                xy = instance.numpy()[sources]
+                xy = instance.numpy()[sources] + origin
                 # only a predicted instance's points carry a score
                 fields = instance.points.dtype.names or ()
                 scores = (
@@ -556,21 +674,34 @@ def _provenance(
     )
 
 
-def _recorded_shape(video: "sleap_io.Video") -> tuple[int | None, tuple[int, int] | None]:
-    """Return the frame count and (width, height) the SLEAP file records, if any."""
-    shape = video.shape or video.backend_metadata.get("shape")
-    if not shape or any(length is None for length in shape[:3]):
-        return None, None
-    frames, height, width = (int(length) for length in shape[:3])
-    return frames, (width, height)
+def _recording(video: "sleap_io.Video") -> _Recording:
+    """Describe the whole video that ``video`` is, or is a part of.
 
+    Embedded images are only the labeled frames, but keep their frame numbers in the
+    video they came from, and a crop keeps its position. Both refer to their source.
+    """
+    fps = video.fps
+    origin: tuple[int, int] | None = None
+    while True:
+        embedded = bool(video.backend_metadata.get("has_embedded_images"))
+        if origin is None and video.is_cropped:
+            # already relative to the whole video, even for a crop of a crop
+            origin = (int(video.crop_rect[0]), int(video.crop_rect[1]))
+        if video.source_video is None or not (embedded or video.is_cropped):
+            break
+        video = video.source_video
 
-def _video_name(video: "sleap_io.Video") -> str | None:
-    """Return the video's file name; SLEAP keeps the path of the machine it ran on."""
-    filename = video.filename
-    if not isinstance(filename, str):
-        return None
-    return re.split(r"[\\/]", filename)[-1]
+    shape = video.backend_metadata.get("source_shape") if video.is_cropped else video.shape
+    frame_count, height, width = (int(n) if n else None for n in (*(shape or ()), 0, 0, 0)[:3])
+    fps = video.fps or fps
+    return _Recording(
+        # SLEAP keeps the path of the machine it ran on; a list of images has no one path
+        path=video.filename if isinstance(video.filename, str) and not embedded else None,
+        frame_count=None if embedded else frame_count,
+        frame_size=(width, height) if width and height else None,
+        fps=float(fps) if fps and _is_positive(fps) else None,
+        origin=origin or (0, 0),
+    )
 
 
 def _package_version(package: str) -> str:
@@ -621,10 +752,20 @@ def load_track_map(path: Path) -> dict[str, list[str]]:
     return data
 
 
+def _object_without_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a JSON object, refusing a repeated name instead of keeping only its last value."""
+    repeated = [name for name, n in Counter(name for name, _ in pairs).items() if n > 1]
+    if repeated:
+        raise ValueError(f"{repeated[0]!r} is repeated")
+    return dict(pairs)
+
+
 def _read_json_object(path: Path, what: str) -> dict[str, Any]:
     """Read a JSON object, reporting any problem as a conversion error."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(
+            path.read_text(encoding="utf-8"), object_pairs_hook=_object_without_repeats
+        )
     except (OSError, ValueError) as e:
         raise SleapConversionError(f"cannot read {what} {path}: {e}") from e
     if not isinstance(data, dict):

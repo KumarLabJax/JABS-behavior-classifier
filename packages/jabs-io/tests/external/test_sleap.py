@@ -59,12 +59,14 @@ def _labels(
 
 
 def _save(labels: "sleap_io.Labels", tmp_path: Path) -> Path:
+    """Write labels to a ``.slp`` file and return its path."""
     path = tmp_path / "mice.slp"
     sleap_io.save_slp(labels, str(path))
     return path
 
 
 def _points(path: Path) -> npt.NDArray[np.float32]:
+    """Return the points of a pose file."""
     return read_component(path, "jabs.pose.points")
 
 
@@ -278,6 +280,171 @@ def test_untracked_animals_are_refused(tmp_path: Path, cleared: int, message: st
         convert_sleap(_save(labels, tmp_path), tmp_path / "mice_pose.h5", num_animals=2)
 
 
+def test_untracked_predictions_beside_a_user_instance_are_refused(tmp_path: Path) -> None:
+    """A user instance does not hide that a frame has predictions of several animals."""
+    labels = _labels(MICE_HC, {"a": range(2), "b": range(1)})
+    for frame in labels:
+        for instance in frame.instances:
+            instance.track = None
+    labels[0].instances.append(
+        sleap_io.Instance.from_numpy(np.full((5, 2), 7.0), skeleton=labels.skeletons[0])
+    )
+
+    with pytest.raises(SleapConversionError, match="frame 0 has 2 instances"):
+        convert_sleap(_save(labels, tmp_path), tmp_path / "mice_pose.h5")
+
+
+def _split_first_frame(labels: "sleap_io.Labels", instance: "sleap_io.Instance") -> None:
+    """Add a second record of the first frame, holding only ``instance``."""
+    frame = labels[0]
+    labels.labeled_frames.append(
+        sleap_io.LabeledFrame(video=frame.video, frame_idx=frame.frame_idx, instances=[instance])
+    )
+
+
+def test_correction_in_a_second_record_of_a_frame_is_kept(tmp_path: Path) -> None:
+    """Records of the same frame are treated as one frame."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    corrected = sleap_io.Instance.from_numpy(
+        np.full((5, 2), 7.0), skeleton=labels.skeletons[0], track=labels.tracks[0]
+    )
+    _split_first_frame(labels, corrected)
+    out = tmp_path / "mice_pose.h5"
+
+    convert_sleap(_save(labels, tmp_path), out)
+
+    np.testing.assert_array_equal(_points(out)[0, 0, 0], (7, 7))
+
+
+@pytest.mark.parametrize(("tracked", "message"), [(True, "'a' twice"), (False, "2 instances")])
+def test_two_records_of_a_frame_are_checked_together(
+    tmp_path: Path, tracked: bool, message: str
+) -> None:
+    """Two animals cannot pass as one by being in separate records of a frame."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    second = _labels(MICE_HC, {"a": range(1)})[0].instances[0]
+    second.skeleton = labels.skeletons[0]
+    second.track = labels.tracks[0]
+    _split_first_frame(labels, second)
+    if not tracked:
+        for frame in labels:
+            frame.instances[0].track = None
+
+    with pytest.raises(SleapConversionError, match=message):
+        convert_sleap(_save(labels, tmp_path), tmp_path / "mice_pose.h5")
+
+
+def _record_video(labels: "sleap_io.Labels", **metadata: object) -> None:
+    """Make the SLEAP file record these details of its video."""
+    labels.videos[0].backend_metadata.update(metadata)
+
+
+def test_recorded_video_details_are_used(tmp_path: Path) -> None:
+    """The frame count, size and rate in the SLEAP file are used when none are given."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    _record_video(labels, type="MediaVideo", shape=[9, 480, 640, 1], fps=12.5)
+    out = tmp_path / "mice_pose.h5"
+
+    report = convert_sleap(_save(labels, tmp_path), out)
+
+    video = read_manifest(out)["video"]
+    assert (video["frame_count"], video["width"], video["height"]) == (9, 640, 480)
+    assert video["fps"] == 12.5
+    assert report.warnings == ()
+
+
+def test_recorded_size_of_zero_is_unknown(tmp_path: Path) -> None:
+    """SLEAP records zeros for a video it could not open; the file is still usable."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    _record_video(labels, type="MediaVideo", shape=[3, 0, 0, 1], fps=0.0)
+    out = tmp_path / "mice_pose.h5"
+
+    report = convert_sleap(_save(labels, tmp_path), out)
+
+    video = read_manifest(out)["video"]
+    assert video["frame_count"] == 3
+    assert video.get("width") is None
+    assert any("frame rate is unknown" in warning for warning in report.warnings)
+
+
+def test_other_video_is_noticed(tmp_path: Path) -> None:
+    """A size that is not the tracked video's is refused; another length is a warning."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    _record_video(labels, type="MediaVideo", shape=[9, 512, 640, 1], fps=30.0)
+    slp = _save(labels, tmp_path)
+    out = tmp_path / "mice_pose.h5"
+
+    with pytest.raises(SleapConversionError, match=r"1280x1024.*640x512"):
+        convert_sleap(slp, out, frame_size=(1280, 1024))
+    assert not out.exists()
+
+    report = convert_sleap(slp, out, frame_size=(640, 512), frame_count=10)
+    assert report.frame_count == 10
+    assert len(report.warnings) == 1
+    assert "9 frames" in report.warnings[0]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), 0.0, -1.0])
+@pytest.mark.parametrize("option", ["fps", "cm_per_pixel"])
+def test_rate_and_scale_must_be_usable(tmp_path: Path, option: str, value: float) -> None:
+    """A rate or scale the pose file cannot hold is a conversion error."""
+    slp = _save(_labels(MICE_HC, {"a": range(2)}), tmp_path)
+
+    with pytest.raises(SleapConversionError, match="finite and positive"):
+        convert_sleap(slp, tmp_path / "mice_pose.h5", **{option: value})
+
+
+@pytest.mark.parametrize("keypoints", [None, KEYPOINT_PRESETS["jabs"]], ids=["detected", "preset"])
+def test_jabs_names_may_be_incomplete(tmp_path: Path, keypoints: dict[str, str] | None) -> None:
+    """A skeleton with JABS names does not need all 12 of them."""
+    nodes = [name for name in NAMES if name != "MID_TAIL"]
+    slp = _save(_labels(nodes, {"a": range(1)}), tmp_path)
+    out = tmp_path / "mice_pose.h5"
+
+    report = convert_sleap(slp, out, keypoints=keypoints)
+
+    assert report.missing_keypoints == ("MID_TAIL",)
+    np.testing.assert_array_equal(
+        _points(out)[0, 0, NAMES.index("TIP_TAIL")], np.float32(_xy(10, 0, 0))
+    )
+
+
+def test_repeated_skeleton_and_video_entries_are_one(tmp_path: Path) -> None:
+    """The same skeleton or video listed twice is still one."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    skeleton = sleap_io.Skeleton(nodes=[sleap_io.Node(n) for n in MICE_HC], name="Skeleton-1")
+    video = sleap_io.Video(filename=labels.videos[0].filename, open_backend=False)
+    labels.skeletons.append(skeleton)
+    labels.videos.append(video)
+    labels[1].instances[0].skeleton = skeleton
+    labels[1].video = video
+    out = tmp_path / "mice_pose.h5"
+
+    convert_sleap(_save(labels, tmp_path), out)
+
+    np.testing.assert_array_equal(_points(out)[1, 0, 0], np.float32(_xy(0, 1, 0)))
+
+
+def test_different_skeletons_are_refused(tmp_path: Path) -> None:
+    """The same nodes in another order are another skeleton: points are stored by position."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    skeleton = sleap_io.Skeleton(nodes=[sleap_io.Node(n) for n in MICE_HC[::-1]], name="other")
+    labels.skeletons.append(skeleton)
+    labels[1].instances[0].skeleton = skeleton
+
+    with pytest.raises(SleapConversionError, match="more than one skeleton"):
+        convert_sleap(_save(labels, tmp_path), tmp_path / "mice_pose.h5")
+
+
+def test_fewer_tracks_than_animals_is_a_warning(tmp_path: Path) -> None:
+    """An animal that was never tracked is reported."""
+    slp = _save(_labels(MICE_HC, {"a": range(2)}), tmp_path)
+
+    report = convert_sleap(slp, tmp_path / "mice_pose.h5", num_animals=3)
+
+    assert any("1 track for 3 animals" in warning for warning in report.warnings)
+
+
 def test_frame_count(tmp_path: Path) -> None:
     """An unknown frame count is a warning; one that is too small is an error."""
     slp = _save(_labels(MICE_HC, {"a": range(2, 5)}), tmp_path)
@@ -333,6 +500,12 @@ def test_json_options(tmp_path: Path) -> None:
     path.write_text(json.dumps({"m": ["a"]}))
     assert load_track_map(path) == {"m": ["a"]}
     with pytest.raises(SleapConversionError, match="one node name"):
+        load_keypoint_mapping(str(path))
+    path.write_text('{"m": ["a"], "m": ["b"]}')
+    with pytest.raises(SleapConversionError, match="'m' is repeated"):
+        load_track_map(path)
+    path.write_text('{"NOSE": "snout", "NOSE": "head"}')
+    with pytest.raises(SleapConversionError, match="'NOSE' is repeated"):
         load_keypoint_mapping(str(path))
     path.write_text("[1]")
     with pytest.raises(SleapConversionError, match="JSON object"):

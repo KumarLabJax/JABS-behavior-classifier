@@ -207,7 +207,7 @@ This installs:
 - Development utilities (matplotlib for script to update keypoint legend for user guide)
 - Pre-commit hooks package
 
-It does **not** install the optional extras (`nwb`, `mlflow`, `extra-classifiers`) or
+It does **not** install the optional extras (`nwb`, `sleap`, `mlflow`, `extra-classifiers`) or
 the `jabs-vision` package, which is a workspace member but not a dependency of the root
 project. That is enough to run JABS and the main `tests/` suite, but not every package
 suite - see [Optional Dependencies and the Test Environment](#optional-dependencies-and-the-test-environment).
@@ -1183,7 +1183,7 @@ pytest packages/jabs-vision/tests
 
 ### Optional Dependencies and the Test Environment
 
-A plain `uv sync` installs neither the optional extras (`nwb`, `mlflow`,
+A plain `uv sync` installs neither the optional extras (`nwb`, `sleap`, `mlflow`,
 `extra-classifiers`) nor `jabs-vision`, which is a workspace member but not a root
 dependency. The main `tests/` suite runs fine that way, but some package suites do not.
 To get the environment CI uses, run the same command CI runs
@@ -1198,8 +1198,9 @@ pass in CI:
 
 | Suite | Plain `uv sync` | Needs |
 |---|---|---|
-| `packages/jabs-io/tests` | the NWB test modules skip; the rest pass | `--extra nwb` for the NWB tests |
+| `packages/jabs-io/tests` | the NWB and SLEAP test modules skip; the rest pass | `--extra nwb` for the NWB tests, `--extra sleap` for the SLEAP tests |
 | `packages/jabs-vision/tests` | every test module errors at collection | `--all-packages` (installs `jabs.vision` and torch) |
+| `tests/scripts/test_convert_from_sleap.py` | skipped | `--extra sleap` |
 | `tests/scripts/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
 
 A collection error is the one to watch for: pytest aborts the **entire** directory run
