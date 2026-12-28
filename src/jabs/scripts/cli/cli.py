@@ -251,6 +251,28 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
         jabs_project.rename_behavior(old_name, new_name)
 
 
+def _delete_pruned_file(path: Path, description: str) -> None:
+    """Delete one of a pruned video's files, reporting a failure without stopping.
+
+    ``prune`` removes several files per video - the video, its pose file, an
+    optional parquet file and every derived file - and most of them are optional,
+    so a file that is already gone is not an error. Anything else is reported and
+    the prune carries on: one undeletable file should not leave the rest of a
+    video's files behind.
+
+    Args:
+        path: File to delete.
+        description: What the file is, used in the warning so the user can tell
+            which of a video's files could not be removed.
+    """
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        click.echo(f"Warning: failed to delete {description} {path}: {e}")
+
+
 @cli.command(name="prune")
 @click.argument(
     "directory",
@@ -297,38 +319,15 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
         # get related files that also need to be cleaned up
         derived_files = project.get_derived_file_paths(video_paths.video_path.name)
 
-        # Remove files, ignore file not found errors
-        try:
-            video_paths.video_path.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            click.echo(f"Warning: failed to delete video or pose file: {e}")
-
-        try:
-            video_paths.pose_path.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            click.echo(f"Warning: failed to delete video or pose file: {e}")
+        _delete_pruned_file(video_paths.video_path, "video file")
+        _delete_pruned_file(video_paths.pose_path, "pose file")
 
         # remove parquet files too, these aren't used by JABS but may be present in
         # envision derived JABS projects
-        parquet_path = video_paths.video_path.with_suffix(".parquet")
-        try:
-            parquet_path.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            click.echo(f"Warning: failed to delete parquet file: {e}")
+        _delete_pruned_file(video_paths.video_path.with_suffix(".parquet"), "parquet file")
 
         for file in derived_files:
-            try:
-                file.unlink()
-            except FileNotFoundError:
-                continue
-            except Exception as e:
-                click.echo(f"Warning: failed to delete derived file {file}: {e}")
+            _delete_pruned_file(file, "derived file")
 
         # remove from the project.json file
         project.settings_manager.remove_video_from_project_file(
