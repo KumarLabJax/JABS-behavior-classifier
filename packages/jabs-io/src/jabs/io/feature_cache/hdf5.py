@@ -100,7 +100,7 @@ class HDF5FeatureCacheReader(FeatureCacheReader):
         *,
         include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
-        """Read per-frame features and auxiliary arrays.
+        """Read per-frame features, and the auxiliary arrays if ``include_auxiliary`` is True.
 
         Args:
             identity_dir: Directory for this identity's cache.

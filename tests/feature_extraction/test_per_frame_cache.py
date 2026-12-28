@@ -278,18 +278,18 @@ def test_stamp_changes_with_every_file_a_load_reads(
         assert per_frame_cache_stamp(tmp_path) != previous
 
 
-@pytest.mark.parametrize("same_size", [False, True], ids=["other_size", "other_file"])
-def test_stamp_changes_when_a_replaced_file_keeps_its_mtime(
-    tmp_path: Path, cache_format: CacheFormat, same_size: bool
+def test_stamp_changes_when_a_rewritten_file_keeps_its_mtime(
+    tmp_path: Path, cache_format: CacheFormat
 ) -> None:
-    """A file replaced within the file system's time resolution is still noticed."""
+    """A rewrite within the file system's time resolution is noticed by its new size.
+
+    The file is rewritten in place, as JABS's cache writers do.
+    """
     _write_cache(tmp_path, cache_format)
     stamp = per_frame_cache_stamp(tmp_path)
     path = per_frame_files(tmp_path, cache_format)[-1]
     before = path.stat()
-    replacement = tmp_path / "replacement"
-    replacement.write_bytes(path.read_bytes() + (b"" if same_size else b"more"))
-    replacement.replace(path)
+    path.write_bytes(path.read_bytes() + b"more")
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
     assert path.stat().st_mtime_ns == before.st_mtime_ns

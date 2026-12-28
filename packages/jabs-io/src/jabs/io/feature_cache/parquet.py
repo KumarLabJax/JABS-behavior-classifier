@@ -469,7 +469,7 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         *,
         include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
-        """Read per-frame features and auxiliary arrays from ``per_frame.parquet``.
+        """Read features from ``per_frame.parquet``, and auxiliary arrays if ``include_auxiliary``.
 
         Validates metadata first.
 

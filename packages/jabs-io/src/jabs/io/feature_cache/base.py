@@ -131,7 +131,7 @@ class FeatureCacheReader(ABC):
         *,
         include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
-        """Read per-frame features and auxiliary arrays.
+        """Read per-frame features, and the auxiliary arrays if ``include_auxiliary`` is True.
 
         Reading never changes the cache on disk, even when it cannot be read.
 

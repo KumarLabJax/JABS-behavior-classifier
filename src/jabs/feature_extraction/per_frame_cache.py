@@ -190,19 +190,23 @@ def load_cached_per_frame(
     return PerFrameCacheResult(CacheStatus.OK, data=data)
 
 
-def per_frame_cache_stamp(identity_dir: Path) -> tuple[tuple[str, int, int, int], ...] | None:
+def per_frame_cache_stamp(identity_dir: Path) -> tuple[tuple[str, int, int], ...] | None:
     """Return values that identify the current contents of the files a load would read.
 
     A caller that keeps loaded features in memory can use this to tell whether the cache
-    on disk has changed since it loaded them. The size and inode catch a file that was
-    replaced within the resolution of the file system's modification times.
+    on disk has changed since it loaded them. The size catches a rewrite within the
+    resolution of the file system's modification times if it changes the file's length; a
+    rewrite that keeps both the modification time and the size is not noticed. The inode is
+    left out: JABS's cache writers rewrite files in place, so it would catch none of their
+    rewrites, and a file system that reports a new inode on every stat would make every
+    stamp look changed.
 
     Args:
         identity_dir: The identity's cache directory.
 
     Returns:
-        ``(file name, mtime in ns, size, inode)`` for each file, or None if there is no
-        complete cache.
+        ``(file name, mtime in ns, size)`` for each file, or None if there is no complete
+        cache.
     """
     cache_format = detect_cache_format(identity_dir)
     if cache_format is None:
@@ -211,7 +215,7 @@ def per_frame_cache_stamp(identity_dir: Path) -> tuple[tuple[str, int, int, int]
         stats = [(path.name, path.stat()) for path in per_frame_files(identity_dir, cache_format)]
     except OSError:
         return None
-    return tuple((name, stat.st_mtime_ns, stat.st_size, stat.st_ino) for name, stat in stats)
+    return tuple((name, stat.st_mtime_ns, stat.st_size) for name, stat in stats)
 
 
 def _recorded_pose(identity_dir: Path) -> PoseParams | None:

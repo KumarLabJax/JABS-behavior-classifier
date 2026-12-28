@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import h5py
 import numpy as np
 import numpy.typing as npt
@@ -328,7 +330,7 @@ def test_hdf5_converter_revision_must_match(
 
 
 def test_hdf5_auxiliary_arrays_can_be_left_out(
-    tmp_path, writer: HDF5FeatureCacheWriter, reader: HDF5FeatureCacheReader
+    tmp_path: Path, writer: HDF5FeatureCacheWriter, reader: HDF5FeatureCacheReader
 ) -> None:
     """A caller that only uses the features skips the auxiliary arrays."""
     data = _per_frame_data(np.random.default_rng(27), with_aux=True)

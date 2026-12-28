@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
@@ -672,7 +673,7 @@ def test_parquet_read_per_frame_selected_columns(
 
 
 def test_parquet_auxiliary_arrays_can_be_left_out(
-    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+    tmp_path: Path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
 ) -> None:
     """A caller that only uses the features skips the auxiliary arrays."""
     data = _per_frame_data(np.random.default_rng(27), with_aux=True)
