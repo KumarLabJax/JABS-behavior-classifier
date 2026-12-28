@@ -10,6 +10,7 @@ platform. These features are grouped into *extras* that you can choose to instal
 |---------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------------|
 | `extra-classifiers` | The CatBoost and LightGBM classifier types. See [Choosing a Classifier](classifier-types.md). | `catboost`, `lightgbm`                                        |
 | `nwb`               | Exporting pose data to NWB with `jabs-cli convert-to-nwb`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`          |
+| `sleap`             | Converting SLEAP tracking with `jabs-cli convert-from-sleap`. See [Command Line Tools](cli-tools.md#jabs-cli-convert-from-sleap). | `sleap-io`                                                    |
 | `mlflow`            | Logging `jabs-cli cross-validation` runs to an MLflow tracking server. See [Command Line Tools](cli-tools.md#mlflow-logging). | `mlflow`                                                      |
 
 Without an extra, JABS still runs: the features that need it are unavailable. For

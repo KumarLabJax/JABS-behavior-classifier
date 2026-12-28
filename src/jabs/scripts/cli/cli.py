@@ -27,6 +27,7 @@ from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from .behavior_tables import behavior_tables_command
 from .compute_features import compute_features_command
+from .convert_from_sleap import convert_from_sleap_command
 from .convert_parquet import convert_parquet_command
 from .convert_to_nwb import run_conversion
 from .cross_validation import run_cross_validation
@@ -88,6 +89,7 @@ cli.add_command(behavior_tables_command)
 cli.add_command(compute_features_command)
 cli.add_command(draw_path_command)
 cli.add_command(evaluate_command)
+cli.add_command(convert_from_sleap_command)
 cli.add_command(convert_parquet_command)
 cli.add_command(merge_behavior_tables_command)
 cli.add_command(merge_projects_command)

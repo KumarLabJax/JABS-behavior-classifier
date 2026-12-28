@@ -197,6 +197,7 @@ Options:
 Commands:
   behavior-tables        Write bout and binned summary tables of one video's behavior predictions.
   compute-features       Compute and cache JABS features for a pose file.
+  convert-from-sleap     Convert SLEAP tracking to a JABS pose file.
   convert-parquet        Convert a parquet pose file to JABS HDF5 pose format.
   convert-to-nwb         Convert a JABS pose estimation file to NWB format.
   cross-validation       Run leave-one-group-out cross-validation for a JABS project.
@@ -925,6 +926,65 @@ jabs-cli merge-behavior-tables TABLES... [--out-dir OUT_DIR] [--out-prefix PREFI
 The tables of one behavior must have the same header and columns, so tables made
 with different postprocessing settings, with distances in different units (cm and
 pixels), or some with `--feature-dir` and some without, are never mixed. Rows keep the order of their tables, sorted by path.
+
+## jabs-cli convert-from-sleap
+
+The `jabs-cli convert-from-sleap` command converts SLEAP tracking (`.slp`) to a JABS pose file.
+It needs the `sleap` extra; see [Optional Extras](optional-extras.md).
+
+### Usage
+
+```bash
+jabs-cli convert-from-sleap INPUT.slp OUTPUT_pose.h5 [OPTIONS]
+```
+
+JABS finds a pose file by its name, so name the output after the video: `mice.mp4` needs
+`mice_pose.h5`.
+
+### Options
+
+| Option | Default | Description |
+|---|---|---|
+| `--video PATH` | - | The tracked video. Its frame count, frame rate, and frame size are recorded in the pose file. Recommended. |
+| `--num-animals INT` | - | Number of animals in the video. Needed when the file has more than one track, unless `--track-map` is given. |
+| `--keypoints NAME_OR_PATH` | detected | `jabs`, `mice_hc`, or a JSON file that maps JABS keypoints to SLEAP nodes. |
+| `--track-map PATH` | - | JSON file that says which SLEAP tracks are each animal. |
+| `--fps FLOAT` | from `--video` | Frame rate. |
+| `--num-frames INT` | from `--video` | Number of video frames. |
+| `--cm-per-pixel FLOAT` | - | Scale of the video. |
+| `--overwrite` | off | Replace an existing output file. |
+
+### Keypoints
+
+JABS uses 12 mouse keypoints. Nodes are matched by name, never by position. Skeletons that use the
+JABS names, and the SLEAP `mice_hc` skeleton, are detected. For any other skeleton, write a JSON file:
+
+```json
+{"NOSE": "snout", "LEFT_EAR": "ear_l", "RIGHT_EAR": "ear_r", "BASE_TAIL": "tail_base"}
+```
+
+The JABS keypoints are `NOSE`, `LEFT_EAR`, `RIGHT_EAR`, `BASE_NECK`, `LEFT_FRONT_PAW`,
+`RIGHT_FRONT_PAW`, `CENTER_SPINE`, `LEFT_REAR_PAW`, `RIGHT_REAR_PAW`, `BASE_TAIL`, `MID_TAIL`, and
+`TIP_TAIL`. Leave out the ones your skeleton lacks: they are written as missing, and features that
+need them have no values. At least three keypoints other than `MID_TAIL` and `TIP_TAIL` are required.
+
+### Tracks
+
+Each track becomes one identity. If there are more tracks than animals, some are fragments or false
+detections, and the command stops and lists them rather than guess. Fix the tracks in SLEAP, or write
+a track map:
+
+```json
+{"male": ["track_0", "track_4"], "female": ["track_1"]}
+```
+
+Tracks that are not listed are dropped and reported. The tracks of one animal must not overlap in time.
+
+### Example
+
+```bash
+jabs-cli convert-from-sleap mice.slp mice_pose.h5 --video mice.mp4 --num-animals 2 --cm-per-pixel 0.0526
+```
 
 ## jabs-cli convert-parquet
 
