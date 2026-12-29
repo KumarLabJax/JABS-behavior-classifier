@@ -657,6 +657,8 @@ and `food_hopper` is a `polygon` (`jabs.static_objects`).
 > - the converter still writes the legacy `food_hopper` layout with no `geometry`. It must fold the
 >   hopper (Conversion), with its revision bumped, and readers must fold files it already wrote
 >   (`jabs.static_objects`);
+> - a lenient conversion leaves behind a malformed dynamic object, but still refuses the whole file
+>   for a malformed static one (Conversion);
 > - `validate()` has none of the four geometry rows (Validation), and the geometry fixtures and
 >   their invalid files do not exist yet;
 > - JABS's `Pose` drops the `point` axis only from one-point objects, so the folded hopper reaches
@@ -1475,7 +1477,9 @@ plausible converter goes wrong:
   `axis_order` beside it. The detection pipeline writes legacy files until it writes this format,
   and the attribute lets a multi-point object carry its geometry through conversion. An unknown
   value, too few points per object for it, or a non-finite point in a valid `polyline` or
-  `polygon` object, makes the object malformed, like any other malformed object.
+  `polygon` object, makes the object malformed.
+- **A malformed object**, static or dynamic, is refused, or left behind whole and recorded by a
+  lenient conversion, which converts the rest of the file.
 
 `jabs-io`'s conformance fixtures must include real legacy files of both kinds in the table above —
 aligned and unaligned, with and without segmentation — so a fourth reimplementation has something
