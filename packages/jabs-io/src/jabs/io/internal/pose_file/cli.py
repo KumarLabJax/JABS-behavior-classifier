@@ -6,6 +6,7 @@
         [--max-memory-gb G]
     jabs-pose-file convert-parquet POSES.parquet OUT.h5 [--num-frames N]
         [--lixit-parquet LIXIT.parquet] [--width W --height H --fps F]
+        [--created TIME]
     jabs-pose-file validate FILE.h5 [--deep]
     jabs-pose-file qc FILE.h5 -o qc_verdict.json [--threshold T]
         [--corners [--corners-aspect-ratio R [--corners-max-deviation F]]]
@@ -207,6 +208,14 @@ def _parser() -> argparse.ArgumentParser:
     from_parquet.add_argument("--width", type=_positive_int, help="video frame width, in pixels")
     from_parquet.add_argument("--height", type=_positive_int, help="video frame height, in pixels")
     from_parquet.add_argument("--fps", type=_positive_float, help="video frame rate")
+    from_parquet.add_argument(
+        "--created",
+        metavar="TIME",
+        help=(
+            "the creation time to record, ISO 8601 (default: now); converting a table again "
+            "with the same time and jabs-io version gives an identical file"
+        ),
+    )
 
     check = commands.add_parser(
         "validate",
@@ -395,6 +404,7 @@ def _convert_parquet(args: argparse.Namespace) -> int:
             frame_count=args.num_frames,
             lixit=args.lixit_parquet,
             video=VideoOverrides(width=args.width, height=args.height, fps=args.fps),
+            created=args.created,
         )
     except (ParquetConversionError, MissingOptionalDependencyError, OSError) as error:
         print(f"error: {_one_line(error)}", file=sys.stderr)

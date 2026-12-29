@@ -153,11 +153,11 @@ def _bounding_box_description(identity_name: str) -> str:
     The description does not promise a single missing-value sentinel, because the
     writer cannot guarantee one. Missing boxes are usually NaN - the legacy v8
     reader initialized its regrouped array with NaN and filled only the slots
-    id_mask marks valid - but ``jabs-cli convert-parquet`` before 0.55 rewrote every NaN
-    coordinate to -1, including rows it marked valid in id_mask, and an integer-typed ``poseest/bbox``
-    dataset cannot hold NaN at all (the NaN fill casts to 0). Normalizing the value
-    here would change the exported coordinates and break the lossless roundtrip, so
-    the ambiguity is documented instead.
+    id_mask marks valid - but ``jabs-cli convert-parquet`` before 0.55 rewrote every
+    NaN coordinate to -1, including rows it marked valid in id_mask, and an
+    integer-typed ``poseest/bbox`` dataset cannot hold NaN at all (the NaN fill casts
+    to 0). Normalizing the value here would change the exported coordinates and break
+    the lossless roundtrip, so the ambiguity is documented instead.
     """
     return (
         f"Per-frame bounding box for identity '{identity_name}': "

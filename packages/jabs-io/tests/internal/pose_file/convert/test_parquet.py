@@ -1,5 +1,6 @@
 """Converting a parquet pose table to a ``jabs.pose-file``."""
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -134,13 +135,14 @@ def test_history_records_the_sources(poses: Path, tmp_path: Path) -> None:
 
     (entry,) = read_pose_file(out).provenance.history
     assert entry.operation == "convert"
-    assert entry.source["format"] == parquet.SOURCE_FORMAT
+    assert entry.source["format"] == parquet.PARQUET_SOURCE_FORMAT
     assert entry.source["filename"] == "poses.parquet"
     assert entry.source["content_hash"].startswith("blake2b:")
     assert entry.extra["dropped_rows"] == 2
     assert entry.extra["lixit_source"]["filename"] == "lixit.parquet"
     assert "jabs.pose.confidence" in entry.synthesized
     assert "video.fps" not in entry.synthesized
+    assert entry.dropped == ("animal_id",)
 
 
 def test_lixit_is_written_xy(poses: Path, tmp_path: Path) -> None:
@@ -189,6 +191,34 @@ def test_empty_lixit_refused(tmp_path: Path) -> None:
         read_lixit(path)
 
 
+def test_lixit_with_no_keypoints(poses: Path, tmp_path: Path) -> None:
+    """A lixit row with an empty list means no lixit was found, and the poses convert."""
+    out = tmp_path / "out.h5"
+    lixit = tmp_path / "lixit.parquet"
+    pq.write_table(
+        pa.table({"keypoints": pa.array([[]], type=pa.list_(pa.list_(pa.float64())))}), lixit
+    )
+
+    assert convert_parquet(poses, out, frame_count=5, lixit=lixit).lixits == 0
+    assert "jabs.static_objects.lixit" not in _components(out)
+
+
+@pytest.mark.parametrize("missing", [np.nan, None], ids=["nan", "null"])
+def test_lixit_without_a_coordinate_refused(tmp_path: Path, missing: float | None) -> None:
+    """A lixit keypoint with no coordinate is refused, not written as a real point."""
+    path = _lixit(tmp_path / "lixit.parquet", [[1.0, missing], [2.0, 3.0], [4.0, 5.0]])
+    with pytest.raises(ParquetConversionError, match="no coordinate"):
+        read_lixit(path)
+
+
+def test_lixit_with_two_rows_refused(tmp_path: Path) -> None:
+    """A lixit table with a second row is refused rather than cut to its first."""
+    points = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+    path = _table(tmp_path / "lixit.parquet", {"keypoints": [points, points]})
+    with pytest.raises(ParquetConversionError, match="has 2 rows; expected one"):
+        read_lixit(path)
+
+
 def test_missing_column_refused(tmp_path: Path) -> None:
     """A table without a required column is refused, naming it, and nothing is written."""
     rows = _rows()
@@ -204,6 +234,53 @@ def test_frame_outside_video_refused(poses: Path, tmp_path: Path) -> None:
     """A frame at or past the frame count is refused, naming it."""
     with pytest.raises(ParquetConversionError, match="frame 1 is outside the video's 1 frames"):
         convert_parquet(poses, tmp_path / "out.h5", frame_count=1)
+
+
+def test_negative_frame_refused(tmp_path: Path) -> None:
+    """A negative frame is refused as that: no frame count would admit it."""
+    rows = _rows(frame=[0, 0, -1, 1, 2])
+    with pytest.raises(ParquetConversionError, match="frame -1 is negative"):
+        convert_parquet(
+            _table(tmp_path / "poses.parquet", rows), tmp_path / "out.h5", frame_count=5
+        )
+
+
+@pytest.mark.parametrize(
+    ("column", "values"),
+    [
+        ("kpt_1_x", ["1", "b", "2", "3", "4"]),
+        ("bb_left", [[1.0]] * 5),
+        ("eartag_code", [["A1"]] * 5),
+        ("frame", [[0], [0], [1], [1], [2]]),
+        ("frame", [0.5, 0.0, 1.0, 1.0, 2.0]),
+    ],
+    ids=["text-coordinate", "list-bbox", "list-code", "list-frame", "fractional-frame"],
+)
+def test_wrong_column_type_refused(tmp_path: Path, column: str, values: list) -> None:
+    """A column that does not hold what it should is refused, naming the file and column."""
+    path = _table(tmp_path / "poses.parquet", _rows(**{column: values}))
+    with pytest.raises(ParquetConversionError, match=f"poses.parquet: column {column} "):
+        convert_parquet(path, tmp_path / "out.h5", frame_count=5)
+
+
+@pytest.mark.parametrize("value", [np.inf, 1e300], ids=["infinite", "past-float32"])
+def test_non_finite_coordinate_is_missing(tmp_path: Path, value: float) -> None:
+    """A coordinate float32 cannot hold is a missing keypoint, not a valid one at infinity."""
+    out = tmp_path / "out.h5"
+    rows = _rows(kpt_1_x=[value, 1.0, 1.0, 1.0, 1.0])
+    convert_parquet(_table(tmp_path / "poses.parquet", rows), out, frame_count=5)
+    components = _components(out)
+    assert np.isnan(components["jabs.pose.points"][0, 1, NOSE]).all()
+    assert not components["jabs.pose.point_valid"][0, 1, NOSE]
+
+
+@pytest.mark.parametrize("identified", [True, False])
+def test_absurd_frame_count_refused(tmp_path: Path, identified: bool) -> None:
+    """A mistyped frame count is refused before its arrays are allocated."""
+    rows = _rows() if identified else _rows(eartag_code=["00"] * 5)
+    path = _table(tmp_path / "poses.parquet", rows)
+    with pytest.raises(ParquetConversionError, match="GiB of memory"):
+        convert_parquet(path, tmp_path / "out.h5", frame_count=100_000_000_000)
 
 
 def test_unidentified_frames_are_not_checked(tmp_path: Path) -> None:
@@ -224,11 +301,22 @@ def test_animal_twice_in_a_frame_refused(tmp_path: Path) -> None:
 
 
 def test_numeric_eartag_codes(tmp_path: Path) -> None:
-    """Integer ear tag codes are read as their decimal text."""
-    rows = _rows(eartag_code=[7, 3, 7, None, 0])
+    """Integer codes are read as decimal text; 0 and 1 are the no-reads "00" and "01"."""
+    rows = _rows(eartag_code=[7, 3, 7, 1, 0])
     out = tmp_path / "out.h5"
     result = convert_parquet(_table(tmp_path / "poses.parquet", rows), out, frame_count=5)
-    assert result.identities == ("0", "3", "7")
+    assert result.identities == ("3", "7")
+    assert result.dropped_rows == 2
+
+
+def test_nan_eartag_codes_are_unidentified(tmp_path: Path) -> None:
+    """In a floating-point column, NaN is a missing code like null, not an animal."""
+    codes = pa.array([7.0, 3.0, 7.0, float("nan"), None], from_pandas=False)
+    rows = _rows(eartag_code=codes)
+    out = tmp_path / "out.h5"
+    result = convert_parquet(_table(tmp_path / "poses.parquet", rows), out, frame_count=5)
+    assert result.identities == ("3", "7")
+    assert result.dropped_rows == 2
 
 
 def test_no_identified_animal(tmp_path: Path) -> None:
@@ -252,10 +340,51 @@ def test_unreadable_table_refused(tmp_path: Path) -> None:
         convert_parquet(path, tmp_path / "out.h5", frame_count=5)
 
 
+def test_missing_table_named(tmp_path: Path) -> None:
+    """A table that does not exist is reported as that, naming it."""
+    with pytest.raises(ParquetConversionError, match="absent.parquet: no such file"):
+        convert_parquet(tmp_path / "absent.parquet", tmp_path / "out.h5", frame_count=5)
+
+
 def test_destination_is_source_refused(poses: Path) -> None:
     """The pose table is never overwritten by its own conversion."""
     with pytest.raises(ParquetConversionError, match="destination is an input"):
         convert_parquet(poses, poses, frame_count=5)
+
+
+def test_destination_linked_to_an_input_refused(poses: Path, tmp_path: Path) -> None:
+    """Another name for an input is refused too, as on a case-insensitive file system."""
+    lixit = _lixit(tmp_path / "lixit.parquet", [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    for table in (poses, lixit):
+        alias = tmp_path / f"{table.stem}_alias.h5"
+        os.link(table, alias)
+        with pytest.raises(ParquetConversionError, match="destination is an input"):
+            convert_parquet(poses, alias, frame_count=5, lixit=lixit)
+
+
+def test_same_created_gives_the_same_file(poses: Path, tmp_path: Path) -> None:
+    """With ``created`` given, converting a table again gives a byte-identical file."""
+    first, second = tmp_path / "first.h5", tmp_path / "second.h5"
+    for out in (first, second):
+        convert_parquet(poses, out, frame_count=5, created="2026-01-31T12:00:00")
+
+    assert first.read_bytes() == second.read_bytes()
+    (entry,) = read_pose_file(first).provenance.history
+    assert entry.time == "2026-01-31T12:00:00+00:00"
+
+
+def test_bad_created_refused(poses: Path, tmp_path: Path) -> None:
+    """A creation time that is not ISO 8601 is refused."""
+    with pytest.raises(ParquetConversionError, match="not an ISO 8601 time: 'yesterday'"):
+        convert_parquet(poses, tmp_path / "out.h5", frame_count=5, created="yesterday")
+
+
+def test_writer_refusal_names_the_table(tmp_path: Path) -> None:
+    """A table the writer refuses, here for a NUL in an ear tag, is a conversion error."""
+    rows = _rows(eartag_code=["B\x002", "A1", "A1", None, "00"])
+    path = _table(tmp_path / "poses.parquet", rows)
+    with pytest.raises(ParquetConversionError, match="poses.parquet: "):
+        convert_parquet(path, tmp_path / "out.h5", frame_count=5)
 
 
 def test_missing_pyarrow(poses: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,12 +411,16 @@ def test_command(poses: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
             str(lixit),
             "--fps",
             "30",
+            "--created",
+            "2026-01-31T12:00:00Z",
         ]
     )
 
     assert code == 0
     assert [f for f in validate(out, deep=True) if f.severity == "error"] == []
-    assert read_pose_file(out).video.fps == 30
+    written = read_pose_file(out)
+    assert written.video.fps == 30
+    assert written.provenance.history[0].time == "2026-01-31T12:00:00+00:00"
     captured = capsys.readouterr()
     assert "identities A1, B2, 1 lixit(s)" in captured.out
     assert captured.err == ""
