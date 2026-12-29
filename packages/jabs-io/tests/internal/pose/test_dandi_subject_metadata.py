@@ -7,7 +7,7 @@ import pytest
 
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData
-from jabs.scripts.cli.dandi_subject_metadata import (
+from jabs.io.internal.pose.dandi_subject_metadata import (
     subject_metadata_problems,
     validate_subjects,
 )

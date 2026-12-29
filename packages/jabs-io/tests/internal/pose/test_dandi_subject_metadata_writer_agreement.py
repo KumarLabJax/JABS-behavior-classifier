@@ -29,7 +29,7 @@ from pynwb import NWBHDF5IO
 
 from jabs.core.types.pose import PoseData
 from jabs.io.internal.pose import PoseNWBAdapter
-from jabs.scripts.cli.dandi_subject_metadata import subject_metadata_problems
+from jabs.io.internal.pose.dandi_subject_metadata import subject_metadata_problems
 
 VALID = {
     "subject_id": "M123",

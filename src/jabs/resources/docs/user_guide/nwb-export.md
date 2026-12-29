@@ -1,9 +1,16 @@
 # NWB Export
 
-The `jabs-cli convert-to-nwb` command converts a JABS pose estimation HDF5 file to
+The `jabs-pose-file convert-to-nwb` command converts a JABS pose estimation HDF5 file to
 [NWB (Neurodata Without Borders)](https://www.nwb.org/) format using the
 [ndx-pose](https://github.com/rly/ndx-pose) extension (plus
 [ndx-jabs](https://github.com/KumarLabJax/ndx-jabs) for segmentation contours).
+`jabs-pose-file` comes with the `jabs-io` package, which JABS installs, so it is available
+wherever JABS is; it can also be installed on its own with `pip install "jabs-io[nwb]"`.
+
+!!! warning "`jabs-cli convert-to-nwb` is deprecated"
+    `jabs-cli convert-to-nwb` still works: it logs a deprecation warning and runs
+    `jabs-pose-file convert-to-nwb` with the same arguments. Switch scripts to
+    `jabs-pose-file convert-to-nwb`; the arguments and options are unchanged.
 
 !!! note "Optional dependency"
     NWB support is not installed by default. Install the `nwb` extra before use:
@@ -26,7 +33,7 @@ Two output modes are available. **Choose the mode based on how the files will be
 ## Command usage
 
 ```
-jabs-cli convert-to-nwb INPUT_PATH OUTPUT [OPTIONS]
+jabs-pose-file convert-to-nwb INPUT_PATH OUTPUT [OPTIONS]
 ```
 
 | Argument / Option            | Description                                                                                                                  |
@@ -44,17 +51,17 @@ jabs-cli convert-to-nwb INPUT_PATH OUTPUT [OPTIONS]
 
 ```bash
 # One NWB file per identity (default; recommended for DANDI upload)
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json
 
 # A single multi-subject file holding every identity
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json --multisubject
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json --multisubject
 
 # Also set session start time and experimenter
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb \
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
     --subjects subjects.json --session-metadata session.json
 
 # Leave segmentation contours out of a pose file that has them
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb \
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
     --subjects subjects.json --no-segmentation
 ```
 
@@ -258,7 +265,7 @@ conversion ran, which is not the recording time.
 ### 2. Convert
 
 ```bash
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb \
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
     --subjects subjects.json \
     --session-metadata session.json
 ```

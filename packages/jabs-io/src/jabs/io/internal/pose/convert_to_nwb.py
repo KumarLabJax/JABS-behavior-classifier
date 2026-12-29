@@ -1,4 +1,8 @@
-"""Convert a JABS pose file (unified or legacy) to NWB format."""
+"""Convert a JABS pose file (unified or legacy) to NWB format.
+
+This is ``jabs-pose-file convert-to-nwb``. The package's ``__init__`` does not
+import it: it imports :mod:`jabs.io`, which imports that package.
+"""
 
 import collections
 import dataclasses
@@ -14,14 +18,27 @@ from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData, SegmentationData
 from jabs.io import save
 from jabs.io.internal.pose import (
+    PoseNWBAdapter,
     resolve_identity_subjects,
     sanitize_identity_name,
     subject_value_is_absent,
 )
+from jabs.io.internal.pose.dandi_subject_metadata import validate_subjects
 from jabs.io.pose_estimation import open_pose_file
-from jabs.scripts.cli.dandi_subject_metadata import validate_subjects
 
 logger = logging.getLogger(__name__)
+
+
+def require_nwb_support() -> None:
+    """Raise if the NWB packages, from the ``nwb`` extra, are not installed.
+
+    Lets a caller fail up front, before reading the pose file.
+
+    Raises:
+        MissingOptionalDependencyError: If pynwb, ndx-pose or ndx-jabs is not
+            installed.
+    """
+    PoseNWBAdapter._require_nwb()
 
 
 def _segments_to_edges(segments) -> list[tuple[int, int]]:
@@ -499,7 +516,7 @@ def run_conversion(
         ValueError: If the input file is not a recognized JABS pose file, if
             ``session_start_time`` cannot be parsed, or if any identity's subject
             metadata does not meet the DANDI archive's requirements (see
-            :mod:`jabs.scripts.cli.dandi_subject_metadata`).  Subject metadata is
+            :mod:`jabs.io.internal.pose.dandi_subject_metadata`).  Subject metadata is
             validated before any file is written.
         FileNotFoundError: If the input file does not exist.
     """

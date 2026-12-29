@@ -7,7 +7,7 @@ comprehensive tool for managing JABS projects (possibly integrating
 functionality from existing JABS scripts such as `jabs-init` or `jabs-merge`).
 """
 
-import json
+import logging
 from collections.abc import Container
 from pathlib import Path
 
@@ -17,6 +17,8 @@ from rich.console import Console
 from jabs.classifier import Classifier, MlflowLoggingError, mlflow_available, parse_kv_tags
 from jabs.core.enums import ClassifierMode, ClassifierType, CrossValidationGroupingStrategy
 from jabs.core.exceptions import MissingOptionalDependencyError
+from jabs.io.internal.pose.convert_to_nwb import require_nwb_support
+from jabs.io.internal.pose_file.cli import main as pose_file_main
 from jabs.project import (
     Project,
     export_training_data,
@@ -30,7 +32,6 @@ from .classifier_info import classifier_info_command
 from .compute_features import compute_features_command
 from .convert_from_sleap import convert_from_sleap_command
 from .convert_parquet import convert_parquet_command
-from .convert_to_nwb import run_conversion
 from .cross_validation import run_cross_validation
 from .draw_path import draw_path_command
 from .evaluate import evaluate_command
@@ -75,6 +76,9 @@ def default_classifier_name(choices: Container[ClassifierType]) -> str:
 
 
 DEFAULT_CLASSIFIER: str = default_classifier_name(CLASSIFIER_CHOICES)
+
+
+logger = logging.getLogger(__name__)
 
 
 @click.group(context_settings={"max_content_width": 120})
@@ -656,7 +660,10 @@ def convert_to_nwb(
     segmentation: bool,
     cache_dir: Path | None,
 ) -> None:
-    """Convert a JABS pose estimation file to NWB format.
+    """DEPRECATED: use jabs-pose-file convert-to-nwb.
+
+    This command forwards its arguments to ``jabs-pose-file convert-to-nwb``,
+    from the jabs-io package, which takes the same arguments and options.
 
     INPUT_PATH is a JABS pose file: a unified <video>_pose.h5 file, or a legacy
     <video>_pose_est_v<N>.h5 file (v2-v8). The format is told by the filename.
@@ -668,84 +675,37 @@ def convert_to_nwb(
     directly to OUTPUT.
 
     --subjects is required: the conversion fails without the biological metadata
-    the DANDI archive demands, so it appears in every example below.
+    the DANDI archive demands.
 
-    Examples:
-
-    \b
-        # One NWB file per identity (default)
-        jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json
+    Example:
 
     \b
-        # A single multi-subject file (ndx-multisubjects)
-        jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json \
-            --multisubject
-
-    \b
-        # Also set session start time and other session metadata
-        jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json \
-            --session-metadata session.json
-
-    \b
-        # Leave segmentation contours out of a pose file that has them
-        jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json \
-            --no-segmentation
+        jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
+            --subjects subjects.json
     """
-    if ctx.obj["VERBOSE"]:
-        click.echo(f"Input:  {input_path}")
-        click.echo(f"Output: {output}")
-        click.echo(f"Multisubject: {multisubject}")
-        click.echo(f"Segmentation: {segmentation}")
-        if subjects_path:
-            click.echo(f"Subjects: {subjects_path}")
-        if session_metadata_path:
-            click.echo(f"Session metadata: {session_metadata_path}")
+    logger.warning(
+        "jabs-cli convert-to-nwb is deprecated and will be removed; "
+        "use jabs-pose-file convert-to-nwb instead."
+    )
+    try:
+        require_nwb_support()
+    except MissingOptionalDependencyError as e:
+        raise missing_extra_error(e) from e
 
-    subjects: dict[str, dict] | None = None
+    # Options as --name=value and the paths after "--", so a value that starts
+    # with "-" is never read as an option.
+    args = ["--multisubject"] if multisubject else []
+    if session_description is not None:
+        args.append(f"--session-description={session_description}")
     if subjects_path is not None:
-        try:
-            subjects = json.loads(subjects_path.read_text())
-        except Exception as e:
-            raise click.ClickException(f"Failed to read subjects file: {e}") from e
-        if not isinstance(subjects, dict):
-            raise click.ClickException(
-                f"Subjects file must contain a JSON object, got {type(subjects).__name__}"
-            )
-
-    session_metadata: dict | None = None
+        args.append(f"--subjects={subjects_path}")
     if session_metadata_path is not None:
-        try:
-            session_metadata = json.loads(session_metadata_path.read_text())
-        except Exception as e:
-            raise click.ClickException(f"Failed to read session metadata file: {e}") from e
-        if not isinstance(session_metadata, dict):
-            raise click.ClickException(
-                "Session metadata file must contain a JSON object, "
-                f"got {type(session_metadata).__name__}"
-            )
-
-    console = Console()
-    with console.status(f"Converting {input_path.name} → NWB ...", spinner="dots"):
-        try:
-            run_conversion(
-                input_path=input_path,
-                output_path=output,
-                multisubject=multisubject,
-                session_description=session_description,
-                subjects=subjects,
-                session_metadata=session_metadata,
-                segmentation=segmentation,
-                cache_dir=cache_dir,
-            )
-        except MissingOptionalDependencyError as e:
-            raise missing_extra_error(e) from e
-        except Exception as e:
-            raise click.ClickException(str(e)) from e
-
-    if multisubject:
-        click.echo(f"Wrote {output}")
-    else:
-        click.echo(f"Wrote per-identity NWB files to {output.parent}")
+        args.append(f"--session-metadata={session_metadata_path}")
+    if not segmentation:
+        args.append("--no-segmentation")
+    if cache_dir is not None:
+        args.append(f"--cache-dir={cache_dir}")
+    ctx.exit(pose_file_main(["convert-to-nwb", *args, "--", str(input_path), str(output)]))
 
 
 def main():

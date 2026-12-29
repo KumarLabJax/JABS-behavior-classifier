@@ -1215,7 +1215,7 @@ pass in CI:
 | `packages/jabs-io/tests` | the NWB and SLEAP test modules skip; the rest pass | `--extra nwb` for the NWB tests, `--extra sleap` for the SLEAP tests |
 | `packages/jabs-vision/tests` | every test module errors at collection | `--all-packages` (installs `jabs.vision` and torch) |
 | `tests/scripts/test_convert_from_sleap.py` | skipped | `--extra sleap` |
-| `tests/scripts/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
+| `packages/jabs-io/tests/internal/pose/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
 
 A collection error is the one to watch for: pytest aborts the **entire** directory run
 when a module fails to import, so a single missing extra takes every other test in that

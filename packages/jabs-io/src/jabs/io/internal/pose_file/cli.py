@@ -6,6 +6,9 @@
         [--max-memory-gb G]
     jabs-pose-file convert-parquet POSES.parquet OUT.h5 [--num-frames N]
         [--lixit-parquet LIXIT.parquet] [--width W --height H --fps F]
+    jabs-pose-file convert-to-nwb POSE.h5 OUT.nwb --subjects SUBJECTS.json [--multisubject]
+        [--session-description TEXT] [--session-metadata SESSION.json]
+        [--no-segmentation] [--cache-dir DIR]
     jabs-pose-file validate FILE.h5 [--deep]
     jabs-pose-file qc FILE.h5 -o qc_verdict.json [--threshold T]
         [--corners [--corners-aspect-ratio R [--corners-max-deviation F]]]
@@ -21,8 +24,10 @@ traceback. Refusals include a file with a link or storage outside itself, and
 one whose estimated peak memory, from its declared shapes, is above
 ``--max-memory-gb``. ``convert-parquet`` refuses a table that lacks a required
 column, a frame outside ``--num-frames``, and an animal with two rows in one
-frame, and exits 1 when pyarrow (the ``parquet`` extra) is not installed. Any
-other exception is a bug and is left to raise.
+frame, and exits 1 when pyarrow (the ``parquet`` extra) is not installed.
+``convert-to-nwb`` exits 1 when the pose file cannot be opened, a JSON file is
+not a JSON object, the subject metadata fails DANDI's checks, or the ``nwb``
+extra is not installed. Any other exception is a bug and is left to raise.
 
 ``qc`` exits 0 whenever it writes a verdict, whatever its checks found: QC
 never fails a run (jabs-hub ADR-0010). It exits 1, with one ``error:`` line
@@ -41,6 +46,7 @@ import uuid
 from pathlib import Path
 
 from jabs.core.exceptions import MissingOptionalDependencyError
+from jabs.io.internal.pose.convert_to_nwb import run_conversion
 from jabs.io.internal.pose_file.convert import (
     ConversionReport,
     LegacyConversionError,
@@ -61,6 +67,7 @@ from jabs.io.internal.pose_file.qc import (
 )
 from jabs.io.internal.pose_file.reader import PoseFileError
 from jabs.io.internal.pose_file.validate import validate
+from jabs.io.pose_estimation import PoseOpenError
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +214,75 @@ def _parser() -> argparse.ArgumentParser:
     from_parquet.add_argument("--width", type=_positive_int, help="video frame width, in pixels")
     from_parquet.add_argument("--height", type=_positive_int, help="video frame height, in pixels")
     from_parquet.add_argument("--fps", type=_positive_float, help="video frame rate")
+
+    to_nwb = commands.add_parser(
+        "convert-to-nwb",
+        help="convert a pose file to NWB for publication on DANDI",
+        description=(
+            "Convert a JABS pose file, a unified *_pose.h5 file or a legacy "
+            "*_pose_est_v<N>.h5 file (v2-v8), to NWB. By default one file per identity is "
+            "written, named {OUT stem}_{identity}.nwb beside OUT; with --multisubject one "
+            "combined file is written to OUT. --subjects is required: the DANDI archive "
+            "rejects output without it. Needs the nwb extra."
+        ),
+    )
+    to_nwb.add_argument("source", metavar="POSE.h5", help="the pose file")
+    to_nwb.add_argument(
+        "destination",
+        metavar="OUT.nwb",
+        help="the NWB file, or with one file per identity the naming template",
+    )
+    to_nwb.add_argument(
+        "--multisubject",
+        action="store_true",
+        help=(
+            "write one multi-subject NWB file (ndx-multisubjects) instead of one file per identity"
+        ),
+    )
+    to_nwb.add_argument(
+        "--session-description",
+        metavar="TEXT",
+        help="the NWB session description (default: 'JABS PoseEstimation Data')",
+    )
+    to_nwb.add_argument(
+        "--subjects",
+        metavar="SUBJECTS.json",
+        help=(
+            "per-animal biological metadata, a JSON object keyed by identity name: the "
+            "pose file's external ids, or subject_1, subject_2, ... without them. Each "
+            "needs species (e.g. 'Mus musculus'), sex (M, F, O or U) and age (ISO 8601 "
+            "duration, e.g. P70D) or date_of_birth; optional fields are subject_id, "
+            "genotype, strain, weight (e.g. '25 g'), description, name (renames the "
+            "identity) and the study fields cfi, cfi_norm, pll, diet, housing_id and "
+            "test_chamber"
+        ),
+    )
+    to_nwb.add_argument(
+        "--session-metadata",
+        metavar="SESSION.json",
+        help=(
+            "NWB session metadata, a JSON object with any of session_start_time (ISO "
+            "8601), experimenter (a string or a list), lab, institution, "
+            "experiment_description, session_id, keywords (a list), batch and tester"
+        ),
+    )
+    to_nwb.add_argument(
+        "--segmentation",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "include instance segmentation contours when the pose file has them "
+            "(default: --segmentation)"
+        ),
+    )
+    to_nwb.add_argument(
+        "--cache-dir",
+        metavar="DIR",
+        help=(
+            "keep the conversion of a legacy pose file here, so later runs reuse it; by "
+            "default it is made in a temporary directory removed when done"
+        ),
+    )
 
     check = commands.add_parser(
         "validate",
@@ -403,6 +479,55 @@ def _convert_parquet(args: argparse.Namespace) -> int:
     return 0
 
 
+def _json_object(path: str, what: str) -> dict:
+    """Read a JSON file that must hold an object.
+
+    Raises:
+        OSError: If the file cannot be read.
+        ValueError: If it is not JSON, or not a JSON object.
+    """
+    with open(path, encoding="utf-8") as stream:
+        try:
+            document = json.load(stream)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"{path}: the {what} file is not JSON: {error}") from error
+    if not isinstance(document, dict):
+        raise ValueError(
+            f"{path}: the {what} file must hold a JSON object, not {type(document).__name__}"
+        )
+    return document
+
+
+def _convert_to_nwb(args: argparse.Namespace) -> int:
+    """Run ``convert-to-nwb``."""
+    destination = Path(args.destination)
+    try:
+        subjects = _json_object(args.subjects, "subjects") if args.subjects else None
+        session_metadata = (
+            _json_object(args.session_metadata, "session metadata")
+            if args.session_metadata
+            else None
+        )
+        run_conversion(
+            input_path=Path(args.source),
+            output_path=destination,
+            multisubject=args.multisubject,
+            session_description=args.session_description,
+            subjects=subjects,
+            session_metadata=session_metadata,
+            segmentation=args.segmentation,
+            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+        )
+    except (ValueError, OSError, PoseOpenError, MissingOptionalDependencyError) as error:
+        print(f"error: {_one_line(error)}", file=sys.stderr)
+        return 1
+    if args.multisubject:
+        print(f"Wrote {destination}")
+    else:
+        print(f"Wrote per-identity NWB files to {destination.parent}")
+    return 0
+
+
 def _validate(args: argparse.Namespace) -> int:
     """Run ``validate``."""
     # validate never raises for a malformed file, a non-HDF5 one included:
@@ -527,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
         return _convert(args)
     if args.command == "convert-parquet":
         return _convert_parquet(args)
+    if args.command == "convert-to-nwb":
+        return _convert_to_nwb(args)
     if args.command == "qc":
         return _qc(args)
     return _validate(args)

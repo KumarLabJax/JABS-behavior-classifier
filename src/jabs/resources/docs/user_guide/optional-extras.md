@@ -9,13 +9,13 @@ platform. These features are grouped into *extras* that you can choose to instal
 | Extra               | Adds                                                                                     | Installs                                                      |
 |---------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------------|
 | `extra-classifiers` | The CatBoost and LightGBM classifier types. See [Choosing a Classifier](classifier-types.md). | `catboost`, `lightgbm`                                        |
-| `nwb`               | Exporting pose data to NWB with `jabs-cli convert-to-nwb`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`          |
+| `nwb`               | Exporting pose data to NWB with `jabs-pose-file convert-to-nwb`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`          |
 | `sleap`             | Converting SLEAP tracking with `jabs-cli convert-from-sleap`. See [Command Line Tools](cli-tools.md#jabs-cli-convert-from-sleap). | `sleap-io`                                                    |
 | `mlflow`            | Logging `jabs-cli cross-validation` runs to an MLflow tracking server. See [Command Line Tools](cli-tools.md#mlflow-logging). | `mlflow`                                                      |
 
 Without an extra, JABS still runs: the features that need it are unavailable. For
 example, classifier types whose packages are not installed are left out of the
-classifier choices, and `jabs-cli convert-to-nwb` stops with an error saying the NWB
+classifier choices, and `jabs-pose-file convert-to-nwb` stops with an error saying the NWB
 packages are not installed.
 
 ## Installing Extras

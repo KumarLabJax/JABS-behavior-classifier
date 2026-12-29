@@ -34,7 +34,7 @@ def test_convert_to_nwb_gives_jabs_install_advice(
 ) -> None:
     """convert-to-nwb replaces the library's advice with the JABS extra."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.cli.run_conversion", mock.Mock(side_effect=_missing_nwb())
+        "jabs.scripts.cli.cli.require_nwb_support", mock.Mock(side_effect=_missing_nwb())
     )
     input_path = tmp_path / "session_pose_est_v6.h5"
     input_path.write_bytes(b"")  # must exist for click.Path(exists=True)

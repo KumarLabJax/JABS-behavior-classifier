@@ -1,4 +1,4 @@
-"""Tests for convert_to_nwb helper functions."""
+"""Tests for convert_to_nwb and ``jabs-pose-file convert-to-nwb``."""
 
 import dataclasses
 import datetime
@@ -11,21 +11,21 @@ from unittest import mock
 import h5py
 import numpy as np
 import pytest
-from click.testing import CliRunner
 
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData, SegmentationWindow
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose import resolve_identity_subjects
-from jabs.io.pose_estimation import conversion_cache, open_pose_file
-from jabs.scripts.cli.convert_to_nwb import (
+from jabs.io.internal.pose.convert_to_nwb import (
     _collect_hdf5_attributes,
     _h5_attr_to_jsonable,
     _parse_session_start_time,
     pose_to_pose_data,
     run_conversion,
 )
-from jabs.scripts.cli.dandi_subject_metadata import validate_subjects
+from jabs.io.internal.pose.dandi_subject_metadata import validate_subjects
+from jabs.io.internal.pose_file.cli import main
+from jabs.io.pose_estimation import conversion_cache, open_pose_file
 
 
 def test_parse_utc_offset():
@@ -108,13 +108,15 @@ def _valid_pose_data(num_identities=2, num_frames=10):
 def _patch_conversion_internals(monkeypatch, pose_data=None):
     """Patch the pose-loading and save boundaries of run_conversion; return the save mock."""
     pose = mock.MagicMock(num_identities=2, num_frames=10, fps=30)
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.open_pose_file", lambda *a, **k: pose)
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb.pose_to_pose_data",
+        "jabs.io.internal.pose.convert_to_nwb.open_pose_file", lambda *a, **k: pose
+    )
+    monkeypatch.setattr(
+        "jabs.io.internal.pose.convert_to_nwb.pose_to_pose_data",
         lambda *a, **k: pose_data if pose_data is not None else _valid_pose_data(),
     )
     save_mock = mock.Mock()
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.save", save_mock)
+    monkeypatch.setattr("jabs.io.internal.pose.convert_to_nwb.save", save_mock)
     return save_mock
 
 
@@ -179,37 +181,27 @@ def test_cli_multisubject_flag_forwarded(
         flag: Extra command-line arguments passed to convert-to-nwb.
         expected: The multisubject value run_conversion is expected to receive.
     """
-    from jabs.scripts.cli.cli import cli
-
     run_mock = mock.Mock()
-    monkeypatch.setattr("jabs.scripts.cli.cli.run_conversion", run_mock)
+    monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
     input_path = tmp_path / "session_pose_est_v6.h5"
-    input_path.write_bytes(b"")  # must exist for click.Path(exists=True)
     output = tmp_path / "session.nwb"
 
-    result = CliRunner().invoke(cli, ["convert-to-nwb", str(input_path), str(output), *flag])
-
-    assert result.exit_code == 0, result.output
+    assert main(["convert-to-nwb", str(input_path), str(output), *flag]) == 0
     assert run_mock.call_args.kwargs["multisubject"] is expected
 
 
 @pytest.mark.parametrize("cache_dir", [False, True], ids=["default", "cache-dir"])
 def test_legacy_conversion_is_temporary_unless_cache_dir(monkeypatch, tmp_path, cache_dir):
     """convert-to-nwb converts into a temporary directory unless --cache-dir keeps it."""
-    from jabs.scripts.cli.cli import cli
-
     _patch_conversion_internals(monkeypatch)
     opener = mock.MagicMock()
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.open_pose_file", opener)
+    monkeypatch.setattr("jabs.io.internal.pose.convert_to_nwb.open_pose_file", opener)
     input_path = tmp_path / "session_pose_est_v6.h5"
-    input_path.write_bytes(b"")
     args = ["convert-to-nwb", str(input_path), str(tmp_path / "session.nwb")]
     if cache_dir:
         args += ["--cache-dir", str(tmp_path / "conversions")]
 
-    result = CliRunner().invoke(cli, args)
-
-    assert result.exit_code == 0, result.output
+    assert main(args) == 0
     if cache_dir:
         opener.assert_called_once_with(
             input_path, tmp_path / "conversions", temporary_conversion=False
@@ -218,20 +210,101 @@ def test_legacy_conversion_is_temporary_unless_cache_dir(monkeypatch, tmp_path, 
         opener.assert_called_once_with(input_path, None, temporary_conversion=True)
 
 
-def test_cli_per_identity_flag_removed(tmp_path):
+def test_cli_per_identity_flag_removed(tmp_path, capsys):
     """The old --per-identity flag no longer exists."""
-    from jabs.scripts.cli.cli import cli
-
     input_path = tmp_path / "session_pose_est_v6.h5"
-    input_path.write_bytes(b"")
     output = tmp_path / "session.nwb"
 
-    result = CliRunner().invoke(
-        cli, ["convert-to-nwb", str(input_path), str(output), "--per-identity"]
+    with pytest.raises(SystemExit) as exited:
+        main(["convert-to-nwb", str(input_path), str(output), "--per-identity"])
+
+    assert exited.value.code == 2
+    assert "unrecognized arguments: --per-identity" in capsys.readouterr().err
+
+
+def test_cli_reads_the_json_files(monkeypatch, tmp_path, capsys):
+    """--subjects and --session-metadata are read as JSON objects and passed on."""
+    run_mock = mock.Mock()
+    monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
+    subjects = tmp_path / "subjects.json"
+    subjects.write_text(json.dumps({"subject_1": {"species": "Mus musculus"}}))
+    session = tmp_path / "session.json"
+    session.write_text(json.dumps({"lab": "Kumar"}))
+    output = tmp_path / "session.nwb"
+
+    code = main(
+        [
+            "convert-to-nwb",
+            str(tmp_path / "in_pose.h5"),
+            str(output),
+            "--subjects",
+            str(subjects),
+            "--session-metadata",
+            str(session),
+            "--session-description",
+            "a session",
+        ]
     )
 
-    assert result.exit_code != 0
-    assert "no such option" in result.output.lower()
+    assert code == 0
+    kwargs = run_mock.call_args.kwargs
+    assert kwargs["subjects"] == {"subject_1": {"species": "Mus musculus"}}
+    assert kwargs["session_metadata"] == {"lab": "Kumar"}
+    assert kwargs["session_description"] == "a session"
+    assert capsys.readouterr().out == f"Wrote per-identity NWB files to {tmp_path}\n"
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [("[1, 2]", "must hold a JSON object, not list"), ("{not json", "is not JSON")],
+    ids=["not-an-object", "not-json"],
+)
+def test_cli_refuses_a_bad_subjects_file(monkeypatch, tmp_path, capsys, content, message):
+    """A subjects file that is not a JSON object is one ``error:`` line and exit 1."""
+    run_mock = mock.Mock()
+    monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
+    subjects = tmp_path / "subjects.json"
+    subjects.write_text(content)
+
+    code = main(
+        [
+            "convert-to-nwb",
+            str(tmp_path / "in_pose.h5"),
+            str(tmp_path / "out.nwb"),
+            "--subjects",
+            str(subjects),
+        ]
+    )
+
+    assert code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error:") and message in err
+    run_mock.assert_not_called()
+
+
+def test_cli_reports_a_refused_conversion(monkeypatch, tmp_path, capsys):
+    """A conversion that raises ValueError, such as failed DANDI checks, exits 1 in one line."""
+    monkeypatch.setattr(
+        "jabs.io.internal.pose_file.cli.run_conversion",
+        mock.Mock(side_effect=ValueError("subject_1: species is missing")),
+    )
+
+    code = main(["convert-to-nwb", str(tmp_path / "in_pose.h5"), str(tmp_path / "out.nwb")])
+
+    assert code == 1
+    assert capsys.readouterr().err == "error: subject_1: species is missing\n"
+
+
+def test_require_nwb_support_names_the_extra(monkeypatch):
+    """Without the NWB packages, require_nwb_support names the extra that provides them."""
+    from jabs.core.exceptions import MissingOptionalDependencyError
+    from jabs.io.internal.pose import nwb
+    from jabs.io.internal.pose.convert_to_nwb import require_nwb_support
+
+    monkeypatch.setattr(nwb, "_NWB_AVAILABLE", False)
+    with pytest.raises(MissingOptionalDependencyError) as raised:
+        require_nwb_support()
+    assert raised.value.extra == "nwb"
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +413,12 @@ def test_collect_hdf5_attributes_is_json_serializable(tmp_path):
 # segmentation contours
 # ---------------------------------------------------------------------------
 
-SAMPLE_POSE_V6 = Path(__file__).parent.parent / "data" / "sample_pose_est_v6.h5"
+# The public samples live in the repository root's tests/data, outside this package.
+SAMPLE_POSE_V6 = Path(__file__).parents[5] / "tests" / "data" / "sample_pose_est_v6.h5"
+
+requires_samples = pytest.mark.skipif(
+    not SAMPLE_POSE_V6.exists(), reason="the public pose samples are not in this checkout"
+)
 
 
 @pytest.fixture(scope="module")
@@ -355,6 +433,7 @@ def unified_v6(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return unified
 
 
+@requires_samples
 def test_unified_file_exports_its_segmentation_windows(unified_v6: Path):
     """A unified file's contours are exported slot by slot from its segmentation windows.
 
@@ -382,6 +461,7 @@ def test_unified_file_exports_its_segmentation_windows(unified_v6: Path):
     np.testing.assert_array_equal(seg.is_external, external)
 
 
+@requires_samples
 def test_pose_to_pose_data_vertex_counts_match_padding():
     """vertex_counts counts exactly the vertices that are not the -1 padding sentinel."""
     pose = open_pose_file(SAMPLE_POSE_V6)
@@ -394,6 +474,7 @@ def test_pose_to_pose_data_vertex_counts_match_padding():
     assert 0 < seg.vertex_counts.max() <= seg.contours.shape[3]
 
 
+@requires_samples
 def test_window_padding_is_not_exported(monkeypatch):
     """Points and slots past a window's counts are written as -1 whatever they hold.
 
@@ -425,6 +506,7 @@ def test_window_padding_is_not_exported(monkeypatch):
     np.testing.assert_array_equal(seg.is_external, expected.is_external)
 
 
+@requires_samples
 def test_pose_to_pose_data_segmentation_disabled():
     """segmentation=False drops the contours even when the pose file has them."""
     pose = open_pose_file(SAMPLE_POSE_V6)
@@ -432,6 +514,7 @@ def test_pose_to_pose_data_segmentation_disabled():
     assert pose_to_pose_data(pose, segmentation=False).segmentation_data is None
 
 
+@requires_samples
 def test_pose_to_pose_data_no_segmentation_in_older_pose():
     """A v5 pose file has no contours, so segmentation_data stays None."""
     pose = open_pose_file(SAMPLE_POSE_V6.with_name("sample_pose_est_v5.h5"))
@@ -441,12 +524,14 @@ def test_pose_to_pose_data_no_segmentation_in_older_pose():
 def test_run_conversion_forwards_segmentation(monkeypatch, tmp_path):
     """run_conversion passes its segmentation flag down to pose_to_pose_data."""
     pose = mock.MagicMock(num_identities=2, num_frames=10, fps=30)
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.open_pose_file", lambda *a, **k: pose)
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.save", mock.Mock())
+    monkeypatch.setattr(
+        "jabs.io.internal.pose.convert_to_nwb.open_pose_file", lambda *a, **k: pose
+    )
+    monkeypatch.setattr("jabs.io.internal.pose.convert_to_nwb.save", mock.Mock())
     # run_conversion validates subject metadata before writing, so this needs real
     # PoseData rather than a sentinel.
     to_pose_data = mock.Mock(return_value=_valid_pose_data())
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.pose_to_pose_data", to_pose_data)
+    monkeypatch.setattr("jabs.io.internal.pose.convert_to_nwb.pose_to_pose_data", to_pose_data)
 
     run_conversion(tmp_path / "in_pose_est_v6.h5", tmp_path / "out.nwb", segmentation=False)
 
@@ -460,20 +545,16 @@ def test_run_conversion_forwards_segmentation(monkeypatch, tmp_path):
 )
 def test_cli_segmentation_flag_forwarded(monkeypatch, tmp_path, flag, expected):
     """--segmentation/--no-segmentation reaches run_conversion, defaulting to on."""
-    from jabs.scripts.cli.cli import cli
-
     run_mock = mock.Mock()
-    monkeypatch.setattr("jabs.scripts.cli.cli.run_conversion", run_mock)
+    monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
     input_path = tmp_path / "session_pose_est_v6.h5"
-    input_path.write_bytes(b"")
     output = tmp_path / "session.nwb"
 
-    result = CliRunner().invoke(cli, ["convert-to-nwb", str(input_path), str(output), *flag])
-
-    assert result.exit_code == 0, result.output
+    assert main(["convert-to-nwb", str(input_path), str(output), *flag]) == 0
     assert run_mock.call_args.kwargs["segmentation"] is expected
 
 
+@requires_samples
 @pytest.mark.parametrize("kind", ["legacy", "unified"])
 def test_segmentation_is_skipped_without_external_flags(monkeypatch, caplog, unified_v6, kind):
     """Contours without external flags are not exported, rather than guessing hole vs outer.
@@ -531,7 +612,7 @@ def test_name_renames_the_identity(monkeypatch):
     which subject_id cannot reach.
     """
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_1": {"name": "NV1-B2A", "species": "Mus musculus", "sex": "M"}}
 
@@ -548,7 +629,7 @@ def test_name_renames_the_identity(monkeypatch):
 def test_without_name_nothing_changes(monkeypatch):
     """Subjects with no 'name' leave external_ids alone, so identities stay subject_N."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_1": {"species": "Mus musculus", "sex": "M"}}
 
@@ -561,7 +642,7 @@ def test_without_name_nothing_changes(monkeypatch):
 def test_partial_rename_keeps_the_other_identities(monkeypatch):
     """Renaming one identity leaves the rest with the names they already had."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_2": {"name": "mouse_b", "species": "Mus musculus", "sex": "F"}}
 
@@ -573,7 +654,7 @@ def test_partial_rename_keeps_the_other_identities(monkeypatch):
 def test_name_is_sanitized_with_a_warning(monkeypatch, caplog):
     """A name that is not a legal container name is sanitized, and the user is told."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_1": {"name": "NV1/B2A", "species": "Mus musculus", "sex": "M"}}
 
@@ -587,7 +668,7 @@ def test_name_is_sanitized_with_a_warning(monkeypatch, caplog):
 def test_duplicate_names_raise(monkeypatch):
     """Two identities cannot share a name: it would collide in the container and filename."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "subject_1": {"name": "same", "species": "Mus musculus", "sex": "M"},
@@ -606,7 +687,7 @@ def test_rename_preserves_raw_external_ids_of_other_identities(monkeypatch):
     sanitizing - and only when some *other* identity happens to be renamed.
     """
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "mouse/a": {"species": "Mus musculus", "sex": "M"},
@@ -628,7 +709,7 @@ def test_rename_preserves_raw_external_ids_of_other_identities(monkeypatch):
 def test_rename_colliding_after_sanitization_raises(monkeypatch):
     """Two ids that differ only in sanitized-away characters collide as container names."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "mouse/a": {"species": "Mus musculus", "sex": "M"},
@@ -649,7 +730,7 @@ def test_non_dict_subject_entry_is_left_for_validation(monkeypatch):
     AttributeError on the way past.
     """
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "subject_1": "M123",  # a string where an object belongs
@@ -669,7 +750,7 @@ def test_two_identities_can_swap_names(monkeypatch):
     to move, making the outcome depend on the order the entries happen to be processed.
     """
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "a": {"name": "b", "species": "Mus musculus", "sex": "M"},
@@ -689,7 +770,7 @@ def test_two_identities_can_swap_names(monkeypatch):
 def test_non_string_name_is_rejected(monkeypatch, value):
     """str() would coerce these into plausible container names and write real files."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_1": {"name": value, "species": "Mus musculus", "sex": "M"}}
 
@@ -700,7 +781,7 @@ def test_non_string_name_is_rejected(monkeypatch, value):
 def test_blank_name_is_stripped_alongside_a_real_rename(monkeypatch):
     """A blank name renames nothing, but must not survive into the output metadata."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "subject_1": {"name": "", "species": "Mus musculus", "sex": "M"},
@@ -716,7 +797,7 @@ def test_blank_name_is_stripped_alongside_a_real_rename(monkeypatch):
 def test_blank_name_alone_is_stripped_and_renames_nothing(monkeypatch):
     """The only 'name' being blank must still strip it, without inventing external_ids."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_1": {"name": "", "species": "Mus musculus", "sex": "M"}}
 
@@ -733,7 +814,7 @@ def test_rename_keeps_keys_that_match_no_identity(monkeypatch):
     only an unexplained "species is missing" for the identity it was meant for.
     """
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "subject_1": {"name": "mouse_a", "species": "Mus musculus", "sex": "M"},
@@ -748,7 +829,7 @@ def test_rename_keeps_keys_that_match_no_identity(monkeypatch):
 def test_name_equal_to_the_existing_name_is_stripped(monkeypatch):
     """A no-op rename still has to have 'name' removed; it is not a Subject field."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"subject_1": {"name": "subject_1", "species": "Mus musculus", "sex": "M"}}
 
@@ -761,7 +842,7 @@ def test_name_equal_to_the_existing_name_is_stripped(monkeypatch):
 def test_rename_onto_an_unrelated_key_raises(monkeypatch):
     """Renaming onto a key that belongs to something else would discard one of them."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {
         "subject_1": {"name": "mouse_b", "species": "Mus musculus", "sex": "M"},
@@ -775,7 +856,7 @@ def test_rename_onto_an_unrelated_key_raises(monkeypatch):
 def test_name_overrides_a_pose_file_external_id(monkeypatch):
     """A pose file's own external ID can be overridden too, keyed by that ID."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
+        "jabs.io.internal.pose.convert_to_nwb._collect_hdf5_attributes", lambda path: {}
     )
     subjects = {"orig_a": {"name": "renamed_a", "species": "Mus musculus", "sex": "M"}}
 

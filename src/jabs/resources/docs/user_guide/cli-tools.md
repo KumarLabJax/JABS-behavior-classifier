@@ -91,7 +91,7 @@ JABS reads every pose file in the unified pose format, so a legacy `*_pose_est_v
 file is converted when it is opened. The legacy file is never modified.
 
 - **Batch commands.** `jabs-classify`, `jabs-cli compute-features`, `jabs-cli export-video`
-  and `jabs-cli convert-to-nwb` convert a legacy file into a temporary directory that is
+  and `jabs-pose-file convert-to-nwb` convert a legacy file into a temporary directory that is
   removed when the command finishes, so a batch run over many files does not fill a cache
   with copies it will not reuse; each run converts again. The temporary directory is under
   the system temporary directory (`TMPDIR`); on a cluster with a small `/tmp`, point
@@ -238,7 +238,7 @@ Commands:
   compute-features       Compute and cache JABS features for a pose file.
   convert-from-sleap     Convert SLEAP tracking to a JABS pose file.
   convert-parquet        Convert a parquet pose table to a JABS pose file.
-  convert-to-nwb         Convert a JABS pose estimation file to NWB format.
+  convert-to-nwb         DEPRECATED: use jabs-pose-file convert-to-nwb.
   cross-validation       Run leave-one-group-out cross-validation for a JABS project.
   draw-path              Draw where each identity went in a video over its first frame.
   evaluate               Evaluate a trained JABS classifier against a densely labeled JABS project.
@@ -257,8 +257,10 @@ Commands:
   update-pose            Update a JABS project in place to use an updated pose set while remapping labels.
 ```
 
-For full documentation of the `convert-to-nwb` command, including output modes, subjects
-and session metadata JSON formats, and NWB file structure, see [NWB Export](nwb-export.md).
+`jabs-cli convert-to-nwb` is deprecated: it logs a warning and runs
+`jabs-pose-file convert-to-nwb`, which takes the same arguments and options. For full
+documentation of NWB conversion, including output modes, subjects and session metadata
+JSON formats, and NWB file structure, see [NWB Export](nwb-export.md).
 To add the videos to NWB files before uploading them to DANDI with `link-nwb-video`, see
 [Link the videos](nwb-export.md#3-link-the-videos).
 
