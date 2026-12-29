@@ -1,4 +1,4 @@
-"""Conversion of legacy ``pose_est_v2``..``v8`` HDF5 files to ``jabs.pose-file``."""
+"""Conversion of legacy ``pose_est_v2``..``v8`` HDF5 files and parquet pose tables to ``jabs.pose-file``."""
 
 import logging
 
@@ -10,6 +10,12 @@ from jabs.io.internal.pose_file.convert.convert import (
 from jabs.io.internal.pose_file.convert.errors import LegacyConversionError
 from jabs.io.internal.pose_file.convert.inspect import LegacyLayout, inspect_legacy
 from jabs.io.internal.pose_file.convert.objects import object_components
+from jabs.io.internal.pose_file.convert.parquet import (
+    ParquetConversion,
+    ParquetConversionError,
+    convert_parquet,
+    read_lixit,
+)
 from jabs.io.internal.pose_file.convert.plan import PlacementPlan, plan_placement
 from jabs.io.internal.pose_file.convert.segmentation import segmentation_components
 from jabs.io.internal.pose_file.convert.sources import legacy_external_ids, pose_components
@@ -28,13 +34,17 @@ __all__ = [
     "ConversionReport",
     "LegacyConversionError",
     "LegacyLayout",
+    "ParquetConversion",
+    "ParquetConversionError",
     "PlacementPlan",
     "VideoOverrides",
     "convert_legacy",
+    "convert_parquet",
     "inspect_legacy",
     "legacy_external_ids",
     "object_components",
     "plan_placement",
     "pose_components",
+    "read_lixit",
     "segmentation_components",
 ]

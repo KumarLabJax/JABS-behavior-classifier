@@ -27,7 +27,7 @@ save(data_instance, 'frames.parquet')
 |-----------|---------------------|---------------------------|
 | `nwb`     | `pynwb`, `ndx-pose`, `ndx-multisubjects`, `ndx-jabs` | NWB pose file read/write  |
 | `sleap`   | `sleap-io`          | Converting SLEAP `.slp` files to pose files |
-| `parquet` | `pyarrow`           | Parquet feature cache I/O |
+| `parquet` | `pyarrow`           | Parquet feature cache I/O, `jabs-pose-file convert-parquet` |
 
 HDF5 is not an extra: `h5py` is a required dependency, since pose files, prediction
 files and the default feature cache are all HDF5. `pyarrow` is a direct dependency of

@@ -1,9 +1,11 @@
-"""The ``jabs-pose-file`` command: convert legacy pose files, and validate and QC pose files.
+"""The ``jabs-pose-file`` command: convert pose files and tables, validate and QC pose files.
 
 ::
 
     jabs-pose-file convert LEGACY.h5 OUT.h5 [--width W --height H --fps F] [--block-mb N]
         [--max-memory-gb G]
+    jabs-pose-file convert-parquet POSES.parquet OUT.h5 [--num-frames N]
+        [--lixit-parquet LIXIT.parquet] [--width W --height H --fps F]
     jabs-pose-file validate FILE.h5 [--deep]
     jabs-pose-file qc FILE.h5 -o qc_verdict.json [--threshold T]
         [--corners [--corners-aspect-ratio R [--corners-max-deviation F]]]
@@ -17,7 +19,10 @@ validation error, or ``qc`` cannot read its input, 2 on a usage error
 converter accepts, so it is reported as one ``error:`` line, never a
 traceback. Refusals include a file with a link or storage outside itself, and
 one whose estimated peak memory, from its declared shapes, is above
-``--max-memory-gb``. Any other exception is a bug and is left to raise.
+``--max-memory-gb``. ``convert-parquet`` refuses a table that lacks a required
+column, a frame outside ``--num-frames``, and an animal with two rows in one
+frame, and exits 1 when pyarrow (the ``parquet`` extra) is not installed. Any
+other exception is a bug and is left to raise.
 
 ``qc`` exits 0 whenever it writes a verdict, whatever its checks found: QC
 never fails a run (jabs-hub ADR-0010). It exits 1, with one ``error:`` line
@@ -35,11 +40,15 @@ import sys
 import uuid
 from pathlib import Path
 
+from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.io.internal.pose_file.convert import (
     ConversionReport,
     LegacyConversionError,
+    ParquetConversion,
+    ParquetConversionError,
     VideoOverrides,
     convert_legacy,
+    convert_parquet,
 )
 from jabs.io.internal.pose_file.convert.convert import DEFAULT_MAX_MEMORY
 from jabs.io.internal.pose_file.qc import (
@@ -134,7 +143,10 @@ def _parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(
         prog="jabs-pose-file",
-        description="Convert legacy JABS pose files, and validate and QC jabs.pose-file files.",
+        description=(
+            "Convert legacy JABS pose files and parquet pose tables, and validate and QC "
+            "jabs.pose-file files."
+        ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -168,6 +180,33 @@ def _parser() -> argparse.ArgumentParser:
             f"this many GiB (2^30 bytes) (default: {DEFAULT_MAX_MEMORY // _GIBIBYTE})"
         ),
     )
+
+    from_parquet = commands.add_parser(
+        "convert-parquet",
+        help="convert a parquet pose table to a jabs.pose-file",
+        description=(
+            "Convert a parquet pose table, one row per identified animal per frame, to a "
+            "jabs.pose-file. The tables are only read; the output is written atomically and "
+            "deep-checked."
+        ),
+    )
+    from_parquet.add_argument("source", metavar="POSES.parquet", help="the pose table")
+    from_parquet.add_argument("destination", metavar="OUT.h5", help="where to write the pose file")
+    from_parquet.add_argument(
+        "--num-frames",
+        type=_positive_int,
+        default=1800,
+        metavar="N",
+        help="frames in the video; the table lists only frames with a detection (default: 1800)",
+    )
+    from_parquet.add_argument(
+        "--lixit-parquet",
+        metavar="LIXIT.parquet",
+        help="a summary table whose one row lists the lixit keypoints, three per lixit",
+    )
+    from_parquet.add_argument("--width", type=_positive_int, help="video frame width, in pixels")
+    from_parquet.add_argument("--height", type=_positive_int, help="video frame height, in pixels")
+    from_parquet.add_argument("--fps", type=_positive_float, help="video frame rate")
 
     check = commands.add_parser(
         "validate",
@@ -337,6 +376,33 @@ def _convert(args: argparse.Namespace) -> int:
     return 0
 
 
+def _describe_parquet(conversion: ParquetConversion) -> str:
+    """Render a parquet conversion as one paragraph."""
+    identities = ", ".join(conversion.identities) or "none"
+    return (
+        f"Converted {conversion.source} to {conversion.destination}: "
+        f"{conversion.frames} frames, identities {identities}, {conversion.lixits} lixit(s). "
+        f"Dropped {conversion.dropped_rows} row(s) with no identified animal."
+    )
+
+
+def _convert_parquet(args: argparse.Namespace) -> int:
+    """Run ``convert-parquet``."""
+    try:
+        conversion = convert_parquet(
+            args.source,
+            args.destination,
+            frame_count=args.num_frames,
+            lixit=args.lixit_parquet,
+            video=VideoOverrides(width=args.width, height=args.height, fps=args.fps),
+        )
+    except (ParquetConversionError, MissingOptionalDependencyError, OSError) as error:
+        print(f"error: {_one_line(error)}", file=sys.stderr)
+        return 1
+    print(_describe_parquet(conversion))
+    return 0
+
+
 def _validate(args: argparse.Namespace) -> int:
     """Run ``validate``."""
     # validate never raises for a malformed file, a non-HDF5 one included:
@@ -459,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
             )
     if args.command == "convert":
         return _convert(args)
+    if args.command == "convert-parquet":
+        return _convert_parquet(args)
     if args.command == "qc":
         return _qc(args)
     return _validate(args)
