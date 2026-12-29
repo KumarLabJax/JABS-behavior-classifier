@@ -73,8 +73,6 @@ def generate_files_worker(params: dict) -> FeatureTimings | None:
         for w in params["window_sizes"]:
             _ = features.get_window_features(w, force=params["force"])
 
-        _ = pose_est.get_identity_convex_hulls(identity)
-
     return timings
 
 

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
@@ -743,3 +745,93 @@ def test_clear_pose_cache_reloads_through_the_guarded_selection(monkeypatch):
 
     window._project.clear_cache.assert_called_once()
     window._video_list_selection.assert_called_once_with("a.avi")
+
+
+@pytest.fixture
+def classifier_export_setup(
+    handler_setup: tuple[MenuHandlers, SimpleNamespace, SimpleNamespace],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> tuple[MenuHandlers, SimpleNamespace, MagicMock, MagicMock, MagicMock]:
+    """Handlers for a trained binary classifier, with the dialogs and saving replaced."""
+    handlers, window, _player = handler_setup
+    window._central_widget.classify_button_enabled = True
+    window._central_widget.classifier = SimpleNamespace(
+        behavior_name="Turning left", save=MagicMock()
+    )
+    window._project = SimpleNamespace(dir=tmp_path)
+    message = MagicMock()
+    save_dialog = MagicMock()
+    save_dialog.getSaveFileName.return_value = (str(tmp_path / "shared.v1"), "")
+    monkeypatch.setattr(menu_handlers_module, "MessageDialog", message)
+    monkeypatch.setattr(menu_handlers_module.QtWidgets, "QFileDialog", save_dialog)
+    save = window._central_widget.classifier.save
+    return handlers, window, save, message, save_dialog
+
+
+ExportSetup = tuple["MenuHandlers", SimpleNamespace, MagicMock, MagicMock, MagicMock]
+
+
+def test_export_classifier_writes_the_chosen_file(
+    classifier_export_setup: ExportSetup, tmp_path: Path
+) -> None:
+    """The trained classifier goes to the chosen path, with .h5 appended if missing."""
+    handlers, window, save, message, save_dialog = classifier_export_setup
+
+    handlers.export_classifier()
+
+    suggested = Path(save_dialog.getSaveFileName.call_args.args[2])
+    assert suggested == tmp_path / "Turning_left_classifier.h5"
+    out_path = tmp_path / "shared.v1.h5"
+    save.assert_called_once_with(out_path)
+    assert str(out_path) in window.display_status_message.call_args.args[0]
+    message.error.assert_not_called()
+
+
+def test_export_classifier_asks_before_replacing_a_file(
+    classifier_export_setup: ExportSetup, tmp_path: Path
+) -> None:
+    """Appending .h5 can name an existing file the dialog did not ask about."""
+    handlers, _window, save, message, _save_dialog = classifier_export_setup
+    (tmp_path / "shared.v1.h5").touch()
+    message.confirm.return_value = False
+
+    handlers.export_classifier()
+
+    message.confirm.assert_called_once()
+    save.assert_not_called()
+
+
+def test_export_classifier_requires_a_trained_classifier(
+    classifier_export_setup: ExportSetup,
+) -> None:
+    """Without a current trained classifier the user is told to train first."""
+    handlers, window, save, message, save_dialog = classifier_export_setup
+    window._central_widget.classify_button_enabled = False
+
+    handlers.export_classifier()
+
+    message.warning.assert_called_once()
+    save_dialog.getSaveFileName.assert_not_called()
+    save.assert_not_called()
+
+
+def test_export_classifier_cancelled(classifier_export_setup: ExportSetup) -> None:
+    """Cancelling the file dialog exports nothing."""
+    handlers, _window, save, _message, save_dialog = classifier_export_setup
+    save_dialog.getSaveFileName.return_value = ("", "")
+
+    handlers.export_classifier()
+
+    save.assert_not_called()
+
+
+def test_export_classifier_failure_is_shown(classifier_export_setup: ExportSetup) -> None:
+    """An export error reaches the user as a dialog, not as a success message."""
+    handlers, window, save, message, _save_dialog = classifier_export_setup
+    save.side_effect = OSError("disk full")
+
+    handlers.export_classifier()
+
+    assert "disk full" in message.error.call_args.args[2]
+    window.display_status_message.assert_not_called()

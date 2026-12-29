@@ -569,3 +569,36 @@ def test_timings_cover_computed_features_but_not_cache_hits(tmp_path, pose_est_v
     )
     reloaded.get_window_features(_WINDOW_SIZE)
     assert len(cached) == 0
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "missing"])
+def test_unreadable_parquet_cache_is_cleared_and_recomputed(
+    pose_est_v5_short: PoseLike, tmp_path: Path, damage: str
+) -> None:
+    """Without readable per-frame features the whole cache goes, window files included."""
+    first = _make_identity_features(
+        pose_est_v5_short, tmp_path, force=False, cache_format=CacheFormat.PARQUET
+    )
+    first.get_window_features(_WINDOW_SIZE)
+    identity_dir = tmp_path / pose_file_stem(_SOURCE_FILE) / str(_IDENTITY)
+    assert (identity_dir / f"window_{_WINDOW_SIZE}.parquet").exists()
+    if damage == "corrupt":
+        (identity_dir / "per_frame.parquet").write_bytes(b"damaged")
+    else:
+        (identity_dir / "per_frame.parquet").unlink()
+
+    recomputed = _make_identity_features(
+        pose_est_v5_short, tmp_path, force=False, cache_format=CacheFormat.PARQUET
+    )
+
+    assert not (identity_dir / f"window_{_WINDOW_SIZE}.parquet").exists()
+    expected = first.get_per_frame_flat()
+    reloaded = _make_identity_features(
+        pose_est_v5_short, tmp_path, force=False, cache_format=CacheFormat.PARQUET
+    )
+    assert reloaded._per_frame_flat is not None, "per-frame features must load from the cache"
+    for features in (recomputed, reloaded):
+        flat = features.get_per_frame_flat()
+        assert set(flat) == set(expected)
+        for column, values in expected.items():
+            np.testing.assert_array_equal(flat[column], values, err_msg=column)

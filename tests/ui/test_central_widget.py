@@ -818,6 +818,19 @@ def test_training_completion_is_quiet_when_cross_validation_ran(monkeypatch):
     assert warnings == []
 
 
+@pytest.mark.parametrize("canceled", [True, False], ids=["canceled", "failed"])
+def test_interrupted_training_does_not_keep_a_folds_model(monkeypatch, canceled: bool) -> None:
+    """Canceling goes back to the saved classifier, and failing drops the model."""
+    monkeypatch.setattr(central_widget_module, "MessageDialog", MagicMock())
+    stub = MagicMock()
+    error = central_widget_module.ThreadTerminatedError("canceled") if canceled else ValueError()
+
+    CentralWidget._training_thread_error_callback(stub, error)
+
+    assert stub._load_cached_classifier.called is canceled
+    assert stub._reset_classifier.called is not canceled
+
+
 def test_update_training_status_updates_status_bar_and_progress_dialog():
     """Training status updates reach both the main status bar and the modal progress dialog."""
     dialog = MagicMock()
@@ -917,6 +930,7 @@ def _stale_classifier_stub() -> SimpleNamespace:
         _reset_classifier=MagicMock(),
         _update_classifier_controls=MagicMock(),
         _set_classify_enabled=MagicMock(),
+        _warn_outdated_classifier=MagicMock(),
     )
     stub._claim_saved_classifier_warning = lambda: CentralWidget._claim_saved_classifier_warning(
         stub
@@ -941,6 +955,43 @@ def test_stale_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch):
     stub._set_classify_enabled.assert_called_with(False)
     dialog.warning.assert_called_once()
     assert "retrain" in dialog.warning.call_args.args[2]
+
+
+def test_no_saved_classifier_drops_the_previous_behaviors_model() -> None:
+    """A behavior without a saved classifier doesn't keep the last behavior's model."""
+    stub = _stale_classifier_stub()
+    stub._project.load_classifier.side_effect = None
+    stub._project.load_classifier.return_value = False
+
+    CentralWidget._load_cached_classifier(stub)
+
+    stub._reset_classifier.assert_called_once()
+    stub._set_classify_enabled.assert_called_once_with(False)
+
+
+def test_outdated_classifier_is_used_and_the_user_told(monkeypatch) -> None:
+    """When only an older saved classifier loads, it is used and a dialog says so once."""
+    dialog = MagicMock()
+    monkeypatch.setattr(central_widget_module, "MessageDialog", dialog)
+    monkeypatch.setattr(
+        central_widget_module.QtCore.QTimer, "singleShot", lambda _ms, _ctx, fn: fn()
+    )
+    stub = _stale_classifier_stub()
+    stub._warn_outdated_classifier = lambda: CentralWidget._warn_outdated_classifier(stub)
+
+    def load(_classifier, _behavior, on_outdated) -> bool:
+        on_outdated()
+        return True
+
+    stub._project.load_classifier.side_effect = load
+
+    CentralWidget._load_cached_classifier(stub)
+    CentralWidget._load_cached_classifier(stub)
+
+    stub._update_classifier_controls.assert_called()
+    stub._reset_classifier.assert_not_called()
+    dialog.warning.assert_called_once()
+    assert "older" in dialog.warning.call_args.args[2]
 
 
 def test_unloadable_classifier_is_reset_and_the_user_told_to_retrain(monkeypatch, caplog):

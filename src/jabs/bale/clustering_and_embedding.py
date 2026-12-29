@@ -22,6 +22,8 @@ from sklearn.decomposition import PCA
 from sklearn.manifold import TSNE
 from sklearn.metrics import silhouette_score
 
+from jabs.feature_extraction.feature_settings import SOCIAL_MODULES, module_of
+
 from .bout_extractor import extract_video_group_id
 from .models import (
     BoutFeatureMatrix,
@@ -164,12 +166,6 @@ _META_VALIDITY_TOKENS = (
     "closest_identities",
     "closest_fov_identities",
 )
-_SOCIAL_PREFIXES = (
-    "closest_",
-    "huddle_",
-    "social_",
-    "_jabs_closest_",
-)
 _ARENA_DIR_TOKENS = (
     "centroid_velocity_dir",
     "point_velocity_dirs",
@@ -214,7 +210,7 @@ def select_feature_lens_mask(
         is_meta_or_id = any(tok in name for tok in _META_VALIDITY_TOKENS)
         if is_meta_or_id:
             continue
-        is_social = any(name.startswith(pref) or pref in name for pref in _SOCIAL_PREFIXES)
+        is_social = module_of(raw_name) in SOCIAL_MODULES
         if lens == "social":
             if is_social:
                 mask[i] = True

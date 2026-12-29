@@ -47,7 +47,8 @@ site_url = "https://kumarlabjax.github.io/JABS-behavior-classifier/"
              {"Exceptions" = "api-reference/jabs-core/exceptions.md"},
          ]},
          {"JABS IO" = [
-             "api-reference/jabs-io/index.md"
+             "api-reference/jabs-io/index.md",
+             {"Trained Classifiers" = "api-reference/jabs-io/trained-classifier.md"},
          ]},
          {"JABS Vision" = [
              "api-reference/jabs-vision/index.md",

@@ -12,10 +12,12 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import h5py
+import joblib
 import matplotlib
 import numpy as np
 import pandas as pd
 import pytest
+import sklearn.ensemble
 from scipy.spatial.distance import mahalanobis
 from sklearn.decomposition import PCA
 
@@ -68,8 +70,10 @@ from jabs.bale.comment_tags import (
 )
 from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_details
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
+from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.core.types import PerFrameCacheData
 from jabs.core.utils.utilities import hash_file
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.feature_extraction.social_features import SocialFeatureGroup
@@ -3003,7 +3007,7 @@ def test_pr608_round2_core_bugs_and_warnings(
     assert not np.isfinite(sp_mix.coords_xy[2]).any()
     assert any("unreadable video dimensions" in r.message for r in caplog.records)
 
-    # 4. HDF5FeatureCacheReader failure logs a warning and treats cache as missing (`None`)
+    # 4. A cache that fails to read logs a warning and is treated as missing (`None`)
     h5_proj_dir = tmp_path / "h5_warn_proj"
     feat_dir = h5_proj_dir / "jabs" / "features"
     id_dir = feat_dir / "vid_warn" / "0"
@@ -3026,7 +3030,7 @@ def test_pr608_round2_core_bugs_and_warnings(
     monkeypatch.setattr(
         HDF5FeatureCacheReader,
         "read_per_frame",
-        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("simulated cache mismatch")),
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("simulated damaged cache")),
     )
     caplog.clear()
     with caplog.at_level(logging.WARNING):
@@ -3034,12 +3038,11 @@ def test_pr608_round2_core_bugs_and_warnings(
             h5_proj_dir,
             "vid_warn.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=feat_dir,
         )
     assert loaded is None
-    assert any("HDF5FeatureCacheReader validation failed" in r.message for r in caplog.records)
+    assert any("can't be used (unreadable cache)" in r.message for r in caplog.records)
     clear_bout_extractor_cache()
 
 
@@ -3134,8 +3137,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
                 val_dir,
                 "pq_vid.mp4",
                 0,
-                use_social=False,
-                use_segmentation=False,
+                settings={"social": False, "segmentation": False},
                 feature_dir=f_dir,
             )
             is None
@@ -3154,8 +3156,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "pq_vid.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash="hash_B",
             validate_pose_params=True,
@@ -3167,8 +3168,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "pq_vid.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash="hash_A",
             expected_distance_scale_factor=None,
@@ -3181,8 +3181,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "pq_vid.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash="hash_A",
             expected_distance_scale_factor=0.25,
@@ -3214,8 +3213,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             val_dir,
             "h5_stale.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
         )
         is None
@@ -4780,8 +4778,7 @@ def test_expected_cache_params_lightweight_parity_and_invalidation(
             tmp_path,
             "unified.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash=orig_hash,
             validate_pose_params=True,
@@ -4831,8 +4828,7 @@ def test_expected_cache_params_lightweight_parity_and_invalidation(
             tmp_path,
             "unified.mp4",
             0,
-            use_social=False,
-            use_segmentation=False,
+            settings={"social": False, "segmentation": False},
             feature_dir=f_dir,
             expected_pose_hash=new_hash,
             validate_pose_params=True,
@@ -4942,8 +4938,7 @@ def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
         tmp_path,
         "vid_corrupt.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash="hash_corrupt",
         validate_pose_params=True,
@@ -4955,7 +4950,7 @@ def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
     empty_sel_dir = f_dir / "vid_only_meta" / "0"
     _write_synthetic_parquet_cache(
         empty_sel_dir,
-        pd.DataFrame({"point_mask_0": np.ones(12, dtype=np.float32)}),
+        pd.DataFrame({"point_mask point_mask NOSE": np.ones(12, dtype=np.float32)}),
         identity=0,
         feature_version=FEATURE_VERSION,
         pose_hash="hash_meta",
@@ -4965,8 +4960,7 @@ def test_extract_bout_feature_matrix_reads_parquet_in_order_and_cancels(
         tmp_path,
         "vid_only_meta.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash="hash_meta",
         validate_pose_params=True,
@@ -5032,8 +5026,7 @@ def test_resolve_video_cache_params_batch_cache_and_unreadable_fallback(
         tmp_path,
         "v_bad.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash=h_bad_cm,
         expected_converter_revision=rev_bad_cm,
@@ -5072,8 +5065,7 @@ def test_resolve_video_cache_params_batch_cache_and_unreadable_fallback(
         tmp_path,
         "v_bad.mp4",
         0,
-        use_social=False,
-        use_segmentation=False,
+        settings={"social": False, "segmentation": False},
         feature_dir=f_dir,
         expected_pose_hash=params_nocm_cold["v_bad.mp4"][0],
         expected_converter_revision=params_nocm_cold["v_bad.mp4"][2],
@@ -5188,34 +5180,239 @@ def test_require_social_treats_a_cache_without_social_columns_as_stale(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("use_social", "can_use_social", "expected"),
-    [(True, True, True), (False, True, False), (True, False, False)],
-    ids=["social_on", "social_off", "not_supported"],
+    ("settings", "can_use_social", "expected"),
+    [
+        ({"social": True}, True, True),
+        ({}, True, True),
+        ({"social": False}, True, False),
+        ({"social": True}, False, False),
+    ],
+    ids=["social_on", "unset", "social_off", "not_supported"],
 )
-def test_requires_social_columns(use_social: bool, can_use_social: bool, expected: bool) -> None:
+def test_requires_social_columns(
+    settings: dict[str, bool], can_use_social: bool, expected: bool
+) -> None:
     """Social columns are required only when the behavior uses them and every video supports them."""
     project = SimpleNamespace(
         feature_manager=SimpleNamespace(can_use_social_features=can_use_social)
     )
-    assert be.requires_social_columns(project, use_social) is expected
+    assert be.requires_social_columns(project, settings) is expected
+
+
+def test_prediction_synthesis_leaves_out_disabled_landmarks(tmp_path: Path) -> None:
+    """Corners seen in only some videos don't break synthesis when their setting is off."""
+    from jabs.bale.prediction_extractor import _synthesize_unlabeled_predictions_from_tracks
+
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": False}}
+    per_frame = proj_dir / "jabs" / "features" / "cage_00" / "0" / "per_frame.parquet"
+    with_corners = pd.read_parquet(per_frame).assign(
+        **{"corner_distances distance to corner": np.ones(600, dtype=np.float32)}
+    )
+    _write_synthetic_parquet_cache(per_frame.parent, with_corners)
+
+    records, _, _ = _synthesize_unlabeled_predictions_from_tracks(
+        project, behavior="Grooming", is_multiclass=False, annotated_spans={}
+    )
+
+    assert records
+
+
+_CORNER_COLUMN = "corner_distances distance to corner"
+
+
+def _add_corners_to_one_track(proj_dir: Path, video: str, identity: int) -> None:
+    """Give one track of the synthetic project a corner distance column of 1s."""
+    per_frame = proj_dir / "jabs" / "features" / video / str(identity) / "per_frame.parquet"
+    with_corners = pd.read_parquet(per_frame).assign(
+        **{_CORNER_COLUMN: np.ones(600, dtype=np.float32)}
+    )
+    _write_synthetic_parquet_cache(per_frame.parent, with_corners, identity=identity)
 
 
 @pytest.mark.parametrize(
-    ("mode", "behavior_social", "defaults_social", "expected"),
-    [
-        (ClassifierMode.MULTICLASS, True, False, False),
-        (ClassifierMode.MULTICLASS, False, True, True),
-        (ClassifierMode.BINARY, True, False, True),
-        (ClassifierMode.BINARY, False, True, False),
-    ],
-    ids=["mc_behavior_on", "mc_behavior_off", "binary_behavior_on", "binary_behavior_off"],
+    ("video", "identity"), [("cage_00", 0), ("cage_05", 2)], ids=["first-track", "later-track"]
 )
-def test_uses_social_features_follows_the_settings_features_are_computed_with(
-    mode: ClassifierMode, behavior_social: bool, defaults_social: bool, expected: bool
+def test_prediction_synthesis_aligns_tracks_with_different_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, video: str, identity: int
+) -> None:
+    """Corners seen in only some videos are used, whichever track has them."""
+    from jabs.bale.prediction_extractor import _synthesize_unlabeled_predictions_from_tracks
+
+    fitted: list[sklearn.ensemble.ExtraTreesClassifier] = []
+
+    class _RecordingExtraTrees(sklearn.ensemble.ExtraTreesClassifier):
+        """Keeps each fitted model to check the features it was trained on."""
+
+        def fit(
+            self, X: np.ndarray, y: np.ndarray, sample_weight: np.ndarray | None = None
+        ) -> _RecordingExtraTrees:
+            fitted.append(self)
+            return super().fit(X, y, sample_weight)
+
+    monkeypatch.setattr(sklearn.ensemble, "ExtraTreesClassifier", _RecordingExtraTrees)
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": True}}
+    _add_corners_to_one_track(proj_dir, video, identity)
+
+    records, _, _ = _synthesize_unlabeled_predictions_from_tracks(
+        project, behavior="Grooming", is_multiclass=False, annotated_spans={}
+    )
+
+    assert records
+    # the six synthetic features plus the corner distance
+    assert [model.n_features_in_ for model in fitted] == [7]
+
+
+@pytest.mark.parametrize(
+    ("video", "identity"), [("cage_00", 0), ("cage_05", 2)], ids=["first-track", "later-track"]
+)
+def test_bout_feature_matrix_aligns_tracks_with_different_columns(
+    tmp_path: Path, video: str, identity: int
+) -> None:
+    """Every bout has every track's columns, with 0 where its track has no corners."""
+    project, proj_dir = _build_synthetic_explorer_project(tmp_path)
+    project.settings_manager.get_behavior.return_value = {"static_objects": {"corners": True}}
+    _add_corners_to_one_track(proj_dir, video, identity)
+    records = be.collect_labeled_bout_records(project, "Grooming")
+
+    fm = be.extract_bout_feature_matrix(project, records, "Grooming")
+
+    assert _CORNER_COLUMN in fm.base_feature_names
+    n_columns = len(fm.base_feature_names)
+    assert n_columns == 7
+    assert fm.X_bout.shape == (len(fm.records), len(be.STAT_SUFFIXES) * n_columns + 2)
+    corner = fm.base_feature_names.index(_CORNER_COLUMN)
+    median = fm.stat_names.index(f"{_CORNER_COLUMN}_median")
+    for i, rec in enumerate(fm.records):
+        expected = 1.0 if (Path(rec.video).stem, rec.identity) == (video, identity) else 0.0
+        assert fm.X_bout[i, median] == expected
+        assert fm.frame_features_by_bout[i].shape[1] == n_columns
+        assert np.all(fm.frame_features_by_bout[i][:, corner] == expected)
+
+
+def test_align_track_columns_matches_by_name() -> None:
+    """Columns move to their place by name; absent ones are 0 and extra ones are dropped."""
+    track = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.float32)
+
+    aligned = be.align_track_columns(track, ["a", "b", "c"], ["c", "missing", "a"])
+
+    np.testing.assert_array_equal(aligned, [[3, 0, 1], [6, 0, 4]])
+    assert be.align_track_columns(track, ["a", "b", "c"], ["a", "b", "c"]) is track
+
+
+def test_track_values_beyond_float32_are_zero() -> None:
+    """Values too large for float32 are 0, like missing and infinite ones.
+
+    Clipped to the largest float32, they would overflow BALE's bout statistics.
+    """
+    data = PerFrameCacheData(
+        frame_valid=np.ones(5, dtype=np.uint8),
+        features={"mod x": np.array([1e39, -1e39, np.nan, np.inf, 1.5])},
+    )
+
+    matrix, _, _ = be._to_track_array(data)
+
+    np.testing.assert_array_equal(matrix[:, 0], np.array([0, 0, 0, 0, 1.5], dtype=np.float32))
+
+
+@pytest.mark.parametrize(
+    ("mode", "from_defaults"),
+    [(ClassifierMode.MULTICLASS, True), (ClassifierMode.BINARY, False)],
+    ids=["multiclass", "binary"],
+)
+def test_settings_are_the_ones_features_are_computed_with(
+    mode: ClassifierMode, from_defaults: bool
 ) -> None:
     """Multi-class features use the project defaults; binary ones the behavior's settings."""
+    behavior = {
+        "cm_units": True,
+        "window_size": 30,
+        "social": True,
+        "segmentation": False,
+        "static_objects": {"corners": True},
+    }
+    defaults = {
+        "cm_units": False,
+        "window_size": 5,
+        "social": False,
+        "segmentation": True,
+        "static_objects": {"corners": False},
+    }
     project = SimpleNamespace(
-        settings_manager=SimpleNamespace(classifier_mode=mode),
-        get_project_defaults=lambda: {"social": defaults_social},
+        settings_manager=SimpleNamespace(
+            classifier_mode=mode,
+            behavior_names=["Walk"],
+            project_settings={},
+            get_behavior=lambda _name: behavior,
+        ),
+        get_project_defaults=lambda: defaults,
     )
-    assert be.uses_social_features(project, {"social": behavior_social}) is expected
+
+    settings = be.resolve_behavior_settings(project, "Walk")
+
+    assert settings == (defaults if from_defaults else behavior)
+
+
+def _multiclass_classifier(settings: dict[str, Any]) -> MultiClassClassifier:
+    """Return a classifier trained on a few made-up frames with the given settings."""
+    classifier = MultiClassClassifier(["Walk", "Run"])
+    values = np.repeat([0, 1], 10)
+    features = pd.DataFrame({"a": values.astype(float), "b": 0.0})
+    label = TrackLabels.Label
+    classifier.train(
+        {
+            "per_frame": features[["a"]],
+            "window": features[["b"]],
+            "labels_by_behavior": {
+                name: np.where(values == i, label.BEHAVIOR.value, label.NONE.value)
+                for i, name in enumerate(["Walk", "Run"])
+            },
+            "settings": settings,
+        }
+    )
+    return classifier
+
+
+@pytest.mark.parametrize("pickled", [False, True], ids=["saved", "old-pickle"])
+def test_multiclass_settings_are_the_saved_classifiers(tmp_path: Path, pickled: bool) -> None:
+    """Multi-class features are computed with the saved classifier's settings if it has any.
+
+    The project defaults can change after training, e.g. when a pixel-only video is added.
+    Without a classifier, or with one that can't be loaded, the defaults are used.
+    """
+    trained_with = {
+        "cm_units": True,
+        "window_size": 30,
+        "social": True,
+        "segmentation": False,
+        "static_objects": {"corners": True},
+    }
+    defaults = {
+        "cm_units": False,
+        "window_size": 5,
+        "social": False,
+        "segmentation": True,
+        "static_objects": {"corners": False},
+    }
+    project = SimpleNamespace(
+        settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.MULTICLASS),
+        project_paths=SimpleNamespace(classifier_dir=tmp_path),
+        get_project_defaults=lambda: defaults,
+    )
+    assert be.resolve_behavior_settings(project, "Walk") == defaults
+
+    classifier = _multiclass_classifier(trained_with)
+    if pickled:
+        path = tmp_path / "_multiclass.pickle"
+        joblib.dump(classifier, path)
+    else:
+        path = tmp_path / "_multiclass.h5"
+        classifier.save(path)
+    settings = be.resolve_behavior_settings(project, "Walk")
+    assert settings == trained_with
+    settings["static_objects"]["corners"] = False
+    assert be.resolve_behavior_settings(project, "Walk") == trained_with
+
+    path.write_bytes(b"not a classifier")
+    assert be.resolve_behavior_settings(project, "Walk") == defaults

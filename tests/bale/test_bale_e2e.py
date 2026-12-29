@@ -462,7 +462,7 @@ def test_python_api_end_to_end_pipeline_multiclass(tmp_path: Path) -> None:
     project = Project(proj_dir, enable_video_check=True, enable_session_tracker=False)
     assert project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
     assert project.get_overlapping_behavior_label_videos() == []
-    assert (proj_dir / "jabs" / "classifiers" / "_multiclass.pickle").is_file()
+    assert (proj_dir / "jabs" / "classifiers" / "_multiclass.h5").is_file()
     pred_files = list((proj_dir / "jabs" / "predictions").glob("*.h5"))
     assert len(pred_files) == 4
 
@@ -759,13 +759,17 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         assert central._selection_start == 30
         assert central._selection_end == 56
 
-        # Toggle bout clip playback on & off cleanly
-        dlg._on_play_clip_clicked()
+        # Toggle bout clip playback on & off cleanly (returns True on start, False on stop/unusable)
+        assert central.play_bout_clip(VIDEOS_MULTICLASS[1], 0, 30, 56, "Turn_Left") is True
         qapp.processEvents()
         assert central._player_widget.is_playing_or_pending
-        dlg._on_play_clip_clicked()
+        assert central.play_bout_clip(VIDEOS_MULTICLASS[1], 0, 30, 56, "Turn_Left") is False
         qapp.processEvents()
         assert not central._player_widget.is_playing_or_pending
+        with monkeypatch.context() as mp:
+            mp.setattr(central._project, "is_usable", lambda _name: False)
+            assert central.seek_to_bout(VIDEOS_MULTICLASS[0], 1, 30, 52) is False
+            assert central.play_bout_clip(VIDEOS_MULTICLASS[0], 1, 30, 52) is False
 
         # One-way isolation: mutating JABS GUI never mutates Explorer selection/mode/behavior
         sel_before = dlg._selected_bout_idx
@@ -783,8 +787,9 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         _select_bout_in_dialog(dlg, b_mis)
         QTest.qWait(60)
         qapp.processEvents()
-        # Passive row selection seeks JABS without marking Seen; playing the clip marks Seen
-        assert records[b_mis].bout_id not in dlg._reviewed_bout_ids
+        # Clicking b_mis on the Arena 2D map earlier auto-marked it Seen
+        assert records[b_mis].bout_id in dlg._reviewed_bout_ids
+        assert records[b_mis].bout_id in dlg._examined_only_bout_ids
         dlg._on_play_clip_clicked()
         qapp.processEvents()
 

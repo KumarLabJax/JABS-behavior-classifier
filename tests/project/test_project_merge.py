@@ -1,3 +1,4 @@
+import io
 import json
 import logging
 import os
@@ -509,3 +510,55 @@ def test_merge_projects_merges_timeline_annotations_and_unknown_fields(
     assert by_id[src_only_id]["description"] == "src distinct id annotation"
     assert by_id[src_only_id]["author"] == "src_user"
     assert by_id[src_only_id]["qc_flag"] is True
+
+
+@pytest.mark.parametrize("pose_file", [USABLE_POSE, UNUSABLE_POSE], ids=["usable", "unusable"])
+@pytest.mark.parametrize(
+    ("dest_labeled", "expected"),
+    [
+        (False, "Adding annotations for video shared.avi"),
+        (True, "Merging annotations for video shared.avi"),
+    ],
+    ids=["adding", "merging"],
+)
+def test_merge_reports_annotation_progress_on_stdout(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    pose_file: Path,
+    dest_labeled: bool,
+    expected: str,
+) -> None:
+    """Progress reaches the CLI user whether or not the pose file can be opened.
+
+    ``jabs-cli`` installs no logging handler, so a progress line logged at INFO
+    never reaches the user; both merge paths must report on stdout.
+    """
+    _write_labels(tmp_path / "src", "shared.avi", [(10, 20, True)])
+    if dest_labeled:
+        _write_labels(tmp_path / "dest", "shared.avi", [(30, 40, True)])
+    src = _real_project(tmp_path / "src", {"shared.avi": pose_file})
+    dest = _real_project(tmp_path / "dest", {"shared.avi": pose_file})
+
+    merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert expected in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pose_file", [USABLE_POSE, UNUSABLE_POSE], ids=["usable", "unusable"])
+def test_merge_survives_a_video_name_stdout_cannot_encode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pose_file: Path
+) -> None:
+    """A progress line that stdout can't encode is escaped rather than ending the merge."""
+    video = "マウス.avi"
+    _write_labels(tmp_path / "src", video, [(10, 20, True)])
+    src = _real_project(tmp_path / "src", {video: pose_file})
+    dest = _real_project(tmp_path / "dest", {video: pose_file})
+    stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", stdout)
+
+    merge_projects(dest, src, MergeStrategy.DESTINATION_WINS)
+
+    stdout.flush()
+    output = stdout.buffer.getvalue().decode("cp1252")
+    assert r"Adding annotations for video \u30de\u30a6\u30b9.avi" in output
+    assert _foo_blocks(_labels_document(dest, video)) == [(10, 20, True)]

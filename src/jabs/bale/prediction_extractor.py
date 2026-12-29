@@ -505,20 +505,19 @@ def _synthesize_unlabeled_predictions_from_tracks(
     from sklearn.ensemble import ExtraTreesClassifier
 
     from .bout_extractor import (
+        align_track_columns,
         collect_labeled_bout_records,
         expected_cache_params_for_video,
         load_track_per_frame_array,
         requires_social_columns,
-        uses_social_features,
+        union_track_columns,
     )
 
     project_dir = Path(project.project_paths.project_dir)
     behavior_names = list(project.settings_manager.behavior_names)
     active_beh = behavior or (behavior_names[0] if behavior_names else "")
     beh_settings = resolve_behavior_settings(project, behavior)
-    use_social = uses_social_features(project, beh_settings)
-    require_social = requires_social_columns(project, use_social)
-    use_segmentation = bool(beh_settings.get("segmentation", True))
+    require_social = requires_social_columns(project, beh_settings)
 
     labeled_bouts = collect_labeled_bout_records(
         project,
@@ -538,9 +537,10 @@ def _synthesize_unlabeled_predictions_from_tracks(
     X_train_list: list[np.ndarray] = []
     y_train_list: list[str] = []
     loaded_tracks: dict[tuple[str, int], np.ndarray] = {}
+    track_columns: dict[tuple[str, int], list[str]] = {}
 
     video_cache_params: dict[str, tuple[str | None, float | None, int | None, bool]] = {}
-    for (vid, ident), b_list in list(by_track.items())[:40]:
+    for vid, ident in list(by_track)[:40]:
         if vid not in video_cache_params:
             video_cache_params[vid] = expected_cache_params_for_video(project, vid, beh_settings)
         exp_pose_hash, exp_scale, exp_conv_rev, has_pose = video_cache_params[vid]
@@ -548,8 +548,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
             project_dir,
             vid,
             ident,
-            use_social=use_social,
-            use_segmentation=use_segmentation,
+            settings=beh_settings,
             expected_pose_hash=exp_pose_hash,
             expected_distance_scale_factor=exp_scale,
             expected_converter_revision=exp_conv_rev,
@@ -558,10 +557,15 @@ def _synthesize_unlabeled_predictions_from_tracks(
         )
         if loaded is None:
             continue
-        X_tr, _, _ = loaded
+        loaded_tracks[(vid, ident)], _, track_columns[(vid, ident)] = loaded
+
+    # every track gets the columns of all of them, so that none is dropped
+    all_columns = union_track_columns(track_columns.values())
+    for (vid, ident), columns in track_columns.items():
+        X_tr = align_track_columns(loaded_tracks[(vid, ident)], columns, all_columns)
         loaded_tracks[(vid, ident)] = X_tr
         n_f = X_tr.shape[0]
-        for b in b_list:
+        for b in by_track[(vid, ident)]:
             s = max(0, min(b.start_frame, n_f - 1))
             e = max(s, min(b.end_frame, n_f - 1))
             sub = X_tr[s : e + 1 : 3]

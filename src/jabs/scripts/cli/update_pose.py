@@ -1048,7 +1048,6 @@ def _require_staged_poses_open(
                 converted_path(pose_path, source_hash, cache_dir),
                 source_path=pose_path,
                 source_hash=source_hash,
-                cache_dir=cache_dir,
                 converter_revision=pose_convert.CONVERTER_REVISION,
             ).close()
         except (PoseFileError, NotImplementedError, OSError, LookupError, ValueError) as exc:
