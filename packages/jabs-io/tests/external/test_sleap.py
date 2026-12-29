@@ -4,6 +4,7 @@ import json
 import sys
 from pathlib import Path
 
+import h5py
 import numpy as np
 import numpy.typing as npt
 import pytest
@@ -468,6 +469,63 @@ def test_several_videos_are_refused(tmp_path: Path) -> None:
 
     with pytest.raises(SleapConversionError, match="2 videos"):
         convert_sleap(_save(labels, tmp_path), tmp_path / "mice_pose.h5")
+
+
+def _set_video_records(path: Path, records: list[dict[str, object]]) -> None:
+    """Replace the videos' records in a ``.slp`` file, to match how SLEAP writes them."""
+    with h5py.File(path, "r+") as f:
+        del f["videos_json"]
+        f["videos_json"] = [np.bytes_(json.dumps({"backend": record})) for record in records]
+
+
+def _package(tmp_path: Path, sources: list[str]) -> Path:
+    """Write a package as SLEAP does, with a labeled frame embedded from each source video.
+
+    Unlike sleap-io, SLEAP doesn't record that the videos have embedded images.
+    """
+    labels = _labels(MICE_HC, {"a": range(len(sources))})
+    labels.videos[:] = [sleap_io.Video(filename=name, open_backend=False) for name in sources]
+    for labeled_frame, video in zip(labels, labels.videos, strict=True):
+        labeled_frame.video = video
+    path = _save(labels, tmp_path).rename(tmp_path / "mice.pkg.slp")
+    datasets = [f"video{i}" for i in range(len(sources))]
+    _set_video_records(path, [{"filename": ".", "dataset": f"{d}/video"} for d in datasets])
+    with h5py.File(path, "r+") as f:
+        for dataset, name in zip(datasets, sources, strict=True):
+            source = f.require_group(f"{dataset}/source_video")
+            source.attrs["json"] = json.dumps({"backend": {"filename": name}})
+    return path
+
+
+def test_video_of_a_sleap_package_is_its_source(tmp_path: Path) -> None:
+    """The pose file names the video the embedded frames came from, not the package."""
+    out = tmp_path / "mice_pose.h5"
+
+    convert_sleap(_package(tmp_path, ["mouse_a.mp4"]), out)
+
+    assert read_manifest(out)["video"]["filename"] == "mouse_a.mp4"
+
+
+def test_several_videos_in_a_sleap_package_are_refused(tmp_path: Path) -> None:
+    """Every video of a package is in the same file, but they are still different videos."""
+    path = _package(tmp_path, ["mouse_a.mp4", "mouse_b.mp4"])
+
+    with pytest.raises(SleapConversionError, match="2 videos"):
+        convert_sleap(path, tmp_path / "mice_pose.h5")
+
+
+def test_several_datasets_of_one_file_are_different_videos(tmp_path: Path) -> None:
+    """An HDF5 file can hold several videos."""
+    labels = _labels(MICE_HC, {"a": range(2)})
+    labels.videos.append(sleap_io.Video(filename="other.mp4", open_backend=False))
+    labels[1].video = labels.videos[1]
+    path = _save(labels, tmp_path)
+    _set_video_records(
+        path, [{"filename": "recordings.h5", "dataset": f"/camera{i}"} for i in range(2)]
+    )
+
+    with pytest.raises(SleapConversionError, match="2 videos"):
+        convert_sleap(path, tmp_path / "mice_pose.h5")
 
 
 def test_not_a_sleap_file(tmp_path: Path) -> None:

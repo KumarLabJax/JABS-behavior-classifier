@@ -132,6 +132,7 @@ class _Recording:
 
     Attributes:
         path: Path of the video on the machine SLEAP ran on.
+        dataset: The video's dataset, if ``path`` is an HDF5 file, which can hold several.
         frame_count: Number of frames.
         frame_size: Width and height in pixels.
         fps: Frame rate.
@@ -139,6 +140,7 @@ class _Recording:
     """
 
     path: str | None
+    dataset: str | None
     frame_count: int | None
     frame_size: tuple[int, int] | None
     fps: float | None
@@ -306,7 +308,7 @@ def _single_video(
     """Return the one video with instances, and its labeled frames.
 
     A file can list the same video more than once. Entries are the same video when they
-    have the same path and the same crop, since keypoints are relative to the crop.
+    have the same path and dataset, and the same crop, since keypoints are relative to it.
     """
     labeled = [frame for frame in labels if len(frame.instances) > 0]
     if not labeled:
@@ -315,7 +317,7 @@ def _single_video(
     for video in {id(frame.video): frame.video for frame in labeled}.values():
         recording = _recording(video)
         same = id(video) if recording.path is None else recording.path
-        videos.setdefault((same, recording.origin), recording)
+        videos.setdefault((same, recording.dataset, recording.origin), recording)
     if len(videos) > 1:
         names = ", ".join(sorted(str(video.filename) for video in videos.values()))
         raise SleapConversionError(
@@ -683,7 +685,11 @@ def _recording(video: "sleap_io.Video") -> _Recording:
     fps = video.fps
     origin: tuple[int, int] | None = None
     while True:
-        embedded = bool(video.backend_metadata.get("has_embedded_images"))
+        # a video that is a SLEAP file is images embedded in it: only sleap-io records
+        # that it has them, SLEAP itself does not
+        embedded = bool(video.backend_metadata.get("has_embedded_images")) or str(
+            video.filename
+        ).endswith(".slp")
         if origin is None and video.is_cropped:
             # already relative to the whole video, even for a crop of a crop
             origin = (int(video.crop_rect[0]), int(video.crop_rect[1]))
@@ -697,6 +703,7 @@ def _recording(video: "sleap_io.Video") -> _Recording:
     return _Recording(
         # SLEAP keeps the path of the machine it ran on; a list of images has no one path
         path=video.filename if isinstance(video.filename, str) and not embedded else None,
+        dataset=video.backend_metadata.get("dataset") or None,
         frame_count=None if embedded else frame_count,
         frame_size=(width, height) if width and height else None,
         fps=float(fps) if fps and _is_positive(fps) else None,
