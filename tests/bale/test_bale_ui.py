@@ -3041,6 +3041,10 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
             add_annotation=MagicMock(),
         )
     )
+    cw_stub._save_annotations_safely = lambda: cw_stub._project.save_annotations(
+        cw_stub._labels, cw_stub._pose_est
+    )
+    cw_stub._record_annotation_tags = MagicMock()
     CentralWidget.on_annotation_edited(
         cw_stub,
         {"start": 10, "end": 20, "tag": "t1", "identity": 0},

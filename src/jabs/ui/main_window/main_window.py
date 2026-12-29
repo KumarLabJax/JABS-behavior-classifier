@@ -717,6 +717,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._stop_feature_cache_scan()
         if hasattr(self._central_widget, "stop_background_workers"):
             self._central_widget.stop_background_workers()
+        from ..dialogs.behavior_search_dialog import GatherTimelineAnnotationTagsThread
+
+        GatherTimelineAnnotationTagsThread.drain_all_threads()
         logger.debug("[MainWindow] closeEvent: shutting down process pool")
         self._process_pool.shutdown(wait=False, cancel_futures=True)
 

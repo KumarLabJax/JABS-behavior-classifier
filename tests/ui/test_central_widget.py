@@ -988,6 +988,8 @@ def test_set_project_drops_the_previous_projects_video():
         _jabs_timeline=MagicMock(),
         _search_bar_widget=MagicMock(),
         _update_timeline_search_results=MagicMock(),
+        _stop_project_annotation_tags_worker=MagicMock(),
+        _start_project_annotation_tags_worker=MagicMock(),
     )
     stub._set_identities = lambda identities: CentralWidget._set_identities(stub, identities)
     stub._start_selection = lambda pressed: CentralWidget._start_selection(stub, pressed)
@@ -1024,6 +1026,8 @@ def test_set_project_emits_behavior_changed_once() -> None:
         _update_timeline_search_results=MagicMock(),
         _set_identities=MagicMock(),
         _update_select_button_state=MagicMock(),
+        _stop_project_annotation_tags_worker=MagicMock(),
+        _start_project_annotation_tags_worker=MagicMock(),
     )
     project = MagicMock()
     project.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
@@ -1048,6 +1052,8 @@ def test_set_project_applies_multiclass_mode_to_label_buttons() -> None:
         _update_timeline_search_results=MagicMock(),
         _set_identities=MagicMock(),
         _update_select_button_state=MagicMock(),
+        _stop_project_annotation_tags_worker=MagicMock(),
+        _start_project_annotation_tags_worker=MagicMock(),
     )
     project = MagicMock()
     project.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
@@ -1137,6 +1143,8 @@ def test_set_project_closes_the_previous_projects_pose():
         _jabs_timeline=MagicMock(),
         _search_bar_widget=MagicMock(),
         _update_timeline_search_results=MagicMock(),
+        _stop_project_annotation_tags_worker=MagicMock(),
+        _start_project_annotation_tags_worker=MagicMock(),
     )
     stub._set_identities = lambda identities: CentralWidget._set_identities(stub, identities)
     stub._start_selection = lambda pressed: CentralWidget._start_selection(stub, pressed)

@@ -7,6 +7,7 @@ each match.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -108,7 +109,15 @@ def collect_project_timeline_annotation_tags(
     for video in sorted(video_manager.videos):
         if cancel_event is not None and cancel_event.is_set():
             return []
-        anno_dict = video_manager.load_annotations(video)
+        try:
+            anno_dict = video_manager.load_annotations(video)
+        except (OSError, json.JSONDecodeError, ValueError):
+            logger.warning(
+                "Skipping unreadable annotations for %s while collecting project tags",
+                video,
+                exc_info=True,
+            )
+            continue
         if anno_dict is None:
             continue
         annotations = sorted(
@@ -453,7 +462,15 @@ def _iter_timeline_annotation_hits(
     """Yield timeline annotation search hits matching ``timeline_query`` across ``project``."""
     video_manager = project.video_manager
     for video in sorted(video_manager.videos):
-        anno_dict = video_manager.load_annotations(video)
+        try:
+            anno_dict = video_manager.load_annotations(video)
+        except (OSError, json.JSONDecodeError, ValueError):
+            logger.warning(
+                "Skipping unreadable annotations for %s while collecting project tags",
+                video,
+                exc_info=True,
+            )
+            continue
         if anno_dict is None:
             continue
 

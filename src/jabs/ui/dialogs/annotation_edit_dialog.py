@@ -35,7 +35,7 @@ DEFAULT_ANNOTATION_COLOR = "#6495ED"  # cornflower blue
 _ACTIVE_HASHTAG_PREFIX_RE: re.Pattern[str] = re.compile(
     r"""(?:^|(?<=\s)|(?<=[(\[{"',;]))#([A-Za-z0-9_-]*)$"""
 )
-_TRAILING_HASHTAG_CHARS_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_-]*")
+_TRAILING_HASHTAG_CHARS_RE: re.Pattern[str] = re.compile(r"[\w\u0300-\u036f-]*")
 _INLINE_HASHTAG_TAG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]+$")
 
 

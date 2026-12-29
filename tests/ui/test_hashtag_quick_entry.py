@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from jabs.project.timeline_annotations import TimelineAnnotations
+from jabs.behavior_search.behavior_search_util import collect_project_timeline_annotation_tags
+from jabs.project.timeline_annotations import TimelineAnnotations, extract_hashtags
 
 try:
     from PySide6.QtCore import QEvent, Qt
@@ -201,6 +202,14 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
         _label_button_common=MagicMock(),
     )
     stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
+    stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
+    stub._save_annotations_safely = lambda: CentralWidget._save_annotations_safely(stub)
+    stub._stop_project_annotation_tags_worker = (
+        lambda **kw: CentralWidget._stop_project_annotation_tags_worker(stub, **kw)
+    )
+    stub._project_tags_gather_thread = None
+    stub._project_tags_thread_connected = False
+    stub._project_tags_scan_complete = True
 
     CentralWidget._on_timeline_annotation_button_clicked(stub)
 
@@ -352,6 +361,16 @@ def test_collect_local_tags_and_dialog_inline_hashtag_autocomplete() -> None:
         desc.setCursorPosition(len(desc.text()))
         desc._on_text_edited(desc.text())
         assert not desc._completer.popup().isVisible()
+
+        # Non-ASCII and combining-mark trailing chars are replaced cleanly
+        for initial, cursor in (("mouse #shé note", 9), ("mouse #sh\u0301 note", 9)):
+            desc.setText(initial)
+            desc.setCursorPosition(cursor)
+            desc._on_text_edited(desc.text())
+            assert desc._completer.popup().isVisible()
+            QApplication.sendEvent(desc, enter_ev)
+            assert desc.text() == "mouse #Shake note"
+            assert extract_hashtags(desc.text()) == ("shake",)
     finally:
         dlg.close()
 
@@ -384,6 +403,7 @@ class _TagCacheHostWidget(QWidget):
     _start_project_annotation_tags_worker = CentralWidget._start_project_annotation_tags_worker
     _stop_project_annotation_tags_worker = CentralWidget._stop_project_annotation_tags_worker
     _on_project_annotation_tags_ready = CentralWidget._on_project_annotation_tags_ready
+    _on_project_annotation_tags_scan_failed = CentralWidget._on_project_annotation_tags_scan_failed
     _record_annotation_tags = CentralWidget._record_annotation_tags
     _save_annotations_safely = CentralWidget._save_annotations_safely
     stop_background_workers = CentralWidget.stop_background_workers
@@ -516,3 +536,188 @@ def test_save_annotations_waits_for_in_flight_project_tag_scan_before_writing(
         release.set()
         host.close()
         _wait_for_tag_threads_to_drain()
+
+
+def test_save_timeout_retains_worker_and_avoids_overlapping_scans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When wait() times out, saving does not drop the worker handle or spawn duplicate scans."""
+    host = _TagCacheHostWidget()
+    project = MagicMock()
+    project.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
+    fake_thread = MagicMock()
+    fake_thread.wait.return_value = False
+    host._project = project
+    host._project_tags_gather_thread = fake_thread
+    host._project_tags_thread_connected = True
+    host._project_tags_scan_complete = False
+
+    start_calls: list[object] = []
+    monkeypatch.setattr(host, "_start_project_annotation_tags_worker", start_calls.append)
+
+    host._save_annotations_safely()
+    host._save_annotations_safely()
+    assert fake_thread.cancel.call_count == 2
+    assert host._project_tags_gather_thread is fake_thread
+    assert start_calls == []
+    assert project.save_annotations.call_count == 2
+
+
+def test_collect_project_tags_skips_corrupt_video_and_failure_keeps_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Corrupt JSON on one video does not abort healthy tags; top-level error stays incomplete."""
+
+    def _load(video: str) -> dict[str, object] | None:
+        if video == "bad.mp4":
+            raise ValueError("corrupt annotation entry")
+        return {"annotations": [{"start": 0, "end": 1, "tag": "HealthyTag"}]}
+
+    proj = SimpleNamespace(
+        video_manager=SimpleNamespace(videos=["bad.mp4", "good.mp4"], load_annotations=_load)
+    )
+    assert collect_project_timeline_annotation_tags(proj) == ["HealthyTag"]
+
+    def _boom(_project: object, *, cancel_event: threading.Event | None = None) -> list[str]:
+        raise RuntimeError("storage unavailable")
+
+    monkeypatch.setattr(
+        "jabs.ui.dialogs.behavior_search_dialog.collect_project_timeline_annotation_tags",
+        _boom,
+    )
+    host = _TagCacheHostWidget()
+    mock_proj = MagicMock()
+    mock_proj.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
+    try:
+        host.set_project(mock_proj)
+        _wait_for_tag_threads_to_drain()
+        assert host._project_tags_scan_complete is False
+        assert host._project_tags_gather_thread is None
+    finally:
+        host.close()
+
+
+def test_add_annotation_save_failure_rolls_back_cache_and_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If saving a new annotation raises OSError, cache, tree, and selection stay unchanged."""
+
+    class _FakeDialog:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def exec(self) -> int:
+            return QDialog.DialogCode.Accepted
+
+        def get_annotation(self) -> dict[str, object]:
+            return {
+                "tag": "unsaved_tag",
+                "color": "#ff0000",
+                "description": "note #unsaved_hash",
+                "identity_scoped": True,
+            }
+
+        def deleteLater(self) -> None:
+            pass
+
+    monkeypatch.setattr(central_widget_mod, "AnnotationEditDialog", _FakeDialog)
+    timeline_ann = TimelineAnnotations()
+    labels = SimpleNamespace(
+        timeline_annotations=timeline_ann,
+        add_annotation=timeline_ann.add_annotation,
+    )
+    pose = MagicMock(num_identities=1)
+    pose.identity_index_to_display.return_value = "ID-0"
+    project = MagicMock()
+    project.save_annotations.side_effect = OSError("disk full")
+
+    stub = SimpleNamespace(
+        _loaded_video=Path("vid.mp4"),
+        _labels=labels,
+        _pose_est=pose,
+        _project=project,
+        _project_annotation_tags=["Existing"],
+        _project_tags_gather_thread=None,
+        _project_tags_thread_connected=False,
+        _project_tags_scan_complete=True,
+        _selection_start=10,
+        _curr_selection_end=15,
+        _player_widget=MagicMock(current_frame=10),
+        _controls=SimpleNamespace(current_identity_index=0, select_button_is_checked=True),
+        _jabs_timeline=MagicMock(),
+        _start_selection=MagicMock(),
+    )
+    stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
+    stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
+    stub._save_annotations_safely = lambda: CentralWidget._save_annotations_safely(stub)
+    stub._stop_project_annotation_tags_worker = (
+        lambda **kw: CentralWidget._stop_project_annotation_tags_worker(stub, **kw)
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        CentralWidget._on_timeline_annotation_button_clicked(stub)
+
+    assert timeline_ann.serialize() == []
+    assert stub._project_annotation_tags == ["Existing"]
+    stub._start_selection.assert_not_called()
+    stub._jabs_timeline.set_timeline_annotations.assert_not_called()
+
+
+def test_edit_annotation_save_failure_restores_previous_entry_and_cache() -> None:
+    """If saving an edited annotation raises OSError, prior entry and cache stay intact."""
+    timeline_ann = TimelineAnnotations.load(
+        [
+            {
+                "id": "uuid-edit-1",
+                "start": 5,
+                "end": 8,
+                "tag": "old_tag",
+                "color": "#112233",
+                "description": "old #oldhash",
+                "identity": 0,
+            }
+        ]
+    )
+    labels = SimpleNamespace(timeline_annotations=timeline_ann)
+    pose = MagicMock(num_identities=1)
+    pose.identity_index_to_display.return_value = "ID-0"
+    project = MagicMock()
+    project.save_annotations.side_effect = OSError("disk full")
+
+    stub = SimpleNamespace(
+        _labels=labels,
+        _pose_est=pose,
+        _project=project,
+        _project_annotation_tags=["old_tag", "oldhash"],
+        _project_tags_gather_thread=None,
+        _project_tags_thread_connected=False,
+        _project_tags_scan_complete=True,
+        _jabs_timeline=MagicMock(),
+        _player_widget=MagicMock(),
+    )
+    stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
+    stub._save_annotations_safely = lambda: CentralWidget._save_annotations_safely(stub)
+    stub._stop_project_annotation_tags_worker = (
+        lambda **kw: CentralWidget._stop_project_annotation_tags_worker(stub, **kw)
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        CentralWidget.on_annotation_edited(
+            stub,
+            {"id": "uuid-edit-1", "start": 5, "end": 8, "tag": "old_tag", "identity": 0},
+            {
+                "tag": "new_tag",
+                "color": "#ff0000",
+                "description": "new #newhash",
+                "identity_scoped": True,
+            },
+        )
+
+    serialized = timeline_ann.serialize()
+    assert len(serialized) == 1
+    assert serialized[0]["id"] == "uuid-edit-1"
+    assert serialized[0]["tag"] == "old_tag"
+    assert serialized[0]["color"] == "#112233"
+    assert serialized[0]["description"] == "old #oldhash"
+    assert stub._project_annotation_tags == ["old_tag", "oldhash"]
+    stub._jabs_timeline.set_timeline_annotations.assert_not_called()
