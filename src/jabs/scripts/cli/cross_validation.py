@@ -56,7 +56,7 @@ def _max_multiclass_splits(classifier: MultiClassClassifier, features: CVFeature
         return 0
     labels, _ = classifier_utils.merge_labels(labels_by_behavior, classifier.behavior_names)
     return classifier.get_leave_one_group_out_max(
-        labels, features["groups"], features.get("excluded_groups")
+        labels, features["groups"], features.get("excluded_rows")
     )
 
 
@@ -400,7 +400,9 @@ def run_cross_validation(
             if is_multiclass:
                 k = _max_multiclass_splits(classifier, features)
             else:
-                k = classifier.get_leave_one_group_out_max(features["labels"], features["groups"])
+                k = classifier.get_leave_one_group_out_max(
+                    features["labels"], features["groups"], features.get("excluded_rows")
+                )
             if k == 0:
                 warning_callback(NO_VALID_SPLITS_WARNING)
 
@@ -466,7 +468,7 @@ def run_cross_validation(
                 "metrics (no enabled stages, or no scorable held-out frames).[/yellow]"
             )
 
-    # train final model on all data for classifiers that expose feature importances
+    # train final model on all included data for classifiers that expose feature importances
     if not classifier.supports_feature_importance:
         final_top_features: list[tuple[str, float]] = []
         console.print(
@@ -475,7 +477,8 @@ def run_cross_validation(
         )
     else:
         with console.status(
-            "Training final model on all labeled data for feature importance...", spinner="dots"
+            "Training final model on all included labeled data for feature importance...",
+            spinner="dots",
         ):
             if is_multiclass:
                 # the features collected for cross-validation already cover every behavior
@@ -484,6 +487,11 @@ def run_cross_validation(
                 features, _ = project.get_labeled_features(behavior)
                 full_dataset = classifier.combine_data(features["per_frame"], features["window"])
                 feature_names = full_dataset.columns.to_list()
+                training_labels = features["labels"]
+                mask = included_row_mask(features)
+                if mask is not None:
+                    full_dataset = full_dataset[mask].reset_index(drop=True)
+                    training_labels = training_labels[mask]
                 # cross-validation folds set these as a side effect, but a run with no
                 # valid splits reaches the final fit without them
                 classifier.behavior_name = behavior
@@ -491,7 +499,7 @@ def run_cross_validation(
                 classifier.train(
                     {
                         "training_data": full_dataset,
-                        "training_labels": features["labels"],
+                        "training_labels": training_labels,
                         "feature_names": feature_names,
                     },
                     random_seed=FINAL_TRAIN_SEED,
@@ -499,7 +507,7 @@ def run_cross_validation(
                 final_top_features = classifier.get_feature_importance(limit=10)
 
         # output final top features
-        console.print("\nTop 10 Features from Final Model Trained on All Data:")
+        console.print("\nTop 10 Features from Final Model Trained on All Included Data:")
         if final_top_features:
             feature_table = Table(title="Final Model Feature Importance")
             feature_table.add_column("Rank", justify="right")
@@ -527,15 +535,19 @@ def run_cross_validation(
             project, classifier, features
         )
     else:
-        # get bout counts
-        for _video, video_counts in project.counts(behavior).items():
+        # get bout counts for the videos trained on
+        for video, video_counts in project.counts(behavior).items():
+            if project.settings_manager.is_video_excluded(video):
+                continue
             for _identity, counts in video_counts.items():
                 behavior_bouts += counts["unfragmented_bout_counts"][0]
                 not_behavior_bouts += counts["unfragmented_bout_counts"][1]
 
-        # get labeled frame counts
-        behavior_count = int(np.sum(features["labels"] == 1))
-        not_behavior_count = int(np.sum(features["labels"] == 0))
+        # get labeled frame counts for the videos trained on
+        mask = included_row_mask(features)
+        labels = features["labels"] if mask is None else features["labels"][mask]
+        behavior_count = int(np.sum(labels == 1))
+        not_behavior_count = int(np.sum(labels == 0))
 
     unit = "cm" if project.feature_manager.distance_unit == ProjectDistanceUnit.CM else "pixel"
     report_timestamp = datetime.now()

@@ -1799,33 +1799,23 @@ class Project:
         ]
         return np.concatenate(groups_list) if groups_list else np.array([], dtype=np.int32)
 
-    def _excluded_group_ids(self, group_mapping: dict[int, dict]) -> set[int]:
-        """Return CV group ids whose source video(s) are excluded from training.
+    def _build_excluded_rows_array(
+        self,
+        all_group_keys: list[tuple[str, int]],
+        all_per_frame: list[pd.DataFrame],
+    ) -> npt.NDArray[np.bool_]:
+        """Build the per-row mask of the rows whose video is excluded from training.
 
-        Args:
-            group_mapping: Mapping of group id to its source. ``INDIVIDUAL``/``VIDEO``
-                groups carry a single ``"video"``; ``FILENAME_PATTERN`` groups carry
-                a ``"videos"`` list (one group can span several videos).
-
-        Returns:
-            Set of group ids whose constituent videos are all marked excluded from
-            training. These groups are still eligible as the held-out test group in
-            leave-one-group-out cross-validation but are never used for training. A
-            filename-pattern group is excluded only when *every* labeled video in it
-            is excluded, so a partially-excluded group still contributes its
-            non-excluded videos' data to training folds.
+        Exclusion is a property of the video, not of its cross-validation group: a
+        ``FILENAME_PATTERN`` group can hold excluded videos alongside ones that are
+        trained on.
         """
-        excluded: set[int] = set()
-        for gid, info in group_mapping.items():
-            group_videos = info.get("videos")
-            if group_videos is None:
-                video = info.get("video")
-                group_videos = [video] if video is not None else []
-            if group_videos and all(
-                self._settings_manager.is_video_excluded(v) for v in group_videos
-            ):
-                excluded.add(gid)
-        return excluded
+        return np.concatenate(
+            [
+                np.full(df.shape[0], self._settings_manager.is_video_excluded(video))
+                for (video, _identity), df in zip(all_group_keys, all_per_frame, strict=True)
+            ]
+        )
 
     def get_labeled_features(
         self,
@@ -1864,13 +1854,13 @@ class Project:
                     - 'per_frame': pd.DataFrame of per-frame features (labeled frames only)
                     - 'labels':    np.ndarray of integer labels
                     - 'groups':    np.ndarray of group ids aligned to rows in the feature matrices
-                    - 'excluded_groups': set[int] of group ids whose source video(s) are
-                      marked excluded from training
+                    - 'excluded_rows': np.ndarray of bool, True for the rows whose video
+                      is marked excluded from training
 
                 The values in the first dict are suitable for `Classifier.leave_one_group_out()`.
-                'excluded_groups' has to be passed along to it (and to
-                `Classifier.get_leave_one_group_out_max()`): those groups remain eligible as
-                the held-out test group but must never contribute rows to a training fold, so
+                'excluded_rows' has to be passed along to it (and to
+                `Classifier.get_leave_one_group_out_max()`): those rows remain eligible for
+                the held-out test group but must never be part of a training fold, so
                 dropping the key trains on videos the user excluded without any error.
 
                 The second dict maps group ids to their source (the exact shape
@@ -1890,7 +1880,7 @@ class Project:
                 "per_frame": pd.DataFrame(),
                 "labels": np.array([], dtype=np.int8),
                 "groups": np.array([], dtype=np.int32),
-                "excluded_groups": set(),
+                "excluded_rows": np.array([], dtype=bool),
             }, {}
 
         usable_videos = self._usable(videos)
@@ -1935,23 +1925,30 @@ class Project:
                 "per_frame": pd.DataFrame(),
                 "labels": np.array([], dtype=np.int8),
                 "groups": np.array([], dtype=np.int32),
-                "excluded_groups": set(),
+                "excluded_rows": np.array([], dtype=bool),
             }, {}
 
         key_to_gid, group_mapping = self._assign_cv_group_ids(
             all_group_keys, videos, grouping_strategy, grouping_regex
         )
         groups = self._build_groups_array(all_group_keys, all_per_frame, key_to_gid)
-        excluded_groups = self._excluded_group_ids(group_mapping)
+        excluded_rows = self._build_excluded_rows_array(all_group_keys, all_per_frame)
         window_df = pd.concat(all_window, join="inner")
         per_frame_df = pd.concat(all_per_frame, join="inner")
         labels_arr = np.concatenate(all_labels)
 
-        if not (len(labels_arr) == per_frame_df.shape[0] == window_df.shape[0] == groups.shape[0]):
+        if not (
+            len(labels_arr)
+            == per_frame_df.shape[0]
+            == window_df.shape[0]
+            == groups.shape[0]
+            == excluded_rows.shape[0]
+        ):
             raise RuntimeError(
-                "Mismatch among labels/per_frame/window/groups lengths: "
+                "Mismatch among labels/per_frame/window/groups/excluded_rows lengths: "
                 f"labels={len(labels_arr)}, per_frame={per_frame_df.shape[0]}, "
-                f"window={window_df.shape[0]}, groups={groups.shape[0]}"
+                f"window={window_df.shape[0]}, groups={groups.shape[0]}, "
+                f"excluded_rows={excluded_rows.shape[0]}"
             )
 
         return {
@@ -1959,7 +1956,7 @@ class Project:
             "per_frame": per_frame_df,
             "labels": labels_arr,
             "groups": groups,
-            "excluded_groups": excluded_groups,
+            "excluded_rows": excluded_rows,
         }, group_mapping
 
     def get_multiclass_labeled_features(
@@ -1994,7 +1991,8 @@ class Project:
                 - ``per_frame``: pd.DataFrame of per-frame features
                 - ``labels_by_behavior``: dict[str, np.ndarray] of aligned labels
                 - ``groups``: np.ndarray of group ids
-                - ``excluded_groups``: set[int] of CV group ids to hold out of training
+                - ``excluded_rows``: np.ndarray of bool, True for the rows whose video
+                  is marked excluded from training
         """
         behavior_names = list(self.settings_manager.behavior_names)
         if behavior_settings is None:
@@ -2011,7 +2009,7 @@ class Project:
                 "per_frame": pd.DataFrame(),
                 "labels_by_behavior": {},
                 "groups": np.array([], dtype=np.int32),
-                "excluded_groups": set(),
+                "excluded_rows": np.array([], dtype=bool),
             }, {}
 
         usable_videos = self._usable(videos)
@@ -2079,14 +2077,14 @@ class Project:
                 "per_frame": pd.DataFrame(),
                 "labels_by_behavior": {},
                 "groups": np.array([], dtype=np.int32),
-                "excluded_groups": set(),
+                "excluded_rows": np.array([], dtype=bool),
             }, {}
 
         key_to_gid, group_mapping = self._assign_cv_group_ids(
             all_group_keys, videos, grouping_strategy, grouping_regex
         )
         groups = self._build_groups_array(all_group_keys, all_per_frame, key_to_gid)
-        excluded_groups = self._excluded_group_ids(group_mapping)
+        excluded_rows = self._build_excluded_rows_array(all_group_keys, all_per_frame)
         window_df = pd.concat(all_window, join="inner")
         per_frame_df = pd.concat(all_per_frame, join="inner")
         n_rows = per_frame_df.shape[0]
@@ -2103,10 +2101,11 @@ class Project:
                 n_rows, TrackLabels.Label.NONE, dtype=np.int8
             )
 
-        if not (n_rows == window_df.shape[0] == groups.shape[0]):
+        if not (n_rows == window_df.shape[0] == groups.shape[0] == excluded_rows.shape[0]):
             raise RuntimeError(
-                "Mismatch among per_frame/window/groups lengths in multiclass features: "
-                f"per_frame={n_rows}, window={window_df.shape[0]}, groups={groups.shape[0]}"
+                "Mismatch among per_frame/window/groups/excluded_rows lengths in multiclass "
+                f"features: per_frame={n_rows}, window={window_df.shape[0]}, "
+                f"groups={groups.shape[0]}, excluded_rows={excluded_rows.shape[0]}"
             )
         for name, arr in labels_by_behavior_arr.items():
             if arr.shape[0] != n_rows:
@@ -2120,7 +2119,7 @@ class Project:
             "per_frame": per_frame_df,
             "labels_by_behavior": labels_by_behavior_arr,
             "groups": groups,
-            "excluded_groups": excluded_groups,
+            "excluded_rows": excluded_rows,
         }, group_mapping
 
     def clear_cache(self):

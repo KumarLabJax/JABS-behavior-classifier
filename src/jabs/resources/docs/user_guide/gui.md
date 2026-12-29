@@ -30,10 +30,11 @@ Right-click a video name to open a context menu:
 - **Copy Video Name:** Copy the video's filename to the clipboard.
 - **Classify Video:** Run the trained classifier for the current behavior on just this video, rather than every video the way the **Classify** button does. This item is only available once a classifier has been trained for the current behavior (if none is ready, JABS prompts you to train one first). When classification finishes, JABS displays the new predictions, switching to the video if it is not already the active one.
 - **Exclude from Training:** Toggle whether the video is held out of classifier training (unchecked by default). When a video is excluded:
-    - its labels are **not** used to train the classifier, and
+    - its labels are **not** used to train the classifier,
+    - its labels are left out of exported training data (**File→Export Training Data** and `jabs-cli export-training`), and
     - it does **not** count toward the labeling thresholds that enable the **Train** button, so excluding too many videos can disable training.
 
-    Excluded videos may still be selected as the held-out group during leave-one-group-out cross validation, so they continue to contribute to performance evaluation. Excluded videos appear dimmed and in italics in the video list.
+    Excluded videos may still be selected as the held-out group during leave-one-group-out cross validation, so they continue to contribute to performance evaluation. Exclusion applies to individual videos: with **Filename Pattern** grouping, a group can hold both excluded and included videos, and only the included ones are used for training. Excluded videos appear dimmed and in italics in the video list.
 
 ## Classifier Controls
 
