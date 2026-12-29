@@ -4,6 +4,7 @@ The conversion lives in jabs-io (``jabs-pose-file convert-parquet``); this is
 the ``jabs-cli`` front end for it.
 """
 
+import math
 import textwrap
 from pathlib import Path
 
@@ -15,6 +16,13 @@ from jabs.io.internal.pose_file.convert import (
     VideoOverrides,
     convert_parquet,
 )
+
+
+def _finite(_ctx: click.Context, _param: click.Parameter, value: float | None) -> float | None:
+    """Refuse an infinite or NaN option value, which ``click.FloatRange`` accepts."""
+    if value is not None and not math.isfinite(value):
+        raise click.BadParameter(f"{value} is not a finite number.")
+    return value
 
 
 @click.command(
@@ -61,7 +69,19 @@ from jabs.io.internal.pose_file.convert import (
 )
 @click.option("--width", type=click.IntRange(min=1), help="Video frame width, in pixels.")
 @click.option("--height", type=click.IntRange(min=1), help="Video frame height, in pixels.")
-@click.option("--fps", type=click.FloatRange(min=0, min_open=True), help="Video frame rate.")
+@click.option(
+    "--fps",
+    type=click.FloatRange(min=0, min_open=True),
+    callback=_finite,
+    help="Video frame rate.",
+)
+@click.option(
+    "--created",
+    metavar="TIME",
+    help="Creation time to record, ISO 8601. Defaults to now. Converting a table again with "
+    "the same time and JABS version gives an identical file.",
+)
+@click.option("--overwrite", is_flag=True, help="Replace an existing output file.")
 @click.option(
     "--out-dir",
     "out_dir",
@@ -75,6 +95,8 @@ def convert_parquet_command(
     width: int | None,
     height: int | None,
     fps: float | None,
+    created: str | None,
+    overwrite: bool,
     out_dir: Path | None,
 ) -> None:
     """Convert a parquet pose table to a JABS pose file."""
@@ -89,6 +111,8 @@ def convert_parquet_command(
 
     output_name = f"{parquet_path.stem}{UNIFIED_POSE_SUFFIX}"
     output_file = parquet_path.with_name(output_name) if out_dir is None else out_dir / output_name
+    if output_file.exists() and not overwrite:
+        raise click.ClickException(f"{output_file} exists; pass --overwrite to replace it")
 
     try:
         conversion = convert_parquet(
@@ -97,6 +121,7 @@ def convert_parquet_command(
             frame_count=num_frames,
             lixit=lixit_parquet,
             video=VideoOverrides(width=width, height=height, fps=fps),
+            created=created,
         )
     except (ParquetConversionError, OSError) as e:
         raise click.ClickException(f"Failed to convert {parquet_path.name}: {e}") from e
