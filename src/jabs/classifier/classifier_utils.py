@@ -199,6 +199,17 @@ def leave_one_group_out(
     A split is accepted only when both the test and training portions satisfy
     :func:`logo_split_is_valid`.
 
+    The accepted splits are yielded in a random order, reshuffled on every call and
+    not seeded, so it is deliberately not reproducible. A caller that consumes every
+    split sees only the fold numbering change from one run to the next. A caller that
+    stops early does not: taking the first ``k`` splits of a random order holds out a
+    randomly chosen subset of the groups rather than always the same first few, and
+    that is what the shuffle is for.
+    :func:`~jabs.classifier.cross_validation.run_leave_one_group_out_cv` stops early
+    whenever it is asked for fewer splits than exist. Dropping the shuffle would make
+    those runs score the same groups every time: a different experiment, not a tidier
+    one.
+
     Args:
         per_frame_features: Per-frame feature DataFrame for labeled data.
         window_features: Window feature DataFrame for labeled data.
@@ -231,6 +242,8 @@ def leave_one_group_out(
     x = combine_data(per_frame_features, window_features)
     splits = list(logo.split(x, labels, groups))
     all_classes = np.unique(labels)
+    # Randomize which groups a truncated run holds out; see the docstring. Shuffling
+    # before the validity filter is fine: the filter does not depend on split order.
     random.shuffle(splits)
     count = 0
     for train_idx, test_idx in splits:

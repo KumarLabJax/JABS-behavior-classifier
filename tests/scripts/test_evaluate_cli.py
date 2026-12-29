@@ -197,7 +197,7 @@ def test_load_binary_classifier_rejects_multiclass(monkeypatch: pytest.MonkeyPat
     """Load binary classifier rejects multiclass."""
     monkeypatch.setattr(
         evaluate_module,
-        "load_classifier_from_pickle",
+        "load_classifier_file",
         lambda _p: mock.Mock(spec=MultiClassClassifier),
     )
     with pytest.raises(click.ClickException, match="binary classifiers only"):
@@ -210,7 +210,7 @@ def test_load_binary_classifier_wraps_load_failure(monkeypatch: pytest.MonkeyPat
     def boom(_p):
         raise RuntimeError("corrupt pickle")
 
-    monkeypatch.setattr(evaluate_module, "load_classifier_from_pickle", boom)
+    monkeypatch.setattr(evaluate_module, "load_classifier_file", boom)
     with pytest.raises(click.ClickException, match="Unable to load classifier"):
         load_binary_classifier(Path("model.pickle"))
 

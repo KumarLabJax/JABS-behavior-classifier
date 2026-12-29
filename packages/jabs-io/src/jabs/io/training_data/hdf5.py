@@ -237,9 +237,10 @@ def write_project_settings(
 ) -> None:
     """Write project settings to a training file recursively.
 
-    Lists (e.g. postprocessing stage configs) have no direct HDF5 equivalent, so they
-    are stored as a JSON string tagged with the ``JSON_ENCODED_SETTING_ATTR`` attribute.
-    :func:`read_project_settings` uses that tag to decode the value back into a list.
+    Lists (e.g. postprocessing stage configs), strings and None have no exact HDF5
+    equivalent, so they are stored as a JSON string tagged with the
+    ``JSON_ENCODED_SETTING_ATTR`` attribute. :func:`read_project_settings` uses that tag
+    to decode the value back. Numbers and booleans are stored as they are.
 
     Settings may nest at most one level deep, which is as deep as
     :func:`read_project_settings` reads.
@@ -251,6 +252,7 @@ def write_project_settings(
 
     Raises:
         ValueError: If a setting nests more than one level deep.
+        TypeError: If a setting is neither a number nor a JSON-serializable value.
     """
     current_group = h5_file.require_group(node)
     for key, val in settings.items():
@@ -261,11 +263,11 @@ def write_project_settings(
                     "but training files store settings at most one level deep"
                 )
             write_project_settings(current_group, val, key)
-        elif isinstance(val, list):
+        elif isinstance(val, bool | int | float | np.number | np.bool_ | np.ndarray):
+            current_group.create_dataset(key, data=val)
+        else:
             dataset = current_group.create_dataset(key, data=json.dumps(val))
             dataset.attrs[JSON_ENCODED_SETTING_ATTR] = True
-        else:
-            current_group.create_dataset(key, data=val)
 
 
 def write_training_data(
@@ -601,7 +603,10 @@ def read_project_settings(h5_file: h5py.Group) -> dict[str, Any]:
             node: The group or dataset being visited.
         """
         fullname = node.name[root_len:]
-        if isinstance(node, h5py.Dataset):
+        if isinstance(node, h5py.Group):
+            # an empty sub-group has no datasets to visit, so record it here
+            all_settings.setdefault(fullname, {})
+        elif isinstance(node, h5py.Dataset):
             if "/" in fullname:
                 level_name, key = fullname.split("/")
                 level_settings = all_settings.get(level_name, {})

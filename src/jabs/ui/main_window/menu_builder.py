@@ -42,6 +42,7 @@ class MenuReferences:
     export_frame: QtGui.QAction
     export_overlay_video: QtGui.QAction
     export_training: QtGui.QAction
+    export_classifier: QtGui.QAction
     archive_behavior: QtGui.QAction
     prune_action: QtGui.QAction
 
@@ -261,6 +262,15 @@ class MenuBuilder:
         export_training.triggered.connect(self.handlers.export_training_data)
         menu.addAction(export_training)
 
+        # Export classifier action
+        export_classifier = QtGui.QAction("Export Classifier…", self.main_window)
+        export_classifier.setStatusTip(
+            "Export the trained classifier to a file that can be used on another computer"
+        )
+        export_classifier.setEnabled(False)
+        export_classifier.triggered.connect(self.handlers.export_classifier)
+        menu.addAction(export_classifier)
+
         # Archive behavior action
         archive_behavior = QtGui.QAction("Archive Behavior", self.main_window)
         archive_behavior.setStatusTip("Open Archive Behavior Dialog")
@@ -296,6 +306,7 @@ class MenuBuilder:
             "export_frame": export_frame,
             "export_overlay_video": export_overlay_video,
             "export_training": export_training,
+            "export_classifier": export_classifier,
             "archive_behavior": archive_behavior,
             "prune_action": prune_action,
             "clear_cache": clear_cache,
