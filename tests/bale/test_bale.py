@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import h5py
+import joblib
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -69,6 +70,7 @@ from jabs.bale.comment_tags import (
 )
 from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_details
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
+from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.types import PerFrameCacheData
@@ -5315,21 +5317,102 @@ def test_track_values_beyond_float32_are_zero() -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode", "behavior_social", "defaults_social", "expected"),
-    [
-        (ClassifierMode.MULTICLASS, True, False, False),
-        (ClassifierMode.MULTICLASS, False, True, True),
-        (ClassifierMode.BINARY, True, False, True),
-        (ClassifierMode.BINARY, False, True, False),
-    ],
-    ids=["mc_behavior_on", "mc_behavior_off", "binary_behavior_on", "binary_behavior_off"],
+    ("mode", "from_defaults"),
+    [(ClassifierMode.MULTICLASS, True), (ClassifierMode.BINARY, False)],
+    ids=["multiclass", "binary"],
 )
-def test_uses_social_features_follows_the_settings_features_are_computed_with(
-    mode: ClassifierMode, behavior_social: bool, defaults_social: bool, expected: bool
+def test_settings_are_the_ones_features_are_computed_with(
+    mode: ClassifierMode, from_defaults: bool
 ) -> None:
     """Multi-class features use the project defaults; binary ones the behavior's settings."""
+    behavior = {
+        "cm_units": True,
+        "window_size": 30,
+        "social": True,
+        "segmentation": False,
+        "static_objects": {"corners": True},
+    }
+    defaults = {
+        "cm_units": False,
+        "window_size": 5,
+        "social": False,
+        "segmentation": True,
+        "static_objects": {"corners": False},
+    }
     project = SimpleNamespace(
-        settings_manager=SimpleNamespace(classifier_mode=mode),
-        get_project_defaults=lambda: {"social": defaults_social},
+        settings_manager=SimpleNamespace(
+            classifier_mode=mode,
+            behavior_names=["Walk"],
+            project_settings={},
+            get_behavior=lambda _name: behavior,
+        ),
+        get_project_defaults=lambda: defaults,
     )
-    assert be.uses_social_features(project, {"social": behavior_social}) is expected
+
+    settings = be.resolve_behavior_settings(project, "Walk")
+
+    assert settings == (defaults if from_defaults else behavior)
+
+
+def _multiclass_classifier(settings: dict[str, Any]) -> MultiClassClassifier:
+    """Return a classifier trained on a few made-up frames with the given settings."""
+    classifier = MultiClassClassifier(["Walk", "Run"])
+    values = np.repeat([0, 1], 10)
+    features = pd.DataFrame({"a": values.astype(float), "b": 0.0})
+    label = TrackLabels.Label
+    classifier.train(
+        {
+            "per_frame": features[["a"]],
+            "window": features[["b"]],
+            "labels_by_behavior": {
+                name: np.where(values == i, label.BEHAVIOR.value, label.NONE.value)
+                for i, name in enumerate(["Walk", "Run"])
+            },
+            "settings": settings,
+        }
+    )
+    return classifier
+
+
+@pytest.mark.parametrize("pickled", [False, True], ids=["saved", "old-pickle"])
+def test_multiclass_settings_are_the_saved_classifiers(tmp_path: Path, pickled: bool) -> None:
+    """Multi-class features are computed with the saved classifier's settings if it has any.
+
+    The project defaults can change after training, e.g. when a pixel-only video is added.
+    Without a classifier, or with one that can't be loaded, the defaults are used.
+    """
+    trained_with = {
+        "cm_units": True,
+        "window_size": 30,
+        "social": True,
+        "segmentation": False,
+        "static_objects": {"corners": True},
+    }
+    defaults = {
+        "cm_units": False,
+        "window_size": 5,
+        "social": False,
+        "segmentation": True,
+        "static_objects": {"corners": False},
+    }
+    project = SimpleNamespace(
+        settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.MULTICLASS),
+        project_paths=SimpleNamespace(classifier_dir=tmp_path),
+        get_project_defaults=lambda: defaults,
+    )
+    assert be.resolve_behavior_settings(project, "Walk") == defaults
+
+    classifier = _multiclass_classifier(trained_with)
+    if pickled:
+        path = tmp_path / "_multiclass.pickle"
+        joblib.dump(classifier, path)
+    else:
+        path = tmp_path / "_multiclass.h5"
+        classifier.save(path)
+    settings = be.resolve_behavior_settings(project, "Walk")
+    assert settings == trained_with
+    settings["static_objects"]["corners"] = False
+    assert be.resolve_behavior_settings(project, "Walk") == trained_with
+
+    path.write_bytes(b"not a classifier")
+    assert be.resolve_behavior_settings(project, "Walk") == defaults

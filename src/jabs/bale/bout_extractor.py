@@ -9,6 +9,8 @@ and `valid_pose_fraction` using vectorized C-level `np.sort` order statistics.
 
 from __future__ import annotations
 
+import copy
+import functools
 import logging
 import math
 import re
@@ -16,12 +18,13 @@ import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import h5py
 import numpy as np
 import numpy.typing as npt
 
+from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.enums.cv_grouping import compile_grouping_regex, filename_group_key
@@ -45,11 +48,13 @@ from jabs.feature_extraction.per_frame_cache import (
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
+from jabs.project.project import (
+    LEGACY_CLASSIFIER_SUFFIX,
+    MULTICLASS_CLASSIFIER_FILENAME,
+    Project,
+)
 
 from .models import BoutFeatureMatrix, BoutRecord
-
-if TYPE_CHECKING:
-    from jabs.project import Project
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +175,7 @@ def _resolve_cache_stem(video_name: str) -> str:
 
 
 def clear_bout_extractor_cache() -> None:
-    """Clear the in-memory track feature array cache, pose metadata caches, and video index."""
+    """Clear the in-memory track feature cache, pose metadata, video index and classifier settings."""
     global _TRACK_CACHE_BYTES
     with _TRACK_CACHE_LOCK:
         _TRACK_ARRAY_CACHE.clear()
@@ -179,6 +184,7 @@ def clear_bout_extractor_cache() -> None:
     with _POSE_PARAMS_LOCK:
         _POSE_HASH_CACHE.clear()
         _POSE_SCALE_CACHE.clear()
+    _load_classifier_settings.cache_clear()
 
 
 def invalidate_track_cache(
@@ -284,9 +290,73 @@ def resolve_project_video_name(
     return f"{target_stem}.mp4"
 
 
+def _saved_multiclass_settings(project: Project) -> dict[str, Any] | None:
+    """Return the settings of the project's saved multi-class classifier, if it has any."""
+    classifier_dir = getattr(getattr(project, "project_paths", None), "classifier_dir", None)
+    if not isinstance(classifier_dir, str | Path):
+        return None
+    path = Path(classifier_dir) / MULTICLASS_CLASSIFIER_FILENAME
+    legacy_path = path.with_suffix(LEGACY_CLASSIFIER_SUFFIX)
+    settings = _load_classifier_settings(path, (_file_version(path), _file_version(legacy_path)))
+    # a copy, so that callers can't change the cached settings
+    return copy.deepcopy(settings) if settings else None
+
+
+def _file_version(path: Path) -> tuple[int, int] | None:
+    """Return a file's modification time and size, or None if there is no such file."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+@functools.lru_cache(maxsize=4)
+def _load_classifier_settings(
+    path: Path, versions: tuple[tuple[int, int] | None, ...]
+) -> dict[str, Any] | None:
+    """Load a saved multi-class classifier's settings, cached per version of its files.
+
+    The project picks the file, so this is the classifier the app uses, also when an
+    earlier release left a pickle of it.
+
+    Args:
+        path: The path classifiers are saved to.
+        versions: The modification time and size of the file there and of an earlier
+            release's pickle, so that a rewritten file is loaded again.
+
+    Returns:
+        The settings, or None if there is no classifier or it can't be loaded (the app
+        doesn't use it then either).
+    """
+    try:
+        loaded = Project._load_saved_classifier(path, MultiClassClassifier.from_file)
+    except Exception as e:
+        logger.warning("Using the project defaults; unable to load %s: %s", path, e)
+        return None
+    return loaded[1].project_settings if loaded is not None else None
+
+
 def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[str, Any]:
-    """Resolve behavior feature/window settings with Multi-Class and `defaults` fallbacks."""
+    """Return the settings a behavior's features are computed with.
+
+    Multi-class mode computes every behavior's features with the saved multi-class
+    classifier's settings, or with the project defaults if there is no usable classifier
+    (as ``CentralWidget._feature_op_settings`` does), so there a behavior's own settings
+    don't count: following them, BALE could expect units or columns the caches were never
+    written with, or drop ones the classifier uses.
+
+    Args:
+        project: Project the behavior belongs to.
+        behavior: Behavior name. In binary mode, None or a behavior without settings uses
+            another behavior's settings, or the saved defaults if there are none.
+
+    Returns:
+        The settings.
+    """
     sm = project.settings_manager
+    if getattr(sm, "classifier_mode", None) == ClassifierMode.MULTICLASS:
+        return _saved_multiclass_settings(project) or dict(project.get_project_defaults())
     behavior_names = list(getattr(sm, "behavior_names", []) or [])
     raw_proj_settings = getattr(sm, "project_settings", None)
     defaults: dict[str, Any] = {}
@@ -312,27 +382,6 @@ def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[st
         if isinstance(cfg, dict) and cfg:
             return {**defaults, **cfg}
     return defaults
-
-
-def uses_social_features(project: Project, beh_settings: Mapping[str, Any]) -> bool:
-    """Return whether BALE should use social feature columns for this behavior.
-
-    Multi-class mode computes features with the project defaults rather than a
-    behavior's own settings, so there the defaults decide; otherwise BALE could
-    expect social columns that the caches were never written with, or drop ones the
-    classifier uses.
-
-    Args:
-        project: Project whose caches are read.
-        beh_settings: The behavior's resolved settings.
-
-    Returns:
-        True if social feature columns should be used.
-    """
-    settings_manager = getattr(project, "settings_manager", None)
-    if getattr(settings_manager, "classifier_mode", None) == ClassifierMode.MULTICLASS:
-        return bool(project.get_project_defaults().get("social", True))
-    return social_enabled(beh_settings)
 
 
 def requires_social_columns(project: Project, settings: Mapping[str, Any] | None) -> bool:
@@ -1076,8 +1125,6 @@ def extract_bout_feature_matrix(
         else (project_dir / "jabs" / "features")
     )
     beh_settings = resolve_behavior_settings(project, behavior)
-    # multi-class features use the project defaults for social (see uses_social_features)
-    beh_settings = {**beh_settings, "social": uses_social_features(project, beh_settings)}
     require_social = requires_social_columns(project, beh_settings)
 
     by_track: dict[tuple[str, int], list[int]] = defaultdict(list)
