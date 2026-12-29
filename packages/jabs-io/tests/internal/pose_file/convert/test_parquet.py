@@ -309,6 +309,22 @@ def test_numeric_eartag_codes(tmp_path: Path) -> None:
     assert result.dropped_rows == 2
 
 
+@pytest.mark.parametrize(
+    ("codes", "identities"),
+    [
+        ([98200000123456.0, 7.0, 98200000123456.0, None, 0.0], ("7", "98200000123456")),
+        ([7.5, 3.0, 7.5, None, np.inf], ("3", "7.5")),
+    ],
+    ids=["whole", "fractional"],
+)
+def test_float_eartag_codes(tmp_path: Path, codes: list, identities: tuple[str, ...]) -> None:
+    """A long code reads the same from a floating-point column as from an integer one."""
+    rows = _rows(eartag_code=pa.array(codes, type=pa.float64()))
+    out = tmp_path / "out.h5"
+    result = convert_parquet(_table(tmp_path / "poses.parquet", rows), out, frame_count=5)
+    assert result.identities == identities
+
+
 def test_nan_eartag_codes_are_unidentified(tmp_path: Path) -> None:
     """In a floating-point column, NaN is a missing code like null, not an animal."""
     codes = pa.array([7.0, 3.0, 7.0, float("nan"), None], from_pandas=False)
