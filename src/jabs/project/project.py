@@ -1667,8 +1667,9 @@ class Project:
                         del hf[f"predictions/{safe_behavior}"]
                     if has_multiclass_class:
                         self._rename_prediction_class(hf, behavior, f"{behavior} (archived {ts})")
-            except OSError as e:
-                # the labels are archived by now, so finish removing the behavior
+            except Exception as e:
+                # The labels are archived by now, so finish removing the behavior. Reading a
+                # damaged file raises other errors too, e.g. KeyError.
                 logger.warning(
                     "Unable to remove the predictions for %r from %s: %s", behavior, pred_file, e
                 )
@@ -1687,7 +1688,8 @@ class Project:
         """Move the saved multi-class classifier to the archive if it has a behavior's class.
 
         It can't be used once the behavior is gone. Left in place, it would be used again as
-        soon as another behavior got the same name, and predict the archived one.
+        soon as another behavior got the same name, and predict the archived one. An older
+        file beside it is moved too, so that it doesn't take its place.
 
         Args:
             behavior: Behavior that is being archived.
@@ -1697,21 +1699,26 @@ class Project:
         # imports jabs.project, so a top-level import would be circular.
         from jabs.classifier import MultiClassClassifier
 
-        for path in self._saved_classifier_files(
+        files = self._saved_classifier_files(
             self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
-        ):
+        )
+        newest_moved = False
+        for path in files:
             try:
-                # reads the class names without the model, so it works for a classifier that
-                # can't be loaded here
-                if h5py.is_hdf5(path):
+                if newest_moved:
+                    behavior_names = [behavior]
+                elif h5py.is_hdf5(path):
+                    # reads the class names without the model, so it works for a classifier
+                    # that can't be loaded here
                     behavior_names = read_classifier_info(path).behavior_names
                 else:
                     behavior_names = MultiClassClassifier.from_file(path).behavior_names
                 if behavior in behavior_names:
                     archived = self._paths.archive_dir / f"{path.stem}_{timestamp}{path.suffix}"
                     path.replace(archived)
+                    newest_moved = newest_moved or path == files[0]
                     logger.info(
-                        "Moved %s to %s, because %r is one of its classes",
+                        "Moved %s to %s, because %r was archived",
                         path,
                         archived,
                         behavior,
@@ -2531,12 +2538,16 @@ class Project:
             return False
         names[names.index(old_name)] = new_name
         group = prediction_file[f"predictions/{to_safe_name(MULTICLASS_PREDICTION_KEY)}"]
-        del group["class_names"]
+        # written beside the old names first: without any, the predictions can't be read
+        if "new_class_names" in group:
+            del group["new_class_names"]
         group.create_dataset(
-            "class_names",
+            "new_class_names",
             data=np.array(names, dtype=object),
             dtype=h5py.string_dtype(encoding="utf-8"),
         )
+        del group["class_names"]
+        group.move("new_class_names", "class_names")
         return True
 
     def _check_multiclass_predictions_can_be_renamed(self, old_name: str, new_name: str) -> None:

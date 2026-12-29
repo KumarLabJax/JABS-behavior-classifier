@@ -2069,6 +2069,50 @@ def test_archive_behavior_with_an_unreadable_multiclass_classifier(
     assert "Run" not in project.settings_manager.behavior_names
 
 
+@pytest.mark.parametrize("retrained_with_it", [True, False], ids=["newest-has-it", "older-has-it"])
+def test_archive_behavior_never_brings_back_a_superseded_classifier(
+    tmp_path: Path, retrained_with_it: bool
+) -> None:
+    """An earlier release can have left a newer pickle beside the saved classifier."""
+    project, _ = _multiclass_project_for_archive(tmp_path, ["Jump", "Run", "Walk"])
+    older = project.classifier_dir / "_multiclass.h5"
+    newest = project.classifier_dir / "_multiclass.pickle"
+    with_it, without_it = ["Jump", "Run", "Walk"], ["Jump", "Walk"]
+    _trained_multiclass(without_it if retrained_with_it else with_it).save(older)
+    joblib.dump(_trained_multiclass(with_it if retrained_with_it else without_it), newest)
+    os.utime(older, (100, 100))
+    os.utime(newest, (200, 200))
+
+    project.archive_behavior("Run")
+
+    assert not older.exists()
+    assert newest.exists() != retrained_with_it
+
+
+@pytest.mark.parametrize("problem", ["damaged", "disk-full"])
+def test_archive_behavior_when_predictions_cannot_be_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The behavior is still archived, and the other behaviors' predictions stay readable."""
+    classes = ["Jump", "Run", "Walk"]
+    project, predictions = _multiclass_project_for_archive(tmp_path, classes)
+    if problem == "damaged":
+        with h5py.File(predictions, "r+") as hf:
+            group = hf[f"predictions/{to_safe_name(MULTICLASS_PREDICTION_KEY)}"]
+            del group["class_names"]
+            group.create_group("class_names")
+    else:
+        full = MagicMock(side_effect=OSError(28, "No space left on device"))
+        monkeypatch.setattr(h5py.Group, "create_dataset", full)
+
+    project.archive_behavior("Run")
+
+    assert "Run" not in project.settings_manager.behavior_names
+    assert "Unable to remove the predictions" in caplog.text
+    if problem == "disk-full":
+        assert _prediction_classes(predictions) == [MULTICLASS_NONE_BEHAVIOR, *classes]
+
+
 def test_archive_behavior_named_none_keeps_the_background_class(tmp_path: Path) -> None:
     """A binary project can have a behavior "None", which is not the background class."""
     project, predictions = _multiclass_project_for_archive(tmp_path, ["Jump", "Walk"])
