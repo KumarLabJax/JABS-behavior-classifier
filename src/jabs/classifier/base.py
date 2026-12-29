@@ -167,6 +167,8 @@ def unpickle_classifier(path: Path) -> typing.Any:
     Raises:
         UnsupportedClassifierError: If the pickle references a classifier type
             or algorithm package that is not available in this environment.
+        ClassifierFeatureVersionError: If the classifier was trained with a different
+            sklearn version and on another feature version, so it must be retrained.
         ValueError: If the classifier was trained with a different sklearn version,
             or the file is named like an HDF5 file.
     """
@@ -210,6 +212,9 @@ def unpickle_classifier(path: Path) -> typing.Any:
     # recorded into the list being iterated instead of reaching the caller
     for warning in caught_warnings:
         if issubclass(warning.category, InconsistentVersionWarning):
+            # another sklearn version would not help if its features are outdated too
+            if isinstance(c, BaseClassifier):
+                check_classifier_feature_version(c, path)
             raise ValueError("Classifier trained with different version of sklearn.")
         warnings.warn(warning.message, warning.category, stacklevel=3)
     return c
@@ -815,16 +820,18 @@ class BaseClassifier:
         if not isinstance(c, cls):
             raise ValueError(f"{path} is not an instance of {cls.__name__}")
 
+        if c._classifier_type not in cls._supported_classifier_choices():
+            raise UnsupportedClassifierError(c._classifier_type.value)
+
+        # checked before the pickle version: a classifier with outdated features must be
+        # retrained whatever version of JABS opens it
+        check_classifier_feature_version(c, path)
+
         if c._version != cls._VERSION:
             raise ValueError(
                 f"Unable to deserialize pickled classifier. "
                 f"File version {c._version}, expected {cls._VERSION}."
             )
-
-        if c._classifier_type not in cls._supported_classifier_choices():
-            raise UnsupportedClassifierError(c._classifier_type.value)
-
-        check_classifier_feature_version(c, path)
 
         if c._classifier_file is None:
             c._record_persistence_identity(path, "pickle")

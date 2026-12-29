@@ -267,6 +267,9 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
     with console.status(status_text, spinner="dots"):
         try:
             jabs_project.rename_behavior(old_name, new_name)
+        except KeyError as e:
+            # a video already has labels under the new name; str() would quote the message
+            raise click.ClickException(str(e.args[0])) from e
         except ValueError as e:
             raise click.ClickException(str(e)) from e
 

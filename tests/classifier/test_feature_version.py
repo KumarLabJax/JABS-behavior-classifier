@@ -131,6 +131,29 @@ def test_classifier_with_another_feature_version_is_refused(
         _new_instance(type(classifier)).load(path)
 
 
+@pytest.mark.parametrize("outdated", [True, False], ids=["outdated-features", "current-features"])
+@pytest.mark.parametrize("mismatch", ["pickle-version", "sklearn"])
+def test_outdated_features_are_reported_before_another_version_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str, outdated: bool
+) -> None:
+    """Only a pickle with current features could still be used by another installation."""
+    classifier = _trained_binary()
+    if outdated:
+        del classifier._feature_version
+    path = tmp_path / "old.pickle"
+    with monkeypatch.context() as patched:
+        if mismatch == "sklearn":
+            patched.setattr("sklearn.base.__version__", "1.0.0")
+        else:
+            classifier._version -= 1
+        joblib.dump(classifier, path)
+
+    with pytest.raises(ValueError) as raised:
+        Classifier.from_pickle(path)
+
+    assert isinstance(raised.value, ClassifierFeatureVersionError) == outdated
+
+
 def test_feature_version_error_is_a_value_error() -> None:
     """Callers catching ValueError keep catching the new error."""
     assert issubclass(ClassifierFeatureVersionError, ValueError)
