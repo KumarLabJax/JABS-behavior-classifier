@@ -47,6 +47,7 @@ dependencies = [
 
 [project.optional-dependencies]
 nwb = ["jabs-io[nwb]"]
+sleap = ["jabs-io[sleap]"]
 mlflow = ["mlflow>=3.8.1"]
 # Optional classifier algorithms. CatBoost publishes a wheel per CPython version and
 # has none for 3.15 yet. requires-python excludes 3.15 for now, so the marker has no

@@ -82,6 +82,7 @@ uv run jabs-cli rename-behavior            # Rename a behavior across a project
 uv run jabs-cli prune                      # Remove videos from a project
 uv run jabs-cli update-pose                # Move a project to an updated pose set, remapping labels
 uv run jabs-cli update-labels              # Replace labels with ones remapped from another project
+uv run jabs-cli convert-from-sleap         # Convert SLEAP tracking (.slp) to a JABS pose file
 uv run jabs-cli convert-parquet            # Convert a parquet pose file to JABS HDF5 pose
 uv run jabs-cli convert-to-nwb             # Convert a JABS pose file to NWB
 uv run jabs-cli link-nwb-video             # Link NWB pose files to their source videos
@@ -93,7 +94,7 @@ uv run jabs-cli sample-pose-intervals      # Sample contiguous intervals from po
 
 ### Optional dependencies and the test environment
 
-A plain `uv sync` installs neither the optional extras (`nwb`, `mlflow`, `extra-classifiers`)
+A plain `uv sync` installs neither the optional extras (`nwb`, `sleap`, `mlflow`, `extra-classifiers`)
 nor `jabs-vision` (not a root dependency). To run the suite the way CI does,
 use the same command CI uses (`.github/workflows/_run-tests-action.yml`):
 
@@ -106,8 +107,9 @@ pass in CI:
 
 | suite | plain `uv sync` | needs |
 |---|---|---|
-| `packages/jabs-io/tests` | the NWB test modules skip; the rest pass | `--extra nwb` for the NWB tests |
+| `packages/jabs-io/tests` | the NWB and SLEAP test modules skip; the rest pass | `--extra nwb` for the NWB tests, `--extra sleap` for the SLEAP tests |
 | `packages/jabs-vision/tests` | every test module errors at collection | `--all-packages` (installs `jabs.vision` + torch) |
+| `tests/scripts/test_convert_from_sleap.py` | skipped | `--extra sleap` |
 | `tests/scripts/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
 
 **Guard optional imports in tests.** A module-scope import of an optional dependency
