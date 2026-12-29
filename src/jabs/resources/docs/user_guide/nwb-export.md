@@ -4,8 +4,8 @@ The `jabs-pose-file convert-to-nwb` command converts a JABS pose estimation HDF5
 [NWB (Neurodata Without Borders)](https://www.nwb.org/) format using the
 [ndx-pose](https://github.com/rly/ndx-pose) extension (plus
 [ndx-jabs](https://github.com/KumarLabJax/ndx-jabs) for segmentation contours).
-`jabs-pose-file` comes with the `jabs-io` package, which JABS installs, so it is available
-wherever JABS is; it can also be installed on its own with `pip install "jabs-io[nwb]"`.
+`jabs-pose-file` is installed with JABS. It belongs to the `jabs-io` package, which can also
+be installed without JABS: `pip install "jabs-io[nwb]"`.
 
 !!! warning "`jabs-cli convert-to-nwb` is deprecated"
     `jabs-cli convert-to-nwb` still works: it logs a deprecation warning and runs
@@ -67,6 +67,17 @@ jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
 
 `--subjects` appears in every example because the conversion fails without it; see
 [Subjects JSON format](#subjects-json-format).
+
+!!! warning "Frame rate"
+    NWB timestamps are computed from the pose file's frame rate. Legacy
+    `*_pose_est_v<N>.h5` files do not record one, and a unified file may not. The command
+    then assumes 30 frames per second and logs a warning. If the video has another frame
+    rate, record it in a unified pose file first, and convert that file:
+
+    ```bash
+    jabs-pose-file convert session_pose_est_v6.h5 session_pose.h5 --fps 60
+    jabs-pose-file convert-to-nwb session_pose.h5 session.nwb --subjects subjects.json
+    ```
 
 ---
 
@@ -275,10 +286,10 @@ field is missing or malformed it reports every problem across every identity at 
 and writes no files:
 
 ```
-Error: Subject metadata required by the DANDI archive is missing or malformed:
-  subject_1: species is missing; sex is missing; age or date_of_birth is missing
-  subject_2: sex 'male' must be one of 'M', 'F', 'O', 'U'
+error: Subject metadata required by the DANDI archive is missing or malformed: subject_1: species is missing; sex is missing; age or date_of_birth is missing subject_2: sex 'male' must be one of 'M', 'F', 'O', 'U' Every identity needs subject_id, species, sex, and age or date_of_birth. Supply them with --subjects; see Subjects JSON format, on the NWB Export page of the JABS user guide.
 ```
+
+The message is printed as one line, so a script can read one error per line.
 
 A `--subjects` key that matches no identity is reported as a warning naming the valid
 identity names, which is the usual explanation for an identity that looks like it was

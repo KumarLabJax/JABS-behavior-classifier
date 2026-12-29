@@ -32,8 +32,8 @@ class PoseHDF5Adapter(HDF5Adapter):
     """Write PoseData to a legacy ``pose_est_vN`` HDF5 file.
 
     Overrides ``write`` directly (like PredictionHDF5Adapter) so it can branch on
-    the ``legacy`` version selector. ``read`` is not implemented in this increment;
-    the legacy readers live in the ``jabs.io.pose_estimation`` monolith.
+    the ``legacy`` version selector. ``read`` is not implemented: open a pose file with
+    :func:`jabs.io.pose_estimation.open_pose_file`, which converts a legacy one.
     """
 
     @classmethod

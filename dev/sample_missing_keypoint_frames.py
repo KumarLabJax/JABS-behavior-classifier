@@ -30,7 +30,7 @@ import numpy as np
 from rich.console import Console
 from rich.table import Table
 
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.project import Project
 
 logger = logging.getLogger(__name__)

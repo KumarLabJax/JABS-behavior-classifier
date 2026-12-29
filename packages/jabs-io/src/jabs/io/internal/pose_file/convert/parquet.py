@@ -4,18 +4,20 @@ The table has one row per detected animal per frame, with these columns:
 
 - ``frame``: the frame index, from 0
 - ``eartag_code``: the animal's identity, a string. Empty, missing, ``"00"``
-  and ``"01"`` mean the animal was not identified; those rows are dropped.
+  and ``"01"`` mean the animal was not identified; those rows are dropped. In a
+  numeric column, which cannot hold the leading zero, 0 and 1 mean the same.
 - ``kpt_1_x``, ``kpt_1_y`` .. ``kpt_5_x``, ``kpt_5_y``: the nose, left ear,
   right ear, base of tail and tip of tail, in pixels; ``NaN`` or null where
   the keypoint was not found
 - ``bb_left``, ``bb_top``, ``bb_right``, ``bb_bottom``: the bounding box, in
   pixels
 
-Other columns are ignored. Identities are the distinct ear tag codes, sorted;
-slot *k* holds identity *k* and ``jabs.identity.external_ids`` records the
-codes. The five keypoints go into the ``jabs.mouse12`` skeleton, with the rest
-missing. The table records no confidence, so a keypoint with a coordinate gets
-confidence 1 and every other keypoint 0.
+Other columns are ignored, and named in the history entry. Identities are the
+distinct ear tag codes, sorted; slot *k* holds identity *k* and
+``jabs.identity.external_ids`` records the codes. The five keypoints go into
+the ``jabs.mouse12`` skeleton, with the rest missing. The table records no
+confidence, so a keypoint with a coordinate gets confidence 1 and every other
+keypoint 0.
 
 A lixit summary table, when given, has one row whose ``keypoints`` column holds
 ``(x, y)`` pairs, three per lixit (tip, left side, right side). It becomes
@@ -26,6 +28,7 @@ Reading parquet needs the ``parquet`` extra (pyarrow).
 
 import importlib.metadata
 import logging
+import os
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +38,7 @@ import numpy.typing as npt
 
 from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.core.pose_skeleton import KeypointIndex
-from jabs.io.internal.pose_file.convert.convert import VideoOverrides
+from jabs.io.internal.pose_file.convert.convert import DEFAULT_MAX_MEMORY, VideoOverrides
 from jabs.io.internal.pose_file.convert.provenance import TOOL, legacy_hash
 from jabs.io.internal.pose_file.convert.sources import CONFIDENCE_THRESHOLD
 from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
@@ -60,10 +63,12 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 # The history entry's source format.
-SOURCE_FORMAT = "parquet_pose_table"
+PARQUET_SOURCE_FORMAT = "parquet_pose_table"
 
 # Ear tag codes that mean the animal was not identified.
 UNASSIGNED_CODES = frozenset({"", "00", "01"})
+# The same codes as a numeric column's text, which has no leading zero.
+_UNASSIGNED_NUMBERS = frozenset({"0", "1"})
 
 # Table keypoint number -> skeleton keypoint.
 KEYPOINTS = {
@@ -77,6 +82,10 @@ KEYPOINTS = {
 _BBOX_COLUMNS = ("bb_left", "bb_top", "bb_right", "bb_bottom")
 _COORD_COLUMNS = tuple(f"kpt_{k}_{axis}" for k in KEYPOINTS for axis in ("x", "y"))
 REQUIRED_COLUMNS = ("frame", "eartag_code", *_COORD_COLUMNS, *_BBOX_COLUMNS)
+
+# Bytes allocated per frame and slot: points, confidence, point_valid and the
+# float64 copy of confidence it is computed from, slot_occupied, and bbox.
+_SLOT_BYTES = len(KeypointIndex) * (8 + 4 + 1 + 8) + 1 + 16
 
 _LIXIT_POINTS = 3
 _OCCUPIED = "jabs.pose.slot_occupied"
@@ -115,15 +124,17 @@ class _Table:
         identities: The ear tag codes, sorted; slot k is identity k.
         frame: Each row's frame.
         slot: Each row's slot.
-        columns: Each coordinate and bounding box column, as float64.
+        columns: Each coordinate and bounding box column, as float32.
         dropped_rows: Rows dropped because their animal was not identified.
+        ignored_columns: The table's columns that are not converted.
     """
 
     identities: tuple[str, ...]
     frame: npt.NDArray[np.int64]
     slot: npt.NDArray[np.int64]
-    columns: dict[str, npt.NDArray[np.float64]]
+    columns: dict[str, npt.NDArray[np.float32]]
     dropped_rows: int
+    ignored_columns: tuple[str, ...]
 
 
 def _require_pyarrow() -> None:
@@ -140,13 +151,40 @@ def _read_parquet(path: Path) -> "pa.Table":
     """Read a parquet file, refusing one pyarrow cannot read."""
     try:
         return pq.read_table(path)
-    except (pa.ArrowException, ValueError) as error:
+    except FileNotFoundError as error:
+        raise ParquetConversionError(f"{path}: no such file") from error
+    except (pa.ArrowException, ValueError, OSError) as error:
         raise ParquetConversionError(f"{path}: not a readable parquet file: {error}") from error
 
 
-def _float_column(table: "pa.Table", name: str) -> npt.NDArray[np.float64]:
-    """Return a numeric column as float64, with null as NaN."""
-    return table.column(name).cast(pa.float64()).to_numpy(zero_copy_only=False)
+def _cast(path: Path, table: "pa.Table", name: str, kind: "pa.DataType") -> "pa.ChunkedArray":
+    """Return a column cast to a type, refusing one whose values do not convert."""
+    try:
+        return table.column(name).cast(kind)
+    except pa.ArrowException as error:
+        raise ParquetConversionError(
+            f"{path}: column {name} cannot be read as {kind}: {error}"
+        ) from error
+
+
+def _float_column(path: Path, table: "pa.Table", name: str) -> npt.NDArray[np.float32]:
+    """Return a numeric column as float32, with NaN where it has no finite value."""
+    values = _cast(path, table, name, pa.float64()).to_numpy(zero_copy_only=False)
+    with np.errstate(over="ignore"):
+        values = values.astype(np.float32)
+    values[~np.isfinite(values)] = np.nan
+    return values
+
+
+def _eartag_codes(path: Path, table: "pa.Table") -> tuple["pa.ChunkedArray", frozenset[str]]:
+    """Return the ear tag codes as text, null as ``""``, and those that mean unidentified."""
+    kind = table.schema.field("eartag_code").type
+    codes = _cast(path, table, "eartag_code", pa.string())
+    unassigned = UNASSIGNED_CODES
+    if pa.types.is_integer(kind) or pa.types.is_floating(kind):
+        # A NaN code's text is "nan".
+        unassigned = unassigned | _UNASSIGNED_NUMBERS | {"nan"}
+    return pc.fill_null(pc.utf8_trim_whitespace(codes), ""), unassigned
 
 
 def _read_table(path: Path, frame_count: int) -> _Table:
@@ -156,10 +194,8 @@ def _read_table(path: Path, frame_count: int) -> _Table:
     if missing:
         raise ParquetConversionError(f"{path}: missing required column(s): {', '.join(missing)}")
 
-    codes = pc.fill_null(
-        pc.utf8_trim_whitespace(table.column("eartag_code").cast(pa.string())), ""
-    )
-    identities = tuple(sorted(set(pc.unique(codes).to_pylist()) - UNASSIGNED_CODES))
+    codes, unassigned = _eartag_codes(path, table)
+    identities = tuple(sorted(set(pc.unique(codes).to_pylist()) - unassigned))
     index = pc.index_in(codes, value_set=pa.array(identities, type=pa.string()))
     assigned = pc.is_valid(index)
     kept = table.filter(assigned)
@@ -168,11 +204,10 @@ def _read_table(path: Path, frame_count: int) -> _Table:
     frame_column = kept.column("frame")
     if frame_column.null_count:
         raise ParquetConversionError(f"{path}: {frame_column.null_count} row(s) have no frame")
-    try:
-        frame = frame_column.cast(pa.int64()).to_numpy(zero_copy_only=False)
-    except pa.ArrowInvalid as error:
-        raise ParquetConversionError(f"{path}: frame is not a whole number: {error}") from error
-    outside = (frame < 0) | (frame >= frame_count)
+    frame = _cast(path, kept, "frame", pa.int64()).to_numpy(zero_copy_only=False)
+    if (frame < 0).any():
+        raise ParquetConversionError(f"{path}: frame {int(frame.min())} is negative")
+    outside = frame >= frame_count
     if outside.any():
         raise ParquetConversionError(
             f"{path}: frame {int(frame[outside][0])} is outside the video's {frame_count} "
@@ -191,8 +226,9 @@ def _read_table(path: Path, frame_count: int) -> _Table:
             f"in frame {frame_number}"
         )
 
-    columns = {name: _float_column(kept, name) for name in (*_COORD_COLUMNS, *_BBOX_COLUMNS)}
-    return _Table(identities, frame, slot, columns, dropped)
+    columns = {name: _float_column(path, kept, name) for name in (*_COORD_COLUMNS, *_BBOX_COLUMNS)}
+    ignored = tuple(name for name in table.column_names if name not in REQUIRED_COLUMNS)
+    return _Table(identities, frame, slot, columns, dropped, ignored)
 
 
 def read_lixit(path: str | Path) -> npt.NDArray[np.float32]:
@@ -203,25 +239,33 @@ def read_lixit(path: str | Path) -> npt.NDArray[np.float32]:
             pairs, three per lixit (tip, left side, right side).
 
     Returns:
-        The lixits, shape ``(lixits, 3, 2)``, in ``(x, y)`` order.
+        The lixits, shape ``(lixits, 3, 2)``, in ``(x, y)`` order; no lixits
+        when the row lists no keypoints.
 
     Raises:
         MissingOptionalDependencyError: If pyarrow is not installed.
-        ParquetConversionError: If the table is empty, unreadable, has no
-            ``keypoints`` column, or its points are not ``(x, y)`` pairs, three
-            per lixit.
+        ParquetConversionError: If the table is unreadable, does not have
+            exactly one row, has no ``keypoints`` column, or its points are not
+            finite ``(x, y)`` pairs, three per lixit.
     """
     _require_pyarrow()
     path = Path(path)
     table = _read_parquet(path)
     if table.num_rows == 0:
         raise ParquetConversionError(f"{path}: the lixit table is empty; expected one row")
+    if table.num_rows > 1:
+        raise ParquetConversionError(
+            f"{path}: the lixit table has {table.num_rows} rows; expected one"
+        )
     if "keypoints" not in table.column_names:
         raise ParquetConversionError(f"{path}: missing required column: keypoints")
     try:
         points = np.asarray(table.column("keypoints")[0].as_py(), dtype=np.float32)
     except (TypeError, ValueError) as error:
         raise ParquetConversionError(f"{path}: keypoints are not (x, y) pairs: {error}") from error
+    if points.shape == (0,):
+        # An empty list: no lixit was found.
+        return np.empty((0, _LIXIT_POINTS, 2), dtype=np.float32)
     if points.ndim != 2 or points.shape[1] != 2:
         raise ParquetConversionError(
             f"{path}: keypoints have shape {points.shape}; expected (x, y) pairs"
@@ -231,7 +275,20 @@ def read_lixit(path: str | Path) -> npt.NDArray[np.float32]:
             f"{path}: {len(points)} keypoints is not a multiple of {_LIXIT_POINTS} "
             "(tip, left side, right side per lixit)"
         )
+    if not np.isfinite(points).all():
+        raise ParquetConversionError(f"{path}: a lixit keypoint has no coordinate")
     return points.reshape(-1, _LIXIT_POINTS, 2)
+
+
+def _require_memory(path: Path, frame_count: int, slots: int) -> None:
+    """Refuse a frame count whose arrays would exhaust memory, before allocating them."""
+    estimate = frame_count * max(slots, 1) * _SLOT_BYTES
+    if estimate > DEFAULT_MAX_MEMORY:
+        raise ParquetConversionError(
+            f"{path}: {frame_count} frames of {slots} animals need an estimated "
+            f"{estimate / 2**30:.1f} GiB of memory, above the cap of "
+            f"{DEFAULT_MAX_MEMORY / 2**30:.0f} GiB; check the video's frame count"
+        )
 
 
 def _pose_components(table: _Table, frame_count: int) -> list[Component]:
@@ -359,13 +416,30 @@ def _convert_entry(
         version=version,
         time=time,
         source={
-            "format": SOURCE_FORMAT,
+            "format": PARQUET_SOURCE_FORMAT,
             "content_hash": legacy_hash(source),
             "filename": source.name,
         },
         synthesized=tuple(synthesized),
+        dropped=table.ignored_columns,
         extra=extra,
     )
+
+
+def _is_same_file(a: Path, b: Path) -> bool:
+    """Return True when two paths name one existing file, by link or letter case included."""
+    return a.exists() and b.exists() and os.path.samefile(a, b)
+
+
+def _timestamp(created: str | None) -> str:
+    """Return a timestamp as ISO 8601 with its time zone, UTC when it has none; None is now."""
+    if created is None:
+        return datetime.now(UTC).isoformat()
+    try:
+        time = datetime.fromisoformat(created)
+    except ValueError as error:
+        raise ParquetConversionError(f"created is not an ISO 8601 time: {created!r}") from error
+    return (time if time.tzinfo else time.replace(tzinfo=UTC)).isoformat()
 
 
 def convert_parquet(
@@ -390,8 +464,10 @@ def convert_parquet(
             detection, so it cannot say how long the video is.
         lixit: An optional lixit summary table (see :func:`read_lixit`).
         video: Video facts the table does not record.
-        created: The timestamp for the manifest and the history, ISO 8601.
-            Defaults to now.
+        created: The timestamp for the manifest and the history, ISO 8601, in
+            UTC unless it names a time zone. Defaults to now, so converting a
+            table again gives a file with another hash; the same ``created``
+            and jabs-io version give the same file.
 
     Returns:
         What the conversion did.
@@ -399,9 +475,11 @@ def convert_parquet(
     Raises:
         MissingOptionalDependencyError: If pyarrow is not installed.
         ParquetConversionError: If the destination is the source, a table is
-            unreadable or lacks a required column, a frame is outside
-            ``frame_count``, an animal has two rows in one frame, or the
-            lixit table is malformed.
+            unreadable, lacks a required column or has one of the wrong
+            type, a frame is outside ``frame_count``, an animal has two rows in
+            one frame, the lixit table is malformed, ``created`` is not a
+            timestamp, the arrays would need more than ``DEFAULT_MAX_MEMORY``,
+            or the converted file fails validation.
         ValueError: If ``frame_count`` is not positive.
     """
     _require_pyarrow()
@@ -409,17 +487,19 @@ def convert_parquet(
         raise ValueError(f"frame_count must be positive, not {frame_count}")
     source, destination = Path(source), Path(destination)
     lixit_path = Path(lixit) if lixit is not None else None
-    if destination.resolve() in {source.resolve(), lixit_path and lixit_path.resolve()}:
+    inputs = [source] if lixit_path is None else [source, lixit_path]
+    if any(_is_same_file(destination, path) for path in inputs):
         raise ParquetConversionError(
             f"{destination}: the destination is an input; refusing to overwrite it"
         )
     logger.info("converting parquet pose table %s to %s", source, destination)
     video = video or VideoOverrides()
-    stamp = created or datetime.now(UTC).isoformat()
+    stamp = _timestamp(created)
     version = importlib.metadata.version("jabs-io")
 
     table = _read_table(source, frame_count)
     lixit_points = read_lixit(lixit_path) if lixit_path is not None else None
+    _require_memory(source, frame_count, len(table.identities))
     components = _pose_components(table, frame_count)
     if lixit_points is not None and len(lixit_points):
         components.append(_lixit_component(lixit_points))
@@ -445,7 +525,10 @@ def convert_parquet(
             )
         ),
     )
-    write_pose_file(pose_file, destination, created=stamp, deep=True)
+    try:
+        write_pose_file(pose_file, destination, created=stamp, deep=True)
+    except ValueError as error:
+        raise ParquetConversionError(f"{source}: {error}") from error
 
     result = ParquetConversion(
         source=source,

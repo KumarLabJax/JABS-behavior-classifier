@@ -680,7 +680,7 @@ def convert_to_nwb(
     Example:
 
     \b
-        jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
+        jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \\
             --subjects subjects.json
     """
     logger.warning(
@@ -688,7 +688,7 @@ def convert_to_nwb(
         "use jabs-pose-file convert-to-nwb instead."
     )
     try:
-        require_nwb_support()
+        require_nwb_support(multisubject=multisubject)
     except MissingOptionalDependencyError as e:
         raise missing_extra_error(e) from e
 

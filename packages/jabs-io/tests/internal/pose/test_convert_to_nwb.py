@@ -12,18 +12,21 @@ import h5py
 import numpy as np
 import pytest
 
+from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData, SegmentationWindow
 from jabs.core.utils import hash_file
-from jabs.io.internal.pose import resolve_identity_subjects
+from jabs.io.internal.pose import nwb, resolve_identity_subjects
 from jabs.io.internal.pose.convert_to_nwb import (
     _collect_hdf5_attributes,
     _h5_attr_to_jsonable,
     _parse_session_start_time,
     pose_to_pose_data,
+    require_nwb_support,
     run_conversion,
 )
 from jabs.io.internal.pose.dandi_subject_metadata import validate_subjects
+from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.internal.pose_file.cli import main
 from jabs.io.pose_estimation import conversion_cache, open_pose_file
 
@@ -105,9 +108,12 @@ def _valid_pose_data(num_identities=2, num_frames=10):
     )
 
 
-def _patch_conversion_internals(monkeypatch, pose_data=None):
+def _patch_conversion_internals(monkeypatch, pose_data=None, **pose_attributes):
     """Patch the pose-loading and save boundaries of run_conversion; return the save mock."""
-    pose = mock.MagicMock(num_identities=2, num_frames=10, fps=30)
+    pose = mock.MagicMock(
+        **{"num_identities": 2, "num_frames": 10, "fps": 30, "records_fps": True} | pose_attributes
+    )
+    pose.__enter__.return_value = pose
     monkeypatch.setattr(
         "jabs.io.internal.pose.convert_to_nwb.open_pose_file", lambda *a, **k: pose
     )
@@ -160,11 +166,103 @@ def test_run_conversion_rejects_invalid_subjects_before_saving(monkeypatch, tmp_
     save_mock.assert_not_called()
 
 
+@pytest.mark.parametrize("name", ["out.json", "out.h5", "out"])
+def test_run_conversion_refuses_another_output_format(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str
+) -> None:
+    """An output not named .nwb is refused: save() would write the format its name asks for."""
+    save_mock = _patch_conversion_internals(monkeypatch)
+
+    with pytest.raises(ValueError, match=r"must end in \.nwb"):
+        run_conversion(tmp_path / "in_pose.h5", tmp_path / name)
+
+    save_mock.assert_not_called()
+
+
+def test_run_conversion_refuses_a_pose_without_identities(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pose file with no identities is refused by name, not with numpy's error."""
+    save_mock = _patch_conversion_internals(monkeypatch, num_identities=0)
+
+    with pytest.raises(ValueError, match=r"in_pose\.h5: the pose file has no identities"):
+        run_conversion(tmp_path / "in_pose.h5", tmp_path / "out.nwb")
+
+    save_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("records_fps", [True, False])
+def test_run_conversion_warns_of_an_assumed_frame_rate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    records_fps: bool,
+) -> None:
+    """The timestamps of a pose file with no frame rate are a guess, and a warning says so."""
+    _patch_conversion_internals(monkeypatch, records_fps=records_fps)
+
+    with caplog.at_level(logging.WARNING):
+        run_conversion(tmp_path / "in_pose.h5", tmp_path / "out.nwb")
+
+    assert ("records no frame rate" in caplog.text) is not records_fps
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        ({"lab": 5}, "'lab' must be a string, got int: 5"),
+        ({"session_id": ["a"]}, "'session_id' must be a string, got list"),
+        ({"keywords": "a"}, "'keywords' must be a list of strings, got 'a'"),
+        ({"keywords": ["a", 5]}, "'keywords' must be a list of strings"),
+        ({"experimenter": [5]}, "'experimenter' must be a string or a list of strings"),
+    ],
+    ids=["lab", "session-id", "keywords-text", "keywords-number", "experimenter"],
+)
+def test_run_conversion_refuses_a_wrong_session_type(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, metadata: dict, message: str
+) -> None:
+    """A session value pynwb would reject with a TypeError is refused first, naming its key."""
+    save_mock = _patch_conversion_internals(monkeypatch)
+
+    with pytest.raises(ValueError) as raised:
+        run_conversion(tmp_path / "in_pose.h5", tmp_path / "out.nwb", session_metadata=metadata)
+
+    assert message in str(raised.value)
+    save_mock.assert_not_called()
+
+
+def test_run_conversion_passes_valid_session_metadata(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Values of the documented types, and null, reach the writer unchanged."""
+    save_mock = _patch_conversion_internals(monkeypatch)
+    metadata = {
+        "lab": "Kumar",
+        "institution": None,
+        "experimenter": "J. Smith",
+        "keywords": ["mouse", "gait"],
+    }
+
+    run_conversion(tmp_path / "in_pose.h5", tmp_path / "out.nwb", session_metadata=metadata)
+
+    passed = save_mock.call_args.kwargs
+    assert {key: passed[key] for key in metadata} == metadata
+
+
 # ---------------------------------------------------------------------------
 # convert-to-nwb CLI wiring
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def _nwb_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the command run whether or not the nwb extra is installed."""
+    monkeypatch.setattr(
+        "jabs.io.internal.pose_file.cli.require_nwb_support", lambda **_kwargs: None
+    )
+
+
+@pytest.mark.usefixtures("_nwb_installed")
 @pytest.mark.parametrize(
     ("flag", "expected"),
     [([], False), (["--multisubject"], True)],
@@ -190,6 +288,7 @@ def test_cli_multisubject_flag_forwarded(
     assert run_mock.call_args.kwargs["multisubject"] is expected
 
 
+@pytest.mark.usefixtures("_nwb_installed")
 @pytest.mark.parametrize("cache_dir", [False, True], ids=["default", "cache-dir"])
 def test_legacy_conversion_is_temporary_unless_cache_dir(monkeypatch, tmp_path, cache_dir):
     """convert-to-nwb converts into a temporary directory unless --cache-dir keeps it."""
@@ -222,7 +321,10 @@ def test_cli_per_identity_flag_removed(tmp_path, capsys):
     assert "unrecognized arguments: --per-identity" in capsys.readouterr().err
 
 
-def test_cli_reads_the_json_files(monkeypatch, tmp_path, capsys):
+@pytest.mark.usefixtures("_nwb_installed")
+def test_cli_reads_the_json_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """--subjects and --session-metadata are read as JSON objects and passed on."""
     run_mock = mock.Mock()
     monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
@@ -254,17 +356,28 @@ def test_cli_reads_the_json_files(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().out == f"Wrote per-identity NWB files to {tmp_path}\n"
 
 
+@pytest.mark.usefixtures("_nwb_installed")
 @pytest.mark.parametrize(
     ("content", "message"),
-    [("[1, 2]", "must hold a JSON object, not list"), ("{not json", "is not JSON")],
-    ids=["not-an-object", "not-json"],
+    [
+        (b"[1, 2]", "must hold a JSON object, not list"),
+        (b"{not json", "is not JSON"),
+        ("{}".encode("utf-16"), "is not JSON"),
+    ],
+    ids=["not-an-object", "not-json", "not-utf-8"],
 )
-def test_cli_refuses_a_bad_subjects_file(monkeypatch, tmp_path, capsys, content, message):
-    """A subjects file that is not a JSON object is one ``error:`` line and exit 1."""
+def test_cli_refuses_a_bad_subjects_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    content: bytes,
+    message: str,
+) -> None:
+    """A subjects file that is not a JSON object is one ``error:`` line naming it, and exit 1."""
     run_mock = mock.Mock()
     monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
     subjects = tmp_path / "subjects.json"
-    subjects.write_text(content)
+    subjects.write_bytes(content)
 
     code = main(
         [
@@ -278,15 +391,45 @@ def test_cli_refuses_a_bad_subjects_file(monkeypatch, tmp_path, capsys, content,
 
     assert code == 1
     err = capsys.readouterr().err
-    assert err.startswith("error:") and message in err
+    assert err.startswith(f"error: {subjects}: ") and message in err
+    assert err.count("\n") == 1
     run_mock.assert_not_called()
 
 
-def test_cli_reports_a_refused_conversion(monkeypatch, tmp_path, capsys):
-    """A conversion that raises ValueError, such as failed DANDI checks, exits 1 in one line."""
+@pytest.mark.usefixtures("_nwb_installed")
+@pytest.mark.parametrize("option", ["--subjects", "--session-metadata", "--cache-dir"])
+def test_cli_refuses_an_empty_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+) -> None:
+    """An empty path, such as an unset shell variable, is a usage error and not "not given"."""
+    run_mock = mock.Mock()
+    monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
+
+    with pytest.raises(SystemExit) as exited:
+        main(["convert-to-nwb", str(tmp_path / "in_pose.h5"), "out.nwb", option, ""])
+
+    assert exited.value.code == 2
+    assert f"argument {option}: the path is empty" in capsys.readouterr().err
+    run_mock.assert_not_called()
+
+
+@pytest.mark.usefixtures("_nwb_installed")
+@pytest.mark.parametrize(
+    "error", [ValueError, PoseFileError, NotImplementedError], ids=lambda kind: kind.__name__
+)
+def test_cli_reports_a_refused_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    error: type[Exception],
+) -> None:
+    """Failed DANDI checks, and damage found after the file is open, exit 1 in one line."""
     monkeypatch.setattr(
         "jabs.io.internal.pose_file.cli.run_conversion",
-        mock.Mock(side_effect=ValueError("subject_1: species is missing")),
+        mock.Mock(side_effect=error("subject_1: species is missing")),
     )
 
     code = main(["convert-to-nwb", str(tmp_path / "in_pose.h5"), str(tmp_path / "out.nwb")])
@@ -295,16 +438,35 @@ def test_cli_reports_a_refused_conversion(monkeypatch, tmp_path, capsys):
     assert capsys.readouterr().err == "error: subject_1: species is missing\n"
 
 
-def test_require_nwb_support_names_the_extra(monkeypatch):
+@pytest.mark.parametrize(
+    ("flag", "multisubject"),
+    [("_NWB_AVAILABLE", False), ("_MULTISUBJECTS_AVAILABLE", True)],
+    ids=["nwb", "multisubjects"],
+)
+def test_require_nwb_support_names_the_extra(
+    monkeypatch: pytest.MonkeyPatch, flag: str, multisubject: bool
+) -> None:
     """Without the NWB packages, require_nwb_support names the extra that provides them."""
-    from jabs.core.exceptions import MissingOptionalDependencyError
-    from jabs.io.internal.pose import nwb
-    from jabs.io.internal.pose.convert_to_nwb import require_nwb_support
-
-    monkeypatch.setattr(nwb, "_NWB_AVAILABLE", False)
+    monkeypatch.setattr(nwb, "_NWB_AVAILABLE", True)
+    monkeypatch.setattr(nwb, flag, False)
     with pytest.raises(MissingOptionalDependencyError) as raised:
-        require_nwb_support()
+        require_nwb_support(multisubject=multisubject)
     assert raised.value.extra == "nwb"
+
+
+def test_cli_checks_for_the_extra_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A missing extra is reported before the pose file, which can be large, is read."""
+    run_mock = mock.Mock()
+    monkeypatch.setattr("jabs.io.internal.pose_file.cli.run_conversion", run_mock)
+    monkeypatch.setattr(nwb, "_NWB_AVAILABLE", False)
+
+    code = main(["convert-to-nwb", str(tmp_path / "in_pose.h5"), str(tmp_path / "out.nwb")])
+
+    assert code == 1
+    assert "jabs-io[nwb]" in capsys.readouterr().err
+    run_mock.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

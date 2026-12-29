@@ -69,7 +69,7 @@ from rich.console import Console
 from rich.table import Table
 
 from jabs.core.pose_protocol import PoseLike
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.video_export.frame_renderer import render_overlay_frame
 
 logger = logging.getLogger(__name__)

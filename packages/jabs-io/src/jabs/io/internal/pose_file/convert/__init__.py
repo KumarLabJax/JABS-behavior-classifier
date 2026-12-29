@@ -1,4 +1,4 @@
-"""Conversion of legacy ``pose_est_v2``..``v8`` HDF5 files and parquet pose tables to ``jabs.pose-file``."""
+"""Conversion of legacy pose files and parquet pose tables to ``jabs.pose-file``."""
 
 import logging
 
@@ -11,6 +11,7 @@ from jabs.io.internal.pose_file.convert.errors import LegacyConversionError
 from jabs.io.internal.pose_file.convert.inspect import LegacyLayout, inspect_legacy
 from jabs.io.internal.pose_file.convert.objects import object_components
 from jabs.io.internal.pose_file.convert.parquet import (
+    PARQUET_SOURCE_FORMAT,
     ParquetConversion,
     ParquetConversionError,
     convert_parquet,
@@ -31,6 +32,7 @@ CONVERTER_REVISION: int = 1
 
 __all__ = [
     "CONVERTER_REVISION",
+    "PARQUET_SOURCE_FORMAT",
     "ConversionReport",
     "LegacyConversionError",
     "LegacyLayout",

@@ -44,7 +44,10 @@ _SEX_VALUES = ("M", "F", "O", "U")
 _C_ELEGANS_SEX_VALUES = ("XO", "XX")
 _C_ELEGANS_SPECIES = ("Caenorhabditis elegans", "C. elegans")
 
-_DOCS_REFERENCE = "docs/user-guide/nwb-export.md (Subjects JSON format)"
+_DOCS_REFERENCE = "Subjects JSON format, on the NWB Export page of the JABS user guide"
+
+# Free-text fields pynwb's Subject takes only as strings.
+_TEXT_FIELDS = ("subject_id", "genotype", "strain", "description")
 
 
 # Nominal day-count bounds per ISO 8601 duration unit. Years and months are ranges
@@ -237,6 +240,11 @@ def subject_metadata_problems(metadata: dict, *, default_subject_id: str = "") -
             problems.append(
                 f"date_of_birth must be an ISO 8601 datetime string, got {type(dob).__name__}"
             )
+
+    for field in _TEXT_FIELDS:
+        value = metadata.get(field)
+        if value is not None and not isinstance(value, str):
+            problems.append(f"{field} must be a string, got {type(value).__name__}: {value!r}")
 
     weight = metadata.get("weight")
     if not _missing(metadata, "weight"):

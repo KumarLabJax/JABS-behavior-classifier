@@ -6,6 +6,7 @@
         [--max-memory-gb G]
     jabs-pose-file convert-parquet POSES.parquet OUT.h5 [--num-frames N]
         [--lixit-parquet LIXIT.parquet] [--width W --height H --fps F]
+        [--created TIME]
     jabs-pose-file convert-to-nwb POSE.h5 OUT.nwb --subjects SUBJECTS.json [--multisubject]
         [--session-description TEXT] [--session-metadata SESSION.json]
         [--no-segmentation] [--cache-dir DIR]
@@ -26,11 +27,13 @@ one whose estimated peak memory, from its declared shapes, is above
 ``--max-memory-gb``. ``convert-parquet`` refuses a table that lacks a required
 column, a frame outside ``--num-frames``, and an animal with two rows in one
 frame, and exits 1 when pyarrow (the ``parquet`` extra) is not installed.
-``convert-to-nwb`` exits 1 when the pose file cannot be opened, a JSON file is
-not a JSON object, the subject metadata fails DANDI's checks, or the ``nwb``
-extra is not installed. ``link-nwb-video`` exits 1 when any file could not be
-linked, a directory does not exist or holds no ``.nwb`` file, or the ``nwb``
-extra is not installed. Any other exception is a bug and is left to raise.
+``convert-to-nwb`` exits 1 when the pose file cannot be read or has no
+identities, the output is not named ``.nwb``, a JSON file is not a JSON object,
+the session metadata has a value of the wrong type, the subject metadata fails
+DANDI's checks, or the ``nwb`` extra is not installed. ``link-nwb-video`` exits
+1 when any file could not be linked, a directory does not exist or holds no
+``.nwb`` file, or the ``nwb`` extra is not installed. Any other exception is a
+bug and is left to raise.
 
 ``qc`` exits 0 whenever it writes a verdict, whatever its checks found: QC
 never fails a run (jabs-hub ADR-0010). It exits 1, with one ``error:`` line
@@ -49,7 +52,7 @@ import uuid
 from pathlib import Path
 
 from jabs.core.exceptions import MissingOptionalDependencyError
-from jabs.io.internal.pose.convert_to_nwb import run_conversion
+from jabs.io.internal.pose.convert_to_nwb import require_nwb_support, run_conversion
 from jabs.io.internal.pose.link_nwb_video import (
     LinkResult,
     find_nwb_files,
@@ -111,6 +114,13 @@ def _positive_float(text: str) -> float:
     if not math.isfinite(value) or value <= 0:
         raise argparse.ArgumentTypeError(f"{text!r} is not a positive, finite number")
     return value
+
+
+def _path(text: str) -> Path:
+    """Parse a path option value, refusing an empty one, such as from an unset variable."""
+    if not text:
+        raise argparse.ArgumentTypeError("the path is empty")
+    return Path(text)
 
 
 def _confidence_threshold(text: str) -> float:
@@ -225,6 +235,14 @@ def _parser() -> argparse.ArgumentParser:
     from_parquet.add_argument("--width", type=_positive_int, help="video frame width, in pixels")
     from_parquet.add_argument("--height", type=_positive_int, help="video frame height, in pixels")
     from_parquet.add_argument("--fps", type=_positive_float, help="video frame rate")
+    from_parquet.add_argument(
+        "--created",
+        metavar="TIME",
+        help=(
+            "the creation time to record, ISO 8601 (default: now); converting a table again "
+            "with the same time and jabs-io version gives an identical file"
+        ),
+    )
 
     to_nwb = commands.add_parser(
         "convert-to-nwb",
@@ -257,6 +275,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     to_nwb.add_argument(
         "--subjects",
+        type=_path,
         metavar="SUBJECTS.json",
         help=(
             "per-animal biological metadata, a JSON object keyed by identity name: the "
@@ -270,6 +289,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     to_nwb.add_argument(
         "--session-metadata",
+        type=_path,
         metavar="SESSION.json",
         help=(
             "NWB session metadata, a JSON object with any of session_start_time (ISO "
@@ -288,6 +308,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     to_nwb.add_argument(
         "--cache-dir",
+        type=_path,
         metavar="DIR",
         help=(
             "keep the conversion of a legacy pose file here, so later runs reuse it; by "
@@ -521,6 +542,7 @@ def _convert_parquet(args: argparse.Namespace) -> int:
             frame_count=args.num_frames,
             lixit=args.lixit_parquet,
             video=VideoOverrides(width=args.width, height=args.height, fps=args.fps),
+            created=args.created,
         )
     except (ParquetConversionError, MissingOptionalDependencyError, OSError) as error:
         print(f"error: {_one_line(error)}", file=sys.stderr)
@@ -529,17 +551,17 @@ def _convert_parquet(args: argparse.Namespace) -> int:
     return 0
 
 
-def _json_object(path: str, what: str) -> dict:
+def _json_object(path: Path, what: str) -> dict:
     """Read a JSON file that must hold an object.
 
     Raises:
         OSError: If the file cannot be read.
         ValueError: If it is not JSON, or not a JSON object.
     """
-    with open(path, encoding="utf-8") as stream:
+    with path.open(encoding="utf-8") as stream:
         try:
             document = json.load(stream)
-        except json.JSONDecodeError as error:
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
             raise ValueError(f"{path}: the {what} file is not JSON: {error}") from error
     if not isinstance(document, dict):
         raise ValueError(
@@ -552,11 +574,13 @@ def _convert_to_nwb(args: argparse.Namespace) -> int:
     """Run ``convert-to-nwb``."""
     destination = Path(args.destination)
     try:
-        subjects = _json_object(args.subjects, "subjects") if args.subjects else None
+        # First, since reading a large legacy pose file takes a while.
+        require_nwb_support(multisubject=args.multisubject)
+        subjects = None if args.subjects is None else _json_object(args.subjects, "subjects")
         session_metadata = (
-            _json_object(args.session_metadata, "session metadata")
-            if args.session_metadata
-            else None
+            None
+            if args.session_metadata is None
+            else _json_object(args.session_metadata, "session metadata")
         )
         run_conversion(
             input_path=Path(args.source),
@@ -566,9 +590,17 @@ def _convert_to_nwb(args: argparse.Namespace) -> int:
             subjects=subjects,
             session_metadata=session_metadata,
             segmentation=args.segmentation,
-            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+            cache_dir=args.cache_dir,
         )
-    except (ValueError, OSError, PoseOpenError, MissingOptionalDependencyError) as error:
+    except (
+        ValueError,
+        OSError,
+        PoseOpenError,
+        # Segmentation is read after the file is opened, so its damage is not a PoseOpenError.
+        PoseFileError,
+        NotImplementedError,
+        MissingOptionalDependencyError,
+    ) as error:
         print(f"error: {_one_line(error)}", file=sys.stderr)
         return 1
     if args.multisubject:

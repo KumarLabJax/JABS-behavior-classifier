@@ -1114,9 +1114,16 @@ The output file is named after the input with `.parquet` replaced by `_pose.h5`,
 opens it without converting it first. Earlier releases wrote a legacy `_pose_est_v8.h5` file
 instead.
 
-The same conversion is available without the JABS application, from the `jabs-io` package:
-`jabs-pose-file convert-parquet POSES.parquet OUT.h5` takes the same options, apart from
-`--out-dir`.
+The same conversion is available without the JABS application, from the `jabs-io` package with
+its `parquet` extra (`pip install "jabs-io[parquet]"`): `jabs-pose-file convert-parquet
+POSES.parquet OUT.h5` takes the same options, apart from `--out-dir` and `--overwrite` (it
+replaces an existing `OUT.h5`).
+
+JABS recognizes a pose file by its contents, and by default the file records when it was
+converted. Converting the same table again therefore gives JABS a different pose file: cached
+features are recomputed, and labels are not merged between two projects whose pose files differ.
+Convert a table once and share the pose file, or give every conversion the same `--created` time
+and use the same JABS version.
 
 ### Usage
 
@@ -1128,10 +1135,12 @@ jabs-cli convert-parquet PARQUET_PATH [OPTIONS]
 
 | Option | Default | Description |
 |---|---|---|
-| `--lixit-parquet PATH` | - | Single-row summary parquet with lixit keypoints. The `keypoints` value contains `(x, y)` pairs; each consecutive group of 3 keypoints (`tip`, `left_side`, `right_side`) defines one lixit. 6 keypoints = 2 lixits. |
+| `--lixit-parquet PATH` | - | Summary parquet with lixit keypoints, one row only. The `keypoints` value contains `(x, y)` pairs; each consecutive group of 3 keypoints (`tip`, `left_side`, `right_side`) defines one lixit. 6 keypoints = 2 lixits; an empty list = no lixit. Every keypoint needs a coordinate. |
 | `--num-frames INT` | 1800 | Total number of frames in the video. The table lists only frames with a detection, so it cannot say how long the video is; a row past the last frame is refused. |
 | `--width INT`, `--height INT` | - | Video frame size, in pixels, recorded in the pose file. |
 | `--fps FLOAT` | - | Video frame rate, recorded in the pose file. |
+| `--created TIME` | now | Creation time recorded in the pose file, ISO 8601 (for example `2026-01-31T12:00:00Z`). |
+| `--overwrite` | off | Replace the output file if it exists. Without it, the command stops. |
 | `--out-dir PATH` | same as input | Output directory for the converted HDF5 file. Created if it does not exist. |
 
 ### Input format
@@ -1139,7 +1148,7 @@ jabs-cli convert-parquet PARQUET_PATH [OPTIONS]
 The input parquet file has one row per detected animal per frame, with the following columns:
 
 - `frame` - frame number
-- `eartag_code` - external identity string; each distinct code is one identity, and the pose file records the codes as its external identities. Rows with empty, `"00"`, or `"01"` values are treated as no-reads and excluded. An identity with two rows in one frame is refused.
+- `eartag_code` - external identity string; each distinct code is one identity, and the pose file records the codes as its external identities. Rows with empty, `"00"`, or `"01"` values are treated as no-reads and excluded, as are 0 and 1 in a numeric column. An identity with two rows in one frame is refused.
 - `kpt_1_x` / `kpt_1_y` - nose
 - `kpt_2_x` / `kpt_2_y` - left ear
 - `kpt_3_x` / `kpt_3_y` - right ear

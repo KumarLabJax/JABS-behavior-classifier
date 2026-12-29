@@ -216,6 +216,15 @@ def test_weight_without_a_space_is_rejected() -> None:
     assert "[numeric] [unit]" in problems[0]
 
 
+@pytest.mark.parametrize("field", ["subject_id", "genotype", "strain", "description"])
+def test_text_fields_must_be_strings(field: str) -> None:
+    """A number or list, which pynwb rejects with a TypeError mid-write, is reported first."""
+    assert subject_metadata_problems({**VALID, field: 5}) == [
+        f"{field} must be a string, got int: 5"
+    ]
+    assert subject_metadata_problems({**VALID, field: None}, default_subject_id="M1") == []
+
+
 def test_all_problems_are_reported_together() -> None:
     """Every failed rule is reported, not just the first."""
     meta = {"subject_id": "M1", "species": "mouse", "sex": "male", "age": "70 days"}
