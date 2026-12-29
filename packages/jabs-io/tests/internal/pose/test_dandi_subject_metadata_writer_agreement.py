@@ -113,6 +113,26 @@ def test_blank_subject_id_falls_back_like_the_writer(tmp_path: Path, value: str 
         assert io.read().subject.subject_id == "mouse_a"
 
 
+@pytest.mark.parametrize("multisubject", [False, True], ids=["per-identity", "multisubject"])
+def test_numeric_text_fields_are_written_as_text(tmp_path: Path, multisubject: bool) -> None:
+    """A numeric mouse ID passes validation, and both output modes write it as text."""
+    meta = {**VALID, "subject_id": 12, "genotype": 5}
+    data = _single_identity_pose("mouse_a", {"mouse_a": meta})
+    assert subject_metadata_problems(meta) == []
+
+    PoseNWBAdapter().write(data, tmp_path / "pose.nwb", multisubject=multisubject)
+
+    if multisubject:
+        with NWBHDF5IO(str(tmp_path / "pose.nwb"), mode="r", load_namespaces=True) as io:
+            (table,) = io.read().acquisition.values()
+            assert table["subject_id"][0] == "12"
+            assert table["genotype"][0] == "5"
+    else:
+        with NWBHDF5IO(str(tmp_path / "pose_mouse_a.nwb"), mode="r") as io:
+            subject = io.read().subject
+            assert (subject.subject_id, subject.genotype) == ("12", "5")
+
+
 def test_datetime_date_of_birth_survives_the_writer() -> None:
     """The validator accepts a datetime, so the writer has to take one too."""
     dob = datetime.datetime(2024, 1, 15, tzinfo=datetime.UTC)

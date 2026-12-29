@@ -2,6 +2,7 @@
 
 from jabs.io.internal.pose.hdf5 import PoseHDF5Adapter
 from jabs.io.internal.pose.nwb import (
+    SUBJECT_TEXT_FIELDS,
     IdentitySubject,
     PoseNWBAdapter,
     resolve_identity_subjects,
@@ -17,6 +18,7 @@ from jabs.io.internal.pose.nwb_video import (
 )
 
 __all__ = [
+    "SUBJECT_TEXT_FIELDS",
     "IdentitySubject",
     "NWBVideoLinkInfo",
     "PoseHDF5Adapter",

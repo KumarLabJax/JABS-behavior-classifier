@@ -217,11 +217,12 @@ def test_weight_without_a_space_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("field", ["subject_id", "genotype", "strain", "description"])
-def test_text_fields_must_be_strings(field: str) -> None:
-    """A number or list, which pynwb rejects with a TypeError mid-write, is reported first."""
-    assert subject_metadata_problems({**VALID, field: 5}) == [
-        f"{field} must be a string, got int: 5"
+def test_text_fields_must_be_text(field: str) -> None:
+    """A list has no text form and is reported; a number, such as a mouse ID, has one."""
+    assert subject_metadata_problems({**VALID, field: ["a"]}) == [
+        f"{field} must be a string, got list: ['a']"
     ]
+    assert subject_metadata_problems({**VALID, field: 12}) == []
     assert subject_metadata_problems({**VALID, field: None}, default_subject_id="M1") == []
 
 
