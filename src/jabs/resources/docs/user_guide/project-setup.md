@@ -201,7 +201,7 @@ The `jabs/cache/converted` subdirectory holds the unified copies of the project'
 
 ### jabs/classifiers
 
-This directory contains trained classifiers. Currently, these are stored in Python Pickle files and should be considered non-portable. While non-portable, these files can be used alongside `jabs-classify classify --classifier` for CLI-based prediction on the same machine as the gui running the training.
+This directory contains trained classifiers, one HDF5 file (`.h5`) per behavior, or a single `_multiclass.h5` in a multi-class project. Each can be passed to `jabs-classify classify --classifier`, also on [another computer](cli-tools.md#using-a-classifier-on-another-computer). Earlier JABS releases saved Python pickles (`.pickle`) here. JABS still loads those when the library versions match, and replaces them the next time the classifier is trained.
 
 Each classifier records the feature version it was trained with. When an upgrade of JABS changes the features (the feature version increases), classifiers trained with the earlier version cannot be loaded: JABS tells you to retrain them, and `jabs-classify` refuses them with the same message. Training data exported with an earlier feature version must likewise be exported again from the project before it can be used to train. Your labels are not affected, so retraining needs no relabeling.
 

@@ -200,9 +200,9 @@ def test_binary_train_predict_and_reload(
     assert {name for name, _ in importances} <= set(_FEATURE_NAMES)
     assert sum(value for _, value in importances) == pytest.approx(1.0, abs=0.02)
 
-    path = tmp_path / "lightgbm.pickle"
+    path = tmp_path / "lightgbm.h5"
     clf.save(path)
-    reloaded = Classifier.from_pickle(path)
+    reloaded = Classifier.from_file(path)
     np.testing.assert_allclose(reloaded.predict_proba(features), probabilities)
 
 

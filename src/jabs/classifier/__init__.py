@@ -26,6 +26,7 @@ from .mlflow_logging import (
     parse_kv_tags,
 )
 from .multi_class_classifier import MultiClassClassifier
+from .persistence import ClassifierRebuildError
 from .protocols import ClassifierProtocol
 from .training_report import (
     BinaryCVResult,
@@ -44,6 +45,7 @@ __all__ = [
     "Classifier",
     "ClassifierFeatureVersionError",
     "ClassifierProtocol",
+    "ClassifierRebuildError",
     "CrossValidationResult",
     "FoldPostprocessingEvaluation",
     "IdentityPrediction",

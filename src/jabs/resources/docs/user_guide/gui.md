@@ -30,10 +30,11 @@ Right-click a video name to open a context menu:
 - **Copy Video Name:** Copy the video's filename to the clipboard.
 - **Classify Video:** Run the trained classifier for the current behavior on just this video, rather than every video the way the **Classify** button does. This item is only available once a classifier has been trained for the current behavior (if none is ready, JABS prompts you to train one first). When classification finishes, JABS displays the new predictions, switching to the video if it is not already the active one.
 - **Exclude from Training:** Toggle whether the video is held out of classifier training (unchecked by default). When a video is excluded:
-    - its labels are **not** used to train the classifier, and
+    - its labels are **not** used to train the classifier,
+    - its labels are left out of exported training data (**File→Export Training Data** and `jabs-cli export-training`), and
     - it does **not** count toward the labeling thresholds that enable the **Train** button, so excluding too many videos can disable training.
 
-    Excluded videos may still be selected as the held-out group during leave-one-group-out cross validation, so they continue to contribute to performance evaluation. Excluded videos appear dimmed and in italics in the video list.
+    Excluded videos may still be selected as the held-out group during leave-one-group-out cross validation, so they continue to contribute to performance evaluation. Exclusion applies to individual videos: with **Filename Pattern** grouping, a group can hold both excluded and included videos, and only the included ones are used for training. Excluded videos appear dimmed and in italics in the video list.
 
 ## Classifier Controls
 
@@ -130,6 +131,7 @@ Clicking the video or moving the mouse off the video frame will dismiss the slid
     - The predictions checkbox is disabled until the current video has been classified. In multi-class projects it is also disabled when the saved predictions were generated for a different behavior list, since their class numbers no longer line up with the project's behaviors; re-classifying the video makes the export available again. The manual labels stay available in that case, since they are read from the project's current behavior list rather than the saved record.
     - The pose and segmentation overlays are rendered by the same code as **Export Frame**, so a still and a frame of the exported video match. **Export Frame** does not draw the label or prediction markers. The export runs in the background with a progress dialog and can be cancelled, which removes the partial file. The last export directory and the overlay selections are remembered.
 - **File→Export Training Data:** Create a file with the information needed to share a classifier. This exported file is written to the project directory and has the form `<Behavior_Name>_training_<YYYYMMDD_hhmmss>.h5`. This file is used as one input for the `jabs-classify` script.
+- **File→Export Classifier:** Save a copy of the trained classifier to a file (`.h5`) that `jabs-classify classify --classifier` can use, on this or another computer, without retraining. The classifier must be trained first. See [Using a classifier on another computer](cli-tools.md#using-a-classifier-on-another-computer) for what has to match there.
 - **File→Archive Behavior:** Remove behavior and its labels from project. Labels are archived in the `jabs/archive` directory.
 - **File→Prune Project:** Remove videos and pose files that are not labeled.
 - **Tools:**

@@ -18,7 +18,7 @@ class _NoSplitClassifier:
     """Classifier test double reporting no valid LOGO splits."""
 
     @staticmethod
-    def get_leave_one_group_out_max(_labels, _groups, _excluded_groups=None) -> int:
+    def get_leave_one_group_out_max(_labels, _groups, _excluded_rows=None) -> int:
         return 0
 
     @staticmethod
@@ -44,7 +44,7 @@ class _MultiClassCVClassifier:
         return np.array([0, 1, 0, 1], dtype=np.int8), np.array([True, True, True, True])
 
     @staticmethod
-    def get_leave_one_group_out_max(_labels, _groups, _excluded_groups=None) -> int:
+    def get_leave_one_group_out_max(_labels, _groups, _excluded_rows=None) -> int:
         return 1
 
     @staticmethod
@@ -84,7 +84,7 @@ class _EmptyMultiClassClassifier:
         return {"window_size": 5}
 
     @staticmethod
-    def get_leave_one_group_out_max(_labels, _groups, _excluded_groups=None) -> int:
+    def get_leave_one_group_out_max(_labels, _groups, _excluded_rows=None) -> int:
         return 0
 
     @staticmethod
@@ -224,7 +224,7 @@ class _BinaryCVClassifier:
         self.train_calls = 0
 
     @staticmethod
-    def get_leave_one_group_out_max(_labels, _groups, _excluded_groups=None) -> int:
+    def get_leave_one_group_out_max(_labels, _groups, _excluded_rows=None) -> int:
         return 1
 
     @staticmethod
@@ -559,13 +559,15 @@ def test_postprocessed_metrics_have_no_warning_when_the_passes_agree() -> None:
 
 
 def test_included_row_mask_none_without_exclusions() -> None:
-    """No excluded groups -> None so callers skip filtering."""
+    """No excluded rows -> None so callers skip filtering."""
     assert included_row_mask({"groups": np.array([0, 0, 1, 1])}) is None
-    assert included_row_mask({"groups": np.array([0, 0, 1, 1]), "excluded_groups": set()}) is None
+    features = {"groups": np.array([0, 0, 1, 1]), "excluded_rows": np.zeros(4, dtype=bool)}
+    assert included_row_mask(features) is None
 
 
 def test_included_row_mask_filters_excluded_rows() -> None:
-    """Rows whose group is excluded are masked out."""
-    features = {"groups": np.array([0, 0, 1, 1, 2, 2]), "excluded_groups": {1}}
+    """Excluded rows are masked out, whether or not the rest of their group is."""
+    excluded_rows = np.array([False, False, True, True, False, True])
+    features = {"groups": np.array([0, 0, 1, 1, 2, 2]), "excluded_rows": excluded_rows}
     mask = included_row_mask(features)
-    assert mask.tolist() == [True, True, False, False, True, True]
+    assert mask.tolist() == [True, True, False, False, True, False]

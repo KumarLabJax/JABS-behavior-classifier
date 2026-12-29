@@ -245,8 +245,7 @@ def test_generate_files_worker_processes_every_identity_with_one_pose(
             window_calls.append((self._identity, args, kwargs))
 
     monkeypatch.setattr(jabs.feature_extraction, "IdentityFeatures", _FakeIdentityFeatures)
-    hull_calls = []
-    pose_est = SimpleNamespace(identities=[0, 1], get_identity_convex_hulls=hull_calls.append)
+    pose_est = SimpleNamespace(identities=[0, 1])
     loads = []
     project = SimpleNamespace(
         load_pose_est=lambda path: loads.append(path) or pose_est,
@@ -275,7 +274,6 @@ def test_generate_files_worker_processes_every_identity_with_one_pose(
     assert window_calls == [
         (identity, (w,), {"force": True}) for identity in (0, 1) for w in (2, 5)
     ]
-    assert hull_calls == [0, 1]
 
 
 def test_generate_files_worker_without_timings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -285,7 +283,7 @@ def test_generate_files_worker_without_timings(monkeypatch: pytest.MonkeyPatch) 
         "IdentityFeatures",
         lambda *args, **kwargs: SimpleNamespace(get_window_features=lambda *a, **k: None),
     )
-    pose_est = SimpleNamespace(identities=[0], get_identity_convex_hulls=lambda i: None)
+    pose_est = SimpleNamespace(identities=[0])
     project = SimpleNamespace(
         load_pose_est=lambda path: pose_est,
         video_manager=SimpleNamespace(video_path=lambda video: video),

@@ -1884,7 +1884,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._suppress_external_bout_signal: bool = False
         self._pending_click_already_sought_row: int | None = None
         self._pending_bring_main_window_to_front: bool = False
+        self._pending_bring_allow_multi_sel: bool = False
         self._table_left_press_pending_seek: bool = False
+        self._table_left_press_row: int = -1
         self._table_left_release_queued: bool = False
         self._video_table_left_press_pending_seek: bool = False
         self._video_table_left_release_queued: bool = False
@@ -1961,7 +1963,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._auto_advance_timer.setSingleShot(True)
         self._auto_advance_timer.timeout.connect(self._on_auto_advance_timeout)
         self._closest_recenter_dblclick_block_until: float = 0.0
-        self._previewed_closest_bout_idx: int | None = None
+        self._previewed_closest_bout_key: tuple[str, int, int, int] | None = None
         self._closest_preview_raise_timer = QtCore.QTimer(self)
         self._closest_preview_raise_timer.setSingleShot(True)
         self._closest_preview_raise_timer.timeout.connect(self._on_closest_preview_raise_timeout)
@@ -3006,7 +3008,9 @@ class BaleDialog(QtWidgets.QDialog):
         self.auto_seek_action.setCheckable(True)
         self.auto_seek_action.setChecked(True)
         self.auto_seek_action.setToolTip(
-            "Automatically loads the video and jumps JABS to the selected bout, video, or next auto-advanced bout."
+            "Automatically loads the video and jumps JABS to the selected bout, video, or next "
+            "auto-advanced bout. Explicit Closest Bouts preview clicks still jump JABS even when "
+            "this option is off."
         )
 
         self.bring_jabs_to_front_action = menu.addAction("Bring JABS Window to Front on Click")
@@ -3194,7 +3198,7 @@ class BaleDialog(QtWidgets.QDialog):
 
     def changeEvent(self, event: QtCore.QEvent) -> None:
         """Cancel any deferred Closest Bouts raise when the BALE dialog loses activation."""
-        if event.type() == QtCore.QEvent.Type.WindowDeactivate:
+        if event.type() == QtCore.QEvent.Type.ActivationChange and not self.isActiveWindow():
             self._closest_preview_raise_timer.stop()
         super().changeEvent(event)
 
@@ -3204,6 +3208,8 @@ class BaleDialog(QtWidgets.QDialog):
         self._queued_refresh = False
         self._queued_video_refresh = False
         self._pending_bring_main_window_to_front = False
+        self._pending_bring_allow_multi_sel = False
+        self._previewed_closest_bout_key = None
         self._init_refresh_timer.stop()
         self._auto_advance_timer.stop()
         self._pending_auto_advance = None
@@ -3536,6 +3542,7 @@ class BaleDialog(QtWidgets.QDialog):
         finally:
             self._suppress_auto_seek = False
             self.table.blockSignals(False)
+        self._pending_click_already_sought_row = None
         sel_rows = tuple(sorted({it.row() for it in self.table.selectedItems()}))
         self._last_table_multi_sel_rows = sel_rows if len(sel_rows) >= 2 else ()
         self._last_table_multi_sel_count = len(self._last_table_multi_sel_rows)
@@ -3836,8 +3843,8 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         self._cancel_pending_auto_advance()
+        self._closest_preview_raise_timer.stop()
         self._closest_recenter_dblclick_block_until = 0.0
-        self._previewed_closest_bout_idx = None
         self._mode = new_mode
         self._pinned_needs_review_bout_ids.clear()
         self._pinned_todo_video_names.clear()
@@ -4729,7 +4736,6 @@ class BaleDialog(QtWidgets.QDialog):
         """Run `run_bale` off the GUI thread and refresh all views."""
         self._init_refresh_timer.stop()
         self._closest_preview_raise_timer.stop()
-        self._previewed_closest_bout_idx = None
         if self._is_closing:
             return
         if self._spatial_worker is not None and hasattr(self._spatial_worker, "cancel_event"):
@@ -4807,7 +4813,6 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._cancel_pending_auto_advance()
         self._init_refresh_timer.stop()
-        self._previewed_closest_bout_idx = None
         self._active_worker = None
         if self._queued_refresh:
             self._queued_refresh = False
@@ -5629,6 +5634,7 @@ class BaleDialog(QtWidgets.QDialog):
         finally:
             self._suppress_auto_seek = False
             self.table.blockSignals(False)
+        self._pending_click_already_sought_row = None
         sel_rows = tuple(sorted({it.row() for it in self.table.selectedItems()}))
         self._last_table_multi_sel_rows = sel_rows if len(sel_rows) >= 2 else ()
         self._last_table_multi_sel_count = len(self._last_table_multi_sel_rows)
@@ -6206,13 +6212,13 @@ class BaleDialog(QtWidgets.QDialog):
                 self._refresh_active_filter_chips()
             return
         self._cancel_pending_auto_advance()
-        self._previewed_closest_bout_idx = None
         sel_rows = sorted({it.row() for it in sel})
         cur_row = self.table.currentRow()
         row = cur_row if cur_row in sel_rows else sel_rows[0]
         sel_key = tuple(sel_rows) if len(sel_rows) >= 2 else ()
         if len(sel_rows) >= 2:
             self._pending_bring_main_window_to_front = False
+            self._pending_bring_allow_multi_sel = False
         if sel_key != self._last_table_multi_sel_rows:
             self._last_table_multi_sel_rows = sel_key
             self._last_table_multi_sel_count = len(sel_key)
@@ -6220,7 +6226,13 @@ class BaleDialog(QtWidgets.QDialog):
         id_item = self.table.item(row, 0)
         if id_item is None:
             return
-        b_idx = int(id_item.data(Qt.ItemDataRole.UserRole))
+        raw_idx = id_item.data(Qt.ItemDataRole.UserRole)
+        if raw_idx is None:
+            return
+        b_idx = int(raw_idx)
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
         self._selected_bout_idx = b_idx
         self._scrubbed_frame = None
         self._update_bout_scatter_selection_ring()
@@ -6237,12 +6249,15 @@ class BaleDialog(QtWidgets.QDialog):
             and not self._suppress_auto_seek
             and not skip_seek_for_click
         ):
-            self._pending_click_already_sought_row = row
-            QtCore.QTimer.singleShot(0, self, self._clear_pending_click_if_released)
             rec = self._report.feature_matrix.records[b_idx]
-            self._seek_bout_in_main_window(
+            sought = self._seek_bout_in_main_window(
                 rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False
             )
+            if sought:
+                self._pending_click_already_sought_row = row
+                QtCore.QTimer.singleShot(0, self, self._clear_pending_click_if_released)
+            else:
+                self._pending_click_already_sought_row = None
         else:
             self._pending_click_already_sought_row = None
 
@@ -6252,6 +6267,8 @@ class BaleDialog(QtWidgets.QDialog):
         if self._is_closing or not self._table_left_press_pending_seek:
             return
         self._table_left_press_pending_seek = False
+        press_row = self._table_left_press_row
+        self._table_left_press_row = -1
         self._cancel_pending_auto_advance()
         if (
             self._report is None
@@ -6261,7 +6278,7 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         sel_rows = sorted({it.row() for it in self.table.selectedItems()})
-        if len(sel_rows) != 1:
+        if len(sel_rows) != 1 or (press_row >= 0 and sel_rows[0] != press_row):
             return
         id_item = self.table.item(sel_rows[0], 0)
         if id_item is None:
@@ -6277,14 +6294,16 @@ class BaleDialog(QtWidgets.QDialog):
         self._scrubbed_frame = None
         self._update_bout_scatter_selection_ring()
         self._update_inspector_card()
+        self._emit_external_bout_focus(b_idx)
         self._seek_bout_in_main_window(
-            records[b_idx], b_idx=b_idx, mark_viewed=False, bring_to_front=True
+            records[b_idx], b_idx=b_idx, mark_viewed=True, bring_to_front=True
         )
 
     def _on_table_cell_clicked(self, row: int, col: int) -> None:
         """Sync JABS Player on row click, or toggle Seen directly when clicking Col 4 (`Seen`)."""
         btn = self._table_mouse_press_btn
         self._table_left_press_pending_seek = False
+        self._table_left_press_row = -1
         self._table_left_release_queued = False
         self._clear_table_mouse_press_state()
         if self._report is None or btn == Qt.MouseButton.RightButton:
@@ -6293,7 +6312,13 @@ class BaleDialog(QtWidgets.QDialog):
         id_item = self.table.item(row, 0)
         if id_item is None:
             return
-        b_idx = int(id_item.data(Qt.ItemDataRole.UserRole))
+        raw_idx = id_item.data(Qt.ItemDataRole.UserRole)
+        if raw_idx is None:
+            return
+        b_idx = int(raw_idx)
+        records = self._report.feature_matrix.records
+        if not (0 <= b_idx < len(records)):
+            return
         if col == 4:
             self._pending_click_already_sought_row = None
             self._selected_bout_idx = b_idx
@@ -6301,11 +6326,16 @@ class BaleDialog(QtWidgets.QDialog):
             return
         if len(self._selected_table_bout_indices()) >= 2:
             self._pending_bring_main_window_to_front = False
+            self._pending_bring_allow_multi_sel = False
+            self._pending_click_already_sought_row = None
+            return
+        if row not in {it.row() for it in self.table.selectedItems()}:
             self._pending_click_already_sought_row = None
             return
         if self._pending_click_already_sought_row == row:
             self._pending_click_already_sought_row = None
             if self.auto_seek_action.isChecked():
+                self._mark_bout_auto_examined(b_idx)
                 self._request_bring_main_window_to_front()
             return
         self._pending_click_already_sought_row = None
@@ -6316,9 +6346,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._emit_external_bout_focus(b_idx)
         if self.auto_seek_action.isChecked():
             rec = self._report.feature_matrix.records[b_idx]
-            self._seek_bout_in_main_window(
-                rec, b_idx=b_idx, mark_viewed=False, bring_to_front=True
-            )
+            self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=True, bring_to_front=True)
 
     def _bring_main_window_to_front(self) -> None:
         """Raise and activate the main JABS window so the sought bout is immediately visible."""
@@ -6339,7 +6367,7 @@ class BaleDialog(QtWidgets.QDialog):
         win.raise_()
         win.activateWindow()
 
-    def _request_bring_main_window_to_front(self) -> None:
+    def _request_bring_main_window_to_front(self, *, allow_multi_sel: bool = False) -> None:
         """Queue raising the main JABS window once the current mouse press finishes releasing."""
         if (
             self._is_closing
@@ -6348,19 +6376,24 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             return
         self._pending_bring_main_window_to_front = True
+        self._pending_bring_allow_multi_sel = allow_multi_sel
         QtCore.QTimer.singleShot(0, self, self._flush_bring_main_window_to_front)
 
     def _flush_bring_main_window_to_front(self) -> None:
         """Raise the main JABS window after any held left-mouse press finishes releasing."""
         if not self._pending_bring_main_window_to_front or self._is_closing:
             return
-        if self._last_table_multi_sel_count >= 2 or len(self._selected_table_bout_indices()) >= 2:
+        if not self._pending_bring_allow_multi_sel and (
+            self._last_table_multi_sel_count >= 2 or len(self._selected_table_bout_indices()) >= 2
+        ):
             self._pending_bring_main_window_to_front = False
+            self._pending_bring_allow_multi_sel = False
             return
         if QtWidgets.QApplication.mouseButtons() & Qt.MouseButton.LeftButton:
             QtCore.QTimer.singleShot(25, self, self._flush_bring_main_window_to_front)
             return
         self._pending_bring_main_window_to_front = False
+        self._pending_bring_allow_multi_sel = False
         self._bring_main_window_to_front()
 
     def _seek_bout_in_main_window(
@@ -6371,16 +6404,15 @@ class BaleDialog(QtWidgets.QDialog):
         mark_viewed: bool = True,
         b_idx: int | None = None,
         bring_to_front: bool = False,
-    ) -> None:
+        allow_multi_sel: bool = False,
+    ) -> bool:
         if self._central_widget is None or self._report is None:
-            return
+            return False
         self._closest_preview_raise_timer.stop()
-        self._previewed_closest_bout_idx = None
-        self._bout_seek_epoch += 1
         beh_target = self._bout_display_behavior(rec)
         self._ignoring_self_seek_signal = True
         try:
-            self._central_widget.seek_to_bout(
+            seek_res = self._central_widget.seek_to_bout(
                 rec.video,
                 rec.identity,
                 rec.start_frame,
@@ -6390,13 +6422,18 @@ class BaleDialog(QtWidgets.QDialog):
             )
         finally:
             self._ignoring_self_seek_signal = False
+        if seek_res is False:
+            return False
+        self._previewed_closest_bout_key = None
+        self._bout_seek_epoch += 1
         self._snapshot_live_annotation_count()
         if mark_viewed:
             resolved_idx = b_idx if b_idx is not None else self._resolve_bout_index(rec)
             if resolved_idx is not None:
                 self._mark_bout_auto_examined(resolved_idx)
         if bring_to_front:
-            self._request_bring_main_window_to_front()
+            self._request_bring_main_window_to_front(allow_multi_sel=allow_multi_sel)
+        return True
 
     def _on_play_clip_clicked(self) -> None:
         if self._mode == "videos":
@@ -6405,14 +6442,13 @@ class BaleDialog(QtWidgets.QDialog):
         if self._report is None or self._selected_bout_idx is None or self._central_widget is None:
             return
         self._closest_preview_raise_timer.stop()
-        self._previewed_closest_bout_idx = None
         b_idx = self._selected_bout_idx
         rec = self._report.feature_matrix.records[b_idx]
         beh = self._bout_display_behavior(rec)
         if hasattr(self._central_widget, "play_bout_clip"):
             self._ignoring_self_seek_signal = True
             try:
-                self._central_widget.play_bout_clip(
+                play_res = self._central_widget.play_bout_clip(
                     rec.video,
                     rec.identity,
                     rec.start_frame,
@@ -6422,8 +6458,10 @@ class BaleDialog(QtWidgets.QDialog):
                 )
             finally:
                 self._ignoring_self_seek_signal = False
-            self._mark_bout_auto_examined(b_idx)
-            self._request_bring_main_window_to_front()
+            if play_res is not False:
+                self._previewed_closest_bout_key = None
+                self._mark_bout_auto_examined(b_idx)
+                self._request_bring_main_window_to_front()
         else:
             self._seek_bout_in_main_window(rec, b_idx=b_idx, bring_to_front=True)
 
@@ -6441,11 +6479,11 @@ class BaleDialog(QtWidgets.QDialog):
             return
         b_idx = self._selected_bout_idx
         self._closest_preview_raise_timer.stop()
-        previewed_other = (
-            self._previewed_closest_bout_idx is not None
-            and self._previewed_closest_bout_idx != b_idx
-        )
         rec = self._report.feature_matrix.records[b_idx]
+        previewed_other = (
+            self._previewed_closest_bout_key is not None
+            and self._previewed_closest_bout_key != self._bout_preview_key(rec)
+        )
         target_f = max(rec.start_frame, min(round(x_frame), rec.end_frame))
         self._scrubbed_frame = target_f
         if self._central_widget is not None:
@@ -6469,18 +6507,14 @@ class BaleDialog(QtWidgets.QDialog):
                 or ident_mismatch
                 or beh_mismatch
                 or previewed_other
-            ):
-                self._seek_bout_in_main_window(rec, b_idx=b_idx)
-            self._previewed_closest_bout_idx = None
+            ) and not self._seek_bout_in_main_window(rec, b_idx=b_idx):
+                self._draw_inspector_plot()
+                return
             if hasattr(self._central_widget, "seek_to_frame_only"):
                 self._central_widget.seek_to_frame_only(target_f)
+                self._previewed_closest_bout_key = None
             self._mark_bout_auto_examined(b_idx)
             self._request_bring_main_window_to_front()
-        elif self.auto_mark_viewed_action.isChecked():
-            self._previewed_closest_bout_idx = None
-            self._mark_bout_auto_examined(b_idx)
-        else:
-            self._previewed_closest_bout_idx = None
         self._draw_inspector_plot()
 
     # ------------------------------------------------------------------
@@ -8003,13 +8037,11 @@ class BaleDialog(QtWidgets.QDialog):
         self._cancel_pending_auto_advance()
         self._selected_bout_idx = b_idx
         self._scrubbed_frame = None
-        seek_epoch_before = self._bout_seek_epoch
         for r in range(self.table.rowCount()):
             item = self.table.item(r, 0)
             if item is not None and int(item.data(Qt.ItemDataRole.UserRole)) == b_idx:
                 prev_sup = self._suppress_auto_seek
-                if not seek_and_mark:
-                    self._suppress_auto_seek = True
+                self._suppress_auto_seek = True
                 try:
                     selected_rows = {it.row() for it in self.table.selectedItems()}
                     if selected_rows == {r}:
@@ -8031,15 +8063,12 @@ class BaleDialog(QtWidgets.QDialog):
                     and self.auto_seek_action.isChecked()
                     and not self._suppress_auto_seek
                 ):
-                    if self._bout_seek_epoch == seek_epoch_before:
-                        self._seek_bout_in_main_window(
-                            self._report.feature_matrix.records[b_idx],
-                            b_idx=b_idx,
-                            mark_viewed=False,
-                            bring_to_front=True,
-                        )
-                    else:
-                        self._request_bring_main_window_to_front()
+                    self._seek_bout_in_main_window(
+                        self._report.feature_matrix.records[b_idx],
+                        b_idx=b_idx,
+                        mark_viewed=True,
+                        bring_to_front=True,
+                    )
                 return
         # Clicked an eligible point outside the active queue filter (e.g. clean bout in Audit mode)
         self.table.blockSignals(True)
@@ -8057,7 +8086,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._seek_bout_in_main_window(
                 self._report.feature_matrix.records[b_idx],
                 b_idx=b_idx,
-                mark_viewed=False,
+                mark_viewed=True,
                 bring_to_front=True,
             )
 
@@ -8364,12 +8393,26 @@ class BaleDialog(QtWidgets.QDialog):
         ):
             self._update_closest_bouts_panel(self._selected_bout_idx)
 
+    @staticmethod
+    def _bout_preview_key(rec: BoutRecord) -> tuple[str, int, int, int]:
+        """Build a stable bout identity key for tracking Closest Bouts previews."""
+        return (rec.video, int(rec.identity), int(rec.start_frame), int(rec.end_frame))
+
+    def _clear_line_edit_focus(self) -> None:
+        """Clear focus from any active line edit inside this dialog before previewing."""
+        focused = self.focusWidget()
+        if isinstance(focused, QtWidgets.QLineEdit):
+            focused.clearFocus()
+        app_focused = QtWidgets.QApplication.focusWidget()
+        if isinstance(app_focused, QtWidgets.QLineEdit) and app_focused.window() is self:
+            app_focused.clearFocus()
+
     def _on_closest_preview_raise_timeout(self) -> None:
         """Raise the main JABS window after the double-click window passes for a preview click."""
         if (
             self._is_closing
             or self._mode == "videos"
-            or self._previewed_closest_bout_idx is None
+            or self._previewed_closest_bout_key is None
             or not self.bring_jabs_to_front_action.isChecked()
             or QtWidgets.QApplication.activePopupWidget() is not None
             or QtWidgets.QApplication.activeModalWidget() is not None
@@ -8377,7 +8420,7 @@ class BaleDialog(QtWidgets.QDialog):
             or isinstance(QtWidgets.QApplication.focusWidget(), QtWidgets.QLineEdit)
         ):
             return
-        self._request_bring_main_window_to_front()
+        self._request_bring_main_window_to_front(allow_multi_sel=True)
 
     def _validate_closest_bout_row(self, b_idx: int) -> tuple[BoutRecord, bool] | None:
         """Validate a Closest Bouts index and return ``(record, is_eligible)`` or ``None``."""
@@ -8406,8 +8449,11 @@ class BaleDialog(QtWidgets.QDialog):
         if validated is None:
             return
         rec, _ = validated
-        self._seek_bout_in_main_window(rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False)
-        self._previewed_closest_bout_idx = b_idx
+        if not self._seek_bout_in_main_window(
+            rec, b_idx=b_idx, mark_viewed=False, bring_to_front=False
+        ):
+            return
+        self._previewed_closest_bout_key = self._bout_preview_key(rec)
         if (
             not self._is_closing
             and self._central_widget is not None
@@ -8437,6 +8483,7 @@ class BaleDialog(QtWidgets.QDialog):
         validated = self._validate_closest_bout_row(b_idx)
         if validated is None:
             return
+        self._clear_line_edit_focus()
         _rec, is_eligible = validated
         if is_eligible:
             if self.recenter_closest_bouts_action.isChecked():
@@ -8857,6 +8904,21 @@ class BaleDialog(QtWidgets.QDialog):
             global_pos, b_idx, from_scatter=False, from_closest_bouts=True
         )
 
+    def _jump_to_closest_ref_bout(self, b_idx: int) -> None:
+        """Jump JABS to a labeled reference bout and mark it as previewed for snap-back."""
+        validated = self._validate_closest_bout_row(b_idx)
+        if validated is None:
+            return
+        rec, _is_eligible = validated
+        if self._seek_bout_in_main_window(
+            rec,
+            b_idx=b_idx,
+            mark_viewed=False,
+            bring_to_front=True,
+            allow_multi_sel=True,
+        ):
+            self._previewed_closest_bout_key = self._bout_preview_key(rec)
+
     def _show_closest_ref_context_menu(self, global_pos: QtCore.QPoint, b_idx: int) -> None:
         """Show safe read-only actions for a labeled reference row in Predictions mode."""
         validated = self._validate_closest_bout_row(b_idx)
@@ -8869,11 +8931,7 @@ class BaleDialog(QtWidgets.QDialog):
 
         act_jump = menu.addAction(f"Jump JABS to Reference Bout #{rec.bout_id}")
         act_jump.setEnabled(self._central_widget is not None)
-        act_jump.triggered.connect(
-            lambda _c=False, r=rec, idx=b_idx: self._seek_bout_in_main_window(
-                r, b_idx=idx, mark_viewed=False, bring_to_front=True
-            )
-        )
+        act_jump.triggered.connect(lambda _c=False, idx=b_idx: self._jump_to_closest_ref_bout(idx))
 
         act_sim = menu.addAction(f"Select 15 Nearest Similar Predictions to #{rec.bout_id}")
         act_sim.setEnabled(bool(self._mode_eligible_indices()))
@@ -9576,13 +9634,13 @@ class BaleDialog(QtWidgets.QDialog):
     ) -> None:
         """Update table rows, inspector, and scatter in `< 5 ms` without rebuilding all rows."""
         assert self._report is not None
-        previewed_other = (
-            self._previewed_closest_bout_idx is not None
-            and self._previewed_closest_bout_idx != edited_b_idx
-        )
         self._cancel_pending_auto_advance()
         records = self._report.feature_matrix.records
         rec = records[edited_b_idx]
+        previewed_other = (
+            self._previewed_closest_bout_key is not None
+            and self._previewed_closest_bout_key != self._bout_preview_key(rec)
+        )
         auto_adv = self.auto_advance_action.isChecked() and next_b_idx is not None
 
         if self._lasso_selected_indices:
@@ -9655,9 +9713,7 @@ class BaleDialog(QtWidgets.QDialog):
                     mark_viewed=False,
                 )
             else:
-                self._previewed_closest_bout_idx = None
-        else:
-            self._previewed_closest_bout_idx = None
+                self._previewed_closest_bout_key = None
 
         if auto_adv and next_b_idx is not None:
             self._schedule_auto_advance(
@@ -9766,7 +9822,6 @@ class BaleDialog(QtWidgets.QDialog):
         if row_present != should_be_present:
             prev_selected_bouts = set(self._selected_table_bout_indices())
             prev_working = self._selected_bout_idx
-            prev_preview = self._previewed_closest_bout_idx
             prev_scrub = self._scrubbed_frame
             vbar = self.table.verticalScrollBar()
             prev_scroll = vbar.value() if vbar is not None else 0
@@ -9817,7 +9872,6 @@ class BaleDialog(QtWidgets.QDialog):
                     self._last_table_multi_sel_count = 0
                     self._last_table_multi_sel_rows = ()
                 self._refresh_active_filter_chips()
-            self._previewed_closest_bout_idx = prev_preview
             if vbar is not None:
                 vbar.setValue(min(prev_scroll, vbar.maximum()))
         elif row_present:
@@ -10437,7 +10491,6 @@ class BaleDialog(QtWidgets.QDialog):
             sel_before = ui_snap.get("selected_before")
             self._selected_bout_idx = int(sel_before) if sel_before is not None else None
             self._last_card_bout_idx = None
-            self._previewed_closest_bout_idx = None
             self._last_table_multi_sel_count = 0
             self._last_table_multi_sel_rows = ()
             n_undone = len(item_snaps)
@@ -10486,8 +10539,8 @@ class BaleDialog(QtWidgets.QDialog):
                 return
 
             previewed_other = (
-                self._previewed_closest_bout_idx is not None
-                and self._previewed_closest_bout_idx != b_idx
+                self._previewed_closest_bout_key is not None
+                and self._previewed_closest_bout_key != self._bout_preview_key(rec_before)
             )
             self._selected_bout_idx = b_idx
             self._last_card_bout_idx = None
@@ -10542,8 +10595,12 @@ class BaleDialog(QtWidgets.QDialog):
                 and (not self._is_main_window_on_bout_track(rec_before) or previewed_other)
             ):
                 self._seek_bout_in_main_window(rec_before, mark_viewed=False)
-            else:
-                self._previewed_closest_bout_idx = None
+            elif (
+                self.auto_seek_action.isChecked()
+                and self._selected_bout_idx == b_idx
+                and not previewed_other
+            ):
+                self._previewed_closest_bout_key = None
             anim_lbl = self._animal_display_text(rec_before.video, rec_before.identity)
             self.status_summary_label.setText(
                 f"Undid step on {_short_video_name(rec_before.video)} ({anim_lbl})"
@@ -10597,6 +10654,9 @@ class BaleDialog(QtWidgets.QDialog):
                         and press_index.isValid()
                         and self._table_mouse_press_col != 4
                     )
+                    self._table_left_press_row = (
+                        press_index.row() if self._table_left_press_pending_seek else -1
+                    )
                 elif event.type() == QtCore.QEvent.Type.MouseButtonRelease and isinstance(
                     event, QtGui.QMouseEvent
                 ):
@@ -10616,6 +10676,7 @@ class BaleDialog(QtWidgets.QDialog):
                 ):
                     if not self._table_left_release_queued:
                         self._table_left_press_pending_seek = False
+                        self._table_left_press_row = -1
                     self._clear_table_mouse_press_state()
                 return False
         if vtbl is not None:
@@ -12125,12 +12186,10 @@ class BaleDialog(QtWidgets.QDialog):
         self._selected_video_name = video_name
         self._video_scrubbed_frame = None
         self._video_scrubbed_identity = None
-        seek_epoch_before = self._video_seek_epoch
         row = self._find_video_table_row(video_name)
         if row is not None:
             prev_sup = self._suppress_auto_seek
-            if not seek_in_jabs:
-                self._suppress_auto_seek = True
+            self._suppress_auto_seek = True
             try:
                 selected_rows = {it.row() for it in self.video_table.selectedItems()}
                 if selected_rows == {row}:
@@ -12147,16 +12206,11 @@ class BaleDialog(QtWidgets.QDialog):
             finally:
                 self._suppress_auto_seek = prev_sup
             if seek_in_jabs and self.auto_seek_action.isChecked() and not self._suppress_auto_seek:
-                if self._video_seek_epoch == seek_epoch_before:
-                    rec = self._get_video_record(video_name)
-                    if rec is not None:
-                        self._seek_video_in_main_window(
-                            rec, frame_zero=False, bring_to_front=True, mark_viewed=True
-                        )
-                else:
-                    if self.auto_mark_viewed_action.isChecked():
-                        self._mark_video_seen(video_name)
-                    self._request_bring_main_window_to_front()
+                rec = self._get_video_record(video_name)
+                if rec is not None:
+                    self._seek_video_in_main_window(
+                        rec, frame_zero=False, bring_to_front=True, mark_viewed=True
+                    )
             self._prune_unselected_pinned_todo_videos()
             return
         self.video_table.blockSignals(True)
@@ -12836,19 +12890,21 @@ class BaleDialog(QtWidgets.QDialog):
                 and int(curr_ident) != clicked_ident
             )
             if loaded_name is None or loaded_name != Path(rec.video).name:
-                self._seek_video_in_main_window(
+                if not self._seek_video_in_main_window(
                     rec,
                     frame_zero=(clicked_ident is None),
                     target_identity=clicked_ident,
                     target_frame=target_f,
-                )
+                ):
+                    self._draw_video_timeline_plot(rec)
+                    return
             elif ident_mismatch and hasattr(self._central_widget, "seek_to_bout"):
                 beh_target = self._selected_single_behavior() or (
                     self._video_report.behavior if self._video_report is not None else ""
                 )
                 self._ignoring_self_seek_signal = True
                 try:
-                    self._central_widget.seek_to_bout(
+                    seek_res = self._central_widget.seek_to_bout(
                         rec.video,
                         clicked_ident,
                         target_f,
@@ -12858,6 +12914,9 @@ class BaleDialog(QtWidgets.QDialog):
                     )
                 finally:
                     self._ignoring_self_seek_signal = False
+                if seek_res is False:
+                    self._draw_video_timeline_plot(rec)
+                    return
             if hasattr(self._central_widget, "seek_to_frame_only"):
                 self._central_widget.seek_to_frame_only(target_f)
             if self.auto_mark_viewed_action.isChecked():
@@ -12886,12 +12945,9 @@ class BaleDialog(QtWidgets.QDialog):
         mark_viewed: bool = True,
         target_identity: int | None = None,
         target_frame: int | None = None,
-    ) -> None:
+    ) -> bool:
         if self._central_widget is None:
-            return
-        if mark_viewed and self.auto_mark_viewed_action.isChecked():
-            self._mark_video_seen(rec.video)
-        self._video_seek_epoch += 1
+            return False
         focal = rec.focal_event_for(
             self._video_preset, self._video_source, active_tags=self._selected_video_tag_filters
         )
@@ -12905,11 +12961,12 @@ class BaleDialog(QtWidgets.QDialog):
             target_frame=target_frame,
         )
 
+        seek_res: Any = True
         self._ignoring_self_seek_signal = True
         try:
             if play_focal and hasattr(self._central_widget, "play_bout_clip"):
                 play_end = focal_clip_end(rec, focal, start_f)
-                self._central_widget.play_bout_clip(
+                seek_res = self._central_widget.play_bout_clip(
                     rec.video,
                     ident,
                     start_f,
@@ -12918,7 +12975,7 @@ class BaleDialog(QtWidgets.QDialog):
                     context_frames=10,
                 )
             elif hasattr(self._central_widget, "seek_to_bout"):
-                self._central_widget.seek_to_bout(
+                seek_res = self._central_widget.seek_to_bout(
                     rec.video,
                     ident,
                     start_f,
@@ -12931,8 +12988,16 @@ class BaleDialog(QtWidgets.QDialog):
                 self._central_widget.load_video(vid_path)
         finally:
             self._ignoring_self_seek_signal = False
+        if seek_res is False:
+            return False
+        self._closest_preview_raise_timer.stop()
+        self._previewed_closest_bout_key = None
+        self._video_seek_epoch += 1
+        if mark_viewed and self.auto_mark_viewed_action.isChecked():
+            self._mark_video_seen(rec.video)
         if bring_to_front:
             self._request_bring_main_window_to_front()
+        return True
 
     def _on_video_open_clicked(self, video_name: str | None = None) -> None:
         rec = self._get_video_record(video_name or self._selected_video_name)

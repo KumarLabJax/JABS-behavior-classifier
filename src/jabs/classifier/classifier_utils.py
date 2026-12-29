@@ -192,12 +192,23 @@ def leave_one_group_out(
     groups: npt.NDArray,
     label_threshold: int = LABEL_THRESHOLD,
     min_test_classes: int | None = None,
-    excluded_groups: set[int] | None = None,
+    excluded_rows: npt.NDArray[np.bool_] | None = None,
 ) -> Generator[dict, None, None]:
     """Implement the leave-one-group-out data splitting strategy.
 
     A split is accepted only when both the test and training portions satisfy
     :func:`logo_split_is_valid`.
+
+    The accepted splits are yielded in a random order, reshuffled on every call and
+    not seeded, so it is deliberately not reproducible. A caller that consumes every
+    split sees only the fold numbering change from one run to the next. A caller that
+    stops early does not: taking the first ``k`` splits of a random order holds out a
+    randomly chosen subset of the groups rather than always the same first few, and
+    that is what the shuffle is for.
+    :func:`~jabs.classifier.cross_validation.run_leave_one_group_out_cv` stops early
+    whenever it is asked for fewer splits than exist. Dropping the shuffle would make
+    those runs score the same groups every time: a different experiment, not a tidier
+    one.
 
     Args:
         per_frame_features: Per-frame feature DataFrame for labeled data.
@@ -207,9 +218,9 @@ def leave_one_group_out(
         label_threshold: Minimum number of samples per class required.
         min_test_classes: Minimum number of distinct classes required in the
             test split. ``None`` requires all classes (binary default).
-        excluded_groups: Group ids whose rows are held out of training. These
-            groups may still serve as the test (held-out) group, but their rows
-            are never included in any training fold.
+        excluded_rows: Mask of the rows held out of training. They may still be
+            part of the test (held-out) group, but are never included in any
+            training fold, even when other rows of their group are.
 
     Yields:
         Dictionary with keys: training_data, training_labels, training_idx,
@@ -217,7 +228,7 @@ def leave_one_group_out(
         ``training_idx`` and ``test_idx`` are the row indices each split was taken
         from, so a caller holding the full-length ``labels`` or ``groups`` arrays can
         line them back up with the split. ``training_idx`` already has the excluded
-        groups' rows removed, so it is not simply the complement of ``test_idx``.
+        rows removed, so it is not simply the complement of ``test_idx``.
 
     Raises:
         ValueError: If no valid split satisfying the threshold can be found.
@@ -226,18 +237,20 @@ def leave_one_group_out(
     if min_test_classes is not None and min_test_classes < 1:
         raise ValueError(f"min_test_classes must be None or >= 1, got {min_test_classes}")
 
-    excluded = list(excluded_groups) if excluded_groups else []
+    _check_excluded_rows(excluded_rows, groups)
     logo = LeaveOneGroupOut()
     x = combine_data(per_frame_features, window_features)
     splits = list(logo.split(x, labels, groups))
     all_classes = np.unique(labels)
+    # Randomize which groups a truncated run holds out; see the docstring. Shuffling
+    # before the validity filter is fine: the filter does not depend on split order.
     random.shuffle(splits)
     count = 0
     for train_idx, test_idx in splits:
-        # excluded groups never contribute to a training fold (but the held-out
-        # group itself may be an excluded group)
-        if excluded:
-            train_idx = train_idx[~np.isin(groups[train_idx], excluded)]
+        # excluded rows never contribute to a training fold (but the held-out
+        # group itself may have some)
+        if excluded_rows is not None:
+            train_idx = train_idx[~excluded_rows[train_idx]]
         if not logo_split_is_valid(
             labels[test_idx], labels[train_idx], all_classes, label_threshold, min_test_classes
         ):
@@ -257,12 +270,18 @@ def leave_one_group_out(
         raise ValueError("unable to split data")
 
 
+def _check_excluded_rows(excluded_rows: npt.NDArray[np.bool_] | None, groups: npt.NDArray) -> None:
+    """Raise ValueError if the excluded-row mask doesn't have one entry per row."""
+    if excluded_rows is not None and len(excluded_rows) != len(groups):
+        raise ValueError(f"excluded_rows has {len(excluded_rows)} entries for {len(groups)} rows")
+
+
 def count_valid_logo_splits(
     labels: npt.NDArray,
     groups: npt.NDArray,
     label_threshold: int = LABEL_THRESHOLD,
     min_test_classes: int | None = None,
-    excluded_groups: set[int] | None = None,
+    excluded_rows: npt.NDArray[np.bool_] | None = None,
 ) -> int:
     """Count groups that would yield a valid LOGO split.
 
@@ -276,9 +295,8 @@ def count_valid_logo_splits(
         label_threshold: Minimum number of samples per class required.
         min_test_classes: Minimum number of distinct classes required in the
             test split, or ``None`` to require every class.
-        excluded_groups: Group ids whose rows are held out of training. These
-            groups may still serve as the test group, but their rows never count
-            toward a training fold.
+        excluded_rows: Mask of the rows held out of training. They may still be
+            part of the test group, but never count toward a training fold.
 
     Returns:
         Number of groups that can serve as a valid LOGO test split.
@@ -287,17 +305,15 @@ def count_valid_logo_splits(
     groups = np.asarray(groups)
     all_classes = np.unique(labels)
     unique_groups = np.unique(groups)
-    excluded_mask = (
-        np.isin(groups, list(excluded_groups))
-        if excluded_groups
-        else np.zeros(len(groups), dtype=bool)
-    )
+    _check_excluded_rows(excluded_rows, groups)
+    if excluded_rows is None:
+        excluded_rows = np.zeros(len(groups), dtype=bool)
     count = 0
     for g in unique_groups:
         test_mask = groups == g
         # the training portion excludes both the held-out group and any
         # excluded-video rows
-        train_mask = ~test_mask & ~excluded_mask
+        train_mask = ~test_mask & ~excluded_rows
         if logo_split_is_valid(
             labels[test_mask],
             labels[train_mask],

@@ -400,3 +400,60 @@ def test_behavior_and_subject_drop_downs_are_labeled_and_aligned() -> None:
         "Subject:": widget.identity_selection,
     }
     assert widget.behavior_selection.x() == widget.identity_selection.x()
+
+
+class _MulticlassThenNameDialog(_BlankThenNameDialog):
+    """The user enters the multi-class predictions' name, then a behavior."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._names = iter(["multiclass", "Walk"])
+
+
+def test_first_label_asks_again_for_the_multiclass_prediction_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A behavior named "multiclass" would overwrite the multi-class predictions."""
+    controls = MainControlWidget()
+    dialogs: list[_MulticlassThenNameDialog] = []
+
+    def make_dialog() -> _MulticlassThenNameDialog:
+        dialogs.append(_MulticlassThenNameDialog())
+        return dialogs[-1]
+
+    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", make_dialog)
+
+    controls._get_first_label()
+
+    assert controls.behaviors == ["Walk"]
+    assert any("multi-class predictions" in text for text in dialogs[0].label_texts)
+
+
+def test_new_label_refuses_the_multiclass_prediction_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The user is told why, and no behavior is added."""
+    controls = MainControlWidget()
+    controls._behaviors = ["Walk"]
+    monkeypatch.setattr(
+        main_control_widget_module.QtWidgets.QInputDialog,
+        "getText",
+        lambda *args, **kwargs: ("multiclass!", True),
+    )
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        main_control_widget_module.MessageDialog,
+        "warning",
+        lambda *args, **kwargs: warnings.append(kwargs["message"]),
+    )
+    new_labels: list[list[str]] = []
+    controls.new_behavior_label.connect(new_labels.append)
+
+    controls._new_label()
+
+    assert controls.behaviors == ["Walk"]
+    assert new_labels == []
+    assert len(warnings) == 1
+    # names both what was entered and the name it collides with
+    assert "'multiclass!'" in warnings[0]
+    assert "('multiclass')" in warnings[0]
