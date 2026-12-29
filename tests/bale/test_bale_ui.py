@@ -9983,3 +9983,76 @@ def test_closest_bouts_off_table_recenter_clears_multi_select(
     assert dlg._last_table_multi_sel_rows == ()
     assert "raise_" in win_events
     assert "activateWindow" in win_events
+
+
+def _show_todo_with_one_bout(h: SimpleNamespace) -> tuple[int, int]:
+    """Open To Do listing a single bout, and return its index and that of one it leaves out."""
+    dlg = h.dlg
+    dlg._on_filter_reset_all()
+    dlg.mode_audit_btn.setChecked(True)
+    dlg._on_mode_pill_clicked(0)
+    dlg.qf_all_btn.click()
+    todo_idx, clean_idx = (
+        int(dlg.table.item(row, 0).data(Qt.ItemDataRole.UserRole)) for row in (0, 1)
+    )
+    dlg._report.diagnostics.confusion_scores[:] = 0.0
+    dlg._report.diagnostics.confusion_scores[todo_idx] = 0.8
+    records = dlg._report.feature_matrix.records
+    for idx in (todo_idx, clean_idx):
+        dlg._reviewed_bout_ids.discard(records[idx].bout_id)
+    h.cw.loaded_video = Path(h.proj.dir) / records[clean_idx].video
+    h.cw.controls = SimpleNamespace(current_identity_index=int(records[clean_idx].identity))
+    dlg.qf_needs_btn.click()
+    QtWidgets.QApplication.processEvents()
+    assert _table_bouts(dlg) == [todo_idx]
+    return todo_idx, clean_idx
+
+
+def _table_bouts(dlg: BaleDialog) -> list[int]:
+    """Return the bout index of each row in the bout table."""
+    return [
+        int(dlg.table.item(row, 0).data(Qt.ItemDataRole.UserRole))
+        for row in range(dlg.table.rowCount())
+    ]
+
+
+@pytest.mark.parametrize("auto_mark", [True, False], ids=["auto-mark-seen", "no-auto-mark"])
+def test_toggling_seen_keeps_a_working_bout_that_to_do_does_not_list(
+    closest_bouts_parity_harness: SimpleNamespace, auto_mark: bool
+) -> None:
+    """Moving to a listed bout would edit one that JABS isn't showing on the next key press."""
+    dlg = closest_bouts_parity_harness.dlg
+    todo_idx, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
+    dlg.auto_mark_viewed_action.setChecked(auto_mark)
+    bout_id = dlg._report.feature_matrix.records[clean_idx].bout_id
+    dlg._on_scatter_point_clicked(clean_idx)
+    title = dlg.card_title_lbl.text()
+
+    seen = auto_mark
+    for _ in range(2):
+        assert (bout_id in dlg._reviewed_bout_ids) == seen
+        dlg._on_toggle_examined_v_clicked()
+        QtWidgets.QApplication.processEvents()
+        seen = not seen
+        assert dlg._selected_bout_idx == clean_idx
+        assert dlg.card_title_lbl.text() == title
+        assert _table_bouts(dlg) == [todo_idx]
+        assert not dlg.table.selectedItems()
+    assert (bout_id in dlg._reviewed_bout_ids) == seen
+
+
+def test_marking_a_map_selection_seen_adds_nothing_to_to_do(
+    closest_bouts_parity_harness: SimpleNamespace,
+) -> None:
+    """Only bouts that needed review stay listed in To Do after they are marked Seen."""
+    dlg = closest_bouts_parity_harness.dlg
+    todo_idx, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
+    dlg._apply_custom_selection([todo_idx, clean_idx], "Map Selection")
+    assert _table_bouts(dlg) == [todo_idx, clean_idx]
+
+    dlg._mark_cohort_examined([todo_idx, clean_idx])
+    dlg._on_clear_box_filter()
+
+    records = dlg._report.feature_matrix.records
+    assert {records[i].bout_id for i in (todo_idx, clean_idx)} <= dlg._reviewed_bout_ids
+    assert _table_bouts(dlg) == [todo_idx]

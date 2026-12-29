@@ -5375,6 +5375,15 @@ class BaleDialog(QtWidgets.QDialog):
             return vis + self._scatter_backdrop_indices()
         return vis
 
+    def _bout_in_active_queue(self, b_idx: int) -> bool:
+        """Return whether the active queue tab lists a bout because it still needs review.
+
+        Such a bout is pinned when it is marked Seen, so that it stays listed.
+        """
+        return (self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)) or (
+            self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx)
+        )
+
     def _bout_matches_active_queue_tab(self, b_idx: int) -> bool:
         """Return whether bout index `b_idx` belongs to the active queue tab (`To Do` / `Done` / `All`)."""
         if self._report is None:
@@ -5800,9 +5809,7 @@ class BaleDialog(QtWidgets.QDialog):
         if rec.bout_id in self._reviewed_bout_ids or rec.bout_id in self._deleted_bout_ids:
             return False
 
-        was_in_active_queue = (
-            self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)
-        ) or (self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx))
+        was_in_active_queue = self._bout_in_active_queue(b_idx)
         self._ensure_origin_snapshot(rec)
         self._reviewed_bout_ids.add(rec.bout_id)
         self._examined_only_bout_ids.add(rec.bout_id)
@@ -9689,6 +9696,8 @@ class BaleDialog(QtWidgets.QDialog):
                         redraw_scatter_on_change=False,
                         preserve_none_selection=True,
                     )
+                elif edited_row is None and edited_b_idx not in self._filtered_bout_indices():
+                    self._populate_table_without_working_bout(edited_b_idx)
                 else:
                     self._populate_table(redraw_scatter_on_change=False)
             else:
@@ -9812,6 +9821,18 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._toggle_bout_examined(self._selected_bout_idx)
 
+    def _populate_table_without_working_bout(self, working_b_idx: int) -> None:
+        """Rebuild the table when it doesn't list the working bout, and keep working on it.
+
+        ``_populate_table`` alone would move to the first row, away from the bout JABS shows.
+        """
+        scrubbed_frame = self._scrubbed_frame
+        self._selected_bout_idx = None
+        self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
+        self._selected_bout_idx = working_b_idx
+        self._scrubbed_frame = scrubbed_frame
+        self._update_inspector_card(sync_mc_target=False, redraw_plot=True)
+
     def _refresh_unselected_bout_membership(self, b_idx: int) -> None:
         """Resync counts, table membership, and Closest Bouts without moving the working bout."""
         self._update_queue_filter_counts()
@@ -9829,11 +9850,7 @@ class BaleDialog(QtWidgets.QDialog):
             prev_scroll = vbar.value() if vbar is not None else 0
             working_off_table = prev_working is not None and prev_working not in new_filtered
             if working_off_table:
-                self._selected_bout_idx = None
-                self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
-                self._selected_bout_idx = prev_working
-                self._scrubbed_frame = prev_scrub
-                self._update_inspector_card(sync_mc_target=False, redraw_plot=True)
+                self._populate_table_without_working_bout(prev_working)
                 card_refreshed = True
             else:
                 self._populate_table(
@@ -9919,9 +9936,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._examined_store.unmark(rec)
             status_txt = "↺ Unmarked Seen"
         else:
-            was_in_active_queue = (
-                self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)
-            ) or (self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx))
+            was_in_active_queue = self._bout_in_active_queue(b_idx)
             self._reviewed_bout_ids.add(rec.bout_id)
             self._examined_only_bout_ids.add(rec.bout_id)
             if was_in_active_queue:
@@ -9963,9 +9978,10 @@ class BaleDialog(QtWidgets.QDialog):
         for gi in valid_idxs:
             rec = records[gi]
             self._ensure_origin_snapshot(rec)
+            if self._bout_in_active_queue(gi):
+                self._pinned_needs_review_bout_ids.add(rec.bout_id)
             self._reviewed_bout_ids.add(rec.bout_id)
             self._examined_only_bout_ids.add(rec.bout_id)
-            self._pinned_needs_review_bout_ids.add(rec.bout_id)
             self._saved_notes_by_bout[rec.bout_id] = note
             to_mark.append(rec)
         self._examined_store.mark_many(to_mark, action="examined", note=note)
