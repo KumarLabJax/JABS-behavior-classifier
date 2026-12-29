@@ -203,13 +203,8 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     )
     stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
-    stub._save_annotations_safely = lambda: CentralWidget._save_annotations_safely(stub)
-    stub._stop_project_annotation_tags_worker = (
-        lambda **kw: CentralWidget._stop_project_annotation_tags_worker(stub, **kw)
-    )
-    stub._project_tags_gather_thread = None
-    stub._project_tags_thread_connected = False
-    stub._project_tags_scan_complete = True
+    scan = MagicMock()
+    stub._project_tags_gather_thread = scan
 
     CentralWidget._on_timeline_annotation_button_clicked(stub)
 
@@ -223,6 +218,9 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     assert stub._project_annotation_tags == ["CachedProjectTag", "shake"]
     labels.add_annotation.assert_called_once()
     project.save_annotations.assert_called_once_with(labels, pose)
+    # saving leaves a project tag scan running
+    scan.cancel.assert_not_called()
+    assert stub._project_tags_gather_thread is scan
     stub._start_selection.assert_not_called()
     stub._label_button_common.assert_not_called()
     stub._jabs_timeline.set_timeline_annotations.assert_called_once_with(timeline_ann)
@@ -390,7 +388,6 @@ class _TagCacheHostWidget(QWidget):
         self._project_annotation_tags: list[str] = []
         self._project_tags_gather_thread: GatherTimelineAnnotationTagsThread | None = None
         self._project_tags_thread_connected: bool = False
-        self._project_tags_scan_complete: bool = False
         self._controls = MagicMock()
         self._player_widget = MagicMock()
         self._search_bar_widget = MagicMock()
@@ -405,7 +402,6 @@ class _TagCacheHostWidget(QWidget):
     _on_project_annotation_tags_ready = CentralWidget._on_project_annotation_tags_ready
     _on_project_annotation_tags_scan_failed = CentralWidget._on_project_annotation_tags_scan_failed
     _record_annotation_tags = CentralWidget._record_annotation_tags
-    _save_annotations_safely = CentralWidget._save_annotations_safely
     stop_background_workers = CentralWidget.stop_background_workers
     available_annotation_tags = CentralWidget.available_annotation_tags
 
@@ -451,7 +447,7 @@ def test_central_widget_caches_project_tags_once_and_merges_edits(
     try:
         host.set_project(proj_a)
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not host._project_tags_scan_complete:
+        while time.monotonic() < deadline and host._project_tags_gather_thread is not None:
             QApplication.processEvents()
             time.sleep(0.01)
         assert scan_calls == [proj_a]
@@ -468,7 +464,7 @@ def test_central_widget_caches_project_tags_once_and_merges_edits(
         # Opening a new project resets the cached tags and scans the new project once
         host.set_project(proj_b)
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not host._project_tags_scan_complete:
+        while time.monotonic() < deadline and host._project_tags_gather_thread is not None:
             QApplication.processEvents()
             time.sleep(0.01)
         assert scan_calls == [proj_a, proj_b]
@@ -478,95 +474,10 @@ def test_central_widget_caches_project_tags_once_and_merges_edits(
         _wait_for_tag_threads_to_drain()
 
 
-def test_save_annotations_waits_for_in_flight_project_tag_scan_before_writing(
+def test_collect_project_tags_skips_corrupt_video_and_a_failed_scan_is_dropped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Saving stops and waits for an active tag scan before writing, then restarts the scan."""
-    entered = threading.Event()
-    release = threading.Event()
-    scan_attempts: list[int] = []
-    running_during_save: list[bool] = []
-
-    def _blocking_collect(
-        _project: object, *, cancel_event: threading.Event | None = None
-    ) -> list[str]:
-        attempt = len(scan_attempts) + 1
-        scan_attempts.append(attempt)
-        if attempt == 1:
-            entered.set()
-            while not release.is_set():
-                if cancel_event is not None and cancel_event.is_set():
-                    time.sleep(0.02)
-                    return []
-                time.sleep(0.005)
-            return []
-        return ["RecoveredTag"]
-
-    monkeypatch.setattr(
-        "jabs.ui.dialogs.behavior_search_dialog.collect_project_timeline_annotation_tags",
-        _blocking_collect,
-    )
-
-    host = _TagCacheHostWidget()
-    project = MagicMock()
-    project.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
-    active_thread_ref: list[GatherTimelineAnnotationTagsThread] = []
-
-    def _save_annotations(_labels: object, _pose: object) -> None:
-        running_during_save.append(any(t.isRunning() for t in active_thread_ref))
-
-    project.save_annotations.side_effect = _save_annotations
-    try:
-        host.set_project(project)
-        assert entered.wait(timeout=2.0)
-        assert host._project_tags_gather_thread is not None
-        active_thread_ref.append(host._project_tags_gather_thread)
-
-        host._save_annotations_safely()
-        assert running_during_save == [False]
-
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and not host._project_tags_scan_complete:
-            QApplication.processEvents()
-            time.sleep(0.01)
-        assert host._project_tags_scan_complete is True
-        assert host.available_annotation_tags() == ["RecoveredTag"]
-        assert len(scan_attempts) == 2
-    finally:
-        release.set()
-        host.close()
-        _wait_for_tag_threads_to_drain()
-
-
-def test_save_timeout_retains_worker_and_avoids_overlapping_scans(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """When wait() times out, saving does not drop the worker handle or spawn duplicate scans."""
-    host = _TagCacheHostWidget()
-    project = MagicMock()
-    project.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
-    fake_thread = MagicMock()
-    fake_thread.wait.return_value = False
-    host._project = project
-    host._project_tags_gather_thread = fake_thread
-    host._project_tags_thread_connected = True
-    host._project_tags_scan_complete = False
-
-    start_calls: list[object] = []
-    monkeypatch.setattr(host, "_start_project_annotation_tags_worker", start_calls.append)
-
-    host._save_annotations_safely()
-    host._save_annotations_safely()
-    assert fake_thread.cancel.call_count == 2
-    assert host._project_tags_gather_thread is fake_thread
-    assert start_calls == []
-    assert project.save_annotations.call_count == 2
-
-
-def test_collect_project_tags_skips_corrupt_video_and_failure_keeps_incomplete(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Corrupt JSON on one video does not abort healthy tags; top-level error stays incomplete."""
+    """Corrupt JSON on one video does not abort healthy tags; a scan that fails is let go."""
 
     def _load(video: str) -> dict[str, object] | None:
         if video == "bad.mp4":
@@ -591,7 +502,6 @@ def test_collect_project_tags_skips_corrupt_video_and_failure_keeps_incomplete(
     try:
         host.set_project(mock_proj)
         _wait_for_tag_threads_to_drain()
-        assert host._project_tags_scan_complete is False
         assert host._project_tags_gather_thread is None
     finally:
         host.close()
@@ -639,7 +549,6 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
         _project_annotation_tags=["Existing"],
         _project_tags_gather_thread=None,
         _project_tags_thread_connected=False,
-        _project_tags_scan_complete=True,
         _selection_start=10,
         _curr_selection_end=15,
         _player_widget=MagicMock(current_frame=10),
@@ -649,10 +558,6 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     )
     stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
-    stub._save_annotations_safely = lambda: CentralWidget._save_annotations_safely(stub)
-    stub._stop_project_annotation_tags_worker = (
-        lambda **kw: CentralWidget._stop_project_annotation_tags_worker(stub, **kw)
-    )
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget._on_timeline_annotation_button_clicked(stub)
@@ -691,15 +596,10 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache() -> Non
         _project_annotation_tags=["old_tag", "oldhash"],
         _project_tags_gather_thread=None,
         _project_tags_thread_connected=False,
-        _project_tags_scan_complete=True,
         _jabs_timeline=MagicMock(),
         _player_widget=MagicMock(),
     )
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
-    stub._save_annotations_safely = lambda: CentralWidget._save_annotations_safely(stub)
-    stub._stop_project_annotation_tags_worker = (
-        lambda **kw: CentralWidget._stop_project_annotation_tags_worker(stub, **kw)
-    )
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget.on_annotation_edited(

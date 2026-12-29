@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -17,6 +19,34 @@ from .base import (
 )
 
 logger = logging.getLogger(__name__)
+
+_IS_WINDOWS = sys.platform == "win32"
+# seconds to wait before each new attempt to replace a file that Windows says is in use
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
+
+
+def _replace(source: Path, destination: Path) -> None:
+    """Rename a file over another one.
+
+    Windows refuses while anything has the destination open, such as a background scan or a
+    worker process reading the labels. They read it whole and close it, so wait briefly and
+    try again.
+
+    Args:
+        source: File to rename.
+        destination: File to replace.
+
+    Raises:
+        OSError: If the file cannot be replaced.
+    """
+    if _IS_WINDOWS:
+        for delay in _REPLACE_RETRY_DELAYS:
+            try:
+                source.replace(destination)
+                return
+            except PermissionError:
+                time.sleep(delay)
+    source.replace(destination)
 
 
 def read_document(path: Path) -> AnnotationDocumentContent | None:
@@ -81,7 +111,7 @@ def write_document(path: Path, document: AnnotationDocumentContent) -> None:
     try:
         with tmp.open("w") as f:
             json.dump(document, f, indent=2)
-        tmp.replace(path)
+        _replace(tmp, path)
     except BaseException:
         # a unique temporary would otherwise accumulate in the project directory
         # on every failed write
