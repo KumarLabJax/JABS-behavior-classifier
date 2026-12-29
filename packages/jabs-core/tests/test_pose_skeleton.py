@@ -57,6 +57,28 @@ def test_tail_keypoints():
         assert name in pose_skeleton.KeypointIndex.__members__
 
 
+def test_body_keypoints():
+    """BODY_KEYPOINTS is every keypoint but the tail ones, in skeleton order."""
+    assert [k.name for k in pose_skeleton.BODY_KEYPOINTS] == [
+        name for name in EXPECTED_KEYPOINTS if name not in pose_skeleton.TAIL_KEYPOINTS
+    ]
+    assert len(pose_skeleton.BODY_KEYPOINTS) == pose_skeleton.BODY_KEYPOINT_COUNT
+
+
+def test_body_keypoints_are_a_prefix_of_the_skeleton():
+    """The tail keypoints come last, so the count is usable as a slice bound."""
+    keypoints = list(pose_skeleton.KeypointIndex)
+    assert keypoints[: pose_skeleton.BODY_KEYPOINT_COUNT] == list(pose_skeleton.BODY_KEYPOINTS)
+    assert [k.name for k in keypoints[pose_skeleton.BODY_KEYPOINT_COUNT :]] == list(
+        pose_skeleton.TAIL_KEYPOINTS
+    )
+
+
+def test_min_body_keypoints():
+    """MIN_BODY_KEYPOINTS keeps the three points a convex hull needs."""
+    assert pose_skeleton.MIN_BODY_KEYPOINTS == 3
+
+
 def test_pose_capability_values():
     """PoseCapability is a str enum with the expected members."""
     assert {c.name: c.value for c in PoseCapability} == {

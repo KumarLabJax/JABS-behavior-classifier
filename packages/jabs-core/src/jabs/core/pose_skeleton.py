@@ -70,3 +70,19 @@ NVSN_CONNECTED_SEGMENTS: tuple[tuple[KeypointIndex, ...], ...] = (
 
 # Body parts, by name, that do not count toward identity presence.
 TAIL_KEYPOINTS: tuple[str, ...] = ("MID_TAIL", "TIP_TAIL")
+
+# The keypoints that do count: everything but the tail. Identity presence, convex
+# hulls and body centroids are all derived from these, so they are defined once here
+# rather than re-derived at each use.
+BODY_KEYPOINTS: tuple[KeypointIndex, ...] = tuple(
+    keypoint for keypoint in KeypointIndex if keypoint.name not in TAIL_KEYPOINTS
+)
+
+# The tail keypoints are the last two of the skeleton, so BODY_KEYPOINTS is a prefix
+# of it and this count doubles as a slice bound for callers that work with whole
+# keypoint axes (``points[..., :BODY_KEYPOINT_COUNT, :]``) instead of an index list.
+BODY_KEYPOINT_COUNT: int = len(BODY_KEYPOINTS)
+
+# The minimum number of valid body keypoints for an identity to count as present in a
+# frame, and the minimum a convex hull needs (three points make a polygon).
+MIN_BODY_KEYPOINTS = 3
