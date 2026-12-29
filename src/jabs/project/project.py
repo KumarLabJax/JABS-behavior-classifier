@@ -3,6 +3,7 @@ import getpass
 import gzip
 import json
 import logging
+import os
 import re
 import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
@@ -70,6 +71,8 @@ MULTICLASS_CLASSIFIER_FILENAME = "_multiclass.h5"
 
 # Suffix of the classifiers earlier releases saved. JABS reads them but no longer writes them.
 LEGACY_CLASSIFIER_SUFFIX = ".pickle"
+# the longest file name common file systems allow
+_MAX_FILE_NAME_BYTES = 255
 
 _T = TypeVar("_T")
 
@@ -80,7 +83,7 @@ _CONVERTED_DIR = "converted"
 _CONVERTED_NAME = r"\.[0-9a-f]{40}-[^/\\]+\.h5"
 
 if TYPE_CHECKING:
-    from jabs.classifier import Classifier, ClassifierProtocol
+    from jabs.classifier import Classifier, ClassifierProtocol, MultiClassClassifier
     from jabs.core.utils.process_pool_manager import ProcessPoolManager
 
 
@@ -232,6 +235,19 @@ def has_labels(counts: Mapping[int, Mapping[str, tuple[int, int]]]) -> bool:
 
 
 _LABEL_SECTIONS = ("labels", "unfragmented_labels")
+
+
+def _safe_name_or_none(behavior: str) -> str | None:
+    """Return a behavior's safe name, or None if it can't have files named after it.
+
+    That is if none of its characters can be used in a file name, or if it is too long.
+    """
+    try:
+        safe_name = to_safe_name(behavior)
+    except ValueError:
+        return None
+    longest = os.fsencode(f"{safe_name}{LEGACY_CLASSIFIER_SUFFIX}")
+    return safe_name if len(longest) <= _MAX_FILE_NAME_BYTES else None
 
 
 def _pop_behavior(document: dict, behavior: str) -> dict[str, dict[str, dict]]:
@@ -1292,6 +1308,20 @@ class Project:
         return self._paths.classifier_dir / f"{to_safe_name(behavior)}.h5"
 
     @staticmethod
+    def _saved_classifier_files(path: Path) -> list[Path]:
+        """Return the files that hold the classifier saved to ``path``, newest first.
+
+        Args:
+            path: Path the classifier is saved to. An older pickle of it can be there too.
+        """
+        candidates = [path, path.with_suffix(LEGACY_CLASSIFIER_SUFFIX)]
+        return sorted(
+            (candidate for candidate in candidates if candidate.exists()),
+            key=lambda file: file.stat().st_mtime,
+            reverse=True,
+        )
+
+    @staticmethod
     def _load_saved_classifier(
         path: Path, load: Callable[[Path], _T]
     ) -> tuple[Path, _T, Exception | None] | None:
@@ -1313,14 +1343,8 @@ class Project:
         Raises:
             Exception: Whatever ``load`` raised for the newer file, if neither loads.
         """
-        candidates = [path, path.with_suffix(LEGACY_CLASSIFIER_SUFFIX)]
-        existing = sorted(
-            (candidate for candidate in candidates if candidate.exists()),
-            key=lambda file: file.stat().st_mtime,
-            reverse=True,
-        )
         errors: list[Exception] = []
-        for file in existing:
+        for file in Project._saved_classifier_files(path):
             try:
                 return file, load(file), errors[0] if errors else None
             except Exception as e:
@@ -1510,14 +1534,58 @@ class Project:
                     break
         return sorted(conflicting)
 
+    def _other_behaviors_with_file_name(self, behavior: str, safe_name: str) -> list[str]:
+        """Return the project's other behaviors whose files are named with a safe name.
+
+        Case is ignored, because names that differ only in case are the same file on some
+        file systems.
+
+        Args:
+            behavior: Behavior to leave out.
+            safe_name: Safe name to look for.
+        """
+        return [
+            other
+            for other in self._settings_manager.behavior_names
+            if other != behavior
+            and (_safe_name_or_none(other) or "").casefold() == safe_name.casefold()
+        ]
+
+    def _other_behaviors_sharing_files(self, behavior: str) -> list[str]:
+        """Return the project's other behaviors that use the same classifier files as one.
+
+        Names that differ only in case share a file only on some file systems.
+
+        Args:
+            behavior: Behavior to leave out.
+        """
+        safe_name = _safe_name_or_none(behavior)
+        if safe_name is None:
+            return []
+
+        def same_file(other_name: str, suffix: str) -> bool:
+            """Return whether both names lead to one existing classifier file."""
+            paths = [
+                self._paths.classifier_dir / f"{name}{suffix}" for name in (safe_name, other_name)
+            ]
+            return all(path.exists() for path in paths) and paths[0].samefile(paths[1])
+
+        return [
+            other
+            for other in self._other_behaviors_with_file_name(behavior, safe_name)
+            if (other_name := to_safe_name(other)) == safe_name
+            or any(same_file(other_name, suffix) for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX))
+        ]
+
     def archive_behavior(self, behavior: str) -> None:
         """Archive a behavior.
 
         Moves every video's labels for this behavior into
         ``archive/<behavior>_<timestamp>.json.gz`` and deletes the behavior's
-        classifier and predictions. Every annotation document is read and
-        edited in memory first, and the archive is written before any document
-        is saved, so a failure part way cannot lose labels.
+        classifier and predictions, unless another behavior's are stored under
+        the same name. Every annotation document is read and edited in memory
+        first, and the archive is written before any document is saved, so a
+        failure part way cannot lose labels.
 
         A video whose pose file is unusable (or cannot be opened now) has its
         saved annotation document edited directly: labels do not need a pose.
@@ -1566,12 +1634,44 @@ class Project:
 
         self._save_annotation_documents(to_save)
 
-        # remove predictions
-        shutil.rmtree(self._paths.prediction_dir / safe_behavior, ignore_errors=True)
+        # different names can share a classifier file and predictions, which are then kept
+        # for the behavior that stays
+        sharing = self._other_behaviors_sharing_files(behavior)
+        if sharing:
+            logger.warning(
+                "Keeping the files saved as %r when archiving %r, because %r uses them too",
+                safe_behavior,
+                behavior,
+                sharing[0],
+            )
+
+        # remove predictions, but never the shared multi-class group, which a behavior
+        # named like it would point at. Unlike file names, group names always differ if
+        # their case does.
+        if safe_behavior == to_safe_name(MULTICLASS_PREDICTION_KEY) or safe_behavior in map(
+            _safe_name_or_none, sharing
+        ):
+            videos_with_predictions = []
+        else:
+            videos_with_predictions = self._video_manager.videos
+        for video in videos_with_predictions:
+            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            if not pred_file.exists():
+                continue
+            try:
+                with h5py.File(pred_file, "r+") as hf:
+                    if f"predictions/{safe_behavior}" in hf:
+                        del hf[f"predictions/{safe_behavior}"]
+            except OSError as e:
+                # the labels are archived by now, so finish removing the behavior
+                logger.warning(
+                    "Unable to remove the predictions for %r from %s: %s", behavior, pred_file, e
+                )
 
         # remove classifier
-        for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX):
-            (self._paths.classifier_dir / f"{safe_behavior}{suffix}").unlink(missing_ok=True)
+        if not sharing:
+            for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX):
+                (self._paths.classifier_dir / f"{safe_behavior}{suffix}").unlink(missing_ok=True)
 
         # save project file
         self._settings_manager.remove_behavior(behavior)
@@ -2232,11 +2332,34 @@ class Project:
             new_name (str): new behavior name
 
         Raises:
-            ValueError: If ``new_name`` is already a behavior, or is reserved.
+            ValueError: If ``new_name`` is already a behavior or a class of the saved
+                multi-class classifier, is reserved or too long, or would use the same
+                classifier and prediction names as another behavior or the multi-class
+                predictions. Also if a video's multi-class predictions have a class for each
+                name, or if the classifier the project uses can't be loaded here, unless it
+                is from an older feature version.
             KeyError: If any video already has labels named ``new_name``.
+            OSError: If a file can't be read or written.
         """
         if new_name in self._settings_manager.behavior_names:
             raise ValueError(f"Behavior {new_name} already exists in project")
+
+        # Classifiers and predictions are stored under safe names, which different names
+        # can share, as can names that differ only in case on some file systems. The
+        # rename would replace the other behavior's classifier and predictions.
+        safe_new_name = to_safe_name(new_name)
+        if _safe_name_or_none(new_name) is None:
+            raise ValueError(f"Behavior name {new_name} is too long to name files after")
+        if safe_new_name == to_safe_name(MULTICLASS_PREDICTION_KEY):
+            raise ValueError(
+                f"Behavior {new_name} would use the same prediction names as the "
+                "multi-class predictions"
+            )
+        if sharing := self._other_behaviors_with_file_name(old_name, safe_new_name):
+            raise ValueError(
+                f"Behavior {new_name} would use the same file names as the existing "
+                f"behavior {sharing[0]}"
+            )
 
         # In multi-class mode "None" is a reserved background class that must not
         # appear in the project's behavior list. Reject the rename here so it is
@@ -2249,6 +2372,9 @@ class Project:
                 f"Cannot rename a behavior to the reserved multi-class name "
                 f"{MULTICLASS_NONE_BEHAVIOR!r}"
             )
+
+        if MULTICLASS_NONE_BEHAVIOR not in (old_name, new_name):
+            self._check_multiclass_predictions_can_be_renamed(old_name, new_name)
 
         # rename labels inside every video's annotation document in memory first
         # (mode-independent: labels are always keyed by behavior name on disk),
@@ -2274,19 +2400,146 @@ class Project:
                 if pose is not None:
                     pose.close()
 
-        # Classifier and prediction storage differs between modes, so update the
-        # mode-specific artifacts separately.
-        if self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
-            self._rename_behavior_multiclass_artifacts(old_name, new_name)
-        else:
-            self._rename_behavior_binary_artifacts(old_name, new_name)
+        # Imported here rather than at module scope because jabs.classifier
+        # imports jabs.project, so a top-level import would be circular.
+        from jabs.classifier import Classifier, MultiClassClassifier
+
+        # Classifier and prediction storage differs between modes. The project can hold
+        # both kinds, because its mode can be switched, so update both. Either classifier
+        # can refuse the rename, so load both before anything is changed.
+        multiclass_mode = self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+        # a behavior without a safe name can't have binary files
+        safe_old_name = _safe_name_or_none(old_name)
+        # different names can share a classifier file and predictions, which then stay with
+        # the other behavior
+        sharing = self._other_behaviors_sharing_files(old_name)
+        binary_classifier = None
+        if sharing:
+            logger.warning(
+                "Keeping the files saved as %r when renaming %r, because %r uses them too",
+                safe_old_name,
+                old_name,
+                sharing[0],
+            )
+        elif safe_old_name is not None:
+            binary_classifier = self._load_classifier_to_rename(
+                self._paths.classifier_dir / f"{safe_old_name}.h5",
+                Classifier.from_file,
+                in_use=not multiclass_mode,
+            )
+        # A binary project can use the name that is reserved in multi-class mode, where it
+        # is the background class and not this behavior. The multi-class classifier can
+        # also refuse the new name, so it is renamed first.
+        if MULTICLASS_NONE_BEHAVIOR not in (old_name, new_name):
+            multiclass_classifier = self._load_classifier_to_rename(
+                self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME,
+                MultiClassClassifier.from_file,
+                in_use=multiclass_mode,
+            )
+            self._rename_behavior_multiclass_artifacts(
+                old_name, new_name, multiclass_classifier, in_use=multiclass_mode
+            )
+        if safe_old_name is not None:
+            self._rename_behavior_binary_artifacts(old_name, new_name, binary_classifier, sharing)
 
         self._save_annotation_documents(to_save)
 
         # update project settings
         self._settings_manager.rename_behavior(old_name, new_name)
 
-    def _rename_behavior_binary_artifacts(self, old_name: str, new_name: str) -> None:
+        # Keep the bouts and videos marked as reviewed in BALE. Imported here because
+        # jabs.bale imports jabs.project, so a top-level import would be circular.
+        from jabs.bale.examined_store import ExaminedBoutStore
+
+        ExaminedBoutStore(self.dir).rename_behavior(old_name, new_name)
+
+    @staticmethod
+    def _multiclass_class_names(prediction_file: h5py.File) -> list[str] | None:
+        """Return the class names of a video's multi-class predictions, or None if it has none."""
+        group = prediction_file.get(f"predictions/{to_safe_name(MULTICLASS_PREDICTION_KEY)}")
+        if group is None or "class_names" not in group:
+            return None
+        return [
+            v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in group["class_names"][()]
+        ]
+
+    def _check_multiclass_predictions_can_be_renamed(self, old_name: str, new_name: str) -> None:
+        """Refuse a rename that would give two classes of a video's predictions one name.
+
+        Predictions from an earlier classifier can still have a class for a behavior that was
+        archived since. One that has only ``new_name`` is accepted, because a rename that was
+        interrupted leaves such predictions behind and can then be run again.
+
+        Raises:
+            ValueError: If any video's multi-class predictions have a class for each name.
+        """
+        videos = []
+        for video in self._video_manager.videos:
+            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            if not pred_file.exists():
+                continue
+            with h5py.File(pred_file, "r") as hf:
+                if {old_name, new_name} <= set(self._multiclass_class_names(hf) or ()):
+                    videos.append(video)
+        if videos:
+            raise ValueError(
+                f"The multi-class predictions of {len(videos)} video(s), such as {videos[0]}, "
+                f"already have a class named {new_name!r}, probably from a behavior that was "
+                "archived. Classify them again in multi-class mode, or delete their prediction "
+                "files, before renaming."
+            )
+
+    def _load_classifier_to_rename(
+        self, path: Path, load: Callable[[Path], _T], *, in_use: bool
+    ) -> _T | None:
+        """Load a saved classifier so that a renamed behavior can be renamed in it too.
+
+        Args:
+            path: Path the classifier is saved to.
+            load: Loads the classifier from a file.
+            in_use: Whether it is a classifier of the project's current mode.
+
+        Returns:
+            The classifier, or None if there is none, or if the newest file can't be loaded
+            here and is left as it is, which is logged.
+
+        Raises:
+            ValueError: If it is in use and the newest file can't be loaded here. It may
+                load on another computer, where it would no longer match the project. One
+                from an older feature version has to be retrained anyway, so it is only
+                logged.
+        """
+        from jabs.classifier import ClassifierFeatureVersionError
+
+        files = self._saved_classifier_files(path)
+        try:
+            loaded = self._load_saved_classifier(path, load)
+            error = None if loaded is None else loaded[2]
+        except Exception as e:
+            loaded, error = None, e
+        if error is None:
+            return None if loaded is None else loaded[1]
+        outdated = isinstance(error, ClassifierFeatureVersionError) and (
+            error.found is None or error.found < error.expected
+        )
+        if in_use and not outdated:
+            raise ValueError(
+                f"The project's classifier {files[0]} can't be loaded here, so the behavior "
+                f"can't be renamed in it ({error}). Rename the behavior on a computer that "
+                "can load the classifier, or move or delete the file and train again after "
+                "renaming."
+            ) from error
+        logger.warning(
+            "The saved classifier %s still holds the old behavior name because it could not "
+            "be loaded: %s",
+            files[0],
+            error,
+        )
+        return None
+
+    def _rename_behavior_binary_artifacts(
+        self, old_name: str, new_name: str, classifier: "Classifier | None", sharing: list[str]
+    ) -> None:
         """Rename binary-mode classifier and prediction artifacts for a behavior.
 
         Binary mode stores one classifier file per behavior (keyed by safe
@@ -2298,6 +2551,8 @@ class Project:
         Args:
             old_name: current behavior name
             new_name: new behavior name
+            classifier: the saved classifier, or None if there is none to rename it in
+            sharing: other behaviors that use the same classifier files, which are then kept
         """
         safe_old_name = to_safe_name(old_name)
         safe_new_name = to_safe_name(new_name)
@@ -2312,13 +2567,19 @@ class Project:
             )
             for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX)
         }
+        if sharing:
+            renames = {}
         if any(old_path.exists() for old_path in renames):
             for old_path, new_path in renames.items():
                 if old_path.exists():
                     old_path.replace(new_path)
                 else:
                     new_path.unlink(missing_ok=True)
-        old_hash, classifier = self._rename_behavior_in_saved_classifier(old_name, new_name)
+        old_hash = None if classifier is None else classifier.classifier_hash
+        if classifier is not None and not self._rename_behavior_in_classifier(
+            classifier, old_name, new_name
+        ):
+            classifier = None
         # the renamed classifier files as they are now, by content hash, for predictions
         # whose classifier file was renamed but not rewritten
         renamed_files = {
@@ -2326,6 +2587,10 @@ class Project:
             for new_path in renames.values()
             if new_path.exists()
         }
+
+        # unlike file names, the names of prediction groups always differ if their case does
+        if safe_old_name in map(_safe_name_or_none, sharing):
+            return
 
         for video in self._video_manager.videos:
             # Rename predictions dataset inside the per-video HDF5 file.
@@ -2335,6 +2600,10 @@ class Project:
             with h5py.File(pred_file, "r+") as hf:
                 if "predictions" in hf and safe_old_name in hf["predictions"]:
                     grp = hf["predictions"]
+                    # A behavior named like the multi-class predictions points at them.
+                    # Only they have class names.
+                    if "class_names" in grp[safe_old_name]:
+                        continue
                     # Different names can have the same safe name; the group then
                     # already has the right one.
                     if safe_new_name != safe_old_name:
@@ -2355,69 +2624,43 @@ class Project:
                     elif made_by in renamed_files:
                         attrs["classifier_file"] = renamed_files[made_by]
 
-    def _rename_behavior_in_saved_classifier(
-        self, old_name: str, new_name: str
-    ) -> tuple[str | None, "Classifier | None"]:
+    def _rename_behavior_in_classifier(
+        self, classifier: "Classifier", old_name: str, new_name: str
+    ) -> bool:
         """Write a behavior's new name into its saved binary classifier.
 
         The classifier is saved as an HDF5 file, so one left as a pickle by an earlier
         release is converted.
 
         Args:
+            classifier: The saved classifier, whose file already has the name for
+                ``new_name``.
             old_name: Current behavior name. A classifier trained for another behavior
                 with the same file name is left alone.
-            new_name: New behavior name. The classifier file already has the matching
-                file name.
+            new_name: New behavior name.
 
         Returns:
-            The classifier's content hash before the change, and the classifier as it is
-            saved now. Both are None if there is no classifier, if the newest one cannot
-            be loaded or saved here, or if it was trained for another behavior. It then
-            keeps its name inside, which is logged, rather than making the rename fail.
+            True if the classifier was saved with the new name. False if it was trained for
+            another behavior or can't be saved. It then keeps its name inside, which is
+            logged, rather than making the rename fail.
         """
-        # Imported here rather than at module scope because jabs.classifier
-        # imports jabs.project, so a top-level import would be circular.
-        from jabs.classifier import Classifier
-
-        try:
-            loaded = self._load_saved_classifier(
-                self._classifier_path(new_name), Classifier.from_file
-            )
-        except Exception as e:
-            logger.warning(
-                "The saved classifier for %r still holds the old behavior name because it "
-                "could not be loaded; retrain the classifier: %s",
-                new_name,
-                e,
-            )
-            return None, None
-        if loaded is None:
-            return None, None
-        loaded_path, classifier, newer_error = loaded
-        if newer_error is not None:
-            # as in a multi-class rename: saving the older file would replace the newer
-            # one, which may load elsewhere
-            logger.warning(
-                "The saved classifier for %r still holds the old behavior name because a "
-                "newer file than %s could not be loaded",
-                new_name,
-                loaded_path,
-            )
-            return None, None
+        # not _classifier_path(), which depends on the mode the project is using now
+        path = self._paths.classifier_dir / f"{to_safe_name(new_name)}.h5"
         if classifier.behavior_name not in (old_name, None):
             # different names can share a file name; don't relabel another behavior's model
             logger.warning(
                 "Not writing %r into %s, which was trained for %r",
                 new_name,
-                loaded_path,
+                path,
                 classifier.behavior_name,
             )
-            return None, None
-        old_hash = classifier.classifier_hash
+            return False
         classifier.behavior_name = new_name
         classifier.reset_persistence_identity()
         try:
-            self.save_classifier(classifier, new_name)
+            classifier.save(path)
+            path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
+            self._settings_manager.update_version()
         except Exception as e:
             logger.warning(
                 "The saved classifier for %r still holds the old behavior name because it "
@@ -2425,10 +2668,17 @@ class Project:
                 new_name,
                 e,
             )
-            return None, None
-        return old_hash, classifier
+            return False
+        return True
 
-    def _rename_behavior_multiclass_artifacts(self, old_name: str, new_name: str) -> None:
+    def _rename_behavior_multiclass_artifacts(
+        self,
+        old_name: str,
+        new_name: str,
+        classifier: "MultiClassClassifier | None",
+        *,
+        in_use: bool,
+    ) -> None:
         """Rename multi-class classifier and prediction artifacts for a behavior.
 
         Multi-class mode stores a single classifier file and a single
@@ -2440,50 +2690,50 @@ class Project:
         Args:
             old_name: current behavior name
             new_name: new behavior name
-        """
-        # Imported here rather than at module scope because jabs.classifier
-        # imports jabs.project, so a top-level import would be circular.
-        from jabs.classifier import MultiClassClassifier
+            classifier: the saved classifier, or None if there is none to rename it in
+            in_use: whether the project is in multi-class mode. One that isn't in use and
+                can't be saved is left as it is, which is logged.
 
+        Raises:
+            ValueError: If the classifier already has a class named ``new_name``. Nothing
+                is changed then.
+            OSError: If the classifier is in use and can't be saved. Nothing is changed then.
+        """
         # update behavior name inside the saved multi-class classifier
         save_path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
+        old_classifier_hash: str | None = None
         new_classifier_file: str | None = None
         new_classifier_hash: str | None = None
-        classifier: MultiClassClassifier | None = None
-        newer_error: Exception | None = None
-        try:
-            loaded = self._load_saved_classifier(save_path, MultiClassClassifier.from_file)
-        except Exception as e:
-            # a classifier that can't be loaded can't be used anyway; leave it for the
-            # user to retrain rather than failing the rename
-            logger.warning(
-                "Not renaming %r in the saved classifier, which must be retrained: %s", old_name, e
-            )
-        else:
-            if loaded is not None:
-                loaded_path, classifier, newer_error = loaded
-        if newer_error is not None:
-            # The older file is not the project's current classifier: saving it could
-            # replace the newer one, which may load elsewhere, and would credit the
-            # predictions to it. Leave both files and the predictions' record alone.
-            logger.warning(
-                "Not renaming %r in the saved classifier: a newer file than %s could not "
-                "be loaded",
-                old_name,
-                loaded_path,
-            )
-            classifier = None
         if classifier is not None and old_name in classifier.behavior_names:
+            if new_name in classifier.behavior_names:
+                raise ValueError(
+                    f"The saved multi-class classifier "
+                    f"{self._saved_classifier_files(save_path)[0]} already has a class named "
+                    f"{new_name!r}, probably from a behavior that was archived. Move or delete "
+                    "the file, or train it again in multi-class mode, before renaming."
+                )
+            old_classifier_hash = classifier.classifier_hash
             classifier.rename_behavior(old_name, new_name)
             # The file's contents change, so drop the stale file identity
             # and let save() record a hash matching the rewritten file.
             classifier.reset_persistence_identity()
-            classifier.save(save_path)
-            save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
-            # Capture the rewritten file's identity so per-video prediction
-            # metadata can be repointed at the renamed classifier file.
-            new_classifier_file = classifier.classifier_file
-            new_classifier_hash = classifier.classifier_hash
+            try:
+                classifier.save(save_path)
+            except Exception as e:
+                if in_use:
+                    raise
+                logger.warning(
+                    "The saved classifier %s still holds the old behavior name because it could "
+                    "not be saved: %s",
+                    save_path,
+                    e,
+                )
+            else:
+                save_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
+                # Capture the rewritten file's identity so per-video prediction
+                # metadata can be repointed at the renamed classifier file.
+                new_classifier_file = classifier.classifier_file
+                new_classifier_hash = classifier.classifier_hash
 
         # update the class_names dataset inside each video's prediction group
         safe_multiclass_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
@@ -2492,15 +2742,10 @@ class Project:
             if not pred_file.exists():
                 continue
             with h5py.File(pred_file, "r+") as hf:
-                group = hf.get(f"predictions/{safe_multiclass_name}")
-                if group is None or "class_names" not in group:
+                names = self._multiclass_class_names(hf)
+                if names is None or old_name not in names:
                     continue
-                names = [
-                    v.decode("utf-8") if isinstance(v, bytes) else str(v)
-                    for v in group["class_names"][()]
-                ]
-                if old_name not in names:
-                    continue
+                group = hf[f"predictions/{safe_multiclass_name}"]
                 names[names.index(old_name)] = new_name
                 del group["class_names"]
                 group.create_dataset(
@@ -2511,8 +2756,12 @@ class Project:
                 # The rename re-saved the classifier with a new content hash, so
                 # repoint this group's classifier metadata at the rewritten file;
                 # the predictions themselves remain valid (only a class name
-                # changed). Skipped when no classifier was re-saved.
-                if new_classifier_file is not None:
+                # changed). Skipped when no classifier was re-saved, or when
+                # an earlier classifier made these predictions.
+                if (
+                    new_classifier_file is not None
+                    and new_classifier_hash is not None
+                    and group.attrs.get("classifier_hash") == old_classifier_hash
+                ):
                     group.attrs["classifier_file"] = new_classifier_file
-                if new_classifier_hash is not None:
                     group.attrs["classifier_hash"] = new_classifier_hash

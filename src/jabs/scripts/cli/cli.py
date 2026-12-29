@@ -233,7 +233,7 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
 
     The new name is also written into the behavior's saved classifier. A classifier saved
     as a pickle by an earlier JABS release is converted to HDF5, which that release can't
-    read.
+    read. If the project's classifier can't be loaded here, nothing is renamed.
     """
     # Args:
     #    ctx: Click context.
@@ -267,7 +267,13 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
     console = Console()
     status_text = f"Renaming behavior '{old_name}' to '{new_name}'"
     with console.status(status_text, spinner="dots"):
-        jabs_project.rename_behavior(old_name, new_name)
+        try:
+            jabs_project.rename_behavior(old_name, new_name)
+        except KeyError as e:
+            # a video already has labels under the new name; str() would quote the message
+            raise click.ClickException(str(e.args[0])) from e
+        except (ValueError, OSError) as e:
+            raise click.ClickException(str(e)) from e
 
 
 def _delete_pruned_file(path: Path, description: str) -> None:
