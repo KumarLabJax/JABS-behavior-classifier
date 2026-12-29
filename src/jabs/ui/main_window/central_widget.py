@@ -1,13 +1,14 @@
 import html
 import logging
 import traceback
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 from shapely.geometry import Point
@@ -43,7 +44,8 @@ from ..behavior_timeline import (
 )
 from ..classification_thread import ClassifyThread
 from ..dialogs import AnnotationEditDialog, AnnotationInfoDialog, TrainingReportDialog
-from ..dialogs.annotation_edit_dialog import collect_local_annotation_tags
+from ..dialogs.annotation_edit_dialog import collect_local_annotation_tags, merge_unique_tags
+from ..dialogs.behavior_search_dialog import GatherTimelineAnnotationTagsThread
 from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
@@ -206,6 +208,10 @@ class CentralWidget(QtWidgets.QWidget):
 
         self._loaded_video = None
         self._project: Project | None = None
+        self._project_annotation_tags: list[str] = []
+        self._project_tags_gather_thread: GatherTimelineAnnotationTagsThread | None = None
+        self._project_tags_thread_connected: bool = False
+        self._project_tags_scan_complete: bool = False
         self._labels: VideoLabels | None = None
         self._last_edited_range: tuple[int, str, int, int] | None = None
         self._last_edit_seq: int = 0
@@ -522,7 +528,10 @@ class CentralWidget(QtWidgets.QWidget):
 
     def set_project(self, project: Project) -> None:
         """set the currently opened project"""
+        CentralWidget._stop_project_annotation_tags_worker(self)
         self._project = project
+        self._project_annotation_tags = []
+        self._project_tags_scan_complete = False
 
         # This will get set when the first video in the project is loaded, but
         # we need to set it to None so that we don't try to cache the current
@@ -557,6 +566,8 @@ class CentralWidget(QtWidgets.QWidget):
         self._jabs_timeline.set_timeline_annotations(
             self._labels.timeline_annotations if self._labels is not None else None
         )
+        if isinstance(self, QtWidgets.QWidget):
+            self._start_project_annotation_tags_worker(project)
 
     @staticmethod
     def _frame_count_mismatch_message(
@@ -1163,7 +1174,7 @@ class CentralWidget(QtWidgets.QWidget):
         update while it is switched off. Callers that change something else the frame
         does show, such as a timeline annotation, repaint it themselves.
         """
-        self._project.save_annotations(self._labels, self._pose_est)
+        CentralWidget._save_annotations_safely(self)
         self._controls.disable_label_buttons()
         self._jabs_timeline.clear_selection()
         self._update_label_counts()
@@ -2771,16 +2782,86 @@ class CentralWidget(QtWidgets.QWidget):
 
         self._player_widget.play_range(*bout)
 
-    @property
-    def project(self) -> Project | None:
-        """Return the currently open project, if any."""
-        return self._project
+    def _start_project_annotation_tags_worker(self, project: Project) -> None:
+        """Launch one background scan to cache timeline annotation tags for ``project``."""
+        self._stop_project_annotation_tags_worker()
+        self._project_tags_scan_complete = False
+        thread = GatherTimelineAnnotationTagsThread(project)
+        thread.tags_ready.connect(self._on_project_annotation_tags_ready)
+        self._project_tags_gather_thread = thread
+        self._project_tags_thread_connected = True
+        thread.start_tracked()
 
-    def current_video_annotation_tags(self) -> list[str]:
-        """Return sorted unique timeline annotation tags from the active video."""
-        if self._labels is None:
-            return []
-        return collect_local_annotation_tags(self._labels.timeline_annotations)
+    def _stop_project_annotation_tags_worker(self, *, wait_ms: int = 0) -> bool:
+        """Cancel any active project tag scan and optionally wait for its file I/O to exit."""
+        thread = getattr(self, "_project_tags_gather_thread", None)
+        if thread is None:
+            return False
+        thread.cancel()
+        if getattr(self, "_project_tags_thread_connected", False):
+            with suppress(RuntimeError, TypeError):
+                thread.tags_ready.disconnect(self._on_project_annotation_tags_ready)
+            self._project_tags_thread_connected = False
+        self._project_tags_gather_thread = None
+        if wait_ms > 0:
+            thread.wait(wait_ms)
+        return True
+
+    def _on_project_annotation_tags_ready(self, tags: list[str]) -> None:
+        """Merge cached project tags if the emitting worker is still the active scan."""
+        if self.sender() is not self._project_tags_gather_thread:
+            return
+        self._project_annotation_tags = merge_unique_tags(self._project_annotation_tags, tags)
+        self._project_tags_scan_complete = True
+        self._stop_project_annotation_tags_worker()
+
+    def _record_annotation_tags(self, annotation: TimelineAnnotations.Annotation) -> None:
+        """Merge tags and inline ``#hashtags`` from an added or edited annotation into cache."""
+        new_tags = [annotation.tag, *annotation.hashtags]
+        self._project_annotation_tags = merge_unique_tags(
+            getattr(self, "_project_annotation_tags", ()), new_tags
+        )
+
+    def _save_annotations_safely(self) -> None:
+        """Save annotations after stopping any in-flight tag scan to avoid Windows file locks."""
+        was_scanning = CentralWidget._stop_project_annotation_tags_worker(self, wait_ms=2000)
+        try:
+            self._project.save_annotations(self._labels, self._pose_est)
+        finally:
+            if (
+                was_scanning
+                and not getattr(self, "_project_tags_scan_complete", True)
+                and self._project is not None
+                and isinstance(self, QtWidgets.QWidget)
+            ):
+                self._start_project_annotation_tags_worker(self._project)
+
+    def stop_background_workers(self) -> None:
+        """Cancel any background tag-gathering thread owned by this widget."""
+        self._stop_project_annotation_tags_worker()
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """Stop background workers when the central widget closes.
+
+        Args:
+            event: Qt close event delivered to the widget.
+        """
+        self._stop_project_annotation_tags_worker()
+        super().closeEvent(event)
+
+    def available_annotation_tags(self) -> list[str]:
+        """Return sorted unique annotation tags from the project cache and active video.
+
+        Returns:
+            Case-insensitively sorted list of unique valid tag names combining
+            cached project-wide tags and the currently loaded video's annotations.
+        """
+        local_tags = (
+            collect_local_annotation_tags(self._labels.timeline_annotations)
+            if self._labels is not None
+            else []
+        )
+        return merge_unique_tags(getattr(self, "_project_annotation_tags", ()), local_tags)
 
     def _on_timeline_annotation_button_clicked(self) -> None:
         """Handle the event when the button to create a new timeline annotation is clicked.
@@ -2815,8 +2896,7 @@ class CentralWidget(QtWidgets.QWidget):
             end,
             identity_index=identity_index,
             display_identity=display_identity,
-            available_tags=self.current_video_annotation_tags(),
-            project=self._project,
+            available_tags=self.available_annotation_tags(),
             parent=self,
         )
         try:
@@ -2861,9 +2941,10 @@ class CentralWidget(QtWidgets.QWidget):
                 end=end,
             )
             self._labels.add_annotation(annotation)
+            CentralWidget._record_annotation_tags(self, annotation)
             if self._controls.select_button_is_checked:
                 self._start_selection(False)
-            self._project.save_annotations(self._labels, self._pose_est)
+            CentralWidget._save_annotations_safely(self)
             self._jabs_timeline.set_timeline_annotations(
                 self._labels.timeline_annotations if self._labels is not None else None
             )
@@ -2964,9 +3045,10 @@ class CentralWidget(QtWidgets.QWidget):
                 legacy_only=True,
             )
         self._labels.timeline_annotations.add_annotation(new_data)
+        CentralWidget._record_annotation_tags(self, new_data)
 
         # make sure the changes are saved
-        self._project.save_annotations(self._labels, self._pose_est)
+        CentralWidget._save_annotations_safely(self)
 
         # refresh timeline and video player to show updated annotation
         self._jabs_timeline.set_timeline_annotations(
@@ -3002,7 +3084,7 @@ class CentralWidget(QtWidgets.QWidget):
             )
 
         # make sure the changes are saved
-        self._project.save_annotations(self._labels, self._pose_est)
+        CentralWidget._save_annotations_safely(self)
 
         # refresh timeline and video player to show updated annotation
         self._jabs_timeline.set_timeline_annotations(
@@ -3012,7 +3094,7 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_and_refresh_annotations(self) -> None:
         """Persist annotation changes and update UI widgets."""
-        self._project.save_annotations(self._labels, self._pose_est)
+        CentralWidget._save_annotations_safely(self)
         self._jabs_timeline.set_timeline_annotations(
             self._labels.timeline_annotations if self._labels is not None else None
         )

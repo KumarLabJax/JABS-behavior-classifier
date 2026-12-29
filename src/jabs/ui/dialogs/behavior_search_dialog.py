@@ -87,9 +87,6 @@ class GatherTimelineAnnotationTagsThread(QThread):
             self.tags_ready.emit(tags)
 
 
-_GatherTimelineAnnotationTagsThread = GatherTimelineAnnotationTagsThread
-
-
 class BehaviorSearchDialog(QtWidgets.QDialog):
     """Dialog for selecting behavior and timeline annotation search parameters.
 
@@ -113,7 +110,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         self.setModal(True)
         self.resize(520, 340)
 
-        self._tag_gather_thread: _GatherTimelineAnnotationTagsThread | None = None
+        self._tag_gather_thread: GatherTimelineAnnotationTagsThread | None = None
         self._tag_thread_connected: bool = False
 
         proj_settings = project.settings
@@ -474,7 +471,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
 
     def _start_gather_timeline_annotation_tags_worker(self, project: Project) -> None:
         """Launch a background thread to populate project timeline annotation tags."""
-        thread = _GatherTimelineAnnotationTagsThread(project)
+        thread = GatherTimelineAnnotationTagsThread(project)
         self._tag_gather_thread = thread
         thread.tags_ready.connect(self._on_timeline_tags_gathered)
         self._tag_thread_connected = True

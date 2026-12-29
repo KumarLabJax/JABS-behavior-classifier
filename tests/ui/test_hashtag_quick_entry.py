@@ -14,8 +14,8 @@ from jabs.project.timeline_annotations import TimelineAnnotations
 
 try:
     from PySide6.QtCore import QEvent, Qt
-    from PySide6.QtGui import QKeyEvent
-    from PySide6.QtWidgets import QApplication, QDialog
+    from PySide6.QtGui import QCloseEvent, QKeyEvent
+    from PySide6.QtWidgets import QApplication, QDialog, QWidget
 
     from jabs.ui.behavior_timeline.behavior_timeline_widget import BehaviorTimelineWidget
     from jabs.ui.dialogs.annotation_edit_dialog import (
@@ -154,7 +154,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     created_calls: list[tuple[tuple, dict]] = []
 
     class _FakeDialog:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             created_calls.append((args, kwargs))
 
         def exec(self) -> int:
@@ -190,6 +190,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
         _labels=labels,
         _pose_est=pose,
         _project=project,
+        _project_annotation_tags=["CachedProjectTag"],
         _curr_frame_index=40,  # intentionally lags player_widget.current_frame
         _selection_start=None,
         _selection_end=None,
@@ -199,7 +200,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
         _start_selection=MagicMock(),
         _label_button_common=MagicMock(),
     )
-    stub.current_video_annotation_tags = lambda: CentralWidget.current_video_annotation_tags(stub)
+    stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
 
     CentralWidget._on_timeline_annotation_button_clicked(stub)
 
@@ -208,8 +209,9 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     assert args == (42, 42)
     assert kwargs["identity_index"] == 0
     assert kwargs["display_identity"] == "ID-0"
-    assert kwargs["available_tags"] == ["existing", "glare"]
-    assert kwargs["project"] is project
+    assert kwargs["available_tags"] == ["CachedProjectTag", "existing", "glare"]
+    assert "project" not in kwargs
+    assert stub._project_annotation_tags == ["CachedProjectTag", "shake"]
     labels.add_annotation.assert_called_once()
     project.save_annotations.assert_called_once_with(labels, pose)
     stub._start_selection.assert_not_called()
@@ -225,7 +227,7 @@ def test_add_annotation_uses_selection_end_and_guards_missing_pose(
     created_calls: list[tuple[tuple, dict]] = []
 
     class _CancelDialog:
-        def __init__(self, *args, **kwargs) -> None:
+        def __init__(self, *args: object, **kwargs: object) -> None:
             created_calls.append((args, kwargs))
 
         def exec(self) -> int:
@@ -262,7 +264,7 @@ def test_add_annotation_uses_selection_end_and_guards_missing_pose(
         _jabs_timeline=MagicMock(),
         _start_selection=MagicMock(),
     )
-    stub_range.current_video_annotation_tags = lambda: []
+    stub_range.available_annotation_tags = lambda: []
 
     CentralWidget._on_timeline_annotation_button_clicked(stub_range)
     assert len(created_calls) == 1
@@ -288,15 +290,22 @@ def test_collect_local_tags_and_dialog_inline_hashtag_autocomplete() -> None:
         10,
         10,
         identity_index=None,
-        available_tags=["Shake", "head_tremor", "glare", "123"],
+        available_tags=["Shake", "head_tremor", "glare", "123", "foo-"],
     )
     try:
         # Zero-identity add mode defaults to Video scope and disables Selected identity radio
         assert dlg._video_radio.isChecked() is True
         assert dlg._identity_radio.isEnabled() is False
 
-        # Tag completer keeps all valid tags (including numeric-only); description filters to hashtag-valid
-        assert dlg._tag_completer_model.stringList() == ["123", "glare", "head_tremor", "Shake"]
+        # Tag completer keeps all valid tags (including numeric-only and trailing hyphens);
+        # description filters to tokens recognized unchanged by iter_hashtag_spans.
+        assert dlg._tag_completer_model.stringList() == [
+            "123",
+            "foo-",
+            "glare",
+            "head_tremor",
+            "Shake",
+        ]
         assert dlg._description_edit._model.stringList() == ["glare", "head_tremor", "Shake"]
 
         # Typing #sha in description triggers inline popup and Enter inserts #Shake without closing dialog
@@ -347,14 +356,64 @@ def test_collect_local_tags_and_dialog_inline_hashtag_autocomplete() -> None:
         dlg.close()
 
 
-def test_dialog_async_project_tag_worker_merges_and_clears_reference(
+class _TagCacheHostWidget(QWidget):
+    """Minimal QWidget host forwarding CentralWidget tag-cache methods for unit tests."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._project: object | None = None
+        self._labels: object | None = None
+        self._pose_est: object | None = None
+        self._last_edited_range: tuple[int, str, int, int] | None = None
+        self._loaded_video: Path | None = None
+        self._none_counts: object | None = None
+        self._unsupported_classifier_warned: set[str] = set()
+        self._project_annotation_tags: list[str] = []
+        self._project_tags_gather_thread: GatherTimelineAnnotationTagsThread | None = None
+        self._project_tags_thread_connected: bool = False
+        self._project_tags_scan_complete: bool = False
+        self._controls = MagicMock()
+        self._player_widget = MagicMock()
+        self._search_bar_widget = MagicMock()
+        self._jabs_timeline = MagicMock()
+        self._set_identities = MagicMock()
+        self._update_select_button_state = MagicMock()
+        self._update_timeline_search_results = MagicMock()
+
+    set_project = CentralWidget.set_project
+    _start_project_annotation_tags_worker = CentralWidget._start_project_annotation_tags_worker
+    _stop_project_annotation_tags_worker = CentralWidget._stop_project_annotation_tags_worker
+    _on_project_annotation_tags_ready = CentralWidget._on_project_annotation_tags_ready
+    _record_annotation_tags = CentralWidget._record_annotation_tags
+    _save_annotations_safely = CentralWidget._save_annotations_safely
+    stop_background_workers = CentralWidget.stop_background_workers
+    available_annotation_tags = CentralWidget.available_annotation_tags
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        """Stop background workers when the test widget closes."""
+        self.stop_background_workers()
+        super().closeEvent(event)
+
+
+def _wait_for_tag_threads_to_drain() -> None:
+    """Process Qt events until all draining tag-scan threads finish."""
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and GatherTimelineAnnotationTagsThread._draining_threads:
+        QApplication.processEvents()
+        time.sleep(0.01)
+    assert not GatherTimelineAnnotationTagsThread._draining_threads
+
+
+def test_central_widget_caches_project_tags_once_and_merges_edits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Background project tag scan merges project tags and clears its thread reference."""
-    gate = threading.Event()
+    """CentralWidget scans project tags once per load, merges edits, and resets on switch."""
+    scan_calls: list[object] = []
 
-    def _fake_collect(_project, *, cancel_event=None) -> list[str]:
-        gate.wait(timeout=2.0)
+    def _fake_collect(
+        project: object, *, cancel_event: threading.Event | None = None
+    ) -> list[str]:
+        scan_calls.append(project)
         if cancel_event is not None and cancel_event.is_set():
             return []
         return ["ProjectTag", "shake"]
@@ -364,66 +423,96 @@ def test_dialog_async_project_tag_worker_merges_and_clears_reference(
         _fake_collect,
     )
 
-    dlg = AnnotationEditDialog(
-        0,
-        0,
-        identity_index=0,
-        available_tags=["Shake", "local_only"],
-        project=MagicMock(),
-    )
+    host = _TagCacheHostWidget()
+    proj_a = MagicMock()
+    proj_a.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
+    proj_b = MagicMock()
+    proj_b.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
     try:
-        gate.set()
+        host.set_project(proj_a)
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and "ProjectTag" not in dlg._available_tags:
+        while time.monotonic() < deadline and not host._project_tags_scan_complete:
             QApplication.processEvents()
             time.sleep(0.01)
-        assert dlg._available_tags == ["local_only", "ProjectTag", "Shake"]
-        assert dlg._tag_completer_model.stringList() == ["local_only", "ProjectTag", "Shake"]
-        assert dlg._tag_gather_thread is None
+        assert scan_calls == [proj_a]
+        assert host.available_annotation_tags() == ["ProjectTag", "shake"]
+
+        # Adding an annotation merges its tag and hashtags without triggering another scan
+        ann = TimelineAnnotations.Annotation(
+            start=1, end=1, tag="Shake", color="#ff0000", description="note #NewHash"
+        )
+        host._record_annotation_tags(ann)
+        assert host.available_annotation_tags() == ["newhash", "ProjectTag", "shake"]
+        assert len(scan_calls) == 1
+
+        # Opening a new project resets the cached tags and scans the new project once
+        host.set_project(proj_b)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not host._project_tags_scan_complete:
+            QApplication.processEvents()
+            time.sleep(0.01)
+        assert scan_calls == [proj_a, proj_b]
+        assert host.available_annotation_tags() == ["ProjectTag", "shake"]
     finally:
-        dlg.reject()
-        dlg.close()
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and GatherTimelineAnnotationTagsThread._draining_threads:
-            QApplication.processEvents()
-            time.sleep(0.01)
-        assert not GatherTimelineAnnotationTagsThread._draining_threads
+        host.close()
+        _wait_for_tag_threads_to_drain()
 
 
-def test_dialog_cancels_in_flight_project_tag_worker_on_close(
+def test_save_annotations_waits_for_in_flight_project_tag_scan_before_writing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Closing AnnotationEditDialog while tag scan is blocked cancels and drains cleanly."""
-    gate = threading.Event()
+    """Saving stops and waits for an active tag scan before writing, then restarts the scan."""
+    entered = threading.Event()
+    release = threading.Event()
+    scan_attempts: list[int] = []
+    running_during_save: list[bool] = []
 
-    def _blocking_collect(_project, *, cancel_event=None) -> list[str]:
-        gate.wait(timeout=2.0)
-        if cancel_event is not None and cancel_event.is_set():
+    def _blocking_collect(
+        _project: object, *, cancel_event: threading.Event | None = None
+    ) -> list[str]:
+        attempt = len(scan_attempts) + 1
+        scan_attempts.append(attempt)
+        if attempt == 1:
+            entered.set()
+            while not release.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    time.sleep(0.02)
+                    return []
+                time.sleep(0.005)
             return []
-        return ["ShouldNotArrive"]
+        return ["RecoveredTag"]
 
     monkeypatch.setattr(
         "jabs.ui.dialogs.behavior_search_dialog.collect_project_timeline_annotation_tags",
         _blocking_collect,
     )
 
-    dlg = AnnotationEditDialog(
-        0,
-        0,
-        identity_index=0,
-        available_tags=["LocalTag"],
-        project=MagicMock(),
-    )
+    host = _TagCacheHostWidget()
+    project = MagicMock()
+    project.settings = {"window_sizes": [5], "behavior": {"Walk": {}}}
+    active_thread_ref: list[GatherTimelineAnnotationTagsThread] = []
+
+    def _save_annotations(_labels: object, _pose: object) -> None:
+        running_during_save.append(any(t.isRunning() for t in active_thread_ref))
+
+    project.save_annotations.side_effect = _save_annotations
     try:
-        assert dlg._tag_gather_thread is not None
-        # Close while worker is still blocked on gate
-        dlg.close()
-        assert dlg._tag_gather_thread is None
-    finally:
-        gate.set()
+        host.set_project(project)
+        assert entered.wait(timeout=2.0)
+        assert host._project_tags_gather_thread is not None
+        active_thread_ref.append(host._project_tags_gather_thread)
+
+        host._save_annotations_safely()
+        assert running_during_save == [False]
+
         deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and GatherTimelineAnnotationTagsThread._draining_threads:
+        while time.monotonic() < deadline and not host._project_tags_scan_complete:
             QApplication.processEvents()
             time.sleep(0.01)
-        assert not GatherTimelineAnnotationTagsThread._draining_threads
-        assert dlg._available_tags == ["LocalTag"]
+        assert host._project_tags_scan_complete is True
+        assert host.available_annotation_tags() == ["RecoveredTag"]
+        assert len(scan_attempts) == 2
+    finally:
+        release.set()
+        host.close()
+        _wait_for_tag_threads_to_drain()

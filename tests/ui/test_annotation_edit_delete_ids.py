@@ -274,8 +274,7 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
     central_mock = SimpleNamespace(
         on_annotation_edited=MagicMock(),
         on_annotation_deleted=MagicMock(),
-        current_video_annotation_tags=lambda: [],
-        project=None,
+        available_annotation_tags=lambda: [],
     )
     info = AnnotationInfoDialog(
         {

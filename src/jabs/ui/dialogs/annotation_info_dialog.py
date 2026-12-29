@@ -260,8 +260,7 @@ class AnnotationInfoDialog(QDialog):
                 display_identity=data.get("display_identity"),
                 annotation_id=original_key["id"],
                 edit_mode=True,
-                available_tags=central_widget.current_video_annotation_tags(),
-                project=central_widget.project,
+                available_tags=central_widget.available_annotation_tags(),
                 parent=parent,
             )
             dialog.annotation_deleted.connect(_on_deleted)

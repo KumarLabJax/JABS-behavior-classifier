@@ -3,11 +3,9 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
-from contextlib import suppress
-from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QObject, QSize, QStringListModel, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QKeyEvent
+from PySide6.QtGui import QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QColorDialog,
@@ -29,11 +27,7 @@ from qt_material_icons import MaterialIcon
 
 from jabs.project import timeline_annotations
 
-from .behavior_search_dialog import GatherTimelineAnnotationTagsThread
 from .message_dialog import MessageDialog
-
-if TYPE_CHECKING:
-    from jabs.project import Project
 
 logger = logging.getLogger(__name__)
 
@@ -46,14 +40,24 @@ _INLINE_HASHTAG_TAG_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _is_inline_hashtag_candidate(tag: str) -> bool:
-    """Return True if ``tag`` is recognized by ``iter_hashtag_spans`` in descriptions."""
-    return bool(_INLINE_HASHTAG_TAG_RE.match(tag)) and any(
-        "A" <= ch <= "Z" or "a" <= ch <= "z" for ch in tag
+    """Return True if ``tag`` is recognized unchanged by ``iter_hashtag_spans``."""
+    return (
+        bool(_INLINE_HASHTAG_TAG_RE.match(tag))
+        and not tag.endswith("-")
+        and any("A" <= ch <= "Z" or "a" <= ch <= "z" for ch in tag)
     )
 
 
-def _merge_unique_tags(*tag_groups: Sequence[str]) -> list[str]:
-    """Merge tag sequences case-insensitively while preserving first-seen display casing."""
+def merge_unique_tags(*tag_groups: Sequence[str]) -> list[str]:
+    """Merge tag sequences case-insensitively while preserving first-seen display casing.
+
+    Args:
+        *tag_groups: One or more sequences of raw tag names (optional leading ``#``
+            and surrounding whitespace are stripped before validation).
+
+    Returns:
+        Case-insensitively sorted list of unique valid tag names.
+    """
     seen_by_lower: dict[str, str] = {}
     for group in tag_groups:
         for raw in group:
@@ -82,7 +86,7 @@ def collect_local_annotation_tags(
     for ann in annotations.iter_annotations():
         raw_tags.append(ann.tag)
         raw_tags.extend(ann.hashtags)
-    return _merge_unique_tags(raw_tags)
+    return merge_unique_tags(raw_tags)
 
 
 class _HashtagDescriptionLineEdit(QLineEdit):
@@ -100,7 +104,11 @@ class _HashtagDescriptionLineEdit(QLineEdit):
         self.textEdited.connect(self._on_text_edited)
 
     def set_available_tags(self, tags: Sequence[str]) -> None:
-        """Update the candidate tag list used for inline ``#hashtag`` completion."""
+        """Update the candidate tag list used for inline ``#hashtag`` completion.
+
+        Args:
+            tags: Candidate tag names recognized by ``iter_hashtag_spans``.
+        """
         self._model.setStringList(list(tags))
 
     def _active_hashtag_span(self) -> tuple[int, str] | None:
@@ -231,9 +239,8 @@ class AnnotationEditDialog(QDialog):
         display_identity: Display name of the identity (if any).
         annotation_id: Optional stable annotation ID to preserve on delete.
         edit_mode: If True, the dialog is in edit mode (editing existing annotation).
-        available_tags: Optional initial tag suggestions (e.g. from the active video).
-        project: Optional open project whose annotation tags are scanned asynchronously
-            in the background to populate autocomplete suggestions.
+        available_tags: Optional initial tag suggestions (e.g. from the project cache
+            and active video).
 
     Emits:
         annotation_deleted: Emitted when an annotation is deleted, with payload containing
@@ -263,7 +270,6 @@ class AnnotationEditDialog(QDialog):
         annotation_id: str | None = None,
         edit_mode: bool = False,
         available_tags: Sequence[str] | None = None,
-        project: Project | None = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("Edit Annotation" if edit_mode else "Add Annotation")
@@ -273,8 +279,6 @@ class AnnotationEditDialog(QDialog):
         self._initial_tag_value = tag
         self._annotation_id = annotation_id
         self._available_tags: list[str] = []
-        self._tag_gather_thread: GatherTimelineAnnotationTagsThread | None = None
-        self._tag_thread_connected: bool = False
 
         if edit_mode and None in (tag, color, identity_scoped):
             raise ValueError("In edit mode, tag, color, and identity_scoped must be provided.")
@@ -475,11 +479,8 @@ class AnnotationEditDialog(QDialog):
         self._tag_edit.textChanged.connect(self._update_ok_button_state)
         self._update_ok_button_state()
 
-        # Autocomplete seeding (instant local tags + optional async project-wide scan)
+        # Autocomplete seeding (instant cached + local tags)
         self.set_available_tags(available_tags or ())
-        self.finished.connect(self._stop_tag_gather_worker)
-        if project is not None:
-            self._start_tag_gather_worker(project)
 
     def set_available_tags(self, tags: Sequence[str]) -> None:
         """Set candidate tags for Tag and Description ``#hashtag`` autocomplete.
@@ -487,49 +488,13 @@ class AnnotationEditDialog(QDialog):
         Args:
             tags: Candidate tag names; invalid or duplicate entries (case-insensitive)
                 are filtered out. Description ``#hashtag`` suggestions are further
-                restricted to ASCII tags recognized by ``iter_hashtag_spans``.
+                restricted to ASCII tags recognized unchanged by ``iter_hashtag_spans``.
         """
-        merged = _merge_unique_tags(tags)
+        merged = merge_unique_tags(tags)
         self._available_tags = merged
         self._tag_completer_model.setStringList(merged)
         inline_tags = [t for t in merged if _is_inline_hashtag_candidate(t)]
         self._description_edit.set_available_tags(inline_tags)
-
-    def _start_tag_gather_worker(self, project: Project) -> None:
-        """Scan project-wide timeline annotation tags in a background thread."""
-        self._stop_tag_gather_worker()
-        thread = GatherTimelineAnnotationTagsThread(project)
-        thread.tags_ready.connect(self._on_project_tags_ready)
-        self._tag_gather_thread = thread
-        self._tag_thread_connected = True
-        thread.start_tracked()
-
-    def _stop_tag_gather_worker(self) -> None:
-        """Cancel any active background tag scan without destroying a running thread."""
-        thread = self._tag_gather_thread
-        if thread is None:
-            return
-        thread.cancel()
-        if self._tag_thread_connected:
-            with suppress(RuntimeError, TypeError):
-                thread.tags_ready.disconnect(self._on_project_tags_ready)
-            self._tag_thread_connected = False
-        self._tag_gather_thread = None
-
-    def _on_project_tags_ready(self, tags: list[str]) -> None:
-        """Merge background project tags into the tag and description completers."""
-        self.set_available_tags(_merge_unique_tags(self._available_tags, tags))
-        self._stop_tag_gather_worker()
-
-    def done(self, result: int) -> None:
-        """Cancel any active background tag scan before finishing the dialog."""
-        self._stop_tag_gather_worker()
-        super().done(result)
-
-    def closeEvent(self, event: QCloseEvent) -> None:
-        """Cancel any active background tag scan before closing the dialog."""
-        self._stop_tag_gather_worker()
-        super().closeEvent(event)
 
     def get_annotation(self) -> dict:
         """Return the annotation data as a dictionary."""

@@ -715,6 +715,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # drop any queued rescan first so the finished thread does not start one
         self._feature_cache_scan_pending = False
         self._stop_feature_cache_scan()
+        if hasattr(self._central_widget, "stop_background_workers"):
+            self._central_widget.stop_background_workers()
         logger.debug("[MainWindow] closeEvent: shutting down process pool")
         self._process_pool.shutdown(wait=False, cancel_futures=True)
 
