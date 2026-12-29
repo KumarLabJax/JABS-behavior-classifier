@@ -312,7 +312,8 @@ def _extract_identity_features(
             ``TrackLabels.Label.NONE`` are dropped from the output features.
 
     Returns:
-        Tuple ``(per_frame_df, window_df)`` containing only the labeled rows.
+        Tuple ``(per_frame_df, window_df)`` containing only the labeled rows, with
+        columns sorted by feature name.
     """
     cache_format_enum = CacheFormat(cache_format)
     features = fe.IdentityFeatures(
@@ -327,7 +328,13 @@ def _extract_identity_features(
     window_size: int = behavior_settings["window_size"]
     window_features = features.get_window_features(window_size, labels)
     window_features = fe.IdentityFeatures.merge_window_features(window_features)
-    return pd.DataFrame(per_frame), pd.DataFrame(window_features)
+    # Cached features come back sorted by name and freshly computed ones do not. Column
+    # order affects what some classifiers learn from the same data and seed, so sort here
+    # to make the tables the same whether or not the features were cached.
+    return (
+        pd.DataFrame(dict(sorted(per_frame.items()))),
+        pd.DataFrame(dict(sorted(window_features.items()))),
+    )
 
 
 def collect_binary_labeled_features(job: BinaryFeatureLoadJobSpec) -> BinaryFeatureResult:

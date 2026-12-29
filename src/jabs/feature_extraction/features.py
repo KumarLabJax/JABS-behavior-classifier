@@ -35,6 +35,7 @@ from .landmark_features import LandmarkFeatureGroup
 from .per_frame_cache import (
     CacheExpectation,
     CacheStatus,
+    PerFrameCacheResult,
     PoseParams,
     load_cached_per_frame,
     make_cache_reader,
@@ -358,6 +359,10 @@ class IdentityFeatures:
                 FEATURE_VERSION, self.__pose_params, require_social=self._compute_social_features
             ),
         )
+        if result.data is not None and len(result.data.frame_valid) != self._num_frames:
+            result = PerFrameCacheResult(
+                CacheStatus.UNREADABLE, reason="not the pose file's number of frames"
+            )
         if result.data is None:
             logger.info(
                 "Cache miss for identity %d per-frame features (%s); recomputing",
@@ -380,7 +385,6 @@ class IdentityFeatures:
             return False
 
         self._frame_valid = result.data.frame_valid
-        assert len(self._frame_valid) == self._num_frames
         # Store the flat dict directly; skip unflatten here.
         # _per_frame is built lazily by get_per_frame() if the nested format is needed.
         self._per_frame_flat = result.data.features

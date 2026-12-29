@@ -16,7 +16,7 @@ import math
 import re
 import threading
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
@@ -89,8 +89,9 @@ _VideoCacheParams: TypeAlias = tuple[str | None, float | None, int | None, bool]
 _TrackArray: TypeAlias = tuple[npt.NDArray[np.float32], npt.NDArray[np.bool_], list[str]]
 _LoadStatus: TypeAlias = Literal["ok", "missing", "stale"]
 _TrackLoadResult: TypeAlias = tuple[_TrackArray | None, _LoadStatus]
+# bout statistics, valid pose fraction, frame features, and the track's column names
 _BoutExtractTuple: TypeAlias = tuple[
-    npt.NDArray[np.float32], float, npt.NDArray[np.float32] | None
+    npt.NDArray[np.float32], float, npt.NDArray[np.float32] | None, list[str]
 ]
 _TrackItem: TypeAlias = tuple[tuple[str, int], list[int]]
 _POSE_PARAMS_LOCK = threading.Lock()
@@ -377,6 +378,13 @@ def requires_social_columns(project: Project, settings: Mapping[str, Any] | None
     them, a cache without social columns was written with social features turned off
     (``IdentityFeatures`` skips them for one-mouse videos then) and is stale for this
     behavior: aligning it with caches that have them would zero-fill the columns.
+
+    Args:
+        project: Project whose caches are read.
+        settings: The behavior's resolved settings.
+
+    Returns:
+        True if a cache without social columns is stale.
     """
     feature_manager = getattr(project, "feature_manager", None)
     # compared with ``is True`` so duck-typed stand-ins (e.g. mocks) never require it
@@ -624,13 +632,60 @@ def _resolve_video_cache_params_batch(
 
 
 def _to_track_array(data: PerFrameCacheData) -> _TrackArray:
-    """Stack cached per-frame features into a float32 matrix, with 0 for missing values."""
+    """Stack cached per-frame features into a float32 matrix, with 0 for missing values.
+
+    A value beyond float32's range is 0 too. Unlike for classifiers, it is not clipped to the
+    largest float32: BALE's bout statistics overflow on it, and the split thresholds of its
+    ExtraTrees models are drawn across a column's whole range.
+    """
     columns = list(data.features)
     X_track = np.empty((len(data.frame_valid), len(columns)), dtype=np.float32)
     for j, values in enumerate(data.features.values()):
-        X_track[:, j] = values
+        with np.errstate(over="ignore"):
+            X_track[:, j] = values
     np.nan_to_num(X_track, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     return X_track, np.asarray(data.frame_valid) > 0, columns
+
+
+def union_track_columns(column_lists: Iterable[list[str]]) -> list[str]:
+    """Return every column any of the tracks has, in the order first seen.
+
+    Tracks can have different columns, e.g. when only some videos have corners. Using all
+    of them keeps a feature that the first track happens not to have.
+
+    Args:
+        column_lists: Each track's column names.
+
+    Returns:
+        The column names, without duplicates.
+    """
+    return list(dict.fromkeys(c for columns in column_lists for c in columns))
+
+
+def align_track_columns(
+    X_track: npt.NDArray[np.float32], columns: list[str], target_columns: list[str]
+) -> npt.NDArray[np.float32]:
+    """Arrange a track's feature columns to match the given ones.
+
+    Tracks can have different columns, e.g. when only some videos have corners.
+
+    Args:
+        X_track: Feature matrix of shape ``(n_frames, len(columns))``.
+        columns: Names of its columns.
+        target_columns: Names of the columns to return, in order.
+
+    Returns:
+        A matrix of shape ``(n_frames, len(target_columns))``, with 0 for a column the
+        track does not have. It is ``X_track`` itself if the columns already match.
+    """
+    if columns == target_columns:
+        return X_track
+    col_to_idx = {c: i for i, c in enumerate(columns)}
+    aligned = np.zeros((X_track.shape[0], len(target_columns)), dtype=np.float32)
+    for j, c_name in enumerate(target_columns):
+        if c_name in col_to_idx:
+            aligned[:, j] = X_track[:, col_to_idx[c_name]]
+    return aligned
 
 
 def _load_track_per_frame_array_with_status(
@@ -692,8 +747,17 @@ def _load_track_per_frame_array_with_status(
     if not result.data.features:
         return None, "missing"
 
-    track = _to_track_array(result.data)
-    if stamp is not None:
+    try:
+        track = _to_track_array(result.data)
+    except (TypeError, ValueError):
+        logger.warning(
+            "Feature cache in %s has a column that is not numeric; treating it as stale",
+            identity_dir,
+            exc_info=True,
+        )
+        return None, "stale"
+    # not if the files changed while they were read: the track may be from either version
+    if stamp is not None and per_frame_cache_stamp(identity_dir) == stamp:
         _cache_put_track_array(cache_key, track)
     return track, "ok"
 
@@ -928,17 +992,12 @@ def _consume_loaded_track(
     retain_frame_features: bool,
     extracted_by_idx: dict[int, _BoutExtractTuple],
 ) -> list[str]:
-    """Align one loaded track to `base_feature_names` and extract bout quantiles."""
+    """Extract one loaded track's bout quantiles, and add its columns to `base_feature_names`.
+
+    The quantiles keep the track's own columns; `_assemble_bout_feature_matrix` aligns them
+    to every track's columns once all tracks are loaded.
+    """
     X_track, valid_mask, feat_cols = loaded
-    if base_feature_names is None:
-        base_feature_names = feat_cols
-    elif feat_cols != base_feature_names:
-        col_to_idx = {c: i for i, c in enumerate(feat_cols)}
-        aligned = np.zeros((X_track.shape[0], len(base_feature_names)), dtype=np.float32)
-        for j, c_name in enumerate(base_feature_names):
-            if c_name in col_to_idx:
-                aligned[:, j] = X_track[:, col_to_idx[c_name]]
-        X_track = aligned
 
     n_frames_track = X_track.shape[0]
     for r_idx in rec_indices:
@@ -952,8 +1011,9 @@ def _consume_loaded_track(
             vec,
             valid_frac,
             X_slice if retain_frame_features else None,
+            feat_cols,
         )
-    return base_feature_names
+    return union_track_columns([base_feature_names or [], feat_cols])
 
 
 def _assemble_bout_feature_matrix(
@@ -981,7 +1041,15 @@ def _assemble_bout_feature_matrix(
     for r_idx, rec in enumerate(records):
         if r_idx not in extracted_by_idx:
             continue
-        vec, valid_frac, f_slice = extracted_by_idx[r_idx]
+        vec, valid_frac, f_slice, columns = extracted_by_idx[r_idx]
+        if columns != base_feature_names:
+            # bout statistics are one block of columns per stat, then log2 duration and
+            # valid pose fraction
+            stats = vec[:-2].reshape(len(STAT_SUFFIXES), len(columns))
+            stats = align_track_columns(stats, columns, base_feature_names)
+            vec = np.concatenate([stats.ravel(), vec[-2:]])
+            if f_slice is not None:
+                f_slice = align_track_columns(f_slice, columns, base_feature_names)
         rec.bout_id = new_bout_id
         rec.valid_pose_fraction = valid_frac
         valid_records.append(rec)

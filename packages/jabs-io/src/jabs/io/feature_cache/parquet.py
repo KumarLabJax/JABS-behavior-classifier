@@ -129,7 +129,7 @@ class ParquetFeatureCacheWriter(FeatureCacheWriter):
         Creates ``identity_dir`` and any missing parents. Writes
         ``per_frame.parquet`` first, then ``metadata.json`` with an empty
         ``cached_window_sizes`` list so that an incomplete write leaves no
-        sentinel file.
+        sentinel file. Window files of the cache this replaces are deleted.
 
         Column ordering: ``_jabs_frame_valid`` first, then other ``_jabs_*``
         auxiliary columns, then feature columns sorted alphabetically.
@@ -189,6 +189,15 @@ class ParquetFeatureCacheWriter(FeatureCacheWriter):
         initial_metadata = replace(metadata, cached_window_sizes=frozenset())
         _write_metadata_json(identity_dir, initial_metadata)
         logger.debug("Wrote metadata.json for identity %d", metadata.identity)
+
+        # The new metadata lists no window sizes, so nothing would read these again.
+        for window_path in identity_dir.glob(_WINDOW_FILENAME_TEMPLATE.format(size="*")):
+            try:
+                window_path.unlink(missing_ok=True)
+            except OSError as e:
+                # Only leaves an unread file behind, so the cache is still good. Windows
+                # refuses while another process has the file open.
+                logger.warning("Unable to delete the replaced %s: %s", window_path, e)
 
     def write_window(
         self,
@@ -463,9 +472,13 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         return features, frame_valid, feat_cols
 
     def read_per_frame(
-        self, identity_dir: Path, select_columns: ColumnSelector | None = None
+        self,
+        identity_dir: Path,
+        select_columns: ColumnSelector | None = None,
+        *,
+        include_auxiliary: bool = True,
     ) -> PerFrameCacheData:
-        """Read per-frame features and auxiliary arrays from ``per_frame.parquet``.
+        """Read features from ``per_frame.parquet``, and auxiliary arrays if ``include_auxiliary``.
 
         Validates metadata first.
 
@@ -475,30 +488,53 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
         Args:
             identity_dir: Directory for this identity's cache.
             select_columns: Chooses which feature columns to read; None reads
-                them all. The auxiliary arrays are always read.
+                them all.
+            include_auxiliary: Whether to read the auxiliary arrays. ``frame_valid``
+                is read either way.
 
         Raises:
             FeatureVersionException: ``feature_version`` or ``format_version``
                 mismatch.
             PoseHashException: ``pose_hash`` mismatch.
             DistanceScaleException: ``distance_scale_factor`` mismatch.
-            OSError: If ``per_frame.parquet`` is missing or unreadable.
+            OSError: If ``per_frame.parquet`` is missing or unreadable, or its row
+                count is not the metadata's ``num_frames``.
         """
-        self.read_metadata(identity_dir)  # validate before touching data files
+        metadata = self.read_metadata(identity_dir)  # validate before touching data files
         parquet_path = identity_dir / _PER_FRAME_FILENAME
         logger.info("Loading Parquet per-frame feature cache from %s", parquet_path)
 
         try:
-            with pq.ParquetFile(parquet_path) as parquet_file:
-                names = parquet_file.schema_arrow.names
-                feature_names = [n for n in names if not n.startswith(_AUXILIARY_PREFIX)]
-                if select_columns is not None:
-                    feature_names = select_columns(feature_names)
-                auxiliary_names = [n for n in names if n.startswith(_AUXILIARY_PREFIX)]
-                table = parquet_file.read(columns=auxiliary_names + feature_names)
+            parquet_file = pq.ParquetFile(parquet_path)
+            names = parquet_file.schema_arrow.names
         except Exception as exc:
-            raise OSError(f"Unreadable per-frame cache at {parquet_path}") from exc
+            raise OSError(f"Unreadable per-frame cache at {parquet_path}: {exc}") from exc
+        with parquet_file:
+            feature_names = [n for n in names if not n.startswith(_AUXILIARY_PREFIX)]
+            if select_columns is not None:
+                # not in a try block: a bug in the selector is not a damaged cache
+                feature_names = select_columns(feature_names)
+            auxiliary_names = [
+                n
+                for n in names
+                if n == _COL_FRAME_VALID or (include_auxiliary and n.startswith(_AUXILIARY_PREFIX))
+            ]
+            try:
+                table = parquet_file.read(columns=auxiliary_names + feature_names)
+                if table.num_rows != metadata.num_frames:
+                    raise ValueError(f"expected {metadata.num_frames} rows, got {table.num_rows}")
+                data = self._per_frame_data(table, feature_names)
+            except Exception as exc:
+                raise OSError(f"Unreadable per-frame cache at {parquet_path}: {exc}") from exc
 
+        logger.debug(
+            "Loaded %d per-frame feature columns from %s", len(data.features), parquet_path
+        )
+        return data
+
+    @staticmethod
+    def _per_frame_data(table: pa.Table, feature_names: list[str]) -> PerFrameCacheData:
+        """Convert the columns read from ``per_frame.parquet`` to arrays."""
         col_names: set[str] = set(table.schema.names)
 
         frame_valid: npt.NDArray[np.uint8] = (
@@ -545,7 +581,6 @@ class ParquetFeatureCacheReader(FeatureCacheReader):
             name: table.column(name).to_numpy(zero_copy_only=False) for name in feature_names
         }
 
-        logger.debug("Loaded %d per-frame feature columns from %s", len(features), parquet_path)
         return PerFrameCacheData(
             frame_valid=frame_valid,
             features=features,

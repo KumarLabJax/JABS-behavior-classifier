@@ -26,12 +26,14 @@ from jabs.project import (
 from jabs.scripts.n_jobs_option import n_jobs_option, resolve_n_jobs
 
 from .behavior_tables import behavior_tables_command
+from .classifier_info import classifier_info_command
 from .compute_features import compute_features_command
 from .convert_parquet import convert_parquet_command
 from .convert_to_nwb import run_conversion
 from .cross_validation import run_cross_validation
 from .draw_path import draw_path_command
 from .evaluate import evaluate_command
+from .export_classifier import export_classifier_command
 from .export_video import export_video_command
 from .link_nwb_video import link_nwb_video_command
 from .merge_behavior_tables import merge_behavior_tables_command
@@ -85,9 +87,11 @@ def cli(ctx: click.Context, verbose):
 
 cli.add_command(apply_postprocessing_command)
 cli.add_command(behavior_tables_command)
+cli.add_command(classifier_info_command)
 cli.add_command(compute_features_command)
 cli.add_command(draw_path_command)
 cli.add_command(evaluate_command)
+cli.add_command(export_classifier_command)
 cli.add_command(convert_parquet_command)
 cli.add_command(merge_behavior_tables_command)
 cli.add_command(merge_projects_command)
@@ -215,7 +219,12 @@ def export_training(
 )
 @click.pass_context
 def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name: str) -> None:
-    """Rename a behavior in a JABS project."""
+    """Rename a behavior in a JABS project.
+
+    The new name is also written into the behavior's saved classifier. A classifier saved
+    as a pickle by an earlier JABS release is converted to HDF5, which that release can't
+    read.
+    """
     # Args:
     #    ctx: Click context.
     #    directory (Path): Path to the JABS project directory.
@@ -249,6 +258,28 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
     status_text = f"Renaming behavior '{old_name}' to '{new_name}'"
     with console.status(status_text, spinner="dots"):
         jabs_project.rename_behavior(old_name, new_name)
+
+
+def _delete_pruned_file(path: Path, description: str) -> None:
+    """Delete one of a pruned video's files, reporting a failure without stopping.
+
+    ``prune`` removes several files per video - the video, its pose file, an
+    optional parquet file and every derived file - and most of them are optional,
+    so a file that is already gone is not an error. Anything else is reported and
+    the prune carries on: one undeletable file should not leave the rest of a
+    video's files behind.
+
+    Args:
+        path: File to delete.
+        description: What the file is, used in the warning so the user can tell
+            which of a video's files could not be removed.
+    """
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        click.echo(f"Warning: failed to delete {description} {path}: {e}")
 
 
 @cli.command(name="prune")
@@ -297,38 +328,15 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
         # get related files that also need to be cleaned up
         derived_files = project.get_derived_file_paths(video_paths.video_path.name)
 
-        # Remove files, ignore file not found errors
-        try:
-            video_paths.video_path.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            click.echo(f"Warning: failed to delete video or pose file: {e}")
-
-        try:
-            video_paths.pose_path.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            click.echo(f"Warning: failed to delete video or pose file: {e}")
+        _delete_pruned_file(video_paths.video_path, "video file")
+        _delete_pruned_file(video_paths.pose_path, "pose file")
 
         # remove parquet files too, these aren't used by JABS but may be present in
         # envision derived JABS projects
-        parquet_path = video_paths.video_path.with_suffix(".parquet")
-        try:
-            parquet_path.unlink()
-        except FileNotFoundError:
-            pass
-        except Exception as e:
-            click.echo(f"Warning: failed to delete parquet file: {e}")
+        _delete_pruned_file(video_paths.video_path.with_suffix(".parquet"), "parquet file")
 
         for file in derived_files:
-            try:
-                file.unlink()
-            except FileNotFoundError:
-                continue
-            except Exception as e:
-                click.echo(f"Warning: failed to delete derived file {file}: {e}")
+            _delete_pruned_file(file, "derived file")
 
         # remove from the project.json file
         project.settings_manager.remove_video_from_project_file(
@@ -352,7 +360,9 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
     type=int,
     default=0,
     show_default=True,
-    help="Number of cross-validation splits (0 for all splits).",
+    help="Number of cross-validation splits (0 for all splits). A value below the number "
+    "of valid splits holds out a randomly chosen subset of the groups, drawn afresh on "
+    "each run.",
 )
 @click.option(
     "--behavior",

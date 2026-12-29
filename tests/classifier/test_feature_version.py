@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import h5py
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -77,11 +78,11 @@ def test_training_on_project_features_records_the_feature_version() -> None:
 @pytest.mark.parametrize("make", [_trained_binary, _trained_multiclass], ids=["binary", "multi"])
 def test_round_trip_keeps_the_feature_version(tmp_path: Path, make) -> None:
     """Saving and loading (both load paths) keeps the recorded feature version."""
-    path = tmp_path / "classifier.pickle"
+    path = tmp_path / "classifier.h5"
     make().save(path)
     cls = type(make())
 
-    assert cls.from_pickle(path)._feature_version == FEATURE_VERSION
+    assert cls.from_file(path)._feature_version == FEATURE_VERSION
     target = Classifier() if cls is Classifier else MultiClassClassifier(["x"])
     target.load(path)
     assert target._feature_version == FEATURE_VERSION
@@ -98,7 +99,7 @@ def test_classifier_without_a_feature_version_is_refused(tmp_path: Path, make) -
     classifier = make()
     del classifier._feature_version
     path = tmp_path / "old.pickle"
-    classifier.save(path)
+    joblib.dump(classifier, path)
 
     with pytest.raises(ClassifierFeatureVersionError, match="retrain"):
         type(classifier).from_pickle(path)
@@ -109,16 +110,22 @@ def test_classifier_without_a_feature_version_is_refused(tmp_path: Path, make) -
     assert target._classifier is None
 
 
+@pytest.mark.parametrize("pickled", [False, True], ids=["saved", "old-pickle"])
 @pytest.mark.parametrize("make", [_trained_binary, _trained_multiclass], ids=["binary", "multi"])
-def test_classifier_with_another_feature_version_is_refused(tmp_path: Path, make) -> None:
+def test_classifier_with_another_feature_version_is_refused(
+    tmp_path: Path, make, pickled: bool
+) -> None:
     """A classifier trained on other features must be retrained."""
     classifier = make()
     classifier._feature_version = FEATURE_VERSION - 1
-    path = tmp_path / "stale.pickle"
-    classifier.save(path)
+    path = tmp_path / "stale"
+    if pickled:
+        joblib.dump(classifier, path)
+    else:
+        classifier.save(path)
 
     with pytest.raises(ClassifierFeatureVersionError, match="retrain") as raised:
-        type(classifier).from_pickle(path)
+        type(classifier).from_file(path)
     assert str(FEATURE_VERSION - 1) in str(raised.value)
     with pytest.raises(ClassifierFeatureVersionError, match="retrain"):
         _new_instance(type(classifier)).load(path)
@@ -211,7 +218,7 @@ def test_rename_with_a_stale_classifier_succeeds_and_logs(
     project = _multiclass_project(tmp_path)
     stale = _trained_multiclass()
     stale._feature_version = FEATURE_VERSION - 1
-    classifier_path = project.classifier_dir / "_multiclass.pickle"
+    classifier_path = project.classifier_dir / "_multiclass.h5"
     stale.save(classifier_path)
     before = classifier_path.read_bytes()
 
@@ -242,7 +249,7 @@ def test_project_load_classifier_raises_for_a_stale_classifier(tmp_path: Path) -
     project = _multiclass_project(tmp_path)
     stale = _trained_multiclass()
     stale._feature_version = FEATURE_VERSION - 1
-    stale.save(project.classifier_dir / "_multiclass.pickle")
+    stale.save(project.classifier_dir / "_multiclass.h5")
 
     with pytest.raises(ClassifierFeatureVersionError, match="retrain"):
         project.load_classifier(MultiClassClassifier(["Walk", "Run"]))

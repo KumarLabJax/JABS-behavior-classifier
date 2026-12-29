@@ -6,11 +6,15 @@ import os
 from dataclasses import replace
 from pathlib import Path
 
+import h5py
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from jabs.core.enums import CacheFormat
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
+from jabs.feature_extraction import per_frame_cache
 from jabs.feature_extraction.per_frame_cache import (
     CacheExpectation,
     CacheStatus,
@@ -167,6 +171,16 @@ def test_required_social_columns(tmp_path: Path, cache_format: CacheFormat) -> N
     assert load_cached_per_frame(tmp_path / "without", _EXPECTED).status is CacheStatus.OK
 
 
+def test_cache_without_features_is_unreadable(tmp_path: Path, cache_format: CacheFormat) -> None:
+    """JABS never writes a cache without features, so one that has none is damaged."""
+    _write_cache(tmp_path, cache_format, ())
+
+    result = load_cached_per_frame(tmp_path, _EXPECTED)
+
+    assert result.status is CacheStatus.UNREADABLE
+    assert result.data is None
+
+
 def test_missing_cache(tmp_path: Path) -> None:
     """A directory that is absent or empty holds no cache."""
     assert load_cached_per_frame(tmp_path / "none", _EXPECTED).status is CacheStatus.MISSING
@@ -205,6 +219,59 @@ def test_damaged_cache_is_unreadable_and_left_alone(
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
+def test_only_what_is_used_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The auxiliary arrays are never read, nor are the features of a stale cache."""
+    _write_cache(tmp_path, CacheFormat.PARQUET, (_BASE, _SEGMENTATION))
+    path = tmp_path / "per_frame.parquet"
+    table = pq.read_table(path)
+    corners = pa.array(np.zeros(_N_FRAMES))
+    pq.write_table(table.append_column("_jabs_closest_corners", corners), path)
+    read: list[list[str]] = []
+    read_columns = pq.ParquetFile.read
+
+    def spy(self: pq.ParquetFile, columns: list[str]) -> pa.Table:
+        read.append(columns)
+        return read_columns(self, columns=columns)
+
+    monkeypatch.setattr(pq.ParquetFile, "read", spy)
+
+    usable = load_cached_per_frame(tmp_path, _EXPECTED)
+    stale = load_cached_per_frame(tmp_path, replace(_EXPECTED, require_social=True))
+
+    assert usable.status is CacheStatus.OK
+    assert stale.status is CacheStatus.STALE
+    assert read == [["_jabs_frame_valid", _BASE, _SEGMENTATION], ["_jabs_frame_valid"]]
+
+
+@pytest.mark.parametrize("error", [KeyError, ValueError, TypeError])
+def test_selection_bug_is_not_reported_as_a_damaged_cache(
+    tmp_path: Path,
+    cache_format: CacheFormat,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception],
+) -> None:
+    """A bug while choosing columns surfaces as itself, or a good cache would be deleted."""
+    _write_cache(tmp_path, cache_format)
+
+    def broken(_column: str) -> str:
+        raise error("selection bug")
+
+    monkeypatch.setattr(per_frame_cache, "module_of", broken)
+
+    with pytest.raises(error, match="selection bug"):
+        load_cached_per_frame(tmp_path, _EXPECTED)
+
+
+@pytest.mark.parametrize("missing", ["version", "num_frames", "frame_valid", "features/per_frame"])
+def test_hdf5_cache_missing_a_part_is_unreadable(tmp_path: Path, missing: str) -> None:
+    """An HDF5 cache without an attribute or dataset every cache has is damaged."""
+    _write_cache(tmp_path, CacheFormat.HDF5)
+    with h5py.File(tmp_path / "features.h5", "r+") as f:
+        del (f.attrs if missing in f.attrs else f)[missing]
+
+    assert load_cached_per_frame(tmp_path, _EXPECTED).status is CacheStatus.UNREADABLE
+
+
 def test_stamp_changes_with_every_file_a_load_reads(
     tmp_path: Path, cache_format: CacheFormat
 ) -> None:
@@ -219,3 +286,21 @@ def test_stamp_changes_with_every_file_a_load_reads(
         mtime = path.stat().st_mtime_ns + 1_000_000_000
         os.utime(path, ns=(mtime, mtime))
         assert per_frame_cache_stamp(tmp_path) != previous
+
+
+def test_stamp_changes_when_a_rewritten_file_keeps_its_mtime(
+    tmp_path: Path, cache_format: CacheFormat
+) -> None:
+    """A rewrite within the file system's time resolution is noticed by its new size.
+
+    The file is rewritten in place, as JABS's cache writers do.
+    """
+    _write_cache(tmp_path, cache_format)
+    stamp = per_frame_cache_stamp(tmp_path)
+    path = per_frame_files(tmp_path, cache_format)[-1]
+    before = path.stat()
+    path.write_bytes(path.read_bytes() + b"more")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert per_frame_cache_stamp(tmp_path) != stamp

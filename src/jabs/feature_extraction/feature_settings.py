@@ -13,12 +13,15 @@ segmentation, so turning segmentation off keeps it.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 from .landmark_features import LandmarkFeatureGroup
 from .segmentation_features import SegmentationFeatureGroup
 from .social_features import SocialFeatureGroup
+
+logger = logging.getLogger(__name__)
 
 SOCIAL_MODULES: frozenset[str] = frozenset(SocialFeatureGroup.module_names())
 
@@ -35,7 +38,14 @@ _MODULES_BY_SETTING: dict[str, Mapping[str, Collection[str]]] = {
 
 
 def module_of(column: str) -> str:
-    """Return the feature module a flat ``"<module> <feature>"`` column belongs to."""
+    """Return the feature module a flat feature column belongs to.
+
+    Args:
+        column: Column name, ``"<module> <feature>"``.
+
+    Returns:
+        The module's name.
+    """
     return column.split(" ", 1)[0]
 
 
@@ -62,10 +72,24 @@ def disabled_modules(settings: Mapping[str, Any] | None) -> frozenset[str]:
 
 
 def social_enabled(settings: Mapping[str, Any] | None) -> bool:
-    """Return whether behavior settings ask for social features."""
+    """Return whether behavior settings ask for social features.
+
+    Args:
+        settings: Behavior settings, as for :func:`disabled_modules`.
+
+    Returns:
+        True unless the settings turn social features off.
+    """
     return SOCIAL_MODULES.isdisjoint(disabled_modules(settings))
 
 
 def has_social_columns(columns: Iterable[str]) -> bool:
-    """Return whether any flat feature column belongs to a social module."""
+    """Return whether any flat feature column belongs to a social module.
+
+    Args:
+        columns: Column names, as for :func:`module_of`.
+
+    Returns:
+        True if at least one column is a social feature.
+    """
     return any(module_of(column) in SOCIAL_MODULES for column in columns)

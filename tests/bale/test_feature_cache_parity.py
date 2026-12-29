@@ -8,6 +8,7 @@ never saw.
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -15,6 +16,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 import jabs.bale.bout_extractor as be
@@ -197,6 +200,7 @@ def _delete(identity_dir: Path, cache_format: CacheFormat) -> None:
         ({"distance_scale_factor": 0.5}, None, "stale"),
         ({"converter_revision": 9999}, None, "stale"),
         ({"with_social": False}, None, "stale"),
+        ({"num_frames": 1}, None, "stale"),
         ({}, _damage, "stale"),
         ({}, _delete, "missing"),
     ],
@@ -207,6 +211,7 @@ def _delete(identity_dir: Path, cache_format: CacheFormat) -> None:
         "distance_scale",
         "converter_revision",
         "no_social_columns",
+        "row_count",
         "damaged",
         "deleted",
     ],
@@ -237,3 +242,53 @@ def test_same_verdict(
 
     assert status == bale_status
     assert bool(recomputed) is (bale_status != "ok")
+
+
+def test_cache_of_another_length_is_recomputed(
+    tmp_path: Path, pose: Pose, cache_format: CacheFormat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache that is consistent but has too few frames for the pose is not used."""
+    _write_cache(tmp_path, pose, cache_format)
+    monkeypatch.setattr(type(pose), "num_frames", pose.num_frames + 1)
+    recomputed: list[bool] = []
+    monkeypatch.setattr(
+        IdentityFeatures,
+        "_IdentityFeatures__initialize_from_pose_estimation",
+        lambda _self, _pose: recomputed.append(True),
+    )
+
+    IdentityFeatures(_VIDEO, 0, tmp_path, pose)
+
+    assert recomputed == [True]
+
+
+def test_bale_reports_a_column_that_is_not_numeric_as_stale(tmp_path: Path, pose: Pose) -> None:
+    """A column BALE can't put in its matrix makes the cache unusable, not BALE crash."""
+    identity_dir = _write_cache(tmp_path, pose, CacheFormat.PARQUET)
+    path = per_frame_files(identity_dir, CacheFormat.PARQUET)[-1]
+    table = pq.read_table(path)
+    text = pa.array(["x"] * table.num_rows)
+    pq.write_table(table.append_column("angles text", text), path)
+
+    assert _load_with_bale(tmp_path, pose, {}) == (None, "stale")
+
+
+def test_bale_does_not_keep_a_track_that_changed_while_loading(
+    tmp_path: Path, pose: Pose, cache_format: CacheFormat, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache rewritten during a load isn't kept in memory under the old files' stamp."""
+    identity_dir = _write_cache(tmp_path, pose, cache_format)
+    load = be.load_cached_per_frame
+
+    def load_then_rewrite(*args: Any, **kwargs: Any) -> Any:
+        result = load(*args, **kwargs)
+        path = per_frame_files(identity_dir, cache_format)[-1]
+        os.utime(path, ns=(0, path.stat().st_mtime_ns + 1_000_000_000))
+        return result
+
+    monkeypatch.setattr(be, "load_cached_per_frame", load_then_rewrite)
+
+    _, status = _load_with_bale(tmp_path, pose, {})
+
+    assert status == "ok"
+    assert not be._TRACK_ARRAY_CACHE

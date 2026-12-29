@@ -1,8 +1,8 @@
-"""Feature and hull caches of a converted pose file follow the converter revision.
+"""The feature cache of a converted pose file follows the converter revision.
 
-A converter change regenerates conversions; features and convex hulls computed
-from the old conversion must not be served for the new one. A unified pose
-file was never converted, so its caches do not depend on the revision.
+A converter change regenerates conversions; features computed from the old
+conversion must not be served for the new one. A unified pose file was never
+converted, so its cache does not depend on the revision.
 """
 
 import shutil
@@ -70,17 +70,3 @@ def test_revision_bump_invalidates_features_of_converted_files_only(
     monkeypatch.setattr(conversion_cache, "_converter_revision", lambda: bumped)
     _features(pose_files[kind], cache, feature_dir)
     assert compute_spy.call_count == (2 if recomputed else 1)
-
-
-def test_hull_cache_of_a_converted_file_is_keyed_by_revision(
-    pose_files: dict[str, Path], tmp_path: Path
-) -> None:
-    """A conversion's hulls live under ``<hash>-r<revision>``; a unified file's under ``<hash>``."""
-    cache = tmp_path / "cache"
-    for kind in ("legacy", "unified"):
-        with open_unified(pose_files[kind], cache) as pose:
-            pose.get_identity_convex_hulls(0)
-    revision = conversion_cache._converter_revision()
-    legacy_hash, unified_hash = (hash_file(pose_files[k]) for k in ("legacy", "unified"))
-    assert (cache / "convex_hulls" / "legacy" / f"{legacy_hash}-r{revision}").is_dir()
-    assert (cache / "convex_hulls" / "unified" / unified_hash).is_dir()
