@@ -32,10 +32,14 @@ def qapp():
 
 def _widget() -> SimpleNamespace:
     """Stand-in exposing what _label_button_common() touches."""
+    project = SimpleNamespace(save_annotations=MagicMock())
+    labels = object()
+    pose_est = object()
     return SimpleNamespace(
-        _project=SimpleNamespace(save_annotations=MagicMock()),
-        _labels=object(),
-        _pose_est=object(),
+        _project=project,
+        _labels=labels,
+        _pose_est=pose_est,
+        _save_annotations_safely=lambda: project.save_annotations(labels, pose_est),
         _controls=SimpleNamespace(disable_label_buttons=MagicMock()),
         _jabs_timeline=SimpleNamespace(clear_selection=MagicMock()),
         _update_label_counts=MagicMock(),
