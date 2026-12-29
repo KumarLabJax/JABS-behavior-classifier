@@ -700,6 +700,7 @@ def test_run_conversion_forwards_segmentation(monkeypatch, tmp_path):
     assert to_pose_data.call_args.kwargs["segmentation"] is False
 
 
+@pytest.mark.usefixtures("_nwb_installed")
 @pytest.mark.parametrize(
     ("flag", "expected"),
     [([], True), (["--segmentation"], True), (["--no-segmentation"], False)],
