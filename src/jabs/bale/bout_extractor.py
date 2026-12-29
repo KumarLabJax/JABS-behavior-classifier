@@ -18,7 +18,7 @@ import threading
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import h5py
 import numpy as np
@@ -48,12 +48,13 @@ from jabs.feature_extraction.per_frame_cache import (
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
-from jabs.project.project import MULTICLASS_CLASSIFIER_FILENAME
+from jabs.project.project import (
+    LEGACY_CLASSIFIER_SUFFIX,
+    MULTICLASS_CLASSIFIER_FILENAME,
+    Project,
+)
 
 from .models import BoutFeatureMatrix, BoutRecord
-
-if TYPE_CHECKING:
-    from jabs.project import Project
 
 logger = logging.getLogger(__name__)
 
@@ -295,33 +296,45 @@ def _saved_multiclass_settings(project: Project) -> dict[str, Any] | None:
     if not isinstance(classifier_dir, str | Path):
         return None
     path = Path(classifier_dir) / MULTICLASS_CLASSIFIER_FILENAME
-    try:
-        stat = path.stat()
-    except OSError:
-        return None
-    settings = _load_classifier_settings(path, stat.st_mtime_ns, stat.st_size)
+    legacy_path = path.with_suffix(LEGACY_CLASSIFIER_SUFFIX)
+    settings = _load_classifier_settings(path, (_file_version(path), _file_version(legacy_path)))
     # a copy, so that callers can't change the cached settings
     return copy.deepcopy(settings) if settings else None
 
 
+def _file_version(path: Path) -> tuple[int, int] | None:
+    """Return a file's modification time and size, or None if there is no such file."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
 @functools.lru_cache(maxsize=4)
-def _load_classifier_settings(path: Path, mtime_ns: int, size: int) -> dict[str, Any] | None:
-    """Load a saved multi-class classifier's settings, cached per version of the file.
+def _load_classifier_settings(
+    path: Path, versions: tuple[tuple[int, int] | None, ...]
+) -> dict[str, Any] | None:
+    """Load a saved multi-class classifier's settings, cached per version of its files.
+
+    The project picks the file, so this is the classifier the app uses, also when an
+    earlier release left a pickle of it.
 
     Args:
-        path: The classifier file.
-        mtime_ns: Its modification time, so a rewritten file is loaded again.
-        size: Its size, for the same reason.
+        path: The path classifiers are saved to.
+        versions: The modification time and size of the file there and of an earlier
+            release's pickle, so that a rewritten file is loaded again.
 
     Returns:
-        The settings, or None if the classifier can't be loaded (the app doesn't use it
-        then either).
+        The settings, or None if there is no classifier or it can't be loaded (the app
+        doesn't use it then either).
     """
     try:
-        return MultiClassClassifier.from_pickle(path).project_settings
+        loaded = Project._load_saved_classifier(path, MultiClassClassifier.from_file)
     except Exception as e:
         logger.warning("Using the project defaults; unable to load %s: %s", path, e)
         return None
+    return loaded[1].project_settings if loaded is not None else None
 
 
 def resolve_behavior_settings(project: Project, behavior: str | None) -> dict[str, Any]:

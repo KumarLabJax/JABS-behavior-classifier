@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import h5py
+import joblib
 import matplotlib
 import numpy as np
 import pandas as pd
@@ -5353,7 +5354,28 @@ def test_settings_are_the_ones_features_are_computed_with(
     assert settings == (defaults if from_defaults else behavior)
 
 
-def test_multiclass_settings_are_the_saved_classifiers(tmp_path: Path) -> None:
+def _multiclass_classifier(settings: dict[str, Any]) -> MultiClassClassifier:
+    """Return a classifier trained on a few made-up frames with the given settings."""
+    classifier = MultiClassClassifier(["Walk", "Run"])
+    values = np.repeat([0, 1], 10)
+    features = pd.DataFrame({"a": values.astype(float), "b": 0.0})
+    label = TrackLabels.Label
+    classifier.train(
+        {
+            "per_frame": features[["a"]],
+            "window": features[["b"]],
+            "labels_by_behavior": {
+                name: np.where(values == i, label.BEHAVIOR.value, label.NONE.value)
+                for i, name in enumerate(["Walk", "Run"])
+            },
+            "settings": settings,
+        }
+    )
+    return classifier
+
+
+@pytest.mark.parametrize("pickled", [False, True], ids=["saved", "old-pickle"])
+def test_multiclass_settings_are_the_saved_classifiers(tmp_path: Path, pickled: bool) -> None:
     """Multi-class features are computed with the saved classifier's settings if it has any.
 
     The project defaults can change after training, e.g. when a pixel-only video is added.
@@ -5378,13 +5400,15 @@ def test_multiclass_settings_are_the_saved_classifiers(tmp_path: Path) -> None:
         project_paths=SimpleNamespace(classifier_dir=tmp_path),
         get_project_defaults=lambda: defaults,
     )
-    path = tmp_path / "_multiclass.pickle"
     assert be.resolve_behavior_settings(project, "Walk") == defaults
 
-    classifier = MultiClassClassifier(["Walk", "Run"])
-    classifier._feature_version = FEATURE_VERSION
-    classifier._project_settings = dict(trained_with)
-    classifier.save(path)
+    classifier = _multiclass_classifier(trained_with)
+    if pickled:
+        path = tmp_path / "_multiclass.pickle"
+        joblib.dump(classifier, path)
+    else:
+        path = tmp_path / "_multiclass.h5"
+        classifier.save(path)
     settings = be.resolve_behavior_settings(project, "Walk")
     assert settings == trained_with
     settings["static_objects"]["corners"] = False
