@@ -9236,6 +9236,11 @@ def test_closest_bouts_labeled_ref_filter_parity(
     none_idx = next(i for i, r in enumerate(recs) if r.class_name == "None")
     recs_with_none = list(recs)
     recs_with_none[none_idx] = dc_replace(recs[none_idx], behavior="None")
+    disk_none_ref = dc_replace(
+        recs[none_idx],
+        behavior=recs[labeled_idxs[0]].behavior,
+        class_name="None",
+    )
     orig_report = dlg._report
     try:
         dlg._report = dc_replace(
@@ -9249,6 +9254,7 @@ def test_closest_bouts_labeled_ref_filter_parity(
         dlg.behavior_combo.blockSignals(False)
         assert dlg._is_closest_labeled_ref(recs_with_none[other_beh_idx]) is False
         assert dlg._is_closest_labeled_ref(recs_with_none[none_idx]) is False
+        assert dlg._is_closest_labeled_ref(disk_none_ref) is False
 
         dlg._report = dc_replace(
             orig_report,
@@ -9258,6 +9264,7 @@ def test_closest_bouts_labeled_ref_filter_parity(
         )
         assert dlg._is_closest_labeled_ref(recs_with_none[other_beh_idx]) is True
         assert dlg._is_closest_labeled_ref(recs_with_none[none_idx]) is True
+        assert dlg._is_closest_labeled_ref(disk_none_ref) is True
 
         dlg._report = dc_replace(
             orig_report,
@@ -9563,6 +9570,69 @@ def test_closest_bouts_unselected_seen_toggle_and_undo(
     dlg._reviewed_bout_ids.discard(recs[row_a_idx].bout_id)
     dlg._reviewed_bout_ids.discard(recs[row_b_idx].bout_id)
 
+    # Marking an off-table clean neighbor Seen on To Do keeps it out of To Do and matches badge
+    recs_mut = list(dlg._report.feature_matrix.records)
+    recs_mut[row_b_idx] = dc_replace(recs_mut[row_b_idx], is_label_halo=False)
+    dlg._report = dc_replace(
+        dlg._report,
+        feature_matrix=dc_replace(dlg._report.feature_matrix, records=recs_mut),
+    )
+    recs = dlg._report.feature_matrix.records
+    dlg._report.diagnostics.confusion_scores[row_a_idx] = 0.80
+    dlg._report.diagnostics.confusion_scores[row_b_idx] = 0.0
+    dlg._reviewed_bout_ids.discard(recs[row_a_idx].bout_id)
+    dlg._reviewed_bout_ids.discard(recs[row_b_idx].bout_id)
+    dlg._pinned_needs_review_bout_ids.clear()
+    dlg._set_queue_filter("needs_review")
+    dlg._selected_bout_idx = row_a_idx
+    QtWidgets.QApplication.processEvents()
+    assert dlg._find_table_row_for_bout(row_b_idx) is None
+    todo_rows_before = dlg.table.rowCount()
+    dlg._toggle_bout_examined(row_b_idx)
+    QtWidgets.QApplication.processEvents()
+    assert recs[row_b_idx].bout_id in dlg._reviewed_bout_ids
+    assert recs[row_b_idx].bout_id not in dlg._pinned_needs_review_bout_ids
+    assert dlg._find_table_row_for_bout(row_b_idx) is None
+    assert dlg.table.rowCount() == todo_rows_before
+    dlg._reviewed_bout_ids.discard(recs[row_b_idx].bout_id)
+
+    # Same guard in Predictions mode for an off-table Label Edge halo neighbor on To Do
+    dlg.mode_predict_btn.setChecked(True)
+    dlg._on_mode_pill_clicked(1)
+    QtWidgets.QApplication.processEvents()
+    pred_idx = h.pred_idx
+    recs_mut = list(dlg._report.feature_matrix.records)
+    recs_mut[pred_idx] = dc_replace(recs_mut[pred_idx], is_label_halo=True)
+    dlg._report = dc_replace(
+        dlg._report,
+        feature_matrix=dc_replace(dlg._report.feature_matrix, records=recs_mut),
+    )
+    recs = dlg._report.feature_matrix.records
+    dlg._report.diagnostics.confusion_scores[pred_idx] = 0.85
+    dlg._reviewed_bout_ids.discard(recs[pred_idx].bout_id)
+    dlg._pinned_needs_review_bout_ids.clear()
+    dlg._set_queue_filter("needs_review")
+    QtWidgets.QApplication.processEvents()
+    assert dlg._find_table_row_for_bout(pred_idx) is None
+    pred_todo_rows_before = dlg.table.rowCount()
+    dlg._toggle_bout_examined(pred_idx)
+    QtWidgets.QApplication.processEvents()
+    assert recs[pred_idx].bout_id in dlg._reviewed_bout_ids
+    assert recs[pred_idx].bout_id not in dlg._pinned_needs_review_bout_ids
+    assert dlg._find_table_row_for_bout(pred_idx) is None
+    assert dlg.table.rowCount() == pred_todo_rows_before
+    dlg._reviewed_bout_ids.discard(recs[pred_idx].bout_id)
+    recs_mut = list(dlg._report.feature_matrix.records)
+    recs_mut[pred_idx] = dc_replace(recs_mut[pred_idx], is_label_halo=False)
+    dlg._report = dc_replace(
+        dlg._report,
+        feature_matrix=dc_replace(dlg._report.feature_matrix, records=recs_mut),
+    )
+    recs = dlg._report.feature_matrix.records
+    dlg.mode_audit_btn.setChecked(True)
+    dlg._on_mode_pill_clicked(0)
+    QtWidgets.QApplication.processEvents()
+
     # Filtered-out unselected neighbor C: no jump back to A, no auto-advance, A unseen
     dlg._queue_filter = "all"
     dlg.table.setRowCount(0)
@@ -9575,6 +9645,116 @@ def test_closest_bouts_unselected_seen_toggle_and_undo(
     assert recs[row_a_idx].bout_id not in dlg._reviewed_bout_ids
     assert cw.seek_to_bout.call_count == 0
     assert dlg._auto_advance_timer.isActive() is False
+
+
+def test_closest_ref_context_menu_select_similar_keeps_all_k_eligible_predictions(
+    closest_bouts_parity_harness: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify selecting nearest predictions from an ineligible labeled reference selects full k."""
+    h = closest_bouts_parity_harness
+    dlg = h.dlg
+    dlg.mode_predict_btn.setChecked(True)
+    dlg._on_mode_pill_clicked(1)
+    QtWidgets.QApplication.processEvents()
+
+    fm = dlg._report.feature_matrix
+    diag = dlg._report.diagnostics
+    emb = dlg._report.embedding
+    recs = list(fm.records)
+    ref_idx = h.labeled_idxs[1]
+    base_pred = recs[h.pred_idx]
+    orig_len = len(recs)
+    max_id = max(r.bout_id for r in recs)
+    n_extra = 16
+    extra_recs = [
+        dc_replace(
+            base_pred,
+            bout_id=max_id + 1 + i,
+            start_frame=1000 + i * 20,
+            end_frame=1010 + i * 20,
+            origin_source="predicted",
+            source="predicted",
+        )
+        for i in range(n_extra)
+    ]
+    all_recs = recs + extra_recs
+    all_pred_idxs = [h.pred_idx, *range(orig_len, orig_len + n_extra)]
+    n_tot = len(all_recs)
+    rng = np.random.default_rng(7)
+    feat_x = rng.normal(size=(n_tot, max(1, fm.X_bout.shape[1]))).astype(np.float32)
+
+    def _pad_arr(arr: np.ndarray) -> np.ndarray:
+        return np.concatenate([arr, np.repeat(arr[h.pred_idx : h.pred_idx + 1], n_extra, axis=0)])
+
+    def _pad_list(items: list[object]) -> list[object]:
+        if not items:
+            return []
+        return [*items, *([items[h.pred_idx]] * n_extra)]
+
+    new_diag = dc_replace(
+        diag,
+        confusion_scores=_pad_arr(diag.confusion_scores),
+        oof_mean_probs=_pad_arr(diag.oof_mean_probs),
+        knn_disagreement=_pad_arr(diag.knn_disagreement),
+        ood_scores=_pad_arr(diag.ood_scores),
+        transition_scores=_pad_arr(diag.transition_scores),
+        suggested_trim_bounds=_pad_list(diag.suggested_trim_bounds),
+        suggested_split_frame=_pad_list(diag.suggested_split_frame),
+        outlier_scores=_pad_arr(diag.outlier_scores),
+        outlier_votes=_pad_arr(diag.outlier_votes),
+        lof_scores=_pad_arr(diag.lof_scores),
+        isoforest_scores=_pad_arr(diag.isoforest_scores),
+        oof_top_class=_pad_list(diag.oof_top_class),
+        knn_majority_class=_pad_list(diag.knn_majority_class),
+        rf_proximity_matrix=None,
+    )
+    new_emb = dc_replace(
+        emb,
+        coords_pca_2d=_pad_arr(emb.coords_pca_2d),
+        coords_tsne_2d=None,
+        coords_mds_2d=None,
+        cluster_labels=_pad_arr(emb.cluster_labels),
+        top_z_diffs_per_bout=_pad_list(emb.top_z_diffs_per_bout),
+    )
+    dlg._report = dc_replace(
+        dlg._report,
+        feature_matrix=dc_replace(fm, records=all_recs, X_bout=feat_x),
+        diagnostics=new_diag,
+        embedding=new_emb,
+    )
+    dlg._repr_matrix_cache = None
+    orig_elig = dlg._mode_eligible_indices
+    orig_is_ref = dlg._is_closest_labeled_ref
+    monkeypatch.setattr(dlg, "_mode_eligible_indices", lambda: all_pred_idxs)
+    monkeypatch.setattr(
+        dlg, "_is_closest_labeled_ref", lambda r: r.bout_id == recs[ref_idx].bout_id
+    )
+    try:
+        h.captured_actions.clear()
+        dlg._show_closest_ref_context_menu(QtCore.QPoint(10, 10), ref_idx)
+        assert h.captured_actions
+        sim_key = f"Select 15 Nearest Similar Predictions to #{recs[ref_idx].bout_id}"
+        assert sim_key in h.captured_actions[-1]
+        h.captured_actions[-1][sim_key].trigger()
+        QtWidgets.QApplication.processEvents()
+        assert len(dlg._lasso_selected_indices) == 15
+        assert ref_idx not in dlg._lasso_selected_indices
+        assert dlg._custom_selection_label == f"15 Similar to #{recs[ref_idx].bout_id}"
+        # Edge case k=1 still selects 1 eligible prediction (never 0)
+        dlg._select_nearest_similar_bouts(1, ref_idx)
+        assert len(dlg._lasso_selected_indices) == 1
+        assert ref_idx not in dlg._lasso_selected_indices
+        assert dlg._custom_selection_label == f"1 Similar to #{recs[ref_idx].bout_id}"
+        # Edge case len(eligible) < k selects all 3 eligible predictions with matching label
+        monkeypatch.setattr(dlg, "_mode_eligible_indices", lambda: all_pred_idxs[:3])
+        dlg._select_nearest_similar_bouts(15, ref_idx)
+        assert len(dlg._lasso_selected_indices) == 3
+        assert ref_idx not in dlg._lasso_selected_indices
+        assert dlg._custom_selection_label == f"3 Similar to #{recs[ref_idx].bout_id}"
+    finally:
+        monkeypatch.setattr(dlg, "_mode_eligible_indices", orig_elig)
+        monkeypatch.setattr(dlg, "_is_closest_labeled_ref", orig_is_ref)
 
 
 def test_closest_bouts_same_track_preview_snap_back(

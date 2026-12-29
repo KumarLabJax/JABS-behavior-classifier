@@ -8193,6 +8193,8 @@ class BaleDialog(QtWidgets.QDialog):
         if not eligible:
             return
 
+        eligible_set = set(eligible)
+        anchor_eligible = anchor in eligible_set
         space = self._effective_space()
         rf_prox = self._report.diagnostics.rf_proximity_matrix if space == "rf_proximity" else None
         X_repr = self._get_active_repr_matrix() if rf_prox is None else None
@@ -8202,10 +8204,10 @@ class BaleDialog(QtWidgets.QDialog):
             X_repr=X_repr,
             rf_prox=rf_prox,
             limit=max(1, int(k)),
-            include_anchor=True,
+            include_anchor=anchor_eligible,
         )
         chosen = [m.bout_idx for m in matches]
-        if anchor not in chosen:
+        if anchor_eligible and anchor not in chosen:
             chosen.insert(0, anchor)
             chosen = chosen[: max(1, int(k))]
         rec_anchor = records[anchor]
@@ -8231,7 +8233,7 @@ class BaleDialog(QtWidgets.QDialog):
             return self._report.behavior == single_beh and orig_beh == single_beh
         if not self._report.include_all_multiclass and self._report.behavior != single_beh:
             return False
-        return rec.behavior in (single_beh, MULTICLASS_NONE_BEHAVIOR)
+        return rec.behavior == single_beh or rec.class_name == MULTICLASS_NONE_BEHAVIOR
 
     def _compute_closest_bouts(
         self,
@@ -9917,9 +9919,13 @@ class BaleDialog(QtWidgets.QDialog):
             self._examined_store.unmark(rec)
             status_txt = "↺ Unmarked Seen"
         else:
+            was_in_active_queue = (
+                self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)
+            ) or (self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx))
             self._reviewed_bout_ids.add(rec.bout_id)
             self._examined_only_bout_ids.add(rec.bout_id)
-            self._pinned_needs_review_bout_ids.add(rec.bout_id)
+            if was_in_active_queue:
+                self._pinned_needs_review_bout_ids.add(rec.bout_id)
             note = "✓ Seen (saved)"
             self._saved_notes_by_bout[rec.bout_id] = note
             self._examined_store.mark(rec, action="examined", note=note)
