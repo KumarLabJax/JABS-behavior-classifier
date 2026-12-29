@@ -84,12 +84,14 @@ uv run jabs-cli update-pose                # Move a project to an updated pose s
 uv run jabs-cli update-labels              # Replace labels with ones remapped from another project
 uv run jabs-cli convert-from-sleap         # Convert SLEAP tracking (.slp) to a JABS pose file
 uv run jabs-cli convert-parquet            # Convert a parquet pose file to JABS HDF5 pose
-uv run jabs-cli convert-to-nwb             # Convert a JABS pose file to NWB
 uv run jabs-cli link-nwb-video             # Link NWB pose files to their source videos
 uv run jabs-cli export-video               # Copy a video with the pose overlay drawn on every frame
 uv run jabs-cli draw-path                  # Path or occupancy heat map over a video's first frame
 uv run jabs-cli sample-frames              # Sample frames filtered by a behavior label
 uv run jabs-cli sample-pose-intervals      # Sample contiguous intervals from pose + video files
+
+# jabs-pose-file subcommands (from jabs-io; `uv run jabs-pose-file --help` lists them all)
+uv run jabs-pose-file convert-to-nwb       # Convert a JABS pose file to NWB
 ```
 
 ### Optional dependencies and the test environment

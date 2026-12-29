@@ -16,7 +16,8 @@ platform. These features are grouped into *extras* that you can choose to instal
 Without an extra, JABS still runs: the features that need it are unavailable. For
 example, classifier types whose packages are not installed are left out of the
 classifier choices, and `jabs-pose-file convert-to-nwb` stops with an error saying the NWB
-packages are not installed.
+packages are not installed. That error suggests `pip install 'jabs-io[nwb]'`, which is for
+using `jabs-io` without JABS. With JABS installed, add the `nwb` extra to JABS as shown below.
 
 ## Installing Extras
 

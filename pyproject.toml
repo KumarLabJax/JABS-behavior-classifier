@@ -127,6 +127,9 @@ jabs = "jabs.scripts.gui_entrypoint:main"
 "jabs-features" = "jabs.scripts.generate_features:main"
 "jabs-cli" = "jabs.scripts.cli:main"
 "jabs-viewer" = "jabs.scripts.viewer_entrypoint:main"
+# jabs-io declares this one too. pipx and `uv tool install` put only the installed package's
+# own scripts on the PATH, not its dependencies', so JABS declares it for those installs.
+"jabs-pose-file" = "jabs.io.internal.pose_file.cli:main"
 
 [tool.uv.workspace]
 members = ["packages/*"]

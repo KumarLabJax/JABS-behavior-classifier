@@ -392,7 +392,8 @@ class Pose:
 
         video = manifest["video"]
         self._fps: int | float = DEFAULT_FPS
-        if video.get("fps") is None:
+        self._records_fps = video.get("fps") is not None
+        if not self._records_fps:
             logger.info("%s records no fps; using %d", self._path.name, DEFAULT_FPS)
         else:
             fps = float(video["fps"])
@@ -538,6 +539,11 @@ class Pose:
     def fps(self) -> int | float:
         """The manifest's ``video.fps``, 30 when absent; an int when whole."""
         return self._fps
+
+    @property
+    def records_fps(self) -> bool:
+        """False when the file records no frame rate, so :attr:`fps` is the default."""
+        return self._records_fps
 
     @property
     def pose_file(self) -> Path:

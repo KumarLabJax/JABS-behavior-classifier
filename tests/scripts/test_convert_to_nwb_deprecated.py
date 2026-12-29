@@ -7,6 +7,7 @@ from unittest import mock
 import pytest
 from click.testing import CliRunner
 
+from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.scripts.cli.cli import cli
 
 _FORWARD = "jabs.scripts.cli.cli.pose_file_main"
@@ -23,7 +24,8 @@ def pose_path(tmp_path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def _nwb_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let the command run whether or not the nwb extra is installed."""
-    monkeypatch.setattr("jabs.scripts.cli.cli.require_nwb_support", lambda: None)
+    for module in ("jabs.scripts.cli.cli", "jabs.io.internal.pose_file.cli"):
+        monkeypatch.setattr(f"{module}.require_nwb_support", lambda **_kwargs: None)
 
 
 def test_logs_a_deprecation_warning(
@@ -95,6 +97,32 @@ def test_forwards_every_option(
             "out.nwb",
         ]
     )
+
+
+@pytest.mark.parametrize("flags", [[], ["--multisubject"]], ids=["default", "multisubject"])
+def test_missing_extra_gets_the_jabs_advice(
+    monkeypatch: pytest.MonkeyPatch, pose_path: Path, flags: list[str]
+) -> None:
+    """A missing NWB package, ndx-multisubjects included, is answered with JABS's extra."""
+    forward = mock.Mock(return_value=0)
+    monkeypatch.setattr(_FORWARD, forward)
+    require = mock.Mock(side_effect=MissingOptionalDependencyError("missing", extra="nwb"))
+    monkeypatch.setattr("jabs.scripts.cli.cli.require_nwb_support", require)
+
+    result = CliRunner().invoke(cli, ["convert-to-nwb", str(pose_path), "out.nwb", *flags])
+
+    assert result.exit_code == 1
+    assert "jabs-behavior-classifier[nwb]" in result.output
+    require.assert_called_once_with(multisubject=bool(flags))
+    forward.assert_not_called()
+
+
+def test_help_example_keeps_its_line_break() -> None:
+    """The example in --help is the two-line command, continuation included."""
+    result = CliRunner().invoke(cli, ["convert-to-nwb", "--help"])
+    lines = [line.strip() for line in result.output.splitlines()]
+    first = "jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \\"
+    assert lines[lines.index(first) + 1] == "--subjects subjects.json"
 
 
 def test_exit_code_is_passed_through(monkeypatch: pytest.MonkeyPatch, pose_path: Path) -> None:

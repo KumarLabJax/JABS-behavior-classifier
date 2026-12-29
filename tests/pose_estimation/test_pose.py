@@ -192,6 +192,7 @@ def test_fps_from_the_manifest(pose_file_factory: Factory) -> None:
     """fps is the manifest's video.fps."""
     with Pose(pose_file_factory(fps=25.0)) as pose:
         assert pose.fps == 25
+        assert pose.records_fps
 
 
 def test_fps_defaults_to_30_with_one_info_log(
@@ -204,6 +205,7 @@ def test_fps_defaults_to_30_with_one_info_log(
     ):
         assert pose.fps == 30
         assert pose.fps == 30
+        assert not pose.records_fps
     assert sum("fps" in r.getMessage() for r in caplog.records) == 1
 
 
