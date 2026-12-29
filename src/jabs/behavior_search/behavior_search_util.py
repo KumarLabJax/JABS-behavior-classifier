@@ -466,7 +466,7 @@ def _iter_timeline_annotation_hits(
             anno_dict = video_manager.load_annotations(video)
         except (OSError, json.JSONDecodeError, ValueError):
             logger.warning(
-                "Skipping unreadable annotations for %s while collecting project tags",
+                "Skipping unreadable annotations for %s while searching timeline annotations",
                 video,
                 exc_info=True,
             )

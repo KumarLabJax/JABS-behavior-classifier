@@ -715,8 +715,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # drop any queued rescan first so the finished thread does not start one
         self._feature_cache_scan_pending = False
         self._stop_feature_cache_scan()
-        if hasattr(self._central_widget, "stop_background_workers"):
-            self._central_widget.stop_background_workers()
+        self._central_widget.stop_background_workers()
         from ..dialogs.behavior_search_dialog import GatherTimelineAnnotationTagsThread
 
         GatherTimelineAnnotationTagsThread.drain_all_threads()
