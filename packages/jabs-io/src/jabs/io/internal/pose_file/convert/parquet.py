@@ -176,14 +176,29 @@ def _float_column(path: Path, table: "pa.Table", name: str) -> npt.NDArray[np.fl
     return values
 
 
+def _float_codes(codes: "pa.ChunkedArray") -> "pa.ChunkedArray":
+    """Return floating-point ear tag codes as whole numbers where they all are, NaN as null.
+
+    An integer column with a missing code is often stored as floating point, and
+    the text of a long floating-point number has an exponent.
+    """
+    codes = pc.if_else(pc.is_finite(codes), codes, None)
+    try:
+        return codes.cast(pa.int64())
+    except pa.ArrowInvalid:
+        return codes
+
+
 def _eartag_codes(path: Path, table: "pa.Table") -> tuple["pa.ChunkedArray", frozenset[str]]:
     """Return the ear tag codes as text, null as ``""``, and those that mean unidentified."""
     kind = table.schema.field("eartag_code").type
-    codes = _cast(path, table, "eartag_code", pa.string())
     unassigned = UNASSIGNED_CODES
     if pa.types.is_integer(kind) or pa.types.is_floating(kind):
-        # A NaN code's text is "nan".
-        unassigned = unassigned | _UNASSIGNED_NUMBERS | {"nan"}
+        unassigned = unassigned | _UNASSIGNED_NUMBERS
+    if pa.types.is_floating(kind):
+        codes = _float_codes(table.column("eartag_code").cast(pa.float64())).cast(pa.string())
+    else:
+        codes = _cast(path, table, "eartag_code", pa.string())
     return pc.fill_null(pc.utf8_trim_whitespace(codes), ""), unassigned
 
 
