@@ -67,7 +67,7 @@ def _make_features(n_groups: int, excluded_groups: set[int] | None = None) -> di
         "window": window,
         "labels_by_behavior": labels_by_behavior,
         "groups": groups,
-        "excluded_groups": excluded_groups or set(),
+        "excluded_rows": np.isin(groups, list(excluded_groups or ())),
     }
 
 

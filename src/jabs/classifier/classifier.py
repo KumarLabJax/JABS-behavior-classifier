@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import ClassVar
 
 import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from jabs.core.enums import (
@@ -125,15 +126,17 @@ class Classifier(BaseClassifier):
 
     @staticmethod
     def get_leave_one_group_out_max(
-        labels: np.ndarray, groups: np.ndarray, excluded_groups: set[int] | None = None
+        labels: np.ndarray,
+        groups: np.ndarray,
+        excluded_rows: npt.NDArray[np.bool_] | None = None,
     ) -> int:
         """Count the number of possible leave-one-group-out splits.
 
         Args:
             labels: Labels to check against the per-class threshold.
             groups: Group id corresponding to each label.
-            excluded_groups: Group ids held out of training (eligible as the test
-                group, but never part of a training fold).
+            excluded_rows: Mask of the rows held out of training (eligible for the
+                test group, but never part of a training fold).
 
         Returns:
             Number of groups that can serve as a valid test split.
@@ -144,7 +147,7 @@ class Classifier(BaseClassifier):
             labels,
             groups,
             label_threshold=Classifier.LABEL_THRESHOLD,
-            excluded_groups=excluded_groups,
+            excluded_rows=excluded_rows,
         )
 
     @staticmethod
@@ -153,7 +156,7 @@ class Classifier(BaseClassifier):
         window_features: pd.DataFrame,
         labels: np.ndarray,
         groups: np.ndarray,
-        excluded_groups: set[int] | None = None,
+        excluded_rows: npt.NDArray[np.bool_] | None = None,
     ):
         """Yield "leave one group out" train/test splits.
 
@@ -162,8 +165,8 @@ class Classifier(BaseClassifier):
             window_features: window features for all labeled data
             labels: labels corresponding to each feature row
             groups: group id corresponding to each feature row
-            excluded_groups: group ids held out of training (eligible as the test
-                group, but never part of a training fold)
+            excluded_rows: mask of the rows held out of training (eligible for the
+                test group, but never part of a training fold)
 
         Yields:
             Dict with training_data, training_labels, training_idx, test_data,
@@ -177,7 +180,7 @@ class Classifier(BaseClassifier):
             labels,
             groups,
             label_threshold=Classifier.LABEL_THRESHOLD,
-            excluded_groups=excluded_groups,
+            excluded_rows=excluded_rows,
         )
 
     @staticmethod

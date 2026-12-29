@@ -149,6 +149,8 @@ def export_training(
 
     For binary-mode projects, --behavior is required. For multi-class projects, all
     behaviors are exported together and --behavior is not used.
+
+    Videos marked "Exclude from Training" are left out of the export.
     """
     classifier_type = ClassifierType[classifier.upper()]
     jabs_project = Project(directory, enable_session_tracker=False)
@@ -163,13 +165,16 @@ def export_training(
             click.echo(f"\tJABS project directory: {directory}")
         console = Console()
         status_text = f"Exporting multi-class training data (classifier={classifier_type.name})"
-        with console.status(status_text, spinner="dots"):
-            outfile = export_training_data_multiclass(
-                jabs_project,
-                jabs_project.feature_manager.capabilities,
-                classifier_type,
-                out_file=outfile,
-            )
+        try:
+            with console.status(status_text, spinner="dots"):
+                outfile = export_training_data_multiclass(
+                    jabs_project,
+                    jabs_project.feature_manager.capabilities,
+                    classifier_type,
+                    out_file=outfile,
+                )
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
     else:
         if behavior is None:
             raise click.ClickException("--behavior is required for binary-mode projects.")
@@ -184,14 +189,17 @@ def export_training(
         status_text = (
             f"Exporting training data (behavior={behavior}, classifier={classifier_type.name})"
         )
-        with console.status(status_text, spinner="dots"):
-            outfile = export_training_data(
-                jabs_project,
-                behavior,
-                jabs_project.feature_manager.capabilities,
-                classifier_type,
-                out_file=outfile,
-            )
+        try:
+            with console.status(status_text, spinner="dots"):
+                outfile = export_training_data(
+                    jabs_project,
+                    behavior,
+                    jabs_project.feature_manager.capabilities,
+                    classifier_type,
+                    out_file=outfile,
+                )
+        except ValueError as e:
+            raise click.ClickException(str(e)) from e
 
     # unusable videos (including any refused while collecting features) are left
     # out of the export; say so once

@@ -13,10 +13,15 @@ import pandas as pd
 import pytest
 
 from jabs.bale.examined_store import ExaminedBoutStore
-from jabs.classifier import Classifier, MultiClassClassifier
+from jabs.classifier import Classifier, MultiClassClassifier, included_row_mask
 from jabs.classifier.protocols import ClassifierProtocol
 from jabs.core.constants import CLASSIFIER_MODE_KEY, MULTICLASS_NONE_BEHAVIOR
-from jabs.core.enums import ClassifierMode, PoseCapability, ProjectDistanceUnit
+from jabs.core.enums import (
+    ClassifierMode,
+    CrossValidationGroupingStrategy,
+    PoseCapability,
+    ProjectDistanceUnit,
+)
 from jabs.core.utils import hash_file, hide_stderr
 from jabs.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import Project, VideoLabels
@@ -1062,28 +1067,69 @@ def test_save_predictions_binary_allocates_scalar_shape(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# excluded-from-training group ids
+# videos excluded from training
 # ---------------------------------------------------------------------------
 
 
-def test_excluded_group_ids_maps_excluded_videos(tmp_path: Path) -> None:
-    """_excluded_group_ids returns the group ids whose source video is excluded."""
+@pytest.mark.parametrize(
+    ("strategy", "regex"),
+    [
+        (CrossValidationGroupingStrategy.INDIVIDUAL, None),
+        (CrossValidationGroupingStrategy.VIDEO, None),
+        (CrossValidationGroupingStrategy.FILENAME_PATTERN, r"cage_\d+"),
+    ],
+    ids=["individual", "video", "filename"],
+)
+@pytest.mark.parametrize("multiclass", [False, True], ids=["binary", "multiclass"])
+def test_labeled_features_mark_every_row_of_an_excluded_video(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    strategy: CrossValidationGroupingStrategy,
+    regex: str | None,
+    multiclass: bool,
+) -> None:
+    """An excluded video's rows are marked even when its group has videos that are not."""
+    rows = {"cage_1_a.avi": 2, "cage_1_b.avi": 3, "cage_2_a.avi": 1}
     project = _bare_project(tmp_path)
-    project.settings_manager.set_video_excluded("v2.avi", True)
+    project.settings_manager.save_behavior("Walk", {"window_size": 3})
+    project.settings_manager.set_video_excluded("cage_1_b.avi", True)
+    project._video_manager = MagicMock()
+    project._video_manager.videos = list(rows)
 
-    group_mapping = {
-        0: {"video": "v1.avi", "identity": None},
-        1: {"video": "v2.avi", "identity": None},
-        2: {"video": "v3.avi", "identity": None},
-    }
-    assert project._excluded_group_ids(group_mapping) == {1}
+    def _collect(jobs: list[dict], *_args: object) -> dict[str, dict]:
+        """Return one identity's rows per video, with the row count as the feature value."""
+        results = {}
+        for job in jobs:
+            n = rows[job["video"]]
+            labels = np.ones(n, dtype=np.int8)
+            results[job["video"]] = {
+                "per_frame": [pd.DataFrame({"f": np.full(n, n)})],
+                "window": [pd.DataFrame({"w": np.full(n, n)})],
+                "labels": [labels],
+                "labels_by_behavior": [{"Walk": labels}],
+                "group_keys": [(job["video"], 0)],
+            }
+        return results
 
+    monkeypatch.setattr(project, "_collect_features_parallel", _collect)
+    monkeypatch.setattr(project, "_usable", list)
+    monkeypatch.setattr(
+        project, "_build_feature_load_job_base", lambda video, _settings: {"video": video}
+    )
+    if multiclass:
+        features, _ = project.get_multiclass_labeled_features(
+            grouping_strategy=strategy, grouping_regex=regex, behavior_settings={}
+        )
+    else:
+        features, _ = project.get_labeled_features(
+            "Walk", grouping_strategy=strategy, grouping_regex=regex
+        )
 
-def test_excluded_group_ids_empty_when_none_excluded(tmp_path: Path) -> None:
-    """No excluded videos -> empty set."""
-    project = _bare_project(tmp_path)
-    group_mapping = {0: {"video": "v1.avi", "identity": None}}
-    assert project._excluded_group_ids(group_mapping) == set()
+    mask = included_row_mask(features)
+
+    assert mask is not None
+    assert mask.tolist() == [True, True, False, False, False, True]
+    assert features["per_frame"]["f"][mask].tolist() == [2, 2, 1]
 
 
 def test_rename_behavior_multiclass_updates_classifier_and_predictions(tmp_path: Path) -> None:

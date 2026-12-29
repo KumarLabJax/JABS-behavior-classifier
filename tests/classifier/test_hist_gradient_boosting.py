@@ -557,7 +557,7 @@ class TestHistGradientBoostingCLIIntegration:
             "window": df.iloc[:, 2:],
             "labels": labels,
             "groups": groups,
-            "excluded_groups": set(),
+            "excluded_rows": np.zeros(n_rows, dtype=bool),
         }
         group_mapping = {
             0: {"video": "vid_0.avi", "identity": "0"},
@@ -573,6 +573,7 @@ class TestHistGradientBoostingCLIIntegration:
             cv_grouping_regex=None,
             get_behavior=lambda _behavior: dict(settings),
             evaluate_postprocessing_in_cv=lambda _behavior: False,
+            is_video_excluded=lambda _video: False,
         )
         fake_project.get_project_defaults.return_value = dict(settings)
         fake_project.get_labeled_features.return_value = (features, group_mapping)
@@ -643,7 +644,7 @@ class TestHistGradientBoostingCLIIntegration:
             "window": df.iloc[:, 2:],
             "labels_by_behavior": labels_by_behavior,
             "groups": groups,
-            "excluded_groups": set(),
+            "excluded_rows": np.zeros(n_rows, dtype=bool),
         }
         group_mapping = {
             0: {"video": "vid_0.avi", "identity": None},
@@ -730,7 +731,7 @@ class TestHistGradientBoostingCLIIntegration:
             "window": df.iloc[:, 2:],
             "labels": labels,
             "groups": groups,
-            "excluded_groups": set(),
+            "excluded_rows": np.zeros(n_rows, dtype=bool),
         }
         group_mapping = {
             0: {"video": "vid_0.avi", "identity": "0"},
@@ -746,6 +747,7 @@ class TestHistGradientBoostingCLIIntegration:
             cv_grouping_regex=None,
             get_behavior=lambda _behavior: dict(settings),
             evaluate_postprocessing_in_cv=lambda _behavior: False,
+            is_video_excluded=lambda _video: False,
         )
         fake_project.get_project_defaults.return_value = dict(settings)
         fake_project.get_labeled_features.return_value = (features, group_mapping)
