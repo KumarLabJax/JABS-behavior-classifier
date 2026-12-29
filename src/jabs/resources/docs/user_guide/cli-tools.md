@@ -245,7 +245,7 @@ Commands:
   export-classifier      Convert a classifier pickle from an earlier JABS release to a portable file.
   export-training        Export training data for a JABS project directory.
   export-video           Export a copy of a video with the JABS pose overlay drawn on every frame.
-  link-nwb-video         Link JABS pose NWB files to their source videos.
+  link-nwb-video         DEPRECATED: use jabs-pose-file link-nwb-video.
   merge                  Merge one JABS project into another.
   merge-behavior-tables  Merge the behavior tables of many videos into one table per behavior.
   postprocess            Apply a postprocessing pipeline to an existing JABS prediction HDF5 file.
@@ -261,8 +261,9 @@ Commands:
 `jabs-pose-file convert-to-nwb`, which takes the same arguments and options. For full
 documentation of NWB conversion, including output modes, subjects and session metadata
 JSON formats, and NWB file structure, see [NWB Export](nwb-export.md).
-To add the videos to NWB files before uploading them to DANDI with `link-nwb-video`, see
-[Link the videos](nwb-export.md#3-link-the-videos).
+`jabs-cli link-nwb-video` is deprecated the same way, in favor of
+`jabs-pose-file link-nwb-video`. To add the videos to NWB files before uploading them to
+DANDI, see [Link the videos](nwb-export.md#3-link-the-videos).
 
 To get help for a specific command, run:
 

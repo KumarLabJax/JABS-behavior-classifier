@@ -53,7 +53,7 @@ def test_link_nwb_video_gives_jabs_install_advice(
 ) -> None:
     """link-nwb-video replaces the library's advice with the JABS extra."""
     monkeypatch.setattr(
-        link_nwb_video, "require_video_link_support", mock.Mock(side_effect=_missing_nwb())
+        link_nwb_video, "require_link_support", mock.Mock(side_effect=_missing_nwb())
     )
     (tmp_path / "session.nwb").write_bytes(b"")  # only needs to be found, never read
 
@@ -70,7 +70,7 @@ def test_link_nwb_video_passes_other_import_errors_through(
     """An ImportError that is not a missing extra (e.g. pynwb too old) is shown as-is."""
     monkeypatch.setattr(
         link_nwb_video,
-        "require_video_link_support",
+        "require_link_support",
         mock.Mock(side_effect=ImportError("requires pynwb>=4.0")),
     )
     (tmp_path / "session.nwb").write_bytes(b"")

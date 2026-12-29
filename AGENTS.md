@@ -83,13 +83,20 @@ uv run jabs-cli prune                      # Remove videos from a project
 uv run jabs-cli update-pose                # Move a project to an updated pose set, remapping labels
 uv run jabs-cli update-labels              # Replace labels with ones remapped from another project
 uv run jabs-cli convert-from-sleap         # Convert SLEAP tracking (.slp) to a JABS pose file
-uv run jabs-cli convert-parquet            # Convert a parquet pose file to JABS HDF5 pose
-uv run jabs-cli convert-to-nwb             # Convert a JABS pose file to NWB
-uv run jabs-cli link-nwb-video             # Link NWB pose files to their source videos
+uv run jabs-cli convert-parquet            # Convert a parquet pose table to a JABS pose file
 uv run jabs-cli export-video               # Copy a video with the pose overlay drawn on every frame
 uv run jabs-cli draw-path                  # Path or occupancy heat map over a video's first frame
 uv run jabs-cli sample-frames              # Sample frames filtered by a behavior label
 uv run jabs-cli sample-pose-intervals      # Sample contiguous intervals from pose + video files
+
+# jabs-pose-file (jabs-io, argparse): pose-file commands that need nothing from the app
+uv run jabs-pose-file convert              # Convert a legacy pose_est_v2..v8 file to a jabs.pose-file
+uv run jabs-pose-file convert-parquet      # Convert a parquet pose table to a jabs.pose-file
+uv run jabs-pose-file convert-to-nwb       # Convert a JABS pose file to NWB (nwb extra)
+uv run jabs-pose-file link-nwb-video       # Link NWB pose files to their source videos (nwb extra)
+uv run jabs-pose-file validate             # Validate a jabs.pose-file
+uv run jabs-pose-file qc                   # Write a single-pose QC verdict
+# (jabs-cli convert-to-nwb and link-nwb-video are deprecated: they forward to jabs-pose-file)
 ```
 
 ### Optional dependencies and the test environment
@@ -175,7 +182,9 @@ classifiers, and CLI scripts.
 - **`scripts/`** — CLI entrypoints. New CLI utilities should be added as Click
   subcommands of `jabs-cli` in `scripts/cli/`. Only create standalone scripts for
   primary, frequently-used commands (like `jabs` for the GUI). See
-  `docs/development/development.md` for details on adding `jabs-cli` commands.
+  `docs/development/development.md` for details on adding `jabs-cli` commands. A
+  command that only reads or writes pose files and needs nothing from the app goes in
+  jabs-io's `jabs-pose-file` instead (argparse, `jabs.io.internal.pose_file.cli`).
 - **`pose_estimation/`** — Only re-exports `jabs.io.pose_estimation` so earlier imports
   keep working; define nothing new here. That module (in jabs-io) opens every pose file
   as one `Pose` class over the unified pose file (`<video>_pose.h5`, ADR 0002); legacy

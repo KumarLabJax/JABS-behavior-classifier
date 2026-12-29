@@ -251,7 +251,7 @@ clearing that gate.
 | Use per-identity mode (the default) | One `Subject` per file is what DANDI's subject checks expect. `--multisubject` is **not archive-eligible** — see [Limitations](#limitations-for-archive-submission). |
 | Pass `--subjects` with complete metadata | `species`, `sex`, and `age` or `date_of_birth` are mandatory. Without them every file fails three `CRITICAL` checks. |
 | Pass `--session-metadata` | Not mandatory, but it clears the remaining best-practice warnings and records provenance the archive displays. |
-| Link the videos with `jabs-cli link-nwb-video` | Only needed to upload the videos. DANDI accepts a video only when an NWB file points to it. See [step 3](#3-link-the-videos). |
+| Link the videos with `jabs-pose-file link-nwb-video` | Only needed to upload the videos. DANDI accepts a video only when an NWB file points to it. See [step 3](#3-link-the-videos). |
 
 ### 1. Prepare the metadata files
 
@@ -291,8 +291,11 @@ DANDI accepts a video only when an NWB file references it, and the converted pos
 do not. Videos uploaded on their own would be disconnected from their sessions.
 
 ```bash
-jabs-cli link-nwb-video /path/to/nwb_files /path/to/videos
+jabs-pose-file link-nwb-video /path/to/nwb_files /path/to/videos
 ```
+
+`jabs-cli link-nwb-video` is deprecated: it logs a warning and runs
+`jabs-pose-file link-nwb-video` with the same arguments and options.
 
 Each `<name>.nwb` in the first directory is matched with the `<name>.mp4` of the same
 name in the second. The two directories can be different or the same directory;
@@ -305,7 +308,8 @@ file is not touched.
   data. A video that disagrees is reported and its NWB file is left unchanged. Use
   `--no-verify` to skip the check.
 - A file that already links to its video is skipped, so the command is safe to re-run.
-- Use `--dry-run` to see what would be linked without modifying any file.
+- Use `--dry-run` to see what would be linked without modifying any file. Files that
+  could not be linked are always listed; `--verbose` lists every file.
 - The exit status is 1 if any file could not be linked, for example because its video
   is missing.
 - Requires pynwb 4.0 or newer.

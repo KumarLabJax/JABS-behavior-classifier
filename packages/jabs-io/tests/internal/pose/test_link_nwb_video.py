@@ -1,28 +1,39 @@
-"""Tests for the link-nwb-video CLI subcommand."""
+"""Tests for linking NWB files to their videos and ``jabs-pose-file link-nwb-video``."""
 
 from __future__ import annotations
 
+import contextlib
+import io
+from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
 import numpy as np
 import pytest
-from click.testing import CliRunner, Result
 
+from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types import PoseData
-from jabs.io.internal.pose import NWBVideoLinkInfo, PoseNWBAdapter, read_video_link_info
-from jabs.scripts.cli import link_nwb_video
-from jabs.scripts.cli.cli import cli
-from jabs.scripts.cli.link_nwb_video import (
+from jabs.io.internal.pose import (
+    NWBVideoLinkInfo,
+    PoseNWBAdapter,
+    link_nwb_video,
+    read_video_link_info,
+)
+from jabs.io.internal.pose.link_nwb_video import (
+    LinkResult,
     LinkStatus,
     VideoProbe,
     describe_mismatch,
     find_nwb_files,
     find_video,
+    format_result,
     link_one,
     probe_video,
+    require_link_support,
+    summarize,
 )
+from jabs.io.internal.pose_file.cli import main
 
 NUM_FRAMES = 12
 FPS = 30.0
@@ -97,6 +108,7 @@ def test_find_video_missing(dirs: tuple[Path, Path]) -> None:
 
 def test_probe_video_reads_header_properties(monkeypatch: pytest.MonkeyPatch) -> None:
     """Frame count, rate and size come from the capture, and the capture is released."""
+    pytest.importorskip("cv2")
     capture = mock.Mock()
     capture.isOpened.return_value = True
     capture.get.side_effect = lambda prop: {
@@ -113,6 +125,7 @@ def test_probe_video_reads_header_properties(monkeypatch: pytest.MonkeyPatch) ->
 
 def test_probe_video_unopenable_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     """A video that cannot be opened raises OSError and is still released."""
+    pytest.importorskip("cv2")
     capture = mock.Mock()
     capture.isOpened.return_value = False
     monkeypatch.setattr(link_nwb_video.cv2, "VideoCapture", mock.Mock(return_value=capture))
@@ -307,9 +320,20 @@ def real_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Pa
     return nwb_dir, video_dir
 
 
-def _run(*args: str | Path) -> Result:
-    """Run ``jabs-cli link-nwb-video`` with the given arguments."""
-    return CliRunner().invoke(cli, ["link-nwb-video", *map(str, args)])
+@dataclass(frozen=True)
+class _Run:
+    """What a run of the command returned and printed."""
+
+    exit_code: int
+    output: str
+
+
+def _run(*args: str | Path) -> _Run:
+    """Run ``jabs-pose-file link-nwb-video`` with the given arguments."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = main(["link-nwb-video", *map(str, args)])
+    return _Run(code, out.getvalue() + err.getvalue())
 
 
 def test_cli_links_files_and_reports_the_ones_without_a_video(
@@ -399,5 +423,69 @@ def test_cli_without_nwb_files_is_an_error(tmp_path: Path) -> None:
     """A directory with no .nwb files is reported rather than silently doing nothing."""
     result = _run(tmp_path, tmp_path)
 
-    assert result.exit_code != 0
-    assert "No .nwb files found" in result.output
+    assert result.exit_code == 1
+    assert "no .nwb files found" in result.output
+
+
+def test_cli_missing_directory_is_an_error(tmp_path: Path) -> None:
+    """A directory that does not exist is reported in one error line."""
+    result = _run(tmp_path / "missing", tmp_path)
+
+    assert result.exit_code == 1
+    assert result.output == f"error: {tmp_path / 'missing'} is not a directory\n"
+
+
+def test_cli_lists_only_problems_unless_verbose(real_dirs: tuple[Path, Path]) -> None:
+    """A linked file is listed only with --verbose; a problem file always is."""
+    nwb_dir, video_dir = real_dirs
+
+    quiet = _run(nwb_dir, video_dir)
+    assert "first.nwb" not in quiet.output
+    assert "second.nwb" in quiet.output
+
+    (nwb_dir / "first.nwb").unlink()
+    verbose = _run("--verbose", nwb_dir, video_dir)
+    assert "second.nwb" in verbose.output
+
+
+def test_cli_no_verify_does_not_open_videos(
+    real_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--no-verify links without probing the video."""
+    nwb_dir, video_dir = real_dirs
+    probe = mock.Mock(side_effect=AssertionError("probed"))
+    monkeypatch.setattr(link_nwb_video, "probe_video", probe)
+
+    result = _run("--no-verify", nwb_dir, video_dir)
+
+    assert "1 linked" in result.output
+    probe.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# dependencies and output
+# ---------------------------------------------------------------------------
+
+
+def test_verify_needs_opencv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without OpenCV, checking videos names the extra; --no-verify does not need it."""
+    monkeypatch.setattr(link_nwb_video, "require_video_link_support", lambda: None)
+    monkeypatch.setattr(link_nwb_video, "cv2", None)
+
+    with pytest.raises(MissingOptionalDependencyError) as raised:
+        require_link_support(verify=True)
+    assert raised.value.extra == "nwb"
+    require_link_support(verify=False)
+
+
+def test_format_result_and_summary() -> None:
+    """A result is one line of status, name and detail; the summary counts each outcome."""
+    results = [
+        LinkResult(Path("a.nwb"), LinkStatus.LINKED, "../videos/a.mp4"),
+        LinkResult(Path("b.nwb"), LinkStatus.NO_VIDEO, "b.mp4 not found"),
+        LinkResult(Path("c.nwb"), LinkStatus.LINKED),
+    ]
+
+    assert format_result(results[1]) == "      no video  b.nwb: b.mp4 not found"
+    assert format_result(results[2]) == "        linked  c.nwb"
+    assert summarize(results) == "3 NWB file(s): 2 linked, 1 no video"
