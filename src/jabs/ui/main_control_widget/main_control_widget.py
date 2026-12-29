@@ -18,6 +18,11 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 
 from jabs.classifier import Classifier
 from jabs.core.enums import ClassifierMode, ClassifierType
+from jabs.core.utils import to_safe_name
+from jabs.project.prediction_manager import (
+    MULTICLASS_PREDICTION_KEY,
+    uses_multiclass_prediction_name,
+)
 
 from ..colors import (
     BEHAVIOR_BUTTON_COLOR_BRIGHT,
@@ -34,6 +39,17 @@ from .k_fold_slider_widget import KFoldSliderWidget
 from .label_count_widget import FrameLabelCountWidget
 
 DEFAULT_CLASSIFIER = ClassifierType.RANDOM_FOREST
+
+_MULTICLASS_PREDICTION_NAME = to_safe_name(MULTICLASS_PREDICTION_KEY)
+
+
+def _multiclass_name_not_allowed(name: str) -> str:
+    """Explain that a new behavior's name would overwrite the multi-class predictions."""
+    return (
+        f"{name!r} would be stored under the same name as the multi-class predictions "
+        f"({_MULTICLASS_PREDICTION_NAME!r})."
+    )
+
 
 logger = logging.getLogger(__name__)
 
@@ -660,6 +676,13 @@ class MainControlWidget(QtWidgets.QWidget):
         text, ok = QtWidgets.QInputDialog.getText(
             self, "New Behavior", "New Behavior Name:", QtWidgets.QLineEdit.EchoMode.Normal
         )
+        if ok and uses_multiclass_prediction_name(text):
+            MessageDialog.warning(
+                self,
+                title="Behavior Name Not Allowed",
+                message=f"{_multiclass_name_not_allowed(text)} Please choose another name.",
+            )
+            return
         if ok and text not in self._behaviors:
             self._behaviors.append(text)
             self._behaviors.sort()
@@ -694,9 +717,12 @@ class MainControlWidget(QtWidgets.QWidget):
         while True:
             if dialog.exec():
                 text = dialog.textValue().strip()
-                if text:
+                if not text:
+                    dialog.setLabelText(f"The behavior name can't be blank. {prompt}")
+                elif uses_multiclass_prediction_name(text):
+                    dialog.setLabelText(f"{_multiclass_name_not_allowed(text)} {prompt}")
+                else:
                     break
-                dialog.setLabelText(f"The behavior name can't be blank. {prompt}")
                 continue
             # Close the window holding this widget (the main window) first, so its
             # closeEvent runs -- stopping background threads and shutting down the

@@ -420,6 +420,11 @@ class CentralWidget(QtWidgets.QWidget):
         return self._controls.current_behavior
 
     @property
+    def classifier(self) -> Classifier | MultiClassClassifier:
+        """Return the classifier for the current behavior or multi-class project."""
+        return self._classifier
+
+    @property
     def classifier_type(self) -> ClassifierType:
         """get the current classifier type"""
         return self._classifier.classifier_type
@@ -1589,6 +1594,9 @@ class CentralWidget(QtWidgets.QWidget):
 
         if isinstance(error, ThreadTerminatedError):
             self.status_message.emit("Training Canceled", 3000)
+            # cross-validation trains this same classifier, which may now hold a fold's
+            # model, so go back to the saved one
+            self._load_cached_classifier()
         else:
             self._log_exception(error)
             self.status_message.emit("Training Failed", 3000)
@@ -1597,6 +1605,8 @@ class CentralWidget(QtWidgets.QWidget):
                 message=f"An exception occurred during training:\n{error}",
                 details="".join(traceback.format_exception(error)),
             )
+            # matching settings would make a cross-validation fold's model usable
+            self._reset_classifier()
             self._set_classify_enabled(False)
 
     def _classify_thread_error_callback(self, error: Exception) -> None:
@@ -2476,7 +2486,9 @@ class CentralWidget(QtWidgets.QWidget):
         self._ensure_classifier_for_mode()
         classifier_loaded = False
         try:
-            classifier_loaded = self._project.load_classifier(self._classifier, self.behavior)
+            classifier_loaded = self._project.load_classifier(
+                self._classifier, self.behavior, on_outdated=self._warn_outdated_classifier
+            )
         except UnsupportedClassifierError as e:
             logger.warning(
                 "saved classifier is not supported, it will need to be retrained: %s", e
@@ -2488,7 +2500,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._reset_classifier()
             self._warn_stale_classifier(e)
         except Exception as e:
-            # an unreadable saved classifier is expected (e.g. pickled by an older JABS
+            # an unreadable saved classifier is expected (e.g. a pickle from an older JABS
             # whose modules have moved), so log it without a traceback and tell the user
             logger.warning("failed to load classifier, it will need to be retrained: %s", e)
             self._reset_classifier()
@@ -2497,6 +2509,9 @@ class CentralWidget(QtWidgets.QWidget):
         if classifier_loaded:
             self._update_classifier_controls()
         else:
+            # don't keep the previous behavior's model, which matching settings would
+            # make usable again
+            self._reset_classifier()
             self._set_classify_enabled(False)
 
     def _reset_classifier(self) -> None:
@@ -2562,6 +2577,24 @@ class CentralWidget(QtWidgets.QWidget):
         )
         QtCore.QTimer.singleShot(
             0, self, lambda: MessageDialog.warning(self, "Retrain Classifier", message)
+        )
+
+    def _warn_outdated_classifier(self) -> None:
+        """Tell the user an older saved classifier was loaded in place of the newest one.
+
+        Shown at most once per behavior per project, deferred like
+        :meth:`_warn_unsupported_classifier`.
+        """
+        subject = self._claim_saved_classifier_warning()
+        if subject is None:
+            return
+        message = (
+            f"{subject} could not be loaded, so an older saved version of it is used "
+            "instead. Its predictions may differ from the newest version's. Retrain the "
+            "classifier to replace both."
+        )
+        QtCore.QTimer.singleShot(
+            0, self, lambda: MessageDialog.warning(self, "Older Classifier Loaded", message)
         )
 
     def _warn_unsupported_classifier(self, error: UnsupportedClassifierError) -> None:

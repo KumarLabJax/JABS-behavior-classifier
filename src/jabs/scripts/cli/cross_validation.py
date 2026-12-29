@@ -249,7 +249,10 @@ def run_cross_validation(
         classifier_type (ClassifierType): Classifier type to use.
         grouping_strategy (CrossValidationGroupingStrategy): Grouping strategy for cross-validation.
           If None, uses project settings.
-        k (int): Number of cross-validation splits. Use 0 for max splits.
+        k (int): Number of cross-validation splits. Use 0 for max splits. A value
+          below the number of valid splits holds out a randomly chosen subset of the
+          groups, drawn afresh on each run, so two runs with the same ``k`` need not
+          score the same groups.
         report_file (Path | None): Path to save the training report file.
           Format will be determined by the extension (.md for markdown or .json for JSON).
         grouping_regex (str | None): Regular expression used to extract a grouping key

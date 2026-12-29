@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import numpy.typing as npt
@@ -160,6 +161,50 @@ def test_parquet_multiple_window_sizes(
         np.testing.assert_array_almost_equal(result_10[key], data_10[key], err_msg=key)
 
 
+def test_parquet_rewriting_per_frame_deletes_old_window_files(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """Window features of the previous per-frame features don't stay behind on disk."""
+    rng = np.random.default_rng(26)
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+    for window_size in (5, 10):
+        writer.write_window(tmp_path, _metadata(), window_size, _flat_features(rng))
+    assert reader.read_metadata(tmp_path).cached_window_sizes == {5, 10}
+
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "metadata.json",
+        "per_frame.parquet",
+    ]
+    assert reader.read_metadata(tmp_path).cached_window_sizes == frozenset()
+
+
+def test_parquet_rewriting_per_frame_keeps_a_window_file_it_cannot_delete(
+    tmp_path,
+    writer: ParquetFeatureCacheWriter,
+    reader: ParquetFeatureCacheReader,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The new cache is written by then, so the file is only logged and left behind.
+
+    Windows refuses to delete a file another process has open.
+    """
+    rng = np.random.default_rng(27)
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+    writer.write_window(tmp_path, _metadata(), 5, _flat_features(rng))
+
+    def refuse(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "The process cannot access the file", str(self))
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(rng))
+
+    assert reader.read_metadata(tmp_path).cached_window_sizes == frozenset()
+    assert "Unable to delete the replaced" in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # Sentinel / write-ordering test
 # ---------------------------------------------------------------------------
@@ -255,7 +300,7 @@ def test_parquet_window_size_not_cached(
 def test_parquet_partial_loss_per_frame(
     tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
 ) -> None:
-    """OSError raised when per_frame.parquet is missing; all cache files are deleted."""
+    """OSError raised when per_frame.parquet is missing; reading leaves the other files alone."""
     rng = np.random.default_rng(8)
     identity_dir = tmp_path / "identity_0"
     writer.write_per_frame(identity_dir, _metadata(), _per_frame_data(rng))
@@ -271,9 +316,8 @@ def test_parquet_partial_loss_per_frame(
     with pytest.raises(OSError):
         reader.read_per_frame(identity_dir)
 
-    # All cache files must be deleted so detect_cache_format returns None.
-    assert not (identity_dir / "metadata.json").exists()
-    assert not any(identity_dir.glob("*.parquet"))
+    assert (identity_dir / "metadata.json").exists()
+    assert (identity_dir / "window_5.parquet").exists()
 
 
 def test_parquet_partial_loss_window(
@@ -639,7 +683,7 @@ def test_parquet_read_per_frame_columns_deduplicates_and_passes_use_threads(
 def test_parquet_read_per_frame_columns_does_not_delete_on_error(
     tmp_path, reader: ParquetFeatureCacheReader
 ) -> None:
-    """An unreadable file raises and is left in place, unlike read_per_frame."""
+    """An unreadable file raises and is left in place."""
     identity_dir = tmp_path / "identity_0"
     identity_dir.mkdir()
     bad = identity_dir / "per_frame.parquet"
@@ -648,3 +692,93 @@ def test_parquet_read_per_frame_columns_does_not_delete_on_error(
     with pytest.raises(pa.ArrowException):
         reader.read_per_frame_columns(identity_dir, lambda cols: cols)
     assert bad.exists()
+
+
+def test_parquet_read_per_frame_selected_columns(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A selector sees feature columns only; the auxiliary arrays are read regardless."""
+    data = _per_frame_data(np.random.default_rng(20), with_aux=True)
+    writer.write_per_frame(tmp_path, _metadata(avg_wall_length=10.0), data)
+    offered: list[str] = []
+
+    def select(columns: list[str]) -> list[str]:
+        offered.extend(columns)
+        return ["mod feat_3", "mod feat_1"]
+
+    result = reader.read_per_frame(tmp_path, select)
+
+    assert offered == sorted(data.features)
+    assert list(result.features) == ["mod feat_3", "mod feat_1"]
+    np.testing.assert_array_equal(result.features["mod feat_3"], data.features["mod feat_3"])
+    np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
+    np.testing.assert_array_equal(result.closest_identities, data.closest_identities)
+    assert set(result.wall_distances) == {"top", "bottom"}
+
+
+def test_parquet_auxiliary_arrays_can_be_left_out(
+    tmp_path: Path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A caller that only uses the features skips the auxiliary arrays."""
+    data = _per_frame_data(np.random.default_rng(27), with_aux=True)
+    writer.write_per_frame(tmp_path, _metadata(avg_wall_length=10.0), data)
+
+    result = reader.read_per_frame(tmp_path, include_auxiliary=False)
+
+    np.testing.assert_array_equal(result.frame_valid, data.frame_valid)
+    assert set(result.features) == set(data.features)
+    assert result.closest_identities is None
+    assert result.closest_fov_identities is None
+    assert result.closest_corners is None
+    assert result.closest_lixit is None
+    assert result.wall_distances == {}
+
+
+def test_parquet_unreadable_per_frame_is_left_alone(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """Reading a damaged per-frame file raises OSError without deleting anything."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(21)))
+    (tmp_path / "per_frame.parquet").write_bytes(b"damaged")
+
+    with pytest.raises(OSError):
+        reader.read_per_frame(tmp_path)
+
+    assert (tmp_path / "per_frame.parquet").read_bytes() == b"damaged"
+    assert (tmp_path / "metadata.json").exists()
+
+
+def test_parquet_per_frame_row_count_must_match_metadata(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A per-frame file with another number of rows than the metadata records is unreadable."""
+    data = _per_frame_data(np.random.default_rng(22))
+    writer.write_per_frame(tmp_path, _metadata(num_frames=_N_FRAMES + 1), data)
+
+    with pytest.raises(OSError, match=f"expected {_N_FRAMES + 1} rows, got {_N_FRAMES}"):
+        reader.read_per_frame(tmp_path)
+
+
+def test_parquet_per_frame_without_frame_valid_is_unreadable(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A problem found while converting the columns is reported like any other damage."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(23)))
+    path = tmp_path / "per_frame.parquet"
+    pq.write_table(pq.read_table(path).drop_columns(["_jabs_frame_valid"]), path)
+
+    with pytest.raises(OSError, match="Unreadable per-frame cache"):
+        reader.read_per_frame(tmp_path)
+
+
+def test_parquet_selector_error_is_not_reported_as_an_unreadable_cache(
+    tmp_path, writer: ParquetFeatureCacheWriter, reader: ParquetFeatureCacheReader
+) -> None:
+    """A bug in the caller's selector surfaces as itself, so nobody deletes a good cache."""
+    writer.write_per_frame(tmp_path, _metadata(), _per_frame_data(np.random.default_rng(24)))
+
+    def select(columns: list[str]) -> list[str]:
+        raise RuntimeError("selector bug")
+
+    with pytest.raises(RuntimeError, match="selector bug"):
+        reader.read_per_frame(tmp_path, select)

@@ -104,7 +104,7 @@ def test_jabs_classify_reports_the_refusal_without_a_traceback(
     tmp_path: Path, social_classifier: Classifier, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The command exits with the refusal's message."""
-    monkeypatch.setattr(classify, "load_classifier_from_pickle", lambda _path: social_classifier)
+    monkeypatch.setattr(classify, "load_classifier_file", lambda _path, **_: social_classifier)
     monkeypatch.setattr(
         "sys.argv",
         [

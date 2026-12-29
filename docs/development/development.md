@@ -659,6 +659,14 @@ implementations). `IdentityFeatures` never touches h5py or pyarrow directly — 
 the format of an existing cache, and only falls back to the requested `cache_format` when no cache
 is present.
 
+Per-frame features are loaded through `load_cached_per_frame()` in
+`src/jabs/feature_extraction/per_frame_cache.py`, both by `IdentityFeatures` and by BALE (and the
+Bout Visualizer, which is built on it). It decides whether a cache can be used and which columns the
+behavior settings keep, and returns either the features or the reason there are none
+(`CacheStatus.MISSING`, `STALE` or `UNREADABLE`). It never computes features and never changes the
+cache: `IdentityFeatures` recomputes on a miss, while BALE reports the track as stale or missing.
+Put any new rule about when a cache is valid there, not in a caller.
+
 **What it does:**
 
 When features are computed, they're cached in a per-identity directory under the project's
@@ -736,18 +744,17 @@ FEATURE_VERSION = N + 1
 1. Next time `IdentityFeatures` is instantiated, it tries to load cached features
 2. The reader sees a version mismatch between the cached metadata and `FEATURE_VERSION`
 3. Raises `FeatureVersionException`
-4. Exception is caught, triggers recomputation:
+4. `load_cached_per_frame()` catches it and reports the cache as stale, which triggers
+   recomputation:
    ```python
-   try:
-       self.__load_from_file()
-   except (OSError, FeatureVersionException, DistanceScaleException, PoseHashException):
+   if self._reader is None or not self.__load_from_file(detected):
        # Recompute features with new version
        self.__initialize_from_pose_estimation(pose_est)
    ```
 5. New features are computed and cached with the new version
 6. Users see one-time delay as all features are recomputed
 7. Saved classifiers trained on the old version are refused: every classifier records the
-   `FEATURE_VERSION` it was trained on (`_feature_version`), and `load()`/`from_pickle()` raise
+   `FEATURE_VERSION` it was trained on (`_feature_version`), and `load()`/`from_file()` raise
    `ClassifierFeatureVersionError` (a `ValueError`, in `jabs.classifier`) when the recorded
    version is missing or differs. Training from an exported training file likewise refuses an
    export whose `feature_version` attribute differs (older exports record it only in the
@@ -801,6 +808,13 @@ private methods `_filter_base_features_by_op()` and `_filter_window_features_by_
 operate on the nested feature dict *before* it is converted to a DataFrame and passed to the
 classifier. This means the cache never needs to be invalidated when the user changes which feature
 groups are enabled.
+
+Which feature modules the `social`, `segmentation` and `static_objects` settings turn off is defined
+once, by `disabled_modules()` in `src/jabs/feature_extraction/feature_settings.py`. BALE filters with
+it too, so it shows the features a classifier with those settings sees. A module belongs to the
+setting of the feature group that computes it: `huddle_features` is part of `SocialFeatureGroup`, so
+only the `social` setting turns it off, even though some of its values use segmentation when the pose
+file has it.
 
 Features that were never computed (e.g., social features for a v2 pose file, whose format holds one animal) are
 simply absent from both the cache and the nested dict. Prediction does not fill them in: before computing features,
@@ -1056,10 +1070,10 @@ jabs-init /path/to/project
 jabs-cli compute-features --pose-file /path/to/pose_file.h5 --feature-dir /path/to/features
 
 # Train a classifier from a training file exported by JABS
-jabs-classify train /path/to/training.h5 my_classifier.pkl
+jabs-classify train /path/to/training.h5 my_classifier.h5
 
 # Run batch classification
-jabs-classify classify --classifier my_classifier.pkl --input-pose /path/to/pose_file.h5 \
+jabs-classify classify --classifier my_classifier.h5 --input-pose /path/to/pose_file.h5 \
     --out-dir /path/to/output
 
 # Cross-validation report for a JABS project (the same report as the GUI's)
@@ -1451,7 +1465,8 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 2. Add a factory and register it in `_BINARY_FACTORIES` and `_MULTICLASS_FACTORIES` in `src/jabs/classifier/factories.py`
 3. Update `clean_features()` in `src/jabs/classifier/classifier_utils.py` if the classifier handles missing values natively
 4. Ensure scikit-learn compatibility and empty feature-importance handling in `training_report.py` / `cross_validation.py` if needed (the GUI dropdown populates dynamically from `Classifier().classifier_choices()`)
-5. Add unit and integration tests and update `classifier-types.md` / `cli-tools.md` in `src/jabs/resources/docs/user_guide/`
+5. Add an encode/decode pair to `MODEL_CODECS` in `src/jabs/classifier/model_codecs.py`, so trained classifiers of the type can be saved, and a small saved classifier to `tests/classifier/saved_classifiers/`, which checks that later releases still load it. Use the library's own model format if it has one that is stable across versions; never pickle
+6. Add unit and integration tests and update `classifier-types.md` / `cli-tools.md` in `src/jabs/resources/docs/user_guide/`
 
 ### Extending the GUI
 

@@ -221,7 +221,7 @@ class BinaryTrainingStrategy(TrainingStrategy):
         self._classifier.set_project_settings(self._project, self._behavior)
 
     def save_classifier(self) -> None:
-        """Persist the classifier under its behavior-scoped pickle name."""
+        """Persist the classifier under its behavior-scoped file name."""
         self._project.save_classifier(self._classifier, self._behavior)
 
     def build_report_data(
@@ -348,7 +348,7 @@ class MultiClassTrainingStrategy(TrainingStrategy):
         self._classifier.set_dict_settings(self._settings)
 
     def save_classifier(self) -> None:
-        """Persist the classifier under the shared multi-class pickle name."""
+        """Persist the classifier under the shared multi-class file name."""
         self._project.save_classifier(self._classifier)
 
     def build_report_data(
