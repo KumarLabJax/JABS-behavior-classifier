@@ -30,7 +30,9 @@ from jabs.core.pose_protocol import (
     source_format_from_path,
 )
 from jabs.core.pose_skeleton import (
+    BODY_KEYPOINTS,
     FULL_CONNECTED_SEGMENTS,
+    MIN_BODY_KEYPOINTS,
     NVSN_CONNECTED_SEGMENTS,
     TAIL_KEYPOINTS,
     KeypointIndex,
@@ -68,10 +70,6 @@ _SEGMENTATION_REQUIRED = (_CONTOURS, _CONTOUR_COUNT, _CONTOUR_LENGTH)
 # the frames identity by identity does not re-read a window per identity.
 _SEGMENTATION_BLOCK = 300
 _SEGMENTATION_CACHE_SIZE = 8
-
-# The minimum number of valid non-tail keypoints for an identity to be present,
-# and for a convex hull.
-_MIN_BODY_KEYPOINTS = 3
 
 # Frames per batch when building convex hulls; bounds the shapely points held at
 # once (a whole hour of video at once needs about 4x the memory).
@@ -433,7 +431,7 @@ class Pose:
             usable = self._reader.read(_SLOT_USABLE)[:, identity_slots].astype(bool).T
         else:
             body = [i for i, name in enumerate(body_parts) if name not in TAIL_KEYPOINTS]
-            usable = valid[..., body].sum(axis=-1) >= _MIN_BODY_KEYPOINTS
+            usable = valid[..., body].sum(axis=-1) >= MIN_BODY_KEYPOINTS
         self._identity_mask = np.ascontiguousarray(usable)
 
         self._identity_to_track: npt.NDArray[np.int32] | None = None
@@ -814,9 +812,9 @@ class Pose:
             return self._convex_hull_cache[identity]
 
         points, point_masks = self.get_identity_poses(identity)
-        body = [k.value for k in KeypointIndex if k.name not in TAIL_KEYPOINTS]
+        body = [keypoint.value for keypoint in BODY_KEYPOINTS]
         valid = point_masks[:, body].astype(bool)
-        has_hull = valid.sum(axis=1) >= _MIN_BODY_KEYPOINTS
+        has_hull = valid.sum(axis=1) >= MIN_BODY_KEYPOINTS
         valid &= has_hull[:, np.newaxis]
 
         hulls = np.full(self.num_frames, None, dtype=object)
