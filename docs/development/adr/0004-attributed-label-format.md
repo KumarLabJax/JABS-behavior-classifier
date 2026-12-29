@@ -329,12 +329,12 @@ Timeline annotations (`TimelineAnnotations`) follow the runs and carry the same 
 {"annotation":"0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11","start":10,"end":20,"identity":0,"tag":"odd_posture","color":"#FF0000","description":"tail out of frame","editor":"gbeane"}
 ```
 
-Keys, in order: `annotation` (the annotation's UUID, required in v2; migration assigns a
-deterministic one where v1 had none, see Migration step 2), `start`, `end`, `identity` (omitted
-for video-wide annotations), `tag`, `color`, `description` (optional), `extras` (optional object
-holding unknown fields that v1 carried at top level), `editor`, `agent` (optional), `proposed_by`
-(optional), `legacy` (optional). Attribution belongs to the last create or edit of the annotation
-as a whole.
+Keys, in order: `annotation` (the annotation's id, required in v2: any non-empty string, which JABS
+makes a UUID; migration assigns a deterministic one where v1 had none, see Migration step 2),
+`start`, `end`, `identity` (omitted for video-wide annotations), `tag`, `color`, `description`
+(optional), `extras` (optional object holding unknown fields that v1 carried at top level),
+`editor`, `agent` (optional), `proposed_by` (optional), `legacy` (optional). Attribution belongs to
+the last create or edit of the annotation as a whole.
 
 A line is a run if it has `behavior` and an annotation if it has `annotation`. Any other shape
 after line 1 is a format error in version 2.
@@ -784,8 +784,9 @@ class LabelDocument:
         confirmed proposal in proposed_by. Raises ValueError for an agent editor."""
     def capture(self, identity: int, spans: Sequence[tuple[int, int]]) -> LabelPatch:
         """Copy every behavior's values and editors over the spans, for undo."""
-    def restore(self, patch: LabelPatch) -> None:
-        """Put a captured patch back exactly, with its original editors and cleared runs."""
+    def restore(self, patch: LabelPatch, *, expected: LabelPatch | None = None) -> bool:
+        """Put a captured patch back exactly, with its original editors and cleared runs. If the
+        frames no longer hold `expected`, in values and editors, change nothing and return False."""
     def apply(
         self, edits: Sequence[LabelEdit], editor: Editor, *, overwrite_human: bool = False
     ) -> EditResult:
@@ -815,16 +816,19 @@ class LabelDocument:
         are then applied to the runs inside the bout, which keep their editors. Matching whole
         bouts means that who labeled a frame never affects which animal it goes to. Cleared
         spans are matched the same way. Each annotation becomes zero or more annotations."""
-    def merge_from(self, other: LabelDocument, strategy: MergeStrategy) -> None: ...  # project merge
+    def merge_from(self, other: LabelDocument, strategy: MergeStrategy) -> None:
+        """Project merge. Cleared runs in `other` are not copied: to a strategy they are unlabeled
+        frames. In an exclusive document, a label from `other` that clashes with another behavior
+        replaces it only if the strategy prefers `other`."""
 
     # ---- timeline annotations ----------------------------------------------
     def annotations(
         self, *, label_filter: LabelFilter | None = None
     ) -> list[TimelineAnnotation]: ...
     def upsert_annotation(self, annotation: TimelineAnnotation, editor: Editor) -> None:
-        """Raises PermissionError if an agent changes an annotation a person made."""
+        """Raises AgentEditError if an agent changes an annotation a person made."""
     def delete_annotation(self, annotation_id: str, editor: Editor) -> bool:
-        """Raises PermissionError if an agent deletes an annotation a person made."""
+        """Raises AgentEditError if an agent deletes an annotation a person made."""
     def confirm_annotation(self, annotation_id: str, editor: Editor) -> None: ...  # people only
 
     # ---- serialization (see codec.py / legacy.py) --------------------------
@@ -834,7 +838,8 @@ class LabelDocument:
 ```
 
 Mechanical transforms and `reassign` treat cleared runs like any other run: they move with their
-track, and their editor is kept or renamed the same way.
+track, and their editor is kept or renamed the same way. `Project.archive_behavior` stores the
+documents that `delete_behavior` returns, in the Hub document form, so an archive keeps attribution.
 
 **"Not behavior" in a multi-class project.** `set_label` and `apply` raise `ValueError` for
 `NOT_BEHAVIOR` in an exclusive document. "Not walking" does not say which class the frames belong
@@ -939,8 +944,19 @@ def attribution_summary(store: AnnotationStore, **selection: Any) -> dict[str, n
     """
 ```
 
-These back `jabs-cli labels summary`, the training dialog's counts, the classifier's recorded
-training provenance, and MCP's `label_summary` tool. `labels summary` also counts timeline
+**Label counts.** A v1 file holds the labels twice, so `Project.load_counts` gets both of its counts
+without opening the pose file. A v2 file holds them once:
+
+- **Counts that need no pose** come from the document alone: whether a video is labeled, pruning,
+  and the notices about videos that are skipped. A video whose pose is unusable is still counted, so
+  it never looks unlabeled.
+- **Counts that leave out frames where the identity is missing**, such as the ones that enable
+  training, need the identity mask. They are cached in `jabs/cache/` by the label file's hash, the
+  pose hash, and the `LabelFilter`, so that opening a project opens pose files only for videos that
+  changed. For a video whose pose is unusable they are unknown, not zero.
+
+These functions back `jabs-cli labels summary`, the training dialog's counts, the classifier's
+recorded training provenance, and MCP's `label_summary` tool. `labels summary` also counts timeline
 annotations per editor and agent.
 
 ### Three-way merge (`merge.py`)
@@ -953,6 +969,7 @@ class MergeConflict:
     end: int
     ours: LabelRun | None
     theirs: LabelRun | None
+    other_track: TrackKey | None = None  # two behaviors clashed: the one that was not kept
 
 
 @dataclass(frozen=True, slots=True)
@@ -996,8 +1013,12 @@ def merge3(
     is a conflict, and so is clearing against a label when base is None. If both sides cleared the
     frame, it is not a conflict: a person's marker is kept over an agent's, and otherwise the one
     whose (user, agent) sorts first, so that the result does not depend on which side is ours.
-    When ours.exclusive, a frame that ends up BEHAVIOR on two tracks of one identity is also a
-    conflict, resolved the same way.
+
+    If either side is exclusive, a frame that then is BEHAVIOR on two tracks of one identity is one
+    conflict between both tracks. A person's label is kept over an agent's, then ours over theirs,
+    and then, if one side already had both, the behavior that sorts first. The other label is
+    removed without a marker, and so are markers on the identity's other tracks under the label that
+    was kept.
 
     Annotations, keyed by id: added on one side, kept; deleted on one side and unchanged on the
     other, deleted; changed on one side, that change; changed differently on both sides, a
@@ -1041,7 +1062,11 @@ without the driver registered falls back to git's line merge.
 
 ```python
 def read_labels(path: Path, *, exclusive: bool = False) -> LabelDocument:
-    """Read a v2 .jsonl file, or a v1 .json file through from_v1."""
+    """Read a v2 file, or a v1 file through from_v1, told apart by content and not by name.
+
+    Raises FileNotFoundError if there is no file, and LabelFormatError if it is neither. A caller
+    that needs a v1 file's MigrationReport calls from_v1 itself.
+    """
 
 def write_labels(path: Path, document: LabelDocument) -> None:
     """Atomic canonical v2 write (unique temp file + replace, as write_document does today)."""
@@ -1080,6 +1105,12 @@ save therefore re-encodes only the track the user just edited and concatenates t
   JABS-postprocess. The dict path, and its last-write-wins behavior, is removed when v1 support is.
   On a v2 project the dict methods raise an error. `ensure_local` returns the `.jsonl` path, which
   feature-loading workers open with `read_labels`.
+- **A store knows its project.** It is created with the project's format and with whether the
+  project is multi-class, and `Project` tells it when the mode changes. `load_labels(video)` can
+  then set `exclusive`, and returns None for a video without a document.
+- **Its errors are not `OSError`s.** `AnnotationConflict`, `LabelStoreBusy`, and `PoseConflictError`
+  derive from `AnnotationStoreError`, a `RuntimeError` in `jabs.io.annotations`, and so does
+  `AgentEditError` in `jabs.io.labels`. Existing code treats an `OSError` as a disk failure.
 - **The v2 version is an opaque `str` token.** For the local store it is the SHA-256 of the
   file's bytes; for Hub it is `str(version)`. A video with no document has the version
   `ABSENT`, a constant distinct from every content token.
@@ -1091,26 +1122,38 @@ save therefore re-encodes only the track the user just edited and concatenates t
   time, loaded at different times, so one token per project would let each of them overwrite the
   others' edits. `save_labels(document, unconditional=True)` skips the check, and is used only by
   migration and `labels check --fix`.
+- **Every JABS save names its pose.** The document's `pose` is set before it is saved or merged, so
+  in practice only files from other tools lack it, and a merge does not stop over a hash that JABS
+  could have written. `Pose` gets this hash as a cached property beside today's 160-bit `hash`, and
+  so does whatever stands in for a pose when labels are saved, such as BALE's
+  `_AnnotationPoseProxy`. A save that has no pose, for example a rename in a video whose pose is
+  unusable, keeps the hash that is there.
 - **The local check-and-replace is locked.** Reading the current hash, comparing it, and the
   `replace` all happen while the writer holds `<stem>.jsonl.lock`, and it removes the lock after the
   replace. The lock holds a random token, the host, and the pid. The writer puts them in a temporary
   file in the same directory and then creates the lock from it with `os.link`, which fails if the
   lock exists. The lock therefore never exists without its contents. Where hard links are not
   supported, the lock is created with `O_CREAT | O_EXCL`, and one that is still empty counts as
-  held. Both are atomic on local filesystems and on NFSv3 and later. On a filesystem where neither
-  is, two simultaneous writers can still lose one of the writes. Such filesystems are not supported
-  for concurrent editing.
+  held. An empty lock has no token, so a waiting writer goes by its modification time instead. Both
+  are atomic on local filesystems and on NFSv3 and later. On a filesystem where neither is, two
+  simultaneous writers can still lose one of the writes. Such filesystems are not supported for
+  concurrent editing.
 - **A busy lock is not a conflict.** A writer that cannot take the lock within one second raises
-  `LabelStoreBusy`, and nothing is merged. The GUI keeps the edit in memory, retries in the
-  background without freezing, and shows *Labels not saved* until it succeeds. If the user closes
-  JABS first, it writes the labels to `jabs/label-conflicts/` and says so. CLI commands retry for
-  up to a minute and then fail.
+  `LabelStoreBusy`, and nothing is merged. The GUI keeps the edit in memory and shows *Labels not
+  saved*. A timer in the GUI's own thread tries again, without waiting for the lock, and each
+  attempt saves the labels as they are by then. No second thread reads labels that are still being
+  edited. Until a save succeeds, the video is not loaded again from disk, and other windows are not
+  told of the change, because they read it from there. Switching video or project, training,
+  exporting, and closing JABS first save the labels. If the lock is still held, the user can wait,
+  or have the labels written to `jabs/label-conflicts/`. An action in BALE or the Bout Visualizer
+  that changes several videos saves each in turn, and lists any it could not save. CLI commands
+  retry for up to a minute and then fail.
 - **Stale locks.** A save holds the lock for well under a second. A lock is stale if its process is
-  gone (same host), or if a waiting writer has seen the same token in it for 30 seconds by its own
-  monotonic clock. Clocks on different hosts are never compared. That time is counted across
-  retries, so both the GUI and the CLI wait long enough to notice.
+  gone (same host), or if a waiting writer has seen the same token in it, or the same empty file,
+  for 30 seconds by its own monotonic clock. Clocks on different hosts are never compared. That time
+  is counted across retries, so both the GUI and the CLI wait long enough to notice.
 - **Breaking a stale lock.** The writer first creates `<stem>.jsonl.lock.reclaim`, in the same way
-  as the lock. It then reads the lock again, deletes it only if it still holds the token judged
+  as the lock. It then reads the lock again, deletes it only if it is still the one judged
   stale, deletes the reclaim file, and competes for the lock like any other writer. Only one writer
   at a time can be deciding, so a slower one finds a different token and leaves the new lock alone.
   A reclaim file left by a crash is never broken automatically: `LabelStoreBusy` names it, so that
@@ -1135,8 +1178,8 @@ What happens after `AnnotationConflict` depends on what the writer holds:
   first.
 - **A `PoseMergeConflict`** never resolves to the in-memory document. The stored labels may just
   have been remapped by `update-pose`, and saving over them would undo that. JABS writes the
-  in-memory document to `jabs/label-conflicts/`, loads the video's pose and labels again, and tells
-  the user.
+  in-memory document to `jabs/label-conflicts/`, and `save_annotations` raises `PoseConflictError`.
+  The window that made the edit loads the video's pose and labels again, and tells the user.
 
 ```python
 def edit_labels(
@@ -1171,18 +1214,22 @@ stops watching a file that is replaced, as every save does.
 
 ### Surfaces built on the API
 
-- **GUI.** `Project.labeler` becomes `Project.editor: Editor`, and every label action passes it.
-  The timeline gains an optional attribution overlay (agent runs hatched, editors color-coded,
-  cleared frames marked so that they cannot be mistaken for labels), and the Bout Viewer and BALE
-  gain editor and agent filters, *Accept proposals*, and *Remove proposals by agent*. BALE's undo
-  and redo use `capture` and `restore`, and so does the Bout Visualizer, which shares BALE's undo
-  stack. Today they repaint the old values, which would attribute other people's labels to whoever
-  pressed Undo. Before undoing, the stack checks that the frames still hold what the edit left
-  there. That check has to compare editors as well as values. Their existing promote and relabel
-  actions are human actions and attribute to the user. The training dialog shows frame counts per
-  editor and agent. It offers *Include unconfirmed AI labels*, which is off by default, and an
-  editor filter, and the trained classifier records the resulting `LabelFilter` next to its training
-  metadata.
+- **GUI.** `Project.labeler` becomes `Project.editor: Editor`, and every label action passes it. The
+  timeline gains an optional attribution overlay (agent runs hatched, editors color-coded, cleared
+  frames marked so that they cannot be mistaken for labels), and the Bout Viewer and BALE gain
+  editor and agent filters, *Accept proposals*, and *Remove proposals by agent*. BALE's undo and
+  redo use `capture` and `restore`, and so does the Bout Visualizer, which has its own undo stack of
+  the same kind. Today they repaint the old values, which would attribute other people's labels to
+  whoever pressed Undo. They pass what the edit left behind as `expected`, so that an undo never
+  removes someone else's later work. An edit whose save was refused is not added to the stack. Their
+  existing promote and relabel actions are human actions and attribute to the user. The training
+  dialog shows frame counts per editor and agent. It offers *Include unconfirmed AI labels*, which
+  is off by default, and an editor filter, and the trained classifier records the resulting
+  `LabelFilter` next to its training metadata, as JSON, because a filter can hold another one. The
+  session log names the editor and agent of each action. Anything that caches labels, or results
+  that depend on them, uses the document's version and the filter in its key, and anything that
+  looks for changed labels compares attribution as well as values. Otherwise confirming a proposal,
+  which changes no value, would look like nothing had happened.
 - **CLI.** A new `jabs-cli labels` group:
   - *Reading:* `list`, `blame`, `summary`, and `export --format {v1,jsonl,csv}`. `list` prints
     bouts, or runs with `--runs`, filtered by video, behavior, identity, editor, and agent. It adds
@@ -1221,7 +1268,11 @@ stops watching a file that is replaced, as every save does.
 ## Migration
 
 0. **Prerequisite.** Everything that reads label files by path, or reads the v1 dict, moves to the
-   store and `LabelDocument` before any project can migrate:
+   store and `LabelDocument` before any project can migrate. When this is done, nothing outside
+   `jabs.io` opens a file in `jabs/annotations/` or `jabs/labels/` or looks up a key of the v1 dict,
+   and a test fails if something does. The full list of callers is kept with the implementation,
+   since it changes with the code. These are the ones that would go wrong without an error, or that
+   need more than a new call:
    - `Project.__init__`, which creates the project's directories, `jabs/annotations` among them,
      before it reads `project.json`. On a migrated project that path is a file, so the new version
      would fail to open it just as older ones do (step 4). It has to read `label_format` first, and
@@ -1241,8 +1292,10 @@ stops watching a file that is replaced, as every save does.
    - `MergeStrategy`, which `LabelDocument.merge_from` needs. It is defined in the root package
      (`project/project_merge.py`), which `jabs-io` cannot import, so it moves to `jabs-core`;
    - `Project.rename_behavior`, which changes classifiers and predictions before it saves labels. A
-     v2 save can fail with `LabelStoreBusy` or `AnnotationConflict`, so labels are saved first, and
-     a rename that stopped part way can be run again.
+     v2 save can fail with `LabelStoreBusy` or `AnnotationConflict`, so labels are saved first. A
+     rename or archive that stopped part way can be run again: a video that has labels only under
+     the new name counts as done, and only one with labels under both names is refused. Today the
+     second run fails on the first video that was already renamed.
 1. **Detection.** `project.json`'s `"label_format"` (absent means 1) chooses the format. A v2
    project reads and writes only `jabs/labels/<stem>.jsonl`, and a v1 project only
    `jabs/annotations/<stem>.json`. New projects start at 2. The one exception is a project with a
@@ -1255,37 +1308,51 @@ stops watching a file that is replaced, as every save does.
 2. **Conversion** (`from_v1`). Runs are rebuilt through the dense per-frame arrays, exactly as
    `TrackLabels.load` reads a v1 file today: from `unfragmented_labels`, or `labels` for files that
    predate it; where v1 blocks overlap the later block wins; and frames past `num_frames` are
-   clipped. Timeline annotations are clipped to the video, and one that starts past the last frame
-   is dropped. The returned `MigrationReport` lists every overlap, clip, and drop per video, and
-   `labels migrate` prints it. Attribution is the file's `labeler` if present, otherwise
-   `--assume-editor`, otherwise `unknown`. Every converted run and annotation is marked `legacy`,
-   because a v1 label written by an AI under a person's name cannot be told apart, and filters and
-   `blame` can select them. The header records `migrated_from`. The masked `labels`,
-   `external_identities`, and `metadata` are dropped, since each is recomputed from its source. A
-   timeline annotation without an id gets a deterministic one: a `uuid5` in a fixed JABS namespace
-   over the video name, the annotation's canonical v1 fields, and its ordinal among exact
-   duplicates. If several annotations share an id, the first in the file keeps it, the others get
+   clipped. Frames before 0 are clipped too. Today a negative start counts from the end of the
+   video, as Python slices do. A block that is reversed or whose frames are not integers is dropped.
+   Timeline annotations are clipped to the video in the same way, and one with no frame in it is
+   dropped. Entries that today's loader skips, such as one with an invalid tag, are dropped, and an
+   identity it cannot read is kept in `extras` as `raw_identity`, as today. The returned
+   `MigrationReport` lists every overlap, clip, and drop per video, and `labels migrate` prints it.
+   Attribution is the file's `labeler` if present, otherwise `--assume-editor`, otherwise `unknown`.
+   Every converted run and annotation is marked `legacy`, because a v1 label written by an AI under
+   a person's name cannot be told apart, and filters and `blame` can select them. The header records
+   `migrated_from`. The masked `labels`, `external_identities`, and `metadata` are dropped, since
+   each is recomputed from its source. A timeline annotation without an id gets a deterministic one:
+   a `uuid5` in a fixed JABS namespace over the video name, the annotation's canonical v1 fields,
+   and its ordinal among exact duplicates. The canonical fields are the v1 entry as JSON with sorted
+   keys, without its id. The namespace and this rule never change once released, and a test pins the
+   ids they give. If several annotations share an id, the first in the file keeps it, the others get
    ids made the same way, and the report lists them. Today's loader gives them random ids, so
    migration does not use it. Separate migrations of the same project, and repeated reads of an
    unmigrated file, therefore assign the same ids.
 3. **Trigger.** Migration is explicit, project-wide, and one time, because older JABS cannot read
    v2. The GUI offers it once when opening a v1 project, and `jabs-cli labels migrate <project>
-   [--assume-editor NAME]` does the same from the CLI. The steps are:
-   1. Convert every video into `jabs/labels.staging/`, with a file recording each v1 file's hash,
-      and validate all of it. Any failure stops here and changes nothing.
+   [--assume-editor NAME]` does the same from the CLI.
+
+   One session at a time can migrate or recover a project. It holds `jabs/.migrate.lock` from before
+   step 1 until after step 5, by the rules for a label file's lock (*Storage and concurrency*). A
+   migration can take longer than the 30 seconds after which a lock counts as stale, so the session
+   puts a new token in it every few seconds, and before each step it checks that the lock is still
+   its own. Any other session that opens the project meanwhile waits, and says that the project is
+   being migrated. No v2 label can therefore be saved before step 5 is done. The steps are:
+   1. Convert every video into `jabs/labels.staging/`, record each v1 file's hash in
+      `jabs/migration-v1.json`, and validate all of it. Any failure stops here and changes nothing.
    2. Rename the staging directory to `jabs/labels/`. **This is the point of no return.**
-   3. Move `jabs/annotations/` to `jabs/archive/annotations-v1-<date>/`, and write the
-      `jabs/annotations` file in its place.
-   4. Compare the archived files with the recorded hashes. Convert again any that another session
-      saved in the meantime, and list them in the report.
+   3. Move `jabs/annotations/` to `jabs/archive/annotations-v1-<UTC time>-<random>/`, and write the
+      `jabs/annotations` file in its place. An older JABS version can create the directory again in
+      between. It is then moved to the archive in the same way, and the file is written after that.
+   4. Compare the archived files with the recorded hashes. Convert again any that differ or are not
+      in the record, because another session saved them in the meantime, and list them in the
+      report. If a video is in more than one archived directory, the newest counts.
    5. Write `"label_format": 2`, and delete the hash record.
 
    An interrupted migration is recovered when the project is next opened, before anything creates
-   directories. If only `jabs/labels.staging/` exists, it is deleted and the project is still v1.
-   If `jabs/labels/` exists, the remaining steps are run, and an empty `jabs/annotations/`
-   directory that an older version created in between is replaced by the file. The v2 labels are in
-   place before the v1 labels move, so a project never opens without labels. If the hash record is
-   already gone, only `label_format` needs restoring.
+   directories. If only `jabs/labels.staging/` exists, it is deleted with the hash record, and the
+   project is still v1. If `jabs/labels/` exists, the remaining steps are run, and a
+   `jabs/annotations/` directory that an older version created in between is handled as in steps 3
+   and 4. The v2 labels are in place before the v1 labels move, so a project never opens without
+   labels. If the hash record is already gone, only `label_format` needs restoring.
 
    A session that still has the project open as v1 checks for `jabs/labels/` before each save. If
    it is there, the session does not save, keeps the edit in memory, and asks the user to reopen
@@ -1432,7 +1499,8 @@ stops watching a file that is replaced, as every save does.
 2. **Store:** `load_labels` and `save_labels` beside the unchanged v1 dict path, the format chosen
    by `label_format`, the opaque version token with `ABSENT`, the locked compare-and-swap,
    `edit_labels`, and `AnnotationConflict` and `LabelStoreBusy`. Tests include several processes
-   writing at once, and breaking a stale lock while others wait for it.
+   writing at once, breaking a stale lock, empty or not, while others wait for it, and two sessions
+   migrating or recovering one project.
 3. **Root package:** `TrackLabels` and `VideoLabels` become adapters. `Project.editor` is threaded
    through every edit path. Every remaining consumer moves off paths and the v1 dict (Migration,
    step 0). Mechanical transforms preserve attribution. Training, cross-validation,
