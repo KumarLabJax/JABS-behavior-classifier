@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-import jabs.pose_estimation
+import jabs.io.pose_estimation
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.feature_extraction.landmark_features import lixit
 
@@ -27,7 +27,7 @@ def fresh_pose_v5():
     with tempfile.TemporaryDirectory() as tmpdir:
         pose_path = Path(tmpdir) / "sample_pose_est_v5.h5"
         shutil.copy(test_file, pose_path)
-        yield jabs.pose_estimation.open_pose_file(pose_path)
+        yield jabs.io.pose_estimation.open_pose_file(pose_path)
 
 
 def test_dimensions(pose_est_v5_with_static_objects, lixit_distance_features):

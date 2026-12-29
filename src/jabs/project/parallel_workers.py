@@ -17,13 +17,13 @@ from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CacheFormat
 from jabs.core.utils import hash_file
 from jabs.io.annotations import read_document
-from jabs.pose_estimation import PoseOpenError, open_pose_file
-from jabs.pose_estimation.conversion_cache import (
+from jabs.io.pose_estimation import PoseOpenError, open_pose_file
+from jabs.io.pose_estimation.conversion_cache import (
     ensure_converted,
     is_converted,
     strict_conversion,
 )
-from jabs.pose_estimation.metadata import scan_pose_metadata
+from jabs.io.pose_estimation.metadata import scan_pose_metadata
 from jabs.video_reader import VideoReader
 from jabs.video_reader.utilities import get_fps_and_nframes
 
@@ -134,7 +134,7 @@ def scan_video_metadata(job: VideoScanJobSpec) -> VideoScanResult:
     :class:`~jabs.project.feature_manager.FeatureManager` need at project-load
     time - frame count, identity count, static objects, lixit keypoints,
     distance-unit availability and capabilities - through
-    :func:`~jabs.pose_estimation.metadata.scan_pose_metadata`, for unified and
+    :func:`~jabs.io.pose_estimation.metadata.scan_pose_metadata`, for unified and
     legacy pose files alike.
 
     A pose file that cannot be scanned does not raise: the result carries the

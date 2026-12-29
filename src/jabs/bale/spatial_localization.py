@@ -31,7 +31,7 @@ import numpy as np
 import numpy.typing as npt
 
 from jabs.core.pose_skeleton import BODY_KEYPOINT_COUNT, MIN_BODY_KEYPOINTS
-from jabs.pose_estimation import find_pose_file
+from jabs.io.pose_estimation import find_pose_file
 
 from .models import BoutRecord, BoutSpatialResult
 from .trajectory_and_export import load_pose_cached

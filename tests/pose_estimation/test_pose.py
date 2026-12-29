@@ -1,4 +1,4 @@
-"""Tests for :class:`jabs.pose_estimation.pose.Pose` over tiny unified pose files."""
+"""Tests for :class:`jabs.io.pose_estimation.pose.Pose` over tiny unified pose files."""
 
 import gc
 import json
@@ -13,7 +13,7 @@ import pytest
 from shapely.geometry import MultiPoint, Point
 
 import jabs.io.internal.pose_file as pose_file_package
-import jabs.pose_estimation.pose as pose_module
+import jabs.io.pose_estimation.pose as pose_module
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import (
@@ -23,7 +23,7 @@ from jabs.core.pose_skeleton import (
     KeypointIndex,
 )
 from jabs.io.internal.pose_file import reader as pose_file_reader
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation.pose import Pose
 
 from .conftest import KEYPOINTS, make_points, make_segmentation
 
@@ -199,7 +199,7 @@ def test_fps_defaults_to_30_with_one_info_log(
 ) -> None:
     """Without video.fps, fps is 30, logged once at INFO."""
     with (
-        caplog.at_level(logging.INFO, logger="jabs.pose_estimation.pose"),
+        caplog.at_level(logging.INFO, logger="jabs.io.pose_estimation.pose"),
         Pose(pose_file_factory(fps=None)) as pose,
     ):
         assert pose.fps == 30
@@ -214,7 +214,7 @@ def test_fps_default_log_names_the_source_file(
     converted = pose_file_factory(name="vid.abc-1.0.h5", fps=None)
     source = tmp_path / "user_pose_est_v6.h5"
     with (
-        caplog.at_level(logging.INFO, logger="jabs.pose_estimation.pose"),
+        caplog.at_level(logging.INFO, logger="jabs.io.pose_estimation.pose"),
         Pose(converted, source_path=source, source_hash="abc"),
     ):
         pass
@@ -236,7 +236,7 @@ def test_hash_failure_opens_no_file(
         opened.append(reader)
         return reader
 
-    monkeypatch.setattr("jabs.pose_estimation.pose.ComponentReader", tracking_reader)
+    monkeypatch.setattr("jabs.io.pose_estimation.pose.ComponentReader", tracking_reader)
     path = pose_file_factory()
     with pytest.raises(OSError):
         Pose(path, source_path=tmp_path / "missing_pose_est_v6.h5")

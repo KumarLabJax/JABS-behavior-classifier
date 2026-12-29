@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from jabs.core.types import DynamicObjectData
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 
 from .conftest import LEGACY_CORPUS, POSE_KINDS, copy_pose
 

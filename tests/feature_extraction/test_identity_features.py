@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 import jabs.feature_extraction.features as features_module
-import jabs.pose_estimation as pose_est_module
+import jabs.io.pose_estimation as pose_est_module
 from jabs.core.enums import CacheFormat
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import pose_file_stem

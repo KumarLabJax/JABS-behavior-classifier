@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 from click.testing import CliRunner
 
 from jabs.io.internal.pose_file.convert import ParquetConversionError, VideoOverrides
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.scripts.cli.cli import cli
 
 _CONVERT = "jabs.scripts.cli.convert_parquet.convert_parquet"

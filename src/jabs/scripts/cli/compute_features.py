@@ -9,7 +9,7 @@ from rich.console import Console
 from jabs.core.enums import CacheFormat, ProjectDistanceUnit
 from jabs.core.utils import is_pose_file
 from jabs.feature_extraction.features import IdentityFeatures
-from jabs.pose_estimation import PoseOpenError, open_pose_file
+from jabs.io.pose_estimation import PoseOpenError, open_pose_file
 from jabs.project import Project
 
 from .pose_cache_options import pose_cache_dir_option

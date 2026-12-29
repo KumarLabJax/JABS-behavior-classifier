@@ -270,7 +270,7 @@ JABS-behavior-classifier/
 │   │   ├── social_features/    # Multi-animal social features
 │   │   └── window_operations/  # Temporal window operations
 │   ├── overlay_drawing/    # Pose/segmentation overlay rendering
-│   ├── pose_estimation/    # Pose file handling and validation
+│   ├── pose_estimation/    # Re-exports jabs.io.pose_estimation (shim)
 │   ├── project/            # Project management and data organization
 │   ├── resources/          # Static resources (icons, docs, etc.)
 │   ├── schema/             # JSON schemas for validation
@@ -282,7 +282,7 @@ JABS-behavior-classifier/
 │   └── video_reader/       # Video file reading and processing
 ├── packages/               # Sub-packages
 │   ├── jabs-core/          # Shared types, enums, abstract base classes
-│   ├── jabs-io/            # File I/O (HDF5, JSON, Parquet, NWB)
+│   ├── jabs-io/            # File I/O (HDF5, JSON, Parquet, NWB) and the Pose class
 │   ├── jabs-behavior/      # Event processing & postprocessing filters
 │   └── jabs-vision/        # Deep-learning inference (PyTorch, HRNet, timm)
 ├── tests/                  # Root project tests
@@ -456,7 +456,7 @@ IdentityFeatures (per identity/video)
 
 2. **`FeatureGroup`** subclasses organize related features:
    - `BaseFeatureGroup`: Core features (angles, distances, velocities) - always available
-   - `SocialFeatureGroup`: Multi-animal social features (requires `PoseCapability.SOCIAL`: a pose format that can hold more than one animal, see `jabs.pose_estimation.pose.is_social`)
+   - `SocialFeatureGroup`: Multi-animal social features (requires `PoseCapability.SOCIAL`: a pose format that can hold more than one animal, see `jabs.io.pose_estimation.pose.is_social`)
    - `SegmentationFeatureGroup`: Spatial segmentation features (requires `PoseCapability.SEGMENTATION`)
    - `LandmarkFeatureGroup`: Static object/landmark features (extended features)
 

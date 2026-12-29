@@ -18,7 +18,7 @@ from jabs.io.internal.pose import (
     sanitize_identity_name,
     subject_value_is_absent,
 )
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.scripts.cli.dandi_subject_metadata import validate_subjects
 
 logger = logging.getLogger(__name__)

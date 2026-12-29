@@ -17,7 +17,7 @@ from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData, SegmentationWindow
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose import resolve_identity_subjects
-from jabs.pose_estimation import conversion_cache, open_pose_file
+from jabs.io.pose_estimation import conversion_cache, open_pose_file
 from jabs.scripts.cli.convert_to_nwb import (
     _collect_hdf5_attributes,
     _h5_attr_to_jsonable,

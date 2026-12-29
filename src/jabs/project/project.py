@@ -32,7 +32,7 @@ from jabs.core.enums import (
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import hash_file, is_legacy_pose_file
 from jabs.io.annotations import AnnotationStore, LocalAnnotationStore
-from jabs.pose_estimation import (
+from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
     open_pose_file,

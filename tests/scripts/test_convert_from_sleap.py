@@ -16,7 +16,7 @@ from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.core.pose_skeleton import NVSN_CONNECTED_SEGMENTS
 from jabs.feature_extraction.features import IdentityFeatures
 from jabs.io.internal.pose_file import read_component, read_manifest
-from jabs.pose_estimation import Pose
+from jabs.io.pose_estimation import Pose
 from jabs.scripts.cli.cli import cli
 
 NODES = ["nose1", "earL1", "earR1", "tailstart1", "tailend1"]

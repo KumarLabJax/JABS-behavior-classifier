@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from jabs.pose_estimation import PoseOpenError, scan_model_metadata, scan_pose_metadata
+from jabs.io.pose_estimation import PoseOpenError, scan_model_metadata, scan_pose_metadata
 from jabs.project import VideoFeatureCacheStatus
 from jabs.ui.feature_cache_text import (
     format_byte_size,

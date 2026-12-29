@@ -4,7 +4,7 @@ from pathlib import Path
 
 from platformdirs import user_cache_dir
 
-from jabs.pose_estimation import conversion_cache
+from jabs.io.pose_estimation import conversion_cache
 
 
 def test_per_user_conversion_cache_is_redirected() -> None:

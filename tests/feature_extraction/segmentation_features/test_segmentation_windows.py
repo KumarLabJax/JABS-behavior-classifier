@@ -15,7 +15,7 @@ import pytest
 
 from jabs.core.types import SegmentationWindow
 from jabs.feature_extraction.segmentation_features.moment_cache import MomentInfo
-from jabs.pose_estimation.conversion_cache import open_unified
+from jabs.io.pose_estimation.conversion_cache import open_unified
 
 _SAMPLE_V6 = Path(__file__).parent.parent.parent / "data" / "sample_pose_est_v6.h5"
 

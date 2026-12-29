@@ -176,9 +176,10 @@ classifiers, and CLI scripts.
   subcommands of `jabs-cli` in `scripts/cli/`. Only create standalone scripts for
   primary, frequently-used commands (like `jabs` for the GUI). See
   `docs/development/development.md` for details on adding `jabs-cli` commands.
-- **`pose_estimation/`** — Opens every pose file as one `Pose` class over the unified
-  pose file (`<video>_pose.h5`, ADR 0002); legacy `*_pose_est_v2..v8.h5` files are
-  converted into the cache at open time.
+- **`pose_estimation/`** — Only re-exports `jabs.io.pose_estimation` so earlier imports
+  keep working; define nothing new here. That module (in jabs-io) opens every pose file
+  as one `Pose` class over the unified pose file (`<video>_pose.h5`, ADR 0002); legacy
+  `*_pose_est_v2..v8.h5` files are converted into the cache at open time.
 - **`behavior_search/`** — Behavior search and query functionality.
 - **`video_reader/`** — Reads frames from a video file and nothing else. The process-pool
   workers in `project/parallel_workers.py` import it, so keep Qt and other heavy imports

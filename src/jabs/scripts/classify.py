@@ -31,9 +31,9 @@ from jabs.feature_extraction import (
     PoseCapabilityError,
     require_pose_capabilities,
 )
+from jabs.io.pose_estimation import PoseOpenError, is_pose_file, open_pose_file
 from jabs.io.trained_classifier import read_classifier_info
 from jabs.io.training_data import TrainingFileFormatError
-from jabs.pose_estimation import PoseOpenError, is_pose_file, open_pose_file
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
 from jabs.scripts.n_jobs_option import ALL_CORES, add_n_jobs_argument
 

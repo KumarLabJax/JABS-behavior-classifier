@@ -119,7 +119,7 @@ def test_convert_to_nwb(tmp_path: Path, make_pose_file: PoseFileFactory, kind: s
     """convert-to-nwb writes one file per identity and records the source format."""
     pytest.importorskip("pynwb")
     pytest.importorskip("ndx_jabs")  # the sleap extra brings pynwb without it
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
     from jabs.scripts.cli.convert_to_nwb import pose_to_pose_data, run_conversion
 
     pose_file = make_pose_file(tmp_path, "clip", kind)

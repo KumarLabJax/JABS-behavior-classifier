@@ -9,7 +9,7 @@ import pytest
 from legacy_contours import pack_segmentation
 
 from jabs.core.types import SegmentationWindow
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 
 from .conftest import POSE_KINDS
 
