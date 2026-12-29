@@ -23,7 +23,7 @@ try:
 
     from jabs.ui.dialogs.behavior_search_dialog import (
         BehaviorSearchDialog,
-        _GatherTimelineAnnotationTagsThread,
+        GatherTimelineAnnotationTagsThread,
         _SearchMethod,
     )
     from jabs.ui.dialogs.message_dialog import MessageDialog
@@ -279,12 +279,12 @@ def test_dialog_close_while_slow_loader_still_blocked_drains_safely() -> None:
     dialog.close()
     QtWidgets.QApplication.processEvents()
     assert dialog._tag_gather_thread is None
-    assert len(_GatherTimelineAnnotationTagsThread._draining_threads) >= 1
+    assert len(GatherTimelineAnnotationTagsThread._draining_threads) >= 1
 
     # Unblock slow_load and verify the retained thread finishes and drains cleanly.
     release_load.set()
     deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and _GatherTimelineAnnotationTagsThread._draining_threads:
+    while time.monotonic() < deadline and GatherTimelineAnnotationTagsThread._draining_threads:
         QtWidgets.QApplication.processEvents()
         time.sleep(0.01)
-    assert not _GatherTimelineAnnotationTagsThread._draining_threads
+    assert not GatherTimelineAnnotationTagsThread._draining_threads

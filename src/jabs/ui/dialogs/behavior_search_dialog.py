@@ -37,7 +37,7 @@ class _SearchMethod(IntEnum):
     TIMELINE_ANNOTATION = auto()
 
 
-class _GatherTimelineAnnotationTagsThread(QThread):
+class GatherTimelineAnnotationTagsThread(QThread):
     """Background thread that gathers project timeline annotation tags and ``#hashtags``.
 
     Retains active instances in ``_draining_threads`` until ``finished`` fires on
@@ -46,7 +46,8 @@ class _GatherTimelineAnnotationTagsThread(QThread):
     """
 
     tags_ready = Signal(list)
-    _draining_threads: ClassVar[set[_GatherTimelineAnnotationTagsThread]] = set()
+    scan_failed = Signal()
+    _draining_threads: ClassVar[set[GatherTimelineAnnotationTagsThread]] = set()
 
     def __init__(self, project: Project) -> None:
         """Initialize the background tag collector for ``project``."""
@@ -67,7 +68,30 @@ class _GatherTimelineAnnotationTagsThread(QThread):
     def start_tracked(self) -> None:
         """Retain a strong reference until ``finished`` fires and start the thread."""
         self._draining_threads.add(self)
-        self.start()
+        try:
+            self.start()
+        except Exception:
+            self._draining_threads.discard(self)
+            raise
+
+    @classmethod
+    def drain_all_threads(cls, timeout_ms: int = 2000, terminate_wait_ms: int = 500) -> None:
+        """Stop and wait for all active tag-gathering threads before shutdown.
+
+        Args:
+            timeout_ms: Cooperative wait timeout per running thread in milliseconds.
+            terminate_wait_ms: Wait timeout after ``terminate()`` fallback in milliseconds.
+        """
+        for thread in list(cls._draining_threads):
+            thread.cancel()
+            if not thread.wait(timeout_ms):
+                logger.warning(
+                    "Tag gather thread did not stop within %d ms; terminating thread",
+                    timeout_ms,
+                )
+                thread.terminate()
+                if not thread.wait(terminate_wait_ms):
+                    logger.error("Tag gather thread could not be stopped before shutdown")
 
     def _on_thread_finished(self) -> None:
         """Release the strong reference and schedule deletion once ``run()`` has exited."""
@@ -82,7 +106,9 @@ class _GatherTimelineAnnotationTagsThread(QThread):
             )
         except Exception:
             logger.exception("Failed to gather timeline annotation tags")
-            tags = []
+            if not self._cancel_event.is_set():
+                self.scan_failed.emit()
+            return
         if not self._cancel_event.is_set():
             self.tags_ready.emit(tags)
 
@@ -110,7 +136,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
         self.setModal(True)
         self.resize(520, 340)
 
-        self._tag_gather_thread: _GatherTimelineAnnotationTagsThread | None = None
+        self._tag_gather_thread: GatherTimelineAnnotationTagsThread | None = None
         self._tag_thread_connected: bool = False
 
         proj_settings = project.settings
@@ -471,11 +497,20 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
 
     def _start_gather_timeline_annotation_tags_worker(self, project: Project) -> None:
         """Launch a background thread to populate project timeline annotation tags."""
-        thread = _GatherTimelineAnnotationTagsThread(project)
+        thread = GatherTimelineAnnotationTagsThread(project)
         self._tag_gather_thread = thread
         thread.tags_ready.connect(self._on_timeline_tags_gathered)
+        thread.scan_failed.connect(self._on_timeline_tags_scan_failed)
         self._tag_thread_connected = True
         thread.start_tracked()
+
+    def _on_timeline_tags_scan_failed(self) -> None:
+        """Surface a scan failure in the tag picker tooltip instead of claiming zero tags."""
+        self.timeline_anno_tag_combo.setEnabled(False)
+        self.timeline_anno_tag_combo.setToolTip(
+            "Could not scan project timeline annotation tags; enter tags manually"
+        )
+        self._stop_gather_timeline_annotation_tags_worker()
 
     def _on_timeline_tags_gathered(self, tags: list[str]) -> None:
         """Populate the project tag picker once background tag discovery completes."""
@@ -501,6 +536,7 @@ class BehaviorSearchDialog(QtWidgets.QDialog):
             thread.cancel()
             if self._tag_thread_connected:
                 thread.tags_ready.disconnect(self._on_timeline_tags_gathered)
+                thread.scan_failed.disconnect(self._on_timeline_tags_scan_failed)
                 self._tag_thread_connected = False
 
     def done(self, result: int) -> None:
