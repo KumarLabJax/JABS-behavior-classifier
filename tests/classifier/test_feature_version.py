@@ -1,6 +1,8 @@
 """Classifiers record the feature version they were trained on and refuse any other."""
 
 import logging
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -129,6 +131,41 @@ def test_classifier_with_another_feature_version_is_refused(
     assert str(FEATURE_VERSION - 1) in str(raised.value)
     with pytest.raises(ClassifierFeatureVersionError, match="retrain"):
         _new_instance(type(classifier)).load(path)
+
+
+@pytest.mark.parametrize("suffix", [".h5", ".pickle"])
+def test_outdated_features_are_reported_before_a_missing_algorithm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    """Installing the algorithm would not make the classifier usable."""
+    classifier = _trained_binary()
+    classifier._feature_version -= 1
+    path = tmp_path / f"old{suffix}"
+    if suffix == ".h5":
+        classifier.save(path)
+    else:
+        joblib.dump(classifier, path)
+    monkeypatch.setattr(Classifier, "_supported_classifier_choices", lambda *_: set())
+
+    with pytest.raises(ClassifierFeatureVersionError):
+        Classifier.from_file(path)
+
+
+def test_pickle_from_before_a_module_was_moved_must_be_retrained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Releases up to 0.40 pickled a class from ``jabs.types``, which no longer exists."""
+    module = types.ModuleType("jabs.types")
+    module.ClassifierType = type("ClassifierType", (), {"__module__": "jabs.types"})
+    path = tmp_path / "old.pickle"
+    with monkeypatch.context() as patched:
+        patched.setitem(sys.modules, "jabs.types", module)
+        joblib.dump(module.ClassifierType(), path)
+
+    with pytest.raises(ClassifierFeatureVersionError, match="old JABS release") as raised:
+        Classifier.from_file(path)
+
+    assert raised.value.found is None
 
 
 @pytest.mark.parametrize("outdated", [True, False], ids=["outdated-features", "current-features"])

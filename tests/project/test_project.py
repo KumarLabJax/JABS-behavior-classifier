@@ -682,18 +682,24 @@ def test_rename_behavior_binary_with_a_classifier_that_cannot_be_saved(
         )
 
 
-def test_rename_behavior_binary_leaves_another_behaviors_classifier_alone(
+def test_rename_behavior_binary_leaves_another_behaviors_files_alone(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Names with the same file name share a classifier file; its model isn't relabeled."""
-    project, _ = _binary_project_with_predictions(tmp_path, "Walk_fast")
+    """Names with the same file name share a classifier and predictions, which are kept."""
+    project, path = _binary_project_with_predictions(tmp_path, "Walk_fast")
     project.settings_manager.save_behavior("Walk fast", {})
+    contents = path.read_bytes()
 
     with caplog.at_level("WARNING", logger="jabs.project.project"):
         project.rename_behavior("Walk fast", "Stroll")
 
-    assert "which was trained for 'Walk_fast'" in caplog.text
-    assert Classifier.from_file(project.classifier_dir / "Stroll.h5").behavior_name == "Walk_fast"
+    assert "'Walk_fast' uses them too" in caplog.text
+    assert sorted(project.settings_manager.behavior_names) == ["Stroll", "Walk_fast"]
+    assert list(project.classifier_dir.iterdir()) == [path]
+    assert path.read_bytes() == contents
+    for video in ("current", "earlier"):
+        with h5py.File(project.project_paths.prediction_dir / f"{video}.h5", "r") as hf:
+            assert list(hf["predictions"]) == ["Walk_fast"]
 
 
 def test_rename_behavior_binary_repoints_a_hash_stored_as_bytes(tmp_path: Path) -> None:
@@ -1363,6 +1369,127 @@ def test_rename_behavior_refused_by_the_multiclass_classifier_changes_nothing(
         assert list(hf["predictions"]) == ["Walk"]
 
 
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_rename_behavior_refuses_to_merge_two_classes_of_saved_predictions(
+    tmp_path: Path, mode: ClassifierMode
+) -> None:
+    """An earlier classifier's predictions can still have a class for an archived behavior."""
+    project = _make_project_with_mock_vm(tmp_path, {"video1.avi": None})
+    project.settings_manager.save_project_file({"settings": {CLASSIFIER_MODE_KEY: mode.value}})
+    for name in ("Jump", "Walk"):
+        project.settings_manager.save_behavior(name, {})
+    path = project.classifier_dir / "_multiclass.h5"
+    _trained_multiclass(["Jump", "Walk"]).save(path)
+    contents = path.read_bytes()
+    group_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
+    class_names = [MULTICLASS_NONE_BEHAVIOR, "Run", "Walk"]
+    predictions = _write_prediction_group(project, "video1", group_name, class_names)
+
+    with pytest.raises(ValueError, match=r"1 video\(s\), such as video1\.avi, already have"):
+        project.rename_behavior("Walk", "Run")
+
+    assert sorted(project.settings_manager.behavior_names) == ["Jump", "Walk"]
+    assert path.read_bytes() == contents
+    with h5py.File(predictions, "r") as hf:
+        assert list(hf[f"predictions/{group_name}/class_names"].asstr()) == class_names
+
+
+def test_rename_behavior_can_be_run_again_after_an_interruption(tmp_path: Path) -> None:
+    """The first run has renamed the classifier and some predictions, but not the project."""
+    project = _make_project_with_mock_vm(tmp_path, {"a.avi": None, "b.avi": None})
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
+    )
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    _trained_multiclass(["Walk", "Run"]).save(project.classifier_dir / "_multiclass.h5")
+    group_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
+    class_names = [MULTICLASS_NONE_BEHAVIOR, "Walk", "Run"]
+    paths = [_write_prediction_group(project, v, group_name, class_names) for v in ("a", "b")]
+    paths[1].chmod(0o444)
+    with pytest.raises(OSError):
+        project.rename_behavior("Walk", "Stroll")
+    assert "Walk" in project.settings_manager.behavior_names
+
+    paths[1].chmod(0o644)
+    project.rename_behavior("Walk", "Stroll")
+
+    assert sorted(project.settings_manager.behavior_names) == ["Run", "Stroll"]
+    for path in paths:
+        with h5py.File(path, "r") as hf:
+            assert hf[f"predictions/{group_name}/class_names"].asstr()[1] == "Stroll"
+
+
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_rename_behavior_refuses_a_classifier_from_a_newer_feature_version(
+    tmp_path: Path, mode: ClassifierMode
+) -> None:
+    """Unlike an older one it isn't outdated: the JABS that trained it can still use it."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_project_file({"settings": {CLASSIFIER_MODE_KEY: mode.value}})
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    if mode == ClassifierMode.MULTICLASS:
+        classifier, file_name = _trained_multiclass(["Walk", "Run"]), "_multiclass.h5"
+    else:
+        classifier, file_name = _trained_binary("Walk"), "Walk.h5"
+    classifier._feature_version = FEATURE_VERSION + 1
+    classifier.save(project.classifier_dir / file_name)
+
+    with pytest.raises(ValueError, match=f"{file_name} can't be loaded here"):
+        project.rename_behavior("Walk", "Stroll")
+
+    assert sorted(project.settings_manager.behavior_names) == ["Run", "Walk"]
+    assert [path.name for path in project.classifier_dir.iterdir()] == [file_name]
+
+
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_rename_behavior_with_a_multiclass_classifier_that_cannot_be_saved(
+    tmp_path: Path, mode: ClassifierMode, caplog: pytest.LogCaptureFixture
+) -> None:
+    """It stops the rename only if the project is using it, and before anything is changed."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_project_file({"settings": {CLASSIFIER_MODE_KEY: mode.value}})
+    for name in ("Walk", "Run"):
+        project.settings_manager.save_behavior(name, {})
+    path = project.classifier_dir / "_multiclass.h5"
+    _trained_multiclass(["Walk", "Run"]).save(path)
+    path.chmod(0o444)
+
+    if mode == ClassifierMode.MULTICLASS:
+        with pytest.raises(PermissionError):
+            project.rename_behavior("Walk", "Stroll")
+        assert sorted(project.settings_manager.behavior_names) == ["Run", "Walk"]
+    else:
+        project.rename_behavior("Walk", "Stroll")
+        assert sorted(project.settings_manager.behavior_names) == ["Run", "Stroll"]
+        assert "could not be saved" in caplog.text
+    assert MultiClassClassifier.from_file(path).behavior_names == ["Walk", "Run"]
+
+
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_rename_behavior_with_a_name_too_long_for_a_file(
+    tmp_path: Path, mode: ClassifierMode
+) -> None:
+    """It is refused as a new name before anything is changed, but can be renamed."""
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.settings_manager.save_project_file({"settings": {CLASSIFIER_MODE_KEY: mode.value}})
+    # the limit is in bytes, and each of these characters takes three
+    too_long = "\u6b69" * 90
+    for name in ("Walk", too_long):
+        project.settings_manager.save_behavior(name, {})
+    path = project.classifier_dir / "_multiclass.h5"
+    _trained_multiclass(["Walk", too_long]).save(path)
+
+    with pytest.raises(ValueError, match="too long"):
+        project.rename_behavior("Walk", f"{too_long}!")
+    assert MultiClassClassifier.from_file(path).behavior_names == ["Walk", too_long]
+
+    project.rename_behavior(too_long, "Run")
+    assert sorted(project.settings_manager.behavior_names) == ["Run", "Walk"]
+    assert MultiClassClassifier.from_file(path).behavior_names == ["Walk", "Run"]
+
+
 @pytest.mark.parametrize("new_name", ["multiclass", "__multiclass__"])
 def test_rename_behavior_refuses_the_multiclass_prediction_name(
     tmp_path: Path, new_name: str
@@ -1846,7 +1973,10 @@ def test_archive_behavior_keeps_the_multiclass_predictions(tmp_path: Path) -> No
 def test_archive_behavior_keeps_the_files_of_another_behavior(
     tmp_path: Path, other: str, groups_left: list[str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Names that share a file name share a classifier, and predictions if the case matches."""
+    """Names that share a file name share a classifier, and predictions if the case matches.
+
+    Names that differ only in case have separate classifiers on a case-sensitive file system.
+    """
     labels = VideoLabels("video1.avi", 100)
     labels.get_track_labels("0", "Walk_fast").label_behavior(10, 20)
     project = _project_for_archive(tmp_path, "video1.avi", labels, _pose_mock_with_mask(100))
@@ -1856,14 +1986,15 @@ def test_archive_behavior_keeps_the_files_of_another_behavior(
         path = _write_prediction_group(project, "video1", group_name)
     classifier_path = project.classifier_dir / "Walk_fast.h5"
     classifier_path.write_text("classifier")
+    shared = (project.classifier_dir / f"{to_safe_name(other)}.h5").exists()
 
     project.archive_behavior("Walk_fast")
 
     assert sorted(project.settings_manager.behavior_names) == sorted([other, "???"])
-    assert classifier_path.read_text() == "classifier"
+    assert classifier_path.exists() == shared
     with h5py.File(path, "r") as hf:
         assert list(hf["predictions"]) == groups_left
-    assert f"{other!r} uses them too" in caplog.text
+    assert (f"{other!r} uses them too" in caplog.text) == shared
 
 
 def test_archive_behavior_archives_both_label_sections(tmp_path: Path) -> None:

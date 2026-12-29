@@ -97,11 +97,11 @@ def _describe_version(version: int | None) -> str:
     return "no recorded feature version" if version is None else f"feature version {version}"
 
 
-def check_classifier_feature_version(classifier: typing.Any, path: Path) -> None:
-    """Refuse a loaded classifier trained on features from another feature version.
+def check_classifier_feature_version(found: int | None, path: Path) -> None:
+    """Refuse a saved classifier trained on features from another feature version.
 
     Args:
-        classifier: The unpickled classifier.
+        found: The feature version the classifier records, or None if it records none.
         path: The file it was loaded from, named in the error.
 
     Raises:
@@ -109,7 +109,6 @@ def check_classifier_feature_version(classifier: typing.Any, path: Path) -> None
             version or one other than this installation's ``FEATURE_VERSION``.
     """
     expected = _current_feature_version()
-    found = getattr(classifier, "_feature_version", None)
     if found != expected:
         raise ClassifierFeatureVersionError(
             f"The classifier in {Path(path).name} was trained with {_describe_version(found)}, "
@@ -167,8 +166,9 @@ def unpickle_classifier(path: Path) -> typing.Any:
     Raises:
         UnsupportedClassifierError: If the pickle references a classifier type
             or algorithm package that is not available in this environment.
-        ClassifierFeatureVersionError: If the classifier was trained with a different
-            sklearn version and on another feature version, so it must be retrained.
+        ClassifierFeatureVersionError: If the classifier must be retrained: it was trained
+            with a different sklearn version and on another feature version, or saved by a
+            JABS release too old to read here.
         ValueError: If the classifier was trained with a different sklearn version,
             or the file is named like an HDF5 file.
     """
@@ -184,6 +184,15 @@ def unpickle_classifier(path: Path) -> typing.Any:
             # only a missing optional classifier package means an unsupported algorithm;
             # other missing modules (e.g. sklearn/numpy internals) are version mismatches
             package = (e.name or "").partition(".")[0]
+            if package == "jabs":
+                # Only an old release can have saved it with a module JABS no longer has,
+                # because newer ones don't write pickles.
+                raise ClassifierFeatureVersionError(
+                    f"The classifier in {Path(path).name} was saved by an old JABS release that "
+                    f"this one can't read; retrain the classifier.",
+                    None,
+                    _current_feature_version(),
+                ) from e
             if package not in _OPTIONAL_CLASSIFIER_PACKAGES:
                 raise
             detail = f"the '{package}' package is not installed"
@@ -214,7 +223,7 @@ def unpickle_classifier(path: Path) -> typing.Any:
         if issubclass(warning.category, InconsistentVersionWarning):
             # another sklearn version would not help if its features are outdated too
             if isinstance(c, BaseClassifier):
-                check_classifier_feature_version(c, path)
+                check_classifier_feature_version(getattr(c, "_feature_version", None), path)
             raise ValueError("Classifier trained with different version of sklearn.")
         warnings.warn(warning.message, warning.category, stacklevel=3)
     return c
@@ -748,11 +757,13 @@ class BaseClassifier:
         data = read_trained_classifier(path)
         if (data.classifier_mode == ClassifierMode.MULTICLASS) != cls._MULTICLASS:
             raise ValueError(f"{path} is not an instance of {cls.__name__}")
+        # checked before the algorithm: a classifier with outdated features must be retrained
+        # even where its algorithm is installed
+        check_classifier_feature_version(data.feature_version, path)
         c = cls._new_from_saved(
             list(data.behavior_names), cls._available_classifier_type(data.classifier_type)
         )
         c._feature_version = data.feature_version
-        check_classifier_feature_version(c, path)
 
         c._project_settings = dict(data.settings)
         c._feature_names = list(data.feature_names)
@@ -820,12 +831,12 @@ class BaseClassifier:
         if not isinstance(c, cls):
             raise ValueError(f"{path} is not an instance of {cls.__name__}")
 
+        # checked before the algorithm and the pickle version: a classifier with outdated
+        # features must be retrained whatever installation of JABS opens it
+        check_classifier_feature_version(getattr(c, "_feature_version", None), path)
+
         if c._classifier_type not in cls._supported_classifier_choices():
             raise UnsupportedClassifierError(c._classifier_type.value)
-
-        # checked before the pickle version: a classifier with outdated features must be
-        # retrained whatever version of JABS opens it
-        check_classifier_feature_version(c, path)
 
         if c._version != cls._VERSION:
             raise ValueError(

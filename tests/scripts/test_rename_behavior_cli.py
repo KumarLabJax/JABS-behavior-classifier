@@ -11,7 +11,7 @@ from click.testing import CliRunner
 from jabs.scripts.cli.cli import cli
 
 
-@pytest.mark.parametrize("error", [KeyError, ValueError])
+@pytest.mark.parametrize("error", [KeyError, ValueError, OSError])
 def test_a_refused_rename_shows_the_reason(tmp_path: Path, error: type[Exception]) -> None:
     """Every refusal ``Project.rename_behavior`` documents is an error message, not a traceback."""
     reason = "Behavior 'Run' already exists for identity '0'"
