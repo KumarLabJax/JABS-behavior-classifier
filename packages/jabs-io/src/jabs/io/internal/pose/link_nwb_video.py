@@ -2,7 +2,8 @@
 
 DANDI takes a video only when an NWB file points to it through an ``ImageSeries``.
 This matches each ``<name>.nwb`` file in one directory with the ``<name>.mp4``
-video in another and adds that ``ImageSeries`` to the NWB file. It is
+video in another, or a per-identity ``<name>_<identity>.nwb`` with its session's
+``<name>.mp4``, and adds that ``ImageSeries`` to the NWB file. It is
 ``jabs-pose-file link-nwb-video``; checking a video's frame count and rate needs
 OpenCV, from the ``nwb`` extra.
 """
@@ -19,6 +20,7 @@ from typing import NamedTuple
 
 from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.io.internal.pose import (
+    VIDEO_SERIES_NAME,
     NWBVideoLinkInfo,
     link_external_video,
     read_video_link_info,
@@ -123,20 +125,40 @@ def find_nwb_files(nwb_dir: Path) -> list[Path]:
     )
 
 
-def find_video(nwb_path: Path, video_dir: Path) -> Path | None:
-    """Find the video that belongs to an NWB file.
+def video_names(nwb_path: Path, identity_name: str | None = None) -> list[str]:
+    """List the names an NWB file's video can have, the preferred one first.
 
-    The video has the same name as the NWB file, with an ``.mp4`` extension.
+    Args:
+        nwb_path: The NWB file.
+        identity_name: The identity it holds, for a per-identity file.
+
+    Returns:
+        The NWB file's name with an ``.mp4`` extension, then, for a file still named
+        ``<session>_<identity>.nwb`` as the converter names it, ``<session>.mp4``.
+    """
+    stems = [nwb_path.stem]
+    if identity_name is not None:
+        session = nwb_path.stem.removesuffix(f"_{identity_name}")
+        if session and session != nwb_path.stem:
+            stems.append(session)
+    return [f"{stem}{VIDEO_SUFFIX}" for stem in stems]
+
+
+def find_video(nwb_path: Path, video_dir: Path, identity_name: str | None = None) -> Path | None:
+    """Find the video that belongs to an NWB file, by name (see :func:`video_names`).
 
     Args:
         nwb_path: The NWB file.
         video_dir: Directory holding the videos. Subdirectories are not searched.
+        identity_name: The identity it holds, for a per-identity file.
 
     Returns:
         Path of the video, or None if there is no such file.
     """
-    video_path = video_dir / f"{nwb_path.stem}{VIDEO_SUFFIX}"
-    return video_path if video_path.is_file() else None
+    for name in video_names(nwb_path, identity_name):
+        if (video_dir / name).is_file():
+            return video_dir / name
+    return None
 
 
 def probe_video(video_path: Path) -> VideoProbe:
@@ -198,14 +220,14 @@ def link_one(nwb_path: Path, video_dir: Path, *, dry_run: bool, verify: bool) ->
     """
     try:
         info = read_video_link_info(nwb_path)
-    except (OSError, KeyError) as exc:
+    except Exception as exc:
+        # pynwb raises whatever its parsing hits: a TypeError for HDF5 that is not NWB.
         return LinkResult(nwb_path, LinkStatus.ERROR, f"not a readable JABS pose NWB file: {exc}")
 
-    video_path = find_video(nwb_path, video_dir)
+    video_path = find_video(nwb_path, video_dir, info.identity_name)
     if video_path is None:
-        return LinkResult(
-            nwb_path, LinkStatus.NO_VIDEO, f"{nwb_path.stem}{VIDEO_SUFFIX} not found"
-        )
+        names = " or ".join(video_names(nwb_path, info.identity_name))
+        return LinkResult(nwb_path, LinkStatus.NO_VIDEO, f"{names} not found")
 
     try:
         relative = relative_video_path(nwb_path, video_path)
@@ -219,6 +241,12 @@ def link_one(nwb_path: Path, video_dir: Path, *, dry_run: bool, verify: bool) ->
             nwb_path,
             LinkStatus.ERROR,
             f"already linked to {', '.join(info.external_files)}; leaving it unchanged",
+        )
+    if info.name_taken:
+        return LinkResult(
+            nwb_path,
+            LinkStatus.ERROR,
+            f"already has an acquisition object named {VIDEO_SERIES_NAME!r}",
         )
 
     dimension: tuple[int, int] | None = None
@@ -242,9 +270,11 @@ def link_one(nwb_path: Path, video_dir: Path, *, dry_run: bool, verify: bool) ->
             rate=info.rate,
             dimension=dimension,
         )
+    except (OSError, ValueError) as exc:
+        return LinkResult(nwb_path, LinkStatus.ERROR, str(exc))
     except Exception as exc:
-        # A batch should report a file it cannot modify and carry on with the rest.
-        logger.error("Could not link %s to %s", nwb_path, video_path, exc_info=True)
+        # Not a refusal but a bug; the batch still carries on with the rest.
+        logger.exception("Could not link %s to %s", nwb_path, video_path)
         return LinkResult(nwb_path, LinkStatus.ERROR, str(exc))
     return LinkResult(nwb_path, LinkStatus.LINKED, stored)
 

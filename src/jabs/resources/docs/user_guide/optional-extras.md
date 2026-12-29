@@ -9,7 +9,7 @@ platform. These features are grouped into *extras* that you can choose to instal
 | Extra               | Adds                                                                                     | Installs                                                      |
 |---------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------------|
 | `extra-classifiers` | The CatBoost and LightGBM classifier types. See [Choosing a Classifier](classifier-types.md). | `catboost`, `lightgbm`                                        |
-| `nwb`               | Exporting pose data to NWB with `jabs-pose-file convert-to-nwb`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`          |
+| `nwb`               | Exporting pose data to NWB with `jabs-pose-file convert-to-nwb`, and linking the NWB files to their videos with `jabs-pose-file link-nwb-video`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects` (and `opencv-python-headless`, which JABS already installs) |
 | `sleap`             | Converting SLEAP tracking with `jabs-cli convert-from-sleap`. See [Command Line Tools](cli-tools.md#jabs-cli-convert-from-sleap). | `sleap-io`                                                    |
 | `mlflow`            | Logging `jabs-cli cross-validation` runs to an MLflow tracking server. See [Command Line Tools](cli-tools.md#mlflow-logging). | `mlflow`                                                      |
 

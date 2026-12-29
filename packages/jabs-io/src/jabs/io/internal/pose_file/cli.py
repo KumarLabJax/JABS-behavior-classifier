@@ -1,4 +1,4 @@
-"""The ``jabs-pose-file`` command: convert pose files and tables, validate and QC pose files.
+"""The ``jabs-pose-file`` command: convert, validate and QC pose files, and export them to NWB.
 
 ::
 
@@ -172,8 +172,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jabs-pose-file",
         description=(
-            "Convert legacy JABS pose files and parquet pose tables, and validate and QC "
-            "jabs.pose-file files."
+            "Convert legacy JABS pose files and parquet pose tables, validate and QC "
+            "jabs.pose-file files, and convert pose files to NWB and link them to their videos."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -323,7 +323,9 @@ def _parser() -> argparse.ArgumentParser:
             "Link JABS pose NWB files to their source videos. DANDI accepts a video only "
             "when an NWB file points to it, so each NWB file in NWB_DIR gets an ImageSeries "
             "referencing the video with the same name and an .mp4 extension in VIDEO_DIR "
-            "(session1.nwb is linked to session1.mp4); the two may be the same directory. "
+            "(session1.nwb is linked to session1.mp4). A file convert-to-nwb wrote for one "
+            "identity, such as session1_mouse_a.nwb, is linked to session1_mouse_a.mp4 or else "
+            "to session1.mp4. The two directories may be the same. "
             "The video is referenced, not copied, by a path relative to the NWB file, which "
             "is how dandi organize --update-external-file-paths finds it, so keep both "
             "directories where they are until dandi organize has run. Files already linked "
@@ -333,8 +335,8 @@ def _parser() -> argparse.ArgumentParser:
             "not be linked. Needs the nwb extra."
         ),
     )
-    link.add_argument("nwb_dir", metavar="NWB_DIR", help="the directory of NWB files")
-    link.add_argument("video_dir", metavar="VIDEO_DIR", help="the directory of videos")
+    link.add_argument("nwb_dir", type=_path, metavar="NWB_DIR", help="the directory of NWB files")
+    link.add_argument("video_dir", type=_path, metavar="VIDEO_DIR", help="the directory of videos")
     link.add_argument(
         "--dry-run",
         action="store_true",
@@ -610,9 +612,24 @@ def _convert_to_nwb(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_progress(line: str) -> None:
+    """Print a line of a batch's progress; the batch goes on when it cannot be printed."""
+    try:
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            # A file name the output's encoding lacks, such as in a C locale.
+            encoding = sys.stdout.encoding
+            print(line.encode(encoding, "backslashreplace").decode(encoding), flush=True)
+    except OSError:
+        # Whatever read the output, such as head, is gone, or the disk it went to is full.
+        # Send the rest nowhere, or Python fails again when it flushes stdout on exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
 def _link_nwb_video(args: argparse.Namespace) -> int:
     """Run ``link-nwb-video``."""
-    nwb_dir, video_dir = Path(args.nwb_dir), Path(args.video_dir)
+    nwb_dir, video_dir = args.nwb_dir, args.video_dir
     for directory in (nwb_dir, video_dir):
         if not directory.is_dir():
             print(f"error: {directory} is not a directory", file=sys.stderr)
@@ -633,12 +650,12 @@ def _link_nwb_video(args: argparse.Namespace) -> int:
     def report(result: LinkResult) -> None:
         """Print a file's line as soon as its result is known."""
         if listed or result.status.is_problem:
-            print(format_result(result), flush=True)
+            _print_progress(format_result(result))
 
     results = link_videos(
         nwb_files, video_dir, dry_run=args.dry_run, verify=args.verify, on_result=report
     )
-    print(summarize(results))
+    _print_progress(summarize(results))
     return 1 if any(result.status.is_problem for result in results) else 0
 
 
@@ -739,8 +756,9 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         The exit code: 0 on success, 1 on a refused conversion, a file
-        with a validation error, or a file ``qc`` cannot read. A usage error
-        exits 2 through argparse.
+        with a validation error, a file ``qc`` cannot read, or an NWB file that
+        could not be linked to its video. A usage error exits 2 through
+        argparse.
     """
     parser = _parser()
     args = parser.parse_args(argv)

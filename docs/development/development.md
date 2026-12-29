@@ -1108,7 +1108,11 @@ In the source, every command is registered on the `cli` group in
 
 **Why use `jabs-cli` for new utilities?**
 
-When adding new command-line functionality, prefer adding it to `jabs-cli` rather than creating a new standalone script because:
+A command that needs only pose files, and nothing from the JABS application, belongs in
+jabs-io's `jabs-pose-file` instead, so a pipeline can run it with only `jabs-io` installed.
+Add it as an argparse subcommand in `jabs.io.internal.pose_file.cli`.
+
+When adding other command-line functionality, prefer adding it to `jabs-cli` rather than creating a new standalone script because:
 
 1. **Better organization**: Related commands are grouped under a single namespace
 2. **Discoverability**: Users can find all utilities with `jabs-cli --help`
@@ -1478,7 +1482,8 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 
 ### Adding New CLI Utilities
 
-**Prefer adding to `jabs-cli` over creating standalone scripts.**
+**Prefer adding to `jabs-cli` over creating standalone scripts.** A command that needs only
+pose files goes in jabs-io's `jabs-pose-file` (`jabs.io.internal.pose_file.cli`) instead.
 
 See the detailed [`jabs-cli` section](#about-jabs-cli-the-unified-command-line-interface) in Development Workflow for:
 - Why `jabs-cli` is the preferred approach

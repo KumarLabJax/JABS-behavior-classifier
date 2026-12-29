@@ -19,7 +19,9 @@ be installed without JABS: `pip install "jabs-io[nwb]"`.
 pip install "jabs-behavior-classifier[nwb]"
 ```
 
-The extra adds `pynwb`, `ndx-pose`, `ndx-jabs`, and `ndx-multisubjects` as dependencies.
+The extra adds `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`, and
+`opencv-python-headless` (which JABS already installs) as dependencies. It is needed by both
+`jabs-pose-file convert-to-nwb` and `jabs-pose-file link-nwb-video`.
 
 Two output modes are available. **Choose the mode based on how the files will be used:**
 
@@ -309,7 +311,10 @@ jabs-pose-file link-nwb-video /path/to/nwb_files /path/to/videos
 `jabs-pose-file link-nwb-video` with the same arguments and options.
 
 Each `<name>.nwb` in the first directory is matched with the `<name>.mp4` of the same
-name in the second. The two directories can be different or the same directory;
+name in the second. A per-identity file from step 2, such as `session_subject_1.nwb`, is
+matched with `session_subject_1.mp4` if there is one, and otherwise with the video of its
+session, `session.mp4`. So use the video's name for the output of `convert-to-nwb`, and do
+not rename the files before linking them. The two directories can be different or the same directory;
 subdirectories are not searched. For each match the command adds an `ImageSeries` named
 `video` to `acquisition` whose `external_file` is the path to the video, relative to the
 NWB file. The video is referenced, not copied or changed, and the pose data in the NWB

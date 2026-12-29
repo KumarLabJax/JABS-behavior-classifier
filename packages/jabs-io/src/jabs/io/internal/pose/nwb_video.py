@@ -8,6 +8,7 @@ existing pose NWB file without re-converting the pose data.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -24,7 +25,11 @@ except ImportError:
     _PYNWB_AVAILABLE = False
 
 from jabs.core.exceptions import MissingOptionalDependencyError
-from jabs.io.internal.pose.nwb import _IDENTITY_MASK_KEY, _PROCESSING_MODULE_NAME
+from jabs.io.internal.pose.nwb import (
+    _IDENTITY_MASK_KEY,
+    _JABS_METADATA_KEY,
+    _PROCESSING_MODULE_NAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,11 +53,17 @@ class NWBVideoLinkInfo(NamedTuple):
         rate: Frame rate of the pose data, in frames per second.
         external_files: ``external_file`` entries of every ``ImageSeries`` already in
             ``acquisition``, in file order. Empty when no video is linked yet.
+        identity_name: The identity a per-identity file holds, which the converter
+            ends the file's name with; None for a multi-subject file.
+        name_taken: Whether ``acquisition`` already holds an object with the name the
+            link would get.
     """
 
     num_frames: int
     rate: float
     external_files: list[str]
+    identity_name: str | None = None
+    name_taken: bool = False
 
 
 def require_video_link_support() -> None:
@@ -78,6 +89,16 @@ def require_video_link_support() -> None:
         )
 
 
+def _identity_name(nwbfile: pynwb.NWBFile) -> str | None:
+    """Return the identity a per-identity pose file holds, or None for any other file."""
+    if _JABS_METADATA_KEY not in nwbfile.scratch:
+        return None
+    metadata = json.loads(str(nwbfile.scratch[_JABS_METADATA_KEY].data))
+    if "source_identity_index" not in metadata:
+        return None
+    return metadata["identity_names"][0]
+
+
 def read_video_link_info(path: Path) -> NWBVideoLinkInfo:
     """Read the pose timing and any existing video links of a pose NWB file.
 
@@ -85,8 +106,8 @@ def read_video_link_info(path: Path) -> NWBVideoLinkInfo:
         path: JABS pose NWB file.
 
     Returns:
-        The frame count and rate of the pose data, and the ``external_file`` entries
-        of the ``ImageSeries`` already in ``acquisition``.
+        The frame count and rate of the pose data, the ``external_file`` entries of
+        the ``ImageSeries`` already in ``acquisition``, and the file's identity.
 
     Raises:
         ImportError: If pynwb is not installed.
@@ -106,6 +127,8 @@ def read_video_link_info(path: Path) -> NWBVideoLinkInfo:
             num_frames=int(identity_mask.data.shape[0]),
             rate=float(identity_mask.rate),
             external_files=external_files,
+            identity_name=_identity_name(nwbfile),
+            name_taken=VIDEO_SERIES_NAME in nwbfile.acquisition,
         )
 
 
