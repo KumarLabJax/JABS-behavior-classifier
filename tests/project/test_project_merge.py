@@ -6,14 +6,16 @@ import shutil
 import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock, patch
 
 import h5py
 import pytest
 
 from jabs.core.utils import hash_file
-from jabs.io.internal.pose_file import PoseFile, read_pose_file, write_pose_file
+from jabs.io.internal.pose_file import PoseFile, PoseFileError, read_pose_file, write_pose_file
 from jabs.io.internal.pose_file.convert import convert_legacy
+from jabs.io.pose_estimation import Pose
 from jabs.project import Project, TimelineAnnotations
 from jabs.project.project_merge import MergeStrategy, merge_projects
 from jabs.project.video_labels import VideoLabels
@@ -466,6 +468,39 @@ def test_merge_skips_annotations_of_a_usable_video_whose_pose_differs(
 
     assert any("shared.avi" in r.getMessage() for r in caplog.records)
     assert _foo_blocks(_labels_document(dest, "shared.avi")) == [(15, 30, False)]
+
+
+@pytest.mark.parametrize("error", [OSError("read failed"), PoseFileError("read failed")])
+def test_merge_skips_a_video_whose_pose_cannot_be_read_again_to_compare(
+    tmp_path: Path,
+    converted_pose: PoseFile,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    """It warns and leaves the destination alone, and later videos are still merged."""
+    _write_labels(tmp_path / "src", "a.avi", [(10, 20, True)])
+    _write_labels(tmp_path / "src", "b.avi", [(30, 40, True)])
+    _write_labels(tmp_path / "dest", "a.avi", [(15, 30, False)])
+    # only a.avi's files differ, so only its poses have to be compared
+    for project, month in (("src", "01"), ("dest", "02")):
+        (tmp_path / project / "a.avi").touch()
+        write_pose_file(
+            converted_pose, tmp_path / project / "a_pose.h5", created=f"2026-{month}-01T00:00:00Z"
+        )
+    created = "2026-01-01T00:00:00Z"
+    src = _unified_project(tmp_path / "src", "b.avi", converted_pose, created)
+    dest = _unified_project(tmp_path / "dest", "b.avi", converted_pose, created)
+    monkeypatch.setattr(Pose, "data_hash", property(mock.Mock(side_effect=error)))
+
+    with caplog.at_level(logging.WARNING, logger="jabs.project.project_merge"):
+        merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert any(
+        "a.avi" in r.getMessage() and "read failed" in r.getMessage() for r in caplog.records
+    )
+    assert _foo_blocks(_labels_document(dest, "a.avi")) == [(15, 30, False)]
+    assert _foo_blocks(_labels_document(dest, "b.avi")) == [(30, 40, True)]
 
 
 @pytest.mark.parametrize("identity", ["7", "-1", "mouse"])

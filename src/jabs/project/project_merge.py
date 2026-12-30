@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from jabs.core.utils import hash_file
+from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
 
 if TYPE_CHECKING:
@@ -144,7 +145,17 @@ def _merge_annotations_with_pose(
         destination_pose = destination.load_pose_est(destination.video_manager.video_path(video))
         destination_labels = destination.video_manager.load_video_labels(video)
 
-    if not _is_same_pose(source_pose, destination_pose):
+    try:
+        same_pose = _is_same_pose(source_pose, destination_pose)
+    except (PoseFileError, OSError, LookupError, ValueError) as e:
+        # comparing the poses reads the open files again
+        logger.warning(
+            "Cannot read the pose file of video %s, so its annotations are not merged: %s",
+            video,
+            e,
+        )
+        return
+    if not same_pose:
         logger.warning("Pose hash mismatch for video %s. Skipping annotation merge.", video)
         return
 
