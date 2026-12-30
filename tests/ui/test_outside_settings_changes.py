@@ -28,7 +28,7 @@ from jabs.project.settings_manager import SettingsManager
 
 try:
     from PySide6 import QtCore
-    from PySide6.QtWidgets import QApplication, QInputDialog
+    from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QPushButton
 
     from jabs.ui.dialogs import MessageDialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
@@ -100,8 +100,8 @@ def open_window(
     """Return a function that opens the project in a main window."""
     _app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(QtCore, "QSettings", _MemorySettings)
-    for kind in ("warning", "error", "information"):
-        monkeypatch.setattr(MessageDialog, kind, MagicMock())
+    for kind in ("warning", "error", "information", "confirm"):
+        monkeypatch.setattr(MessageDialog, kind, MagicMock(return_value=False))
     windows: list[MainWindow] = []
     # an exception in a slot doesn't reach the test: Qt only reports it here
     slot_errors: list[BaseException] = []
@@ -272,11 +272,11 @@ def test_adding_a_window_size_that_cannot_be_saved_changes_nothing(
 def test_the_user_is_told_once_that_another_program_changed_the_project(
     project_dir: Path, open_window: Callable[[], MainWindow]
 ) -> None:
-    """The window keeps its own settings, and says which of its changes aren't saved."""
+    """Until the project is opened again, the window keeps its own settings."""
     window = open_window()
     controls = window._central_widget.controls
     _save(window)
-    MessageDialog.information.assert_not_called()
+    MessageDialog.confirm.assert_not_called()
     other = _other_session(project_dir)
     other.rename_behavior("Rear", "Zed")
     other.set_video_excluded("b.avi", True)
@@ -286,8 +286,8 @@ def test_the_user_is_told_once_that_another_program_changed_the_project(
     _change_mode(project_dir, ClassifierMode.MULTICLASS)
     _save(window)
 
-    MessageDialog.information.assert_called_once()
-    message = MessageDialog.information.call_args.kwargs["message"]
+    MessageDialog.confirm.assert_called_once()
+    message = MessageDialog.confirm.call_args.kwargs["message"]
     assert "saved under its old name" in message
     assert controls.behaviors == ["Rear", "Walk"]
     assert window._project.settings_manager.classifier_mode == ClassifierMode.BINARY
@@ -305,7 +305,7 @@ def test_a_save_in_another_thread_reports_the_change_in_the_windows_thread(
     window = open_window()
     _other_session(project_dir).save_behavior("Added", {})
     threads: list[threading.Thread] = []
-    MessageDialog.information.side_effect = lambda *_args, **_kwargs: threads.append(
+    MessageDialog.confirm.side_effect = lambda *_args, **_kwargs: threads.append(
         threading.current_thread()
     )
 
@@ -396,12 +396,12 @@ def test_labels_saved_under_a_renamed_behavior_stay_visible(
             QApplication.processEvents()
 
     label(10, 20)
-    MessageDialog.information.assert_not_called()
+    MessageDialog.confirm.assert_not_called()
     Project(project_dir, enable_session_tracker=False).rename_behavior("Walk", "Zed")
 
     label(40, 50)
 
-    MessageDialog.information.assert_called_once()
+    MessageDialog.confirm.assert_called_once()
     _save(window)
     reopened = Project(project_dir, enable_session_tracker=False)
     assert set(reopened.settings_manager.behavior_names) == {"Rear", "Walk", "Zed"}
@@ -426,7 +426,7 @@ def test_labels_are_not_saved_where_the_project_was_moved_from(
         QApplication.processEvents()
 
     MessageDialog.error.assert_called_once()
-    MessageDialog.information.assert_not_called()
+    MessageDialog.confirm.assert_not_called()
     assert not project_dir.exists()
     # the label is kept in the window, and saved with the next one once the folder is back
     project_dir.with_name("moved").rename(project_dir)
@@ -437,3 +437,131 @@ def test_labels_are_not_saved_where_the_project_was_moved_from(
     document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
     assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
     MessageDialog.error.assert_called_once()
+
+
+def _open_again(window: MainWindow) -> None:
+    """Answer the question with "Open Again", and wait for the project to load."""
+    before = window._project
+    # the project is loaded by a thread, without a pool of worker processes
+    pool, window._process_pool = window._process_pool, None
+    MessageDialog.confirm.return_value = True
+    try:
+        window._project.settings_manager.save_project_file()
+        _wait_for(lambda: window._project not in (None, before))
+        _wait_for(lambda: window._central_widget._loaded_video is not None)
+    finally:
+        window._process_pool = pool
+        MessageDialog.confirm.return_value = False
+
+
+def test_opening_the_project_again_shows_the_changes_at_the_same_place(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The window returns to the behavior, video, animal and frame it was at."""
+    _other_session(project_dir).save_behavior("Groom", {})
+    window = open_window()
+    central = window._central_widget
+    window.video_list.select_video("b.avi")
+    _wait_for(lambda: central._loaded_video is not None and central._loaded_video.name == "b.avi")
+    central.controls.set_behavior("Rear")
+    central.controls.set_identity_index(1)
+    central._player_widget.seek_to_frame(57)
+    _wait_for(lambda: central._curr_frame_index == 57)
+    other = _other_session(project_dir)
+    other.save_project_file({"selected_behavior": "Walk", "window_sizes": [5, 9]})
+    other.rename_behavior("Walk", "Stroll")
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+
+    _open_again(window)
+
+    MessageDialog.confirm.assert_called_once()
+    assert central.controls.behaviors == ["Groom", "Rear", "Stroll"]
+    assert window._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+    assert _window_sizes(central.controls) == [5, 9]
+    assert central._loaded_video.name == "b.avi"
+    assert window.video_list._file_list.currentItem().text() == "b.avi"
+    assert central.controls.current_behavior == "Rear"
+    assert central.controls.current_identity_index == 1
+    _wait_for(lambda: central._player_widget.current_frame == 57)
+
+    # it is asked again for later changes, now that the window shows these
+    _save(window)
+    MessageDialog.confirm.assert_called_once()
+    _other_session(project_dir).save_behavior("Added", {})
+    _save(window)
+    assert MessageDialog.confirm.call_count == 2
+
+
+def test_opening_the_project_again_when_the_place_is_gone(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """A behavior or video that was removed is replaced by what the project opens with."""
+    window = open_window()
+    central = window._central_widget
+    window.video_list.select_video("b.avi")
+    _wait_for(lambda: central._loaded_video is not None and central._loaded_video.name == "b.avi")
+    _other_session(project_dir).remove_behavior("Walk")
+    for path in project_dir.glob("b*"):
+        path.unlink()
+
+    _open_again(window)
+
+    assert central.controls.behaviors == ["Rear"]
+    assert central.controls.current_behavior == "Rear"
+    assert central._loaded_video.name == "a.avi"
+    # opening another video later doesn't go back to the old place
+    assert window._return_to is None
+
+
+def test_a_project_that_cannot_be_opened_again_is_reported(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The error is shown, as for any project that can't be opened."""
+    window = open_window()
+    _other_session(project_dir).save_behavior("Added", {})
+    before = window._project
+    pool, window._process_pool = window._process_pool, None
+    MessageDialog.confirm.return_value = True
+    before.settings_manager.save_project_file()
+    project_file = project_dir / "jabs/project.json"
+    content = project_file.read_text()
+    project_file.write_text("{not json")
+
+    _wait_for(lambda: MessageDialog.error.called)
+    window._process_pool = pool
+    assert window._return_to is None
+    project_file.write_text(content)
+
+
+def test_the_question_waits_until_no_dialog_is_open(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """Opening the project again under a dialog, or during training, would pull it away."""
+    window = open_window()
+    dialog = QDialog(window)
+    dialog.setModal(True)
+    dialog.open()
+    _other_session(project_dir).save_behavior("Added", {})
+
+    _save(window)
+    MessageDialog.confirm.assert_not_called()
+
+    dialog.close()
+    _wait_for(lambda: MessageDialog.confirm.called)
+    MessageDialog.confirm.assert_called_once()
+
+
+def test_the_question_has_its_own_buttons(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A confirmation dialog has Yes and No buttons unless it is given others."""
+    _app = QApplication.instance() or QApplication([])
+    shown: list[list[str]] = []
+
+    def answer(dialog: MessageDialog) -> int:
+        shown.append([button.text() for button in dialog.findChildren(QPushButton)])
+        return int(QDialog.DialogCode.Accepted)
+
+    monkeypatch.setattr(MessageDialog, "exec", answer)
+
+    assert MessageDialog.confirm(None, message="Sure?")
+    assert MessageDialog.confirm(None, accept_text="Open Again", reject_text="Not Now")
+    assert shown == [["No", "Yes"], ["Not Now", "Open Again"]]
