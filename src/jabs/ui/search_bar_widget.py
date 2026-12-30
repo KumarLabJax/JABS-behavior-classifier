@@ -18,6 +18,7 @@ from jabs.behavior_search import (
     TimelineAnnotationSearchQuery,
     search_behaviors,
 )
+from jabs.core.enums import ClassifierMode
 
 if TYPE_CHECKING:
     from jabs.project import Project
@@ -42,6 +43,7 @@ class SearchBarWidget(QtWidgets.QWidget):
         self._project: Project | None = None
         self._search_query: BehaviorSearchQuery | None = None
         self._search_results: list[SearchHit] = []
+        self._search_mode: ClassifierMode | None = None
         self._current_result_index: int | None = None
 
         # we pay attention to the video name and frame position
@@ -144,6 +146,7 @@ class SearchBarWidget(QtWidgets.QWidget):
         """Set the behavior search query and update the text label."""
         self._search_query = search_query
         self._search_results = []
+        self._search_mode = self._project_classifier_mode()
         self._current_result_index = None
 
         if search_query is None:
@@ -159,6 +162,24 @@ class SearchBarWidget(QtWidgets.QWidget):
         self._update_result_count_label()
         self.search_results_changed.emit(self._search_results)
         self.current_search_hit_changed.emit(self.current_search_hit)
+
+    def refresh_after_mode_change(self) -> None:
+        """Run the current search again if the classifier mode changed what it matches.
+
+        Only label and prediction searches depend on the mode. Any other search keeps its
+        results and the current position in them.
+        """
+        if (
+            isinstance(
+                self._search_query, LabelBehaviorSearchQuery | PredictionBehaviorSearchQuery
+            )
+            and self._project_classifier_mode() != self._search_mode
+        ):
+            self.update_search(self._search_query)
+
+    def _project_classifier_mode(self) -> ClassifierMode | None:
+        """Return the project's classifier mode, or None if no project is open."""
+        return None if self._project is None else self._project.settings_manager.classifier_mode
 
     def _find_search_result_at_current_video_frame(self) -> tuple[SearchHit | None, int] | None:
         """Find the search result that matches the current video and frame position.

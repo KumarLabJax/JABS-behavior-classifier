@@ -2,6 +2,7 @@ import json
 import threading
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -33,8 +34,8 @@ def _make_project(
     predictions=None,
     probabilities=None,
     project_settings=None,
-    classifier_mode=ClassifierMode.BINARY,
-    multiclass_predictions=None,
+    classifier_mode: ClassifierMode = ClassifierMode.BINARY,
+    multiclass_predictions: dict[str, tuple] | None = None,
 ):
     """Helper to build a dummy project with video_manager and prediction_manager"""
     # VideoManager mock
@@ -61,6 +62,7 @@ def _make_project(
     settings_manager = MagicMock()
     settings_manager.project_settings = project_settings or {}
     settings_manager.classifier_mode = classifier_mode
+    settings_manager.behavior_names = list(settings_manager.project_settings.get("behavior", {}))
 
     # Project mock
     project = MagicMock()
@@ -1109,6 +1111,20 @@ def test_only_prediction_hits_have_probabilities(two_video_project: MagicMock) -
         assert {h.max_probability for h in hits} == {None}
 
 
+def test_mean_probability_is_never_outside_the_range() -> None:
+    """Rounding doesn't put the mean of equal probabilities above or below all of them."""
+    project = _make_project(
+        videos=["video1"],
+        predictions={("video1", "foo"): {i: np.ones(i + 1, dtype=np.int8) for i in range(50)}},
+        probabilities={("video1", "foo"): {i: np.full(i + 1, 0.95) for i in range(50)}},
+    )
+
+    hits = search_behaviors(project, _PREDICTION_QUERY)
+
+    assert len(hits) == 50
+    assert all(h.min_probability <= h.mean_probability <= h.max_probability for h in hits)
+
+
 # --- multi-class projects ---
 
 
@@ -1147,6 +1163,10 @@ def test_only_prediction_hits_have_probabilities(two_video_project: MagicMock) -
             LabelBehaviorSearchQuery(behavior_label="None", negative=True),
             [],
         ),
+        (
+            LabelBehaviorSearchQuery(behavior_label="Wlak", positive=True, negative=True),
+            [],
+        ),
     ],
     ids=[
         "positive",
@@ -1157,6 +1177,7 @@ def test_only_prediction_hits_have_probabilities(two_video_project: MagicMock) -
         "all-both",
         "none-positive",
         "none-negative",
+        "unknown-behavior",
     ],
 )
 def test_multiclass_label_search(
@@ -1176,6 +1197,7 @@ def test_multiclass_label_search(
                 }
             }
         },
+        project_settings={"behavior": {"Run": {}, "Walk": {}}},
         classifier_mode=ClassifierMode.MULTICLASS,
     )
 
@@ -1211,7 +1233,7 @@ _MULTICLASS_PROBABILITIES = np.array(
 )
 
 
-def _multiclass_prediction_project(**kwargs) -> MagicMock:
+def _multiclass_prediction_project(**kwargs: Any) -> MagicMock:
     """Return a multi-class project with predictions for one video and identity."""
     return _make_project(
         videos=["video1"],
@@ -1325,6 +1347,48 @@ def test_multiclass_prediction_search_ignores_binary_predictions() -> None:
     )
 
     assert [(h.start_frame, h.end_frame) for h in hits] == [(0, 1), (6, 6)]
+
+
+@pytest.mark.parametrize("value", [0.7, 0.9, 0.4])
+def test_multiclass_probability_range_includes_its_limits(value: float) -> None:
+    """A probability saved as exactly the limit is in the range, though it is a float32."""
+    project = _make_project(
+        videos=["video1"],
+        project_settings={"behavior": {"Walk": {}}},
+        classifier_mode=ClassifierMode.MULTICLASS,
+        multiclass_predictions={
+            "video1": (
+                {0: np.array([1], dtype=np.int8)},
+                {0: np.array([[1 - value, value]], dtype=np.float32)},
+                {},
+                ["None", "Walk"],
+            )
+        },
+    )
+
+    for limits in ({"prob_greater_value": value}, {"prob_less_value": value}):
+        query = PredictionBehaviorSearchQuery(
+            PredictionSearchKind.PROBABILITY_RANGE, "Walk", **limits
+        )
+        assert len(search_behaviors(project, query)) == 1
+
+
+@pytest.mark.parametrize(
+    "behaviors", [["Rear", "Run", "Walk"], ["Walk"]], ids=["behavior-added", "behavior-removed"]
+)
+def test_multiclass_predictions_for_other_behaviors_are_skipped(
+    behaviors: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Predictions the timeline won't show, because the behaviors changed, give no hits."""
+    project = _multiclass_prediction_project()
+    project.settings_manager.behavior_names = behaviors
+
+    hits = search_behaviors(
+        project, PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk")
+    )
+
+    assert hits == []
+    assert "video1: its multi-class predictions were made for other behaviors" in caplog.text
 
 
 def _multiclass_file_project(

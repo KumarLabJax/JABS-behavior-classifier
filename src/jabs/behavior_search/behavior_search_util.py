@@ -196,6 +196,10 @@ class PredictionBehaviorSearchQuery(BehaviorSearchQuery):
             Only used by ``PROBABILITY_RANGE`` searches.
         min_contiguous_frames: Optional inclusive minimum length of a hit in frames.
         max_contiguous_frames: Optional inclusive maximum length of a hit in frames.
+
+    In a binary project, a frame whose probability is exactly at a limit can still be
+    missed: the probability is rounded when it is converted from that of the predicted
+    class.
     """
 
     search_kind: PredictionSearchKind
@@ -557,6 +561,13 @@ def _iter_label_hits(
         return
 
     multiclass = _is_multiclass(project)
+    if multiclass and label_query.behavior_label not in (
+        None,
+        MULTICLASS_NONE_BEHAVIOR,
+        *project.settings_manager.behavior_names,
+    ):
+        # the "None" labels aren't negative labels for a behavior the project doesn't have
+        return
     video_manager = project.video_manager
     for video in sorted(video_manager.videos):
         if not scope.includes_video(video):
@@ -735,8 +746,8 @@ def _iter_multiclass_prediction_tracks(
 ) -> Iterator[_PredictionTrack]:
     """Yield the saved multi-class predictions of ``video`` as one track per behavior.
 
-    A behavior the saved predictions don't have as a class is skipped, since the
-    classifier that made them wasn't trained on it.
+    Predictions made for other behaviors than the project has now are skipped, because the
+    timeline doesn't show them either.
     """
     try:
         preds, probs, _, class_names = project.prediction_manager.load_multiclass_predictions(
@@ -747,9 +758,18 @@ def _iter_multiclass_prediction_tracks(
             "Skipping %s: its multi-class predictions can't be read", video, exc_info=True
         )
         return
+    if class_names is None:
+        return
+    if set(class_names) != {MULTICLASS_NONE_BEHAVIOR, *project.settings_manager.behavior_names}:
+        logger.warning(
+            "Skipping %s: its multi-class predictions were made for other behaviors (%s)",
+            video,
+            ", ".join(class_names),
+        )
+        return
 
     for behavior in behaviors:
-        if class_names is None or behavior not in class_names:
+        if behavior not in class_names:
             continue
         class_index = class_names.index(behavior)
         for aid, animal_preds in preds.items():
@@ -765,7 +785,7 @@ def _iter_multiclass_prediction_tracks(
                 identity=aid,
                 behavior=behavior,
                 predictions=binary_preds,
-                behavior_probabilities=probs[aid][:, class_index].astype(np.float64),
+                behavior_probabilities=probs[aid][:, class_index],
             )
 
 
@@ -935,9 +955,11 @@ def _interval_probability_stats(
     bounds = np.asarray(intervals, dtype=np.intp)
     bounds[:, 1] += 1
     lengths = bounds[:, 1] - bounds[:, 0]
-    padded = np.append(probabilities, 0.0)
+    padded = np.append(probabilities.astype(np.float64), 0.0)
     sums, minimums, maximums = (
         reduction.reduceat(padded, bounds.ravel())[::2]
         for reduction in (np.add, np.minimum, np.maximum)
     )
-    return list(zip((sums / lengths).tolist(), minimums.tolist(), maximums.tolist(), strict=True))
+    # rounding can put the mean of equal probabilities just outside their range
+    means = np.clip(sums / lengths, minimums, maximums)
+    return list(zip(means.tolist(), minimums.tolist(), maximums.tolist(), strict=True))

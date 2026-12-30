@@ -1,11 +1,26 @@
+from unittest.mock import MagicMock
+
 import pytest
 
-from jabs.behavior_search import SearchHit, TimelineAnnotationSearchQuery
+from jabs.behavior_search import (
+    BehaviorSearchQuery,
+    CustomBoutListSearchQuery,
+    LabelBehaviorSearchQuery,
+    PredictionBehaviorSearchQuery,
+    PredictionSearchKind,
+    SearchHit,
+    TimelineAnnotationSearchQuery,
+)
+from jabs.core.enums import ClassifierMode
 
 # Try to import the functions; if Qt/EGL is not available (e.g., headless CI),
 # mark all tests in this module to be skipped
 try:
+    from PySide6.QtWidgets import QApplication
+
+    import jabs.ui.search_bar_widget as search_bar_module
     from jabs.ui.search_bar_widget import (
+        SearchBarWidget,
         _binary_search_with_comparator,
         _compare_file_frame_vs_search_hit,
         _describe_query,
@@ -152,3 +167,35 @@ def test_describe_timeline_annotation_query(
 ) -> None:
     """_describe_query() formats single-tag and multi-tag timeline queries clearly."""
     assert _describe_query(query) == expected
+
+
+@pytest.mark.parametrize(
+    ("query", "searches"),
+    [
+        (LabelBehaviorSearchQuery("Walk", negative=True), 2),
+        (PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk"), 2),
+        (TimelineAnnotationSearchQuery(tag="note"), 1),
+        (CustomBoutListSearchQuery(), 1),
+    ],
+    ids=["label", "prediction", "annotation", "custom"],
+)
+def test_mode_change_repeats_searches_that_depend_on_the_mode(
+    monkeypatch: pytest.MonkeyPatch, query: BehaviorSearchQuery, searches: int
+) -> None:
+    """Only a label or prediction search runs again, and only if the mode has changed."""
+    _app = QApplication.instance() or QApplication([])
+    search = MagicMock(return_value=[])
+    monkeypatch.setattr(search_bar_module, "search_behaviors", search)
+    project = MagicMock()
+    project.settings_manager.classifier_mode = ClassifierMode.BINARY
+    bar = SearchBarWidget()
+    bar.update_project(project)
+    bar.update_search(query)
+
+    bar.refresh_after_mode_change()
+    assert search.call_count == 1
+
+    project.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    bar.refresh_after_mode_change()
+    bar.refresh_after_mode_change()
+    assert search.call_count == searches

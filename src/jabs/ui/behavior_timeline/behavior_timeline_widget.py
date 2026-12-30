@@ -26,6 +26,7 @@ from jabs.behavior_search import (
     SearchHit,
     TimelineAnnotationSearchQuery,
 )
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.pose_protocol import PoseLike
 from jabs.project.timeline_annotations import TimelineAnnotations
@@ -1109,10 +1110,18 @@ class BehaviorTimelineWidget(QWidget):
                         if hit.identity is None or hit.identity == str(i):
                             curr_search_results.append(hit)
             combined_widget = self._combined_prediction_widgets[i]
-            if combined_widget is not None:
-                combined_widget.set_search_results(curr_search_results)
-            for pw in pred_widgets:
-                pw.set_search_results(curr_search_results)
+            if combined_widget is None:
+                for pw in pred_widgets:
+                    pw.set_search_results(curr_search_results)
+                continue
+            combined_widget.set_search_results(curr_search_results)
+            # each of the other rows is for one class, so it only shows that class's hits,
+            # and annotations, which have no behavior
+            class_names = [MULTICLASS_NONE_BEHAVIOR, *self._behavior_names]
+            for class_name, pw in zip(class_names, pred_widgets, strict=True):
+                pw.set_search_results(
+                    [hit for hit in curr_search_results if hit.behavior in (None, class_name)]
+                )
 
     def start_selection(self, starting_frame: int, ending_frame: int | None = None) -> None:
         """Start a selection from the given frame(s) on the active identity's widget.
