@@ -863,6 +863,14 @@ class CentralWidget(QtWidgets.QWidget):
         if self._timeline_behaviors_changed():
             self.update_classifier_mode_display()
 
+    def reload_labels(self) -> None:
+        """Read the open video's labels again, after its label file was changed.
+
+        Saving the labels in memory would undo that change.
+        """
+        if self._loaded_video is not None:
+            self.sync_external_video_labels(self._loaded_video.name)
+
     def _timeline_behaviors_changed(self) -> bool:
         """Return whether a behavior was added or archived since the timeline was laid out.
 
@@ -2272,7 +2280,9 @@ class CentralWidget(QtWidgets.QWidget):
             self._project.settings_manager.classifier_mode,
             self._controls.behaviors,
         )
-        self._jabs_timeline.active_identity_index = self._controls.current_identity_index
+        if self._controls.current_identity_index != -1:
+            # it is -1 when the video has no animals
+            self._jabs_timeline.active_identity_index = self._controls.current_identity_index
         self._jabs_timeline.set_current_frame(self._player_widget.current_frame)
         self._update_timeline_search_results()
 
@@ -2592,7 +2602,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._rebuild_timeline()
         self._controls.set_classifier_mode(mode)
         if reload_labels:
-            self.sync_external_video_labels(self._loaded_video.name)
+            self.reload_labels()
 
         if chosen_type is not None and self.behavior == behavior and shown[1] == mode:
             # behavior_changed selected the type of the saved classifier

@@ -25,6 +25,7 @@ import pytest
 from jabs.behavior_search import LabelBehaviorSearchQuery
 from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.core.enums import ClassifierMode, ClassifierType
+from jabs.io.pose_estimation.pose import Pose
 from jabs.project import Project, TrackLabels, VideoLabels
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
@@ -720,3 +721,76 @@ def test_the_multiclass_timeline_follows_added_and_archived_behaviors(
     assert central._jabs_timeline.behavior_names == remaining
     # one row for each behavior, and one for None
     assert len(central._jabs_timeline._prediction_overview_widgets[0]) == 3
+
+
+@pytest.mark.parametrize("change", ["settings-dialog", "outside"])
+def test_a_video_without_animals_does_not_stop_a_mode_change(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The window shows the new mode when the open video's pose has no identities."""
+    monkeypatch.setattr(Pose, "num_identities", property(lambda _self: 0))
+    monkeypatch.setattr(Pose, "identities", property(lambda _self: []))
+    window = open_window()
+    central = window._central_widget
+    assert central.controls.current_identity_index == -1
+
+    if change == "settings-dialog":
+        settings = window._project.settings_manager
+        settings.save_project_file(
+            {
+                "settings": {
+                    **settings.project_settings["settings"],
+                    "classifier_mode": "multiclass",
+                }
+            }
+        )
+        window.on_project_settings_changed()
+    else:
+        _change_mode(project_dir, ClassifierMode.MULTICLASS)
+        _save_and_refresh(window)
+
+    assert central.controls.classifier_mode == ClassifierMode.MULTICLASS
+    assert central._jabs_timeline._classifier_mode == ClassifierMode.MULTICLASS
+    assert central._jabs_timeline.active_identity_index is None
+
+
+def test_a_first_behavior_can_have_the_name_of_the_one_just_archived(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The new behavior isn't taken for the archived one, and doesn't get its labels."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    controls = window._central_widget.controls
+    window.menu_handlers.archive_behavior_callback("Rear")
+    _other_session(project_dir).save_project_file({"window_sizes": [5, 9]})
+    answers = iter(["Walk", "Second"])
+    monkeypatch.setattr(QInputDialog, "exec", lambda _self: 1)
+    monkeypatch.setattr(QInputDialog, "textValue", lambda _self: next(answers))
+
+    window.menu_handlers.archive_behavior_callback("Walk")
+
+    assert controls.behaviors == ["Walk"]
+    assert _other_session(project_dir).behavior_names == ["Walk"]
+    assert not window._central_widget._labels.get_track_labels("0", "Walk").get_blocks()
+
+
+def test_labeling_after_archiving_does_not_bring_the_archived_labels_back(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The open video's labels are read again once a behavior is archived."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+
+    window.menu_handlers.archive_behavior_callback("Walk")
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start = 40
+    central._selection_end = 50
+    central._label_behavior()
+
+    assert _saved_bouts(project_dir) == {"Rear": [(40, 50)]}

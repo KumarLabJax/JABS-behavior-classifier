@@ -511,10 +511,13 @@ class MenuHandlers:
             behavior: Name of the archived behavior
         """
         self.window._project.archive_behavior(behavior)
-        # Before the controls drop the behavior: if it was the only one they list, they ask
-        # for a first behavior, although another program can have added one.
-        self.window.load_outside_settings_changes()
-        self.window._central_widget.remove_behavior(behavior)
+        # First, because the controls ask for a new behavior when they drop the only one they
+        # list, although another program can have added one. If this fills the list again,
+        # the behavior is gone from it, and one with that name is new.
+        if not self.window.load_outside_settings_changes():
+            self.window._central_widget.remove_behavior(behavior)
+        # archiving took the behavior's labels out of the label files
+        self.window._central_widget.reload_labels()
 
     def show_project_pruning_dialog(self) -> None:
         """Open dialog to prune videos without labels from the project."""

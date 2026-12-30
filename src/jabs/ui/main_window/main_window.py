@@ -792,13 +792,18 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         self.load_outside_settings_changes()
 
-    def load_outside_settings_changes(self) -> None:
-        """Use and show settings that another program changed, if a save has found any."""
+    def load_outside_settings_changes(self) -> bool:
+        """Use and show settings that another program changed, if a save has found any.
+
+        Returns:
+            True if the list of behaviors was filled again from the project.
+        """
         changed = self._project.settings_manager.accept_outside_changes()
         if not changed:
-            return
+            return False
+        reload = not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY})
         message = "Loaded project settings changed by another program"
-        if not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY}):
+        if reload:
             behavior = self._central_widget.behavior
             self._central_widget.reload_project_settings()
             self.menu_handlers.update_mc_layout_actions_enabled_state()
@@ -811,6 +816,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if PROJECT_SETTINGS_KEY in changed:
             # last, as in on_project_settings_changed
             self._central_widget.refresh_search_after_mode_change()
+        return reload
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.
