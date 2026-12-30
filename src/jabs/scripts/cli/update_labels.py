@@ -64,6 +64,7 @@ from .update_pose import (
     _orphan_identities_in_annotation,
     _print_manual_restore,
     _project_videos,
+    _require_behaviors_kept,
     _restore_cleanup_paths,
     _run_staged_label_remap,
     _seed_stage_project,
@@ -353,6 +354,10 @@ def _apply_live_label_update(
         backup_path: Backup archive of the live project.
         base_settings: Content of ``project.json`` when it was staged. Changes another
             program has saved to the live file since then are kept.
+
+    Raises:
+        RuntimeError: If annotations are missing from the output, or if a behavior was
+            renamed or removed since the project was staged. Nothing is changed.
     """
     live_annotations_dir = project_dir / "jabs" / "annotations"
     staged_annotations_dir = label_dest_project.project_paths.annotations_dir
@@ -367,6 +372,7 @@ def _apply_live_label_update(
             "staged label update did not produce annotations for: "
             + ", ".join(missing_annotations)
         )
+    _require_behaviors_kept(project_dir, base_settings)
 
     cleanup_paths = _restore_cleanup_paths(
         project_dir,

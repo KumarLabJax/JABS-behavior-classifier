@@ -27,6 +27,7 @@ from jabs.core.types import ProjectSettingsError
 from jabs.project import Project
 from jabs.project.settings_manager import SettingsManager
 from jabs.ui.dialogs.message_dialog import MessageDialog
+from jabs.ui.save_settings import save_settings
 
 from .cache_format_settings_group import CacheFormatSettingsGroup
 from .classifier_mode_settings_group import ClassifierModeSettingsGroup
@@ -218,10 +219,27 @@ class BaseSettingsDialog(QDialog):
         if self._settings_manager is None:
             raise RuntimeError("Settings manager is not set for this dialog.")
 
-        all_project_data = self._settings_manager.project_settings
-        current_settings = all_project_data.get("settings", {})
+        current_settings = self._stored_settings()
         for group in self._settings_groups:
             group.set_values(current_settings)
+        # A stored value that JABS can't use is shown as its default. It is left out here,
+        # so that saving replaces it with the default.
+        self._loaded_values = {
+            key: value
+            for key, value in self._group_values().items()
+            if current_settings.get(key, value) == value
+        }
+
+    def _stored_settings(self) -> dict:
+        """Return the project's settings section as it is stored."""
+        return self._settings_manager.project_settings.get("settings", {})
+
+    def _group_values(self) -> dict:
+        """Return the values all settings groups show."""
+        values: dict = {}
+        for group in self._settings_groups:
+            values.update(group.get_values())
+        return values
 
     def _validate_all_groups(self) -> bool:
         """Validate every settings group, warning on the first invalid one.
@@ -238,7 +256,10 @@ class BaseSettingsDialog(QDialog):
         return True
 
     def _on_save(self) -> None:
-        """Save settings from all groups to project and close dialog.
+        """Save the settings the user changed to the project and close the dialog.
+
+        Only those are saved, so that this doesn't undo a change another program made to
+        any other setting while the dialog was open.
 
         Raises:
             RuntimeError: If the settings manager is not set. If derived classes don't
@@ -249,24 +270,33 @@ class BaseSettingsDialog(QDialog):
         if not self._validate_all_groups():
             return
         # Collect settings from all groups
-        all_settings = {}
-        for group in self._settings_groups:
-            all_settings.update(group.get_values())
+        all_settings = self._group_values()
 
         # Save to project if there are any settings
         if all_settings:
-            settings = {"settings": all_settings}
+            edited = {
+                key: value
+                for key, value in all_settings.items()
+                if key not in self._loaded_values or value != self._loaded_values[key]
+            }
+            settings = {"settings": {**self._stored_settings(), **edited}}
             try:
-                self._settings_manager.save_project_file(settings)
+                if not save_settings(
+                    self, lambda: self._settings_manager.save_project_file(settings)
+                ):
+                    return
             except ProjectSettingsError as e:
-                # another program's change can clash with these settings; saving again
-                # replaces it with them
+                # another program's change doesn't fit with these: show both, so that the
+                # user can correct them
+                self._load_settings()
+                for group in self._settings_groups:
+                    group.set_values({**self._stored_settings(), **edited})
                 MessageDialog.warning(
                     self,
                     message=(
                         "The settings were not saved, because another program changed the "
-                        f"project and they no longer fit together: {e}. Check them and "
-                        "save again."
+                        f"project and they no longer fit together: {e}. The dialog now "
+                        "shows its changes with yours. Correct them and save again."
                     ),
                 )
                 return
@@ -507,7 +537,11 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         behavior_settings.update(self._evaluation_group.get_values())
 
         # save the postprocessing settings for the current behavior
-        self._settings_manager.save_behavior(self._behavior, behavior_settings)
+        if not save_settings(
+            self,
+            lambda: self._settings_manager.save_behavior(self._behavior, behavior_settings),
+        ):
+            return
 
         self.accept()
 

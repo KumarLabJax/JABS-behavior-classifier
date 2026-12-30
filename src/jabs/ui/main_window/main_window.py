@@ -41,6 +41,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# how often to check whether a dialog that delays showing changed settings has closed
+_MODAL_RETRY_MS = 250
+
 # How long to wait at shutdown for a running feature cache scan to stop on its own,
 # so the thread is not destroyed mid-run. The scan is short; this is only a safety
 # margin.
@@ -770,12 +773,22 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         if project is not self._project:
             return
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            # A dialog is showing these settings, or was opened part way through an update
+            # of the widgets, or training is using them. Wait until it closes.
+            QtCore.QTimer.singleShot(
+                _MODAL_RETRY_MS,
+                self,
+                partial(self._show_outside_settings_changes, project, changed),
+            )
+            return
         if not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY}):
             self._central_widget.reload_project_settings()
             self.menu_handlers.update_mc_layout_actions_enabled_state()
         if VIDEO_FILES_KEY in changed:
             self.video_list.refresh_excluded()
             self._central_widget.set_train_button_enabled_state()
+        self.display_status_message("Loaded project settings changed by another program", 5000)
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

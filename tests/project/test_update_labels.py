@@ -823,6 +823,31 @@ def test_an_update_keeps_settings_saved_while_it_runs(tmp_path, monkeypatch):
     assert set(gui.behavior_names) == {"Walk", "Rear", "Groom"}
 
 
+def test_applying_labels_stops_if_a_behavior_was_removed(tmp_path):
+    """A behavior archived while the update ran is not given labels again."""
+    target = _make_valid_project_dir(tmp_path / "target", behaviors={"Rear": {}})
+    stage = _make_valid_project_dir(
+        tmp_path / "stage", behaviors={"Walk": {}, "Rear": {}}, write_annotation=True
+    )
+    staged = SimpleNamespace(
+        project_paths=SimpleNamespace(
+            annotations_dir=stage / "jabs" / "annotations",
+            project_file=stage / "jabs" / "project.json",
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="renamed or removed behaviors.*: Walk"):
+        update_labels._apply_live_label_update(
+            target,
+            staged,
+            ["video1.avi"],
+            target / ".backup" / "update_labels_test.zip",
+            {"behavior": {"Walk": {}, "Rear": {}}},
+        )
+
+    assert not list((target / "jabs" / "annotations").iterdir())
+
+
 def test_update_project_labels_in_place_rejects_identical_dirs(tmp_path):
     """The orchestrator should refuse to operate when source and target are the same path."""
     project_dir = tmp_path / "project"

@@ -2297,6 +2297,38 @@ def test_an_update_keeps_settings_saved_while_it_runs(tmp_path, monkeypatch):
     assert gui.behavior_names == ["Rear", "Walk"]
 
 
+def test_an_update_stops_if_a_behavior_was_renamed_while_it_ran(tmp_path, monkeypatch):
+    """The staged labels use the old name, so nothing is applied."""
+    project_dir = tmp_path / "project"
+    new_pose_dir = tmp_path / "new_pose"
+    annotations = project_dir / "jabs" / "annotations"
+    annotations.mkdir(parents=True)
+    new_pose_dir.mkdir()
+    project_file = project_dir / "jabs" / "project.json"
+    project_file.write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
+    (project_dir / "a.avi").touch()
+    shutil.copyfile(_V8_POSE, project_dir / "a_pose_est_v8.h5")
+    shutil.copyfile(_V8_POSE, new_pose_dir / "a_pose_est_v8.h5")
+    monkeypatch.setattr(
+        update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
+    )
+    remap = update_pose._run_staged_label_remap
+
+    def rename_during_remap(*args, **kwargs):
+        SettingsManager(ProjectPaths(project_dir)).rename_behavior("Walk", "Run")
+        return remap(*args, **kwargs)
+
+    monkeypatch.setattr(update_pose, "_run_staged_label_remap", rename_during_remap)
+
+    with pytest.raises(RuntimeError, match="renamed or removed behaviors.*: Walk"):
+        update_pose.update_project_pose_in_place(
+            project_dir, new_pose_dir, min_iou=0.5, skip_feature_gen=True
+        )
+
+    assert set(json.loads(project_file.read_text())["behavior"]) == {"Run", "Rear"}
+    assert not list(annotations.iterdir())
+
+
 def test_a_conversion_pose_refuses_is_not_installed(tmp_path, monkeypatch):
     """A replacement that converts but that Pose refuses also stops the update before applying."""
     project_dir = tmp_path / "project"

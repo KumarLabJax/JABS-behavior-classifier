@@ -8,6 +8,7 @@ from jabs.behavior_search import SearchHit
 from jabs.project import VideoFeatureCacheStatus
 from jabs.ui.dialogs.message_dialog import MessageDialog
 from jabs.ui.dialogs.video_info_dialog import VideoInfoDialog
+from jabs.ui.save_settings import save_settings
 
 logger = logging.getLogger(__name__)
 
@@ -321,7 +322,11 @@ class VideoListDockWidget(QtWidgets.QDockWidget):
         """
         if self._project is None:
             return
-        self._project.settings_manager.set_video_excluded(video_name, excluded)
+        settings_manager = self._project.settings_manager
+        if not save_settings(
+            self, lambda: settings_manager.set_video_excluded(video_name, excluded)
+        ):
+            return
         item.setData(_EXCLUDED_ROLE, excluded)
         # repaint the row to reflect the new dimmed/italic styling
         self._file_list.viewport().update()

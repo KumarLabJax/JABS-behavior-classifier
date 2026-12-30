@@ -509,6 +509,7 @@ def test_outside_settings_changes_update_what_shows_them(
         _central_widget=MagicMock(),
         menu_handlers=MagicMock(),
         video_list=MagicMock(),
+        display_status_message=MagicMock(),
     )
 
     MainWindow._show_outside_settings_changes(stub, stub._project, frozenset(changed))

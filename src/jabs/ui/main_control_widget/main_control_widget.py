@@ -557,11 +557,13 @@ class MainControlWidget(QtWidgets.QWidget):
         if behavior in self._behaviors:
             self.behavior_selection.setCurrentText(behavior)
 
-    def update_project_settings(self, project_settings: dict):
+    def update_project_settings(self, project_settings: dict, emit: bool = True):
         """update controls from project settings
 
         Args:
             project_settings: dict containing project settings
+            emit: If False, don't emit behavior_changed; the caller does, once its setup
+                is done.
 
         Returns:
             None
@@ -595,7 +597,8 @@ class MainControlWidget(QtWidgets.QWidget):
         # re-enable the behavior_selection change signal handler
         self.behavior_selection.currentIndexChanged.connect(self._behavior_changed)
         # run all the updates for when a behavior changes
-        self._behavior_changed()
+        if emit:
+            self._behavior_changed()
 
     def set_identities(self, identities: list[str]) -> None:
         """populate the identity_selection combobox with optional SVG icons"""
@@ -800,6 +803,11 @@ class MainControlWidget(QtWidgets.QWidget):
 
         # send a signal that we have an updated list of window sizes
         self.new_window_sizes.emit(sizes)
+
+    @property
+    def classifier_mode(self) -> ClassifierMode:
+        """return the classifier mode the controls show"""
+        return self._classifier_mode
 
     def set_classifier_mode(self, mode: ClassifierMode, emit: bool = True) -> None:
         """Update the labeling UI to reflect the current classifier mode.
