@@ -510,6 +510,9 @@ class MenuHandlers:
         Args:
             behavior: Name of the archived behavior
         """
+        if not self.window._central_widget.save_unsaved_labels():
+            # the archive is made from the label files, which don't have them
+            return
         self.window._project.archive_behavior(behavior)
         self.window._central_widget.remove_behavior(behavior)
 

@@ -6,6 +6,7 @@ which can't be written.
 
 from __future__ import annotations
 
+import gzip
 import json
 import shutil
 import sys
@@ -626,3 +627,34 @@ def test_saving_project_settings_keeps_the_classifier_type_chosen_next(
     _save_mode(window, ClassifierMode.BINARY)
 
     assert controls.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING
+
+
+def test_labels_that_could_not_be_saved_are_saved_before_archiving(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The archive is made from the label files, so nothing is archived until they have them."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    store = window._project.annotation_store
+    save = store.save_document
+    monkeypatch.setattr(store, "save_document", MagicMock(side_effect=OSError("disk full")))
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+    assert MessageDialog.error.call_count == 1
+
+    window.menu_handlers.archive_behavior_callback("Walk")
+    assert MessageDialog.error.call_count == 2
+    assert central.controls.behaviors == ["Rear", "Walk"]
+    assert central._labels.get_track_labels("0", "Walk").get_blocks()
+
+    monkeypatch.setattr(store, "save_document", save)
+    window.menu_handlers.archive_behavior_callback("Walk")
+    assert central.controls.behaviors == ["Rear"]
+    [archive] = (project_dir / "jabs/archive").glob("Walk_*.json.gz")
+    with gzip.open(archive, "rt") as f:
+        archived = json.load(f)
+    bouts = archived["a.avi"]["unfragmented_labels"]["Walk"]["0"]
+    assert [(bout["start"], bout["end"]) for bout in bouts] == [(40, 50)]
