@@ -871,6 +871,8 @@ class CentralWidget(QtWidgets.QWidget):
         self._controls.remove_behavior(behavior)
         if self._timeline_behaviors_changed():
             self.update_classifier_mode_display()
+        # a multi-class classifier needs enough labels for each behavior that is left
+        self.set_train_button_enabled_state()
 
     def _timeline_behaviors_changed(self) -> bool:
         """Return whether a behavior was added or archived since the timeline was laid out.

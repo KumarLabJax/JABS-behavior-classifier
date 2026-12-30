@@ -24,7 +24,7 @@ import pandas as pd
 import pytest
 
 from jabs.behavior_search import LabelBehaviorSearchQuery, SearchHit
-from jabs.classifier import Classifier
+from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.io.pose_estimation.pose import Pose
 from jabs.project import Project, VideoLabels
@@ -840,6 +840,29 @@ def test_the_multiclass_timeline_follows_added_and_archived_behaviors(
     assert central._jabs_timeline.behavior_names == remaining
     # one row for each behavior, and one for None
     assert len(central._jabs_timeline._prediction_overview_widgets[0]) == 3
+
+
+@pytest.mark.parametrize("archived", ["Rear", "Walk"], ids=["selected", "not-selected"])
+def test_a_multiclass_project_can_be_trained_after_archiving_a_behavior(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    archived: str,
+) -> None:
+    """The archived behavior has no labels left, and none are needed."""
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+    threshold_met = MagicMock(
+        side_effect=lambda **kwargs: archived not in kwargs["behavior_names"]
+    )
+    monkeypatch.setattr(MultiClassClassifier, "label_threshold_met", threshold_met)
+    window = open_window()
+    controls = window._central_widget.controls
+    controls.set_behavior("Rear")
+    assert not controls.train_button_enabled
+
+    window.menu_handlers.archive_behavior_callback(archived)
+
+    assert controls.train_button_enabled
 
 
 @pytest.mark.parametrize("animal", [0, 1])
