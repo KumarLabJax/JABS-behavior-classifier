@@ -1,5 +1,6 @@
 import gzip
 import json
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -545,6 +546,83 @@ def _trained_binary(behavior: str) -> Classifier:
         }
     )
     return classifier
+
+
+# ---------------------------------------------------------------------------
+# saved_classifier_info
+# ---------------------------------------------------------------------------
+
+
+def test_saved_classifier_info_describes_a_binary_classifier(tmp_path: Path) -> None:
+    """The type, mode and settings are read from the classifier file."""
+    project = _bare_project(tmp_path)
+    classifier = _trained_binary("Walk")
+    project.save_classifier(classifier, "Walk")
+
+    info = project.saved_classifier_info("Walk")
+
+    assert info is not None
+    assert info.classifier_mode is ClassifierMode.BINARY
+    assert info.classifier_type == classifier.classifier_type.value
+    assert list(info.behavior_names) == ["Walk"]
+    assert info.window_size == 5
+    assert info.feature_version == FEATURE_VERSION
+
+
+def test_saved_classifier_info_describes_the_multiclass_classifier(tmp_path: Path) -> None:
+    """In multi-class mode the project's one classifier is described; behavior is ignored."""
+    project = _bare_project(tmp_path)
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
+    )
+    project.save_classifier(_trained_multiclass(["Walk", "Run"]))
+
+    info = project.saved_classifier_info("Ignored")
+
+    assert info is not None
+    assert info.classifier_mode is ClassifierMode.MULTICLASS
+    assert list(info.behavior_names) == ["Walk", "Run"]
+
+
+@pytest.mark.parametrize(
+    ("saved_time", "pickle_time", "described"),
+    [(None, None, False), (None, 100, False), (200, 100, True), (100, 200, False)],
+    ids=["none-saved", "only-pickle", "pickle-is-older", "pickle-is-newer"],
+)
+def test_saved_classifier_info_describes_only_the_file_in_use(
+    tmp_path: Path, saved_time: int | None, pickle_time: int | None, described: bool
+) -> None:
+    """A pickle from an earlier release that is in use can't be described without loading it."""
+    project = _bare_project(tmp_path)
+    if saved_time is not None:
+        project.save_classifier(_trained_binary("Walk"), "Walk")
+        saved = project.classifier_dir / "Walk.h5"
+        os.utime(saved, (saved_time, saved_time))
+    if pickle_time is not None:
+        pickle = project.classifier_dir / "Walk.pickle"
+        pickle.touch()
+        os.utime(pickle, (pickle_time, pickle_time))
+
+    assert (project.saved_classifier_info("Walk") is not None) is described
+
+
+def test_saved_classifier_info_reports_a_damaged_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A file that isn't a classifier is logged and described as None."""
+    project = _bare_project(tmp_path)
+    (project.classifier_dir / "Walk.h5").write_text("not a classifier", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        assert project.saved_classifier_info("Walk") is None
+
+    assert "Unable to read classifier" in caplog.text
+
+
+def test_saved_classifier_info_binary_requires_behavior(tmp_path: Path) -> None:
+    """Binary mode needs a behavior to find the classifier."""
+    with pytest.raises(ValueError, match="behavior is required"):
+        _bare_project(tmp_path).saved_classifier_info()
 
 
 def _write_outdated(classifier: Classifier | MultiClassClassifier, path: Path) -> bytes:

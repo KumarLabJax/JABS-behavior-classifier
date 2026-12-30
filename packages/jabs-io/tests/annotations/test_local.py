@@ -8,13 +8,13 @@ from unittest import mock
 
 import pytest
 
+from jabs.io import _atomic as atomic_module
 from jabs.io.annotations import (
     UNVERSIONED,
     LocalAnnotationStore,
     read_document,
     write_document,
 )
-from jabs.io.annotations import local as local_module
 
 _VIDEO = "video1.avi"
 _DOCUMENT = {"version": 1, "file": _VIDEO, "num_frames": 100, "labels": {}}
@@ -234,8 +234,8 @@ def test_write_document_waits_for_a_file_windows_says_is_in_use(
             raise PermissionError(13, "The process cannot access the file", str(target))
         return replace(self, target)
 
-    monkeypatch.setattr(local_module, "_IS_WINDOWS", windows)
-    monkeypatch.setattr(local_module, "_REPLACE_RETRY_DELAYS", (0.0,) * 3)
+    monkeypatch.setattr(atomic_module, "_IS_WINDOWS", windows)
+    monkeypatch.setattr(atomic_module, "_REPLACE_RETRY_DELAYS", (0.0,) * 3)
     monkeypatch.setattr(Path, "replace", refuse_at_first)
 
     if saved:

@@ -1,8 +1,11 @@
 import json
+import logging
 from unittest.mock import MagicMock
 
 import pytest
 
+from jabs.core.enums import ClassifierMode, CrossValidationGroupingStrategy
+from jabs.core.types import ProjectSettingsError
 from jabs.project.settings_manager import SettingsManager
 
 
@@ -368,3 +371,133 @@ def test_evaluate_postprocessing_in_cv(mock_project, stored: dict, expected: boo
     settings_manager = SettingsManager(mock_project.project_paths)
 
     assert settings_manager.evaluate_postprocessing_in_cv("Walking") is expected
+
+
+def _write_project_file(mock_project, content: dict) -> None:
+    """Write ``content`` as the project's settings file."""
+    mock_project.project_paths.project_file.write_text(json.dumps(content), encoding="utf-8")
+
+
+def _read_project_file(mock_project) -> dict:
+    """Read the project's settings file."""
+    return json.loads(mock_project.project_paths.project_file.read_text(encoding="utf-8"))
+
+
+def test_save_keeps_changes_another_session_saved(mock_project):
+    """Two sessions with the project open don't undo each other's saves."""
+    _write_project_file(
+        mock_project, {"behavior": {"Walking": {"window_size": 5}}, "selected_behavior": "Walking"}
+    )
+    gui = SettingsManager(mock_project.project_paths)
+    cli = SettingsManager(mock_project.project_paths)
+
+    cli.save_behavior("Rearing", {"window_size": 9})
+    gui.save_behavior("Walking", {"window_size": 16})
+    gui.set_video_excluded("a.mp4", True)
+
+    saved = _read_project_file(mock_project)
+    assert saved["behavior"]["Rearing"] == {"window_size": 9}
+    assert saved["behavior"]["Walking"] == {"window_size": 16}
+    assert saved["video_files"]["a.mp4"]["metadata"]["exclude_from_training"] is True
+    # the merged result is what the session now holds
+    assert set(gui.behavior_names) == {"Walking", "Rearing"}
+
+
+def test_save_keeps_another_sessions_change_to_a_setting_we_did_not_touch(mock_project):
+    """The GUI's next save does not undo a setting a command changed meanwhile."""
+    _write_project_file(mock_project, {"settings": {"cv_grouping": "Video"}})
+    gui = SettingsManager(mock_project.project_paths)
+    cli = SettingsManager(mock_project.project_paths)
+
+    cli.save_project_file({"settings": {"cv_grouping": "Individual Animal"}})
+    gui.save_project_file({"selected_behavior": "Walking"})
+
+    reopened = SettingsManager(mock_project.project_paths)
+    assert reopened.cv_grouping_strategy == CrossValidationGroupingStrategy.INDIVIDUAL
+    assert reopened.project_settings["selected_behavior"] == "Walking"
+
+
+def test_save_behavior_refuses_a_value_jabs_cannot_use(mock_project):
+    """A new invalid value raises, and nothing changes in memory or on disk."""
+    _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": 5}}})
+    settings_manager = SettingsManager(mock_project.project_paths)
+
+    with pytest.raises(ProjectSettingsError, match="window_size must be a positive integer"):
+        settings_manager.save_behavior("Walking", {"window_size": 0})
+
+    assert settings_manager.get_behavior("Walking") == {"window_size": 5}
+    assert _read_project_file(mock_project)["behavior"]["Walking"] == {"window_size": 5}
+
+
+def test_save_project_file_refuses_a_value_jabs_cannot_use(mock_project):
+    """An invalid top-level value raises and is not written."""
+    _write_project_file(mock_project, {"settings": {"classifier_mode": "binary"}})
+    settings_manager = SettingsManager(mock_project.project_paths)
+
+    with pytest.raises(ProjectSettingsError, match="classifier_mode"):
+        settings_manager.save_project_file({"settings": {"classifier_mode": "bogus"}})
+
+    assert settings_manager.classifier_mode == ClassifierMode.BINARY
+    assert _read_project_file(mock_project)["settings"] == {"classifier_mode": "binary"}
+
+
+def test_a_value_already_in_the_file_does_not_block_saving(mock_project, caplog):
+    """An invalid value the file already holds is logged on open, not refused on save."""
+    _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": "big"}}})
+
+    with caplog.at_level(logging.WARNING):
+        settings_manager = SettingsManager(mock_project.project_paths)
+    settings_manager.save_project_file({"selected_behavior": "Walking"})
+
+    assert "window_size must be a positive integer" in caplog.text
+    assert _read_project_file(mock_project)["selected_behavior"] == "Walking"
+
+
+def test_save_keeps_unknown_keys_and_older_values(mock_project):
+    """Keys this release doesn't know, and values in an older form, survive a save."""
+    content = {
+        "behavior": {"Walking": {"cm_units": 1, "future_option": [1]}},
+        "label_format": 2,
+        "settings": {"future_setting": True},
+        "window_sizes": [5],
+    }
+    _write_project_file(mock_project, content)
+    settings_manager = SettingsManager(mock_project.project_paths)
+
+    settings_manager.save_project_file()
+
+    saved = _read_project_file(mock_project)
+    assert saved == {**content, "version": saved["version"]}
+    assert saved["behavior"]["Walking"]["cm_units"] == 1
+    assert saved["behavior"]["Walking"]["cm_units"] is not True
+
+
+def test_behavior_settings_resolve_over_the_defaults(mock_project):
+    """behavior_settings fills keys the behavior doesn't store from the project defaults."""
+    _write_project_file(
+        mock_project,
+        {
+            "behavior": {"Walking": {"window_size": 16}},
+            "defaults": {"window_size": 5, "social": False, "cm_units": 1},
+        },
+    )
+    settings_manager = SettingsManager(mock_project.project_paths)
+
+    settings = settings_manager.behavior_settings("Walking")
+
+    assert settings.window_size == 16
+    assert settings.social is False
+    assert settings.cm_units is True
+    assert settings_manager.default_behavior_settings().window_size == 5
+    with pytest.raises(KeyError, match="Rearing"):
+        settings_manager.behavior_settings("Rearing")
+
+
+def test_settings_snapshot_includes_unsaved_changes(mock_project):
+    """settings reads the in-memory content, including edits not saved yet."""
+    _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": 5}}})
+    settings_manager = SettingsManager(mock_project.project_paths)
+
+    settings_manager.get_behavior("Walking")["window_size"] = 7
+
+    assert settings_manager.settings.behavior_settings("Walking").window_size == 7

@@ -6,12 +6,20 @@ from .keypoints import FrameKeypoints, FrameKeypointsData, KeypointAnnotation
 from .model import ModelInfo
 from .pose import DynamicObjectData, PoseData, SegmentationData, SegmentationWindow
 from .prediction import BehaviorPrediction, ClassifierMetadata
+from .project_settings import (
+    BehaviorSettings,
+    ProjectSettings,
+    ProjectSettingsError,
+    ProjectVideo,
+    behavior_settings_problems,
+)
 from .results import InferenceRunMetadata, KeypointInferenceResult
 from .video import VideoInfo
 
 __all__ = [
     "AggregationSpec",
     "BehaviorPrediction",
+    "BehaviorSettings",
     "ClassifierMetadata",
     "DynamicObjectData",
     "FeatureCacheMetadata",
@@ -24,7 +32,11 @@ __all__ = [
     "ModelInfo",
     "PerFrameCacheData",
     "PoseData",
+    "ProjectSettings",
+    "ProjectSettingsError",
+    "ProjectVideo",
     "SegmentationData",
     "SegmentationWindow",
     "VideoInfo",
+    "behavior_settings_problems",
 ]

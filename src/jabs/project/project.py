@@ -32,7 +32,11 @@ from jabs.core.enums import (
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import hash_file, is_legacy_pose_file
 from jabs.io.annotations import AnnotationStore, LocalAnnotationStore
-from jabs.io.trained_classifier import read_classifier_info
+from jabs.io.trained_classifier import (
+    TrainedClassifierFormatError,
+    TrainedClassifierInfo,
+    read_classifier_info,
+)
 from jabs.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -1321,6 +1325,34 @@ class Project:
             key=lambda file: file.stat().st_mtime,
             reverse=True,
         )
+
+    def saved_classifier_info(self, behavior: str | None = None) -> TrainedClassifierInfo | None:
+        """Describe the classifier saved for a behavior, without loading its model.
+
+        The description includes the classifier type, the settings and ``FEATURE_VERSION``
+        it was trained with, and the JABS version that saved it.
+
+        Args:
+            behavior: Behavior name for binary classifiers. Ignored in multi-class mode,
+                where the project has one classifier.
+
+        Returns:
+            The description, or None if no classifier is saved, or if the one in use is a
+            pickle from an earlier release (``jabs-cli export-classifier`` converts it),
+            or if the file cannot be read.
+
+        Raises:
+            ValueError: If binary mode is active and no behavior name is provided.
+        """
+        files = self._saved_classifier_files(self._classifier_path(behavior))
+        # the newest file is the one load_classifier tries first
+        if not files or files[0].suffix == LEGACY_CLASSIFIER_SUFFIX:
+            return None
+        try:
+            return read_classifier_info(files[0])
+        except (TrainedClassifierFormatError, OSError) as e:
+            logger.warning("Unable to read classifier %s: %s", files[0], e)
+            return None
 
     @staticmethod
     def _load_saved_classifier(
