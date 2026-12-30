@@ -1197,6 +1197,11 @@ class CentralWidget(QtWidgets.QWidget):
         return None
 
     @property
+    def has_review_queue(self) -> bool:
+        """Whether the search bar steps through a list of bouts sent from BALE."""
+        return isinstance(self._search_bar_widget.behavior_search_query, CustomBoutListSearchQuery)
+
+    @property
     def is_loading_video(self) -> bool:
         """Whether a video is being loaded, when the window can show parts of two videos."""
         return self._loading_video

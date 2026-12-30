@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 import pytest
 
+from jabs.behavior_search import LabelBehaviorSearchQuery, SearchHit
 from jabs.core.enums import ClassifierMode
 from jabs.project import Project
 from jabs.project.project_paths import ProjectPaths
@@ -610,6 +611,9 @@ def test_the_project_opens_again_when_the_selection_cannot_be_saved(
 
     assert window._project not in (None, before)
     assert central.controls.current_behavior == "Walk"
+    # the video was opened while the dialog was shown
+    assert window._menu_refs.export_frame.isEnabled()
+    assert window._menu_refs.export_overlay_video.isEnabled()
 
 
 def _question() -> str:
@@ -642,6 +646,8 @@ def test_the_question_says_that_unsaved_labels_would_be_lost(
     MessageDialog.confirm.assert_called_once()
     assert "a.avi" in _question()
     assert "could not be saved" in _question()
+    # the label file is written whole
+    assert "replaces any label changes the other program made in that video" in _question()
     # nothing was written meanwhile, and the next label edit saves them all, as it says
     assert not (project_dir / "jabs/annotations/a.json").exists()
     label(40, 50)
@@ -667,6 +673,28 @@ def test_the_question_says_which_windows_opening_again_closes(
     assert ("BALE" in _question()) is (companion == "_bale_dialog")
     assert ("Bout Visualizer" in _question()) is (companion == "continuum_dialog")
     assert "could not be saved" not in _question()
+
+
+@pytest.mark.parametrize("queue", [True, False])
+def test_the_question_says_that_a_review_queue_would_be_cleared(
+    project_dir: Path, open_window: Callable[[], MainWindow], queue: bool
+) -> None:
+    """A search is run again, but a queue sent from BALE can't be."""
+    window = open_window()
+    central = window._central_widget
+    if queue:
+        hit = SearchHit(file="a.avi", identity="0", behavior="Walk", start_frame=1, end_frame=5)
+        central.load_custom_search_queue([hit])
+    else:
+        central._search_bar_widget.update_search(
+            LabelBehaviorSearchQuery(behavior_label="Walk", positive=True)
+        )
+    _other_session(project_dir).save_behavior("Added", {})
+
+    _save(window)
+
+    MessageDialog.confirm.assert_called_once()
+    assert ("review queue" in _question()) is queue
 
 
 def test_the_question_waits_until_the_video_is_loaded(

@@ -461,6 +461,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._project_loader_thread = None
         self._ask_about_outside_changes()
 
+        # First, because opening the first video enables them again, and a dialog shown
+        # below lets that happen before this is done.
+        self._menu_refs.export_frame.setEnabled(False)
+        self._menu_refs.export_overlay_video.setEnabled(False)
+
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
         self.video_list.set_project(self._project)
@@ -475,8 +480,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self._central_widget.controls.set_behavior(place.behavior)
 
         # Update which controls should be available
-        self._menu_refs.export_frame.setEnabled(False)
-        self._menu_refs.export_overlay_video.setEnabled(False)
         self._menu_refs.archive_behavior.setEnabled(True)
         self._menu_refs.prune_action.setEnabled(True)
         self._menu_refs.settings_action.setEnabled(True)
@@ -851,11 +854,14 @@ class MainWindow(QtWidgets.QMainWindow):
             paragraphs.append(
                 f"This closes {' and '.join(closing)}. Anything there that isn't saved is lost."
             )
+        if self._central_widget.has_review_queue:
+            paragraphs.append("This clears the BALE review queue from the search bar.")
         if (video := self._central_widget.video_with_unsaved_labels) is not None:
             paragraphs.append(
                 f"Your last label changes in {html.escape(video)} could not be saved, and are "
                 "lost if you open the project again now. To keep them, choose Not Now and "
-                "change a label in that video, which saves them all."
+                "change a label in that video, which saves them all. That replaces any label "
+                "changes the other program made in that video."
             )
         return "<br><br>".join(paragraphs)
 
