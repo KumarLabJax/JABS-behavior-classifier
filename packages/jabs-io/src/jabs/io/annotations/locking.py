@@ -232,22 +232,41 @@ class LabelFileLock:
         """Put a new token in the lock, so waiting writers see that it is still in use.
 
         A lock held for longer than :data:`STALE_AFTER`, such as a migration's, must be
-        renewed every few seconds.
+        renewed every few seconds. The renewal holds the reclaim file, which a writer must
+        hold to break a stale lock, so a renewal and a break cannot interleave. If a writer
+        is deciding, the renewal waits up to :data:`LOCK_TIMEOUT` for it. A reclaim file
+        that stays longer was left by a crash; no writer can break the lock then either, so
+        the lock is left as it is.
 
         Returns:
-            True if the lock was renewed, False if it is no longer this writer's: someone
-            judged it stale and broke it. The caller must then stop without touching it.
+            True if the lock is still this writer's, False if it is not: someone judged it
+            stale and broke it. The caller must then stop without touching it.
         """
-        if not self._held or not self.owned():
+        if not self._held:
             return False
-        self.token = uuid.uuid4().hex
-        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while not create_exclusive(self.reclaim_path, self._content()):
+            if time.monotonic() >= deadline:
+                return self.owned()
+            time.sleep(_POLL_INTERVAL)
         try:
-            tmp.write_bytes(self._content())
-            os.replace(tmp, self.path)
+            if not self.owned():
+                return False
+            previous = self.token
+            self.token = uuid.uuid4().hex
+            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp.write_bytes(self._content())
+                os.replace(tmp, self.path)
+            except BaseException:
+                # the lock still holds the previous token
+                self.token = previous
+                raise
+            finally:
+                tmp.unlink(missing_ok=True)
+            return True
         finally:
-            tmp.unlink(missing_ok=True)
-        return True
+            self.reclaim_path.unlink(missing_ok=True)
 
     def release(self) -> None:
         """Delete the lock if it is still this writer's."""

@@ -1,4 +1,4 @@
-"""The rules for editor and agent names in label files."""
+"""The rules for editor, agent and behavior names in label files."""
 
 from __future__ import annotations
 
@@ -11,13 +11,21 @@ MAX_EDITOR_LENGTH: Final = 128
 
 _AGENT_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,127}")
 
+# control characters, and lone surrogates, which UTF-8 cannot store
+_FORBIDDEN_CATEGORIES: Final = frozenset({"Cc", "Cs"})
+
+
+def _has_forbidden_character(name: str) -> bool:
+    """Return whether a name holds a control character or a lone surrogate."""
+    return any(unicodedata.category(c) in _FORBIDDEN_CATEGORIES for c in name)
+
 
 def is_valid_editor_name(name: object) -> bool:
     """Return whether a value can name an editor.
 
     An editor name is a string of 1 to :data:`MAX_EDITOR_LENGTH` characters with no control
-    characters and no leading or trailing whitespace. It is case-sensitive and is not
-    normalized, so OS user names work as they are.
+    characters, no lone surrogates and no leading or trailing whitespace. It is case-sensitive
+    and is not normalized, so OS user names work as they are.
 
     Args:
         name: The candidate name.
@@ -29,7 +37,23 @@ def is_valid_editor_name(name: object) -> bool:
         return False
     if name != name.strip():
         return False
-    return not any(unicodedata.category(c) == "Cc" for c in name)
+    return not _has_forbidden_character(name)
+
+
+def is_valid_behavior_name(name: object) -> bool:
+    """Return whether a value can name a behavior in a label file.
+
+    A behavior name is a non-empty string with no control characters, so a file cannot
+    name a marker JABS uses internally, such as ``ALL_BEHAVIORS_EDIT_MARKER``, and no lone
+    surrogates.
+
+    Args:
+        name: The candidate name.
+
+    Returns:
+        True if it is a valid behavior name.
+    """
+    return isinstance(name, str) and bool(name) and not _has_forbidden_character(name)
 
 
 def is_valid_agent_name(name: object) -> bool:

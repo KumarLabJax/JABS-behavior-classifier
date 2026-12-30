@@ -198,7 +198,9 @@ def merge3(
     Otherwise, if the sides name different poses, only one names a pose, or their frame
     counts differ, nothing is merged: the result is ours, with one
     :class:`PoseMergeConflict`, and the caller decides which side to keep. Two documents
-    without a pose hash are merged.
+    without a pose hash are merged. The result is exclusive if either side is. Its pose hash
+    is ours, or theirs if ours has none, also when assume_same_pose merges two different
+    hashes.
 
     Args:
         base: The common base, or None for an empty document, so two first saves of a
@@ -210,7 +212,12 @@ def merge3(
 
     Returns:
         The merged document and the conflicts.
+
+    Raises:
+        ValueError: If ours and theirs are labels of different videos.
     """
+    if ours.video != theirs.video:
+        raise ValueError(f"cannot merge labels of {theirs.video} into labels of {ours.video}")
     if base is not None and base.num_frames != ours.num_frames:
         base = None
     ours_unchanged = ours.is_empty() if base is None else ours.content_equals(base)

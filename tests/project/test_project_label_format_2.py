@@ -958,6 +958,32 @@ def test_archive_behavior_keeps_editors(project: Project, project_dir: Path) -> 
     assert BEHAVIOR not in project.settings_manager.behavior_names
 
 
+def test_archive_behavior_keeps_labels_saved_while_it_runs(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A label saved after the archive was first written is removed, and archived too."""
+    _label_two_videos(project)
+    write_archive = project_module._write_label_archive
+    writes: list[Path] = []
+
+    def write_then_another_program_labels(path: Path, videos: Any) -> None:
+        write_archive(path, videos)
+        writes.append(path)
+        if len(writes) == 1:
+            _other_writer_sets(project_dir, BOB, 2, 70, 80, LabelValue.BEHAVIOR)
+
+    monkeypatch.setattr(project_module, "_write_label_archive", write_then_another_program_labels)
+
+    project.archive_behavior(BEHAVIOR)
+
+    [archive] = _archives(project_dir)
+    assert len(writes) == 2
+    assert (2, 70, 80, "bob", None) in _archived_runs(archive["videos"]["a.avi"])
+    assert (2, 70, 80, "bob", None) not in _archived_runs(archive["videos"]["b.avi"])
+    assert read_labels(_label_file(project_dir)).behaviors(include_cleared=True) == ["rear"]
+    assert not list((project_dir / "jabs" / "archive").glob("*.tmp"))
+
+
 class _AnHourLater(datetime):
     """A datetime whose now() is an hour ahead, so a second archive gets another name."""
 

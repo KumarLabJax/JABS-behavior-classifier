@@ -204,7 +204,11 @@ def git_merge_driver_command(base: Path, ours: Path, theirs: Path, pathname: str
     except (OSError, LabelFormatError) as e:
         click.echo(f"jabs-labels: {pathname}: {e}", err=True)
         sys.exit(2)
-    result = merge3(base_document, ours_document, theirs_document)
+    try:
+        result = merge3(base_document, ours_document, theirs_document)
+    except ValueError as e:
+        click.echo(f"jabs-labels: {pathname}: {e}; not merging", err=True)
+        sys.exit(2)
     ours.write_text(encode_jsonl(result.document), encoding="utf-8", newline="\n")
     if result.conflicts:
         for conflict in result.conflicts:

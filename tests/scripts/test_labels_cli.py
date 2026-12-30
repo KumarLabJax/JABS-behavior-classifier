@@ -1704,6 +1704,27 @@ def test_git_merge_driver_refuses_a_format_1_project(
     assert result.exit_code == 2
 
 
+def test_git_merge_driver_refuses_sides_for_different_videos(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Files that name different videos are not merged (exit 2), and OURS is untouched."""
+    base = _write_doc(tmp_path / "base.jsonl", LabelDocument.new("a.avi", FRAMES))
+    ours_doc = LabelDocument.new("a.avi", FRAMES)
+    _alice_grooming(ours_doc)
+    ours = _write_doc(tmp_path / "ours.jsonl", ours_doc)
+    theirs_doc = LabelDocument.new("a.mp4", FRAMES)
+    theirs_doc.set_label("rearing", 2, 0, 3, LabelValue.BEHAVIOR, BOB)
+    theirs = _write_doc(tmp_path / "theirs.jsonl", theirs_doc)
+    before = ours.read_text()
+    pathname = _git_paths(project, monkeypatch)
+
+    result = _invoke("git-merge-driver", base, ours, theirs, pathname)
+
+    assert result.exit_code == 2
+    assert "a.mp4" in result.stderr
+    assert ours.read_text() == before
+
+
 def test_git_merge_driver_refuses_an_invalid_file(
     project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

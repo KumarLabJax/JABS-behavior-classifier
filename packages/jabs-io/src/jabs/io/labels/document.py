@@ -45,7 +45,7 @@ from .model import (
     TimelineAnnotation,
     TrackKey,
 )
-from .names import is_valid_editor_name, is_valid_user_id
+from .names import is_valid_behavior_name, is_valid_editor_name, is_valid_user_id
 from .track import NEVER_LABELED, AttributedTrack, EditorTable
 
 logger = logging.getLogger(__name__)
@@ -845,11 +845,11 @@ class LabelDocument:
 
         Raises:
             KeyError: If the document has labels or markers under both names.
-            ValueError: If the new name is empty.
+            ValueError: If the new name is empty or holds control characters.
         """
         if old == new:
             return
-        if not isinstance(new, str) or not new:
+        if not is_valid_behavior_name(new):
             raise ValueError(f"invalid behavior name: {new!r}")
         old_keys = [k for k, t in self._tracks.items() if k.behavior == old and not t.is_empty()]
         if not old_keys:
@@ -1577,7 +1577,7 @@ class LabelDocument:
 
     def _check_behavior(self, behavior: str) -> None:
         """Check a behavior name."""
-        if not isinstance(behavior, str) or not behavior:
+        if not is_valid_behavior_name(behavior):
             raise ValueError(f"invalid behavior name: {behavior!r}")
 
     def _check_identity(self, identity: int) -> None:

@@ -848,3 +848,14 @@ def test_an_added_user_id_alone_is_a_change() -> None:
     assert result.conflicts == []
     assert result.document.editor_ids == {"alice": ALICE_ID}
     assert [r.start for r in result.document.runs("g", 0)] == [10, 30]
+
+
+def test_sides_for_different_videos_are_not_merged() -> None:
+    """Labels of one video never merge into another's."""
+    ours = _doc()
+    ours.set_label("g", 0, 10, 20, B, ALICE)
+    theirs = LabelDocument.new("video2.mp4", 100)
+    theirs.set_label("g", 0, 30, 40, B, BOB)
+
+    with pytest.raises(ValueError, match="cannot merge labels of video2.mp4"):
+        merge3(None, ours, theirs)

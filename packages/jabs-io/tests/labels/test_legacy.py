@@ -616,3 +616,20 @@ def test_to_v1_then_from_v1_keeps_bouts() -> None:
         (b.behavior, b.identity, b.start, b.end, b.value) for b in document.bouts()
     ]
     assert [a.id for a in restored.annotations()] == ["a1"]
+
+
+def test_a_behavior_name_with_control_characters_is_dropped() -> None:
+    """Such a name cannot be written in format 2, so its labels are dropped and reported."""
+    document, report = from_v1(
+        _v1(
+            unfragmented_labels={
+                "0": {
+                    "\x00*": [{"start": 0, "end": 5, "present": True}],
+                    "groom": [{"start": 10, "end": 15, "present": True}],
+                }
+            }
+        )
+    )
+
+    assert document.behaviors() == ["groom"]
+    assert any("invalid behavior" in entry for entry in report.dropped)

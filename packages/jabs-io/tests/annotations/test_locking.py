@@ -394,3 +394,95 @@ def test_lock_timeout_follows_the_module_constant(
     monkeypatch.setattr(locking, "LOCK_TIMEOUT", 0.1)
 
     assert LabelFileLock(tmp_path / "x.lock").timeout == 0.1
+
+
+# ---- renewal ----------------------------------------------------------------------------
+
+
+def test_renew_puts_a_new_token_in_the_lock(lock_path: Path) -> None:
+    """A renewal changes the token, so waiting writers see the lock is in use, and keeps it."""
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    before = lock.token
+
+    assert lock.renew() is True
+
+    assert lock.token != before
+    assert json.loads(lock_path.read_text())["token"] == lock.token
+    assert not lock.reclaim_path.exists()
+    lock.release()
+
+
+def test_renew_of_a_broken_lock_returns_false_and_leaves_it(lock_path: Path) -> None:
+    """A lock someone broke and took is not renewed, and the new holder's lock is untouched."""
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    lock_path.unlink()
+    other = _write_lock(lock_path, pid=os.getpid())
+
+    assert lock.renew() is False
+
+    assert json.loads(lock_path.read_text())["token"] == other
+    assert not lock.reclaim_path.exists()
+
+
+def test_renew_waits_for_a_writer_deciding_whether_the_lock_is_stale(lock_path: Path) -> None:
+    """While a writer holds the reclaim file, a renewal waits for it rather than racing it."""
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    first_token = lock.token
+    assert create_exclusive(lock.reclaim_path, b"deciding")
+    seen_while_deciding: list[str] = []
+
+    def release_soon() -> None:
+        time.sleep(0.2)
+        seen_while_deciding.append(json.loads(lock_path.read_text())["token"])
+        lock.reclaim_path.unlink()
+
+    thread = threading.Thread(target=release_soon)
+    thread.start()
+    renewed = lock.renew()
+    thread.join()
+
+    assert seen_while_deciding == [first_token]
+    assert renewed is True
+    assert lock.token != first_token
+    assert json.loads(lock_path.read_text())["token"] == lock.token
+    lock.release()
+
+
+def test_renew_waits_for_a_break_and_then_returns_false(lock_path: Path) -> None:
+    """A renewal that waited for a writer that broke the lock does not put it back."""
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    assert create_exclusive(lock.reclaim_path, b"deciding")
+
+    def break_soon() -> None:
+        time.sleep(0.2)
+        lock_path.unlink()
+        lock.reclaim_path.unlink()
+
+    thread = threading.Thread(target=break_soon)
+    thread.start()
+    renewed = lock.renew()
+    thread.join()
+
+    assert renewed is False
+    assert not lock_path.exists()
+
+
+def test_renew_with_a_reclaim_file_left_by_a_crash_keeps_the_lock(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No writer can break the lock past a stuck reclaim file, so the lock is still held."""
+    monkeypatch.setattr(locking, "LOCK_TIMEOUT", 0.1)
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    token = lock.token
+    lock.reclaim_path.write_bytes(b"left by a crash")
+
+    assert lock.renew() is True
+
+    assert lock.token == token
+    assert json.loads(lock_path.read_text())["token"] == token
+    assert lock.reclaim_path.read_bytes() == b"left by a crash"

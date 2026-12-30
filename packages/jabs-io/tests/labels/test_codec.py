@@ -517,6 +517,26 @@ INVALID_FILES = [
     ("run-string-present", HEADER + "\n" + _run(present="yes"), 2, "present"),
     ("run-numeric-present", HEADER + "\n" + _run(present=1), 2, "present"),
     ("run-empty-behavior", HEADER + "\n" + _run(behavior=""), 2, "behavior"),
+    ("run-marker-behavior", HEADER + "\n" + _run(behavior="\x00*"), 2, "control characters"),
+    ("run-newline-behavior", HEADER + "\n" + _run(behavior="a\nb"), 2, "control characters"),
+    (
+        "cleared-legacy",
+        HEADER + "\n" + _run(present=..., cleared=True, legacy=True),
+        2,
+        "cleared run cannot be legacy",
+    ),
+    (
+        "lone-surrogate-in-description",
+        HEADER + "\n" + _annotation_line(description="x\ud800"),
+        2,
+        "lone UTF-16 surrogate",
+    ),
+    (
+        "lone-surrogate-in-behavior",
+        HEADER + "\n" + _run().replace('"behavior":"g"', '"behavior":"\\udfff"'),
+        2,
+        "surrogate",
+    ),
     ("run-numeric-behavior", HEADER + "\n" + _run(behavior=5), 2, "behavior"),
     ("run-numeric-editor", HEADER + "\n" + _run(editor=5), 2, "editor"),
     ("run-padded-editor", HEADER + "\n" + _run(editor=" alice"), 2, "editor"),
@@ -867,3 +887,31 @@ def test_editors_map_with_an_agent_run_names_the_person() -> None:
     header = json.loads(encode_jsonl(document).splitlines()[0])
 
     assert header["editors"] == {"alice": ALICE_ID}
+
+
+def test_an_escaped_surrogate_pair_is_one_character() -> None:
+    """Only a lone surrogate is refused: an escaped pair is a character UTF-8 can store."""
+    text = HEADER + "\n" + _annotation_line(description="smile \U0001f600") + "\n"
+
+    document = decode_jsonl(text)
+
+    assert document.annotations()[0].description == "smile \U0001f600"
+    assert encode_jsonl(document).encode("utf-8")
+
+
+def test_an_escaped_backslash_before_u_is_not_a_surrogate() -> None:
+    """Text that only looks like an escape is plain text."""
+    text = HEADER + "\n" + _annotation_line(description="C:\\ud800") + "\n"
+
+    assert decode_jsonl(text).annotations()[0].description == "C:\\ud800"
+
+
+def test_hub_form_refuses_a_lone_surrogate() -> None:
+    """A Hub document holds Python strings, which can hold a lone surrogate directly."""
+    document = LabelDocument.new("v.mp4", 100)
+    document.set_label("g", 0, 0, 5, B, Editor("alice"))
+    data = document.to_dict()
+    data["runs"][0]["behavior"] = "g\ud800"
+
+    with pytest.raises(LabelFormatError, match="surrogate"):
+        LabelDocument.from_dict(data)

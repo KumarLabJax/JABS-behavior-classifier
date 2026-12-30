@@ -1994,3 +1994,15 @@ def test_merge_from_adds_the_other_documents_user_ids() -> None:
     document.merge_from(other, MergeStrategy.BEHAVIOR_WINS)
 
     assert document.editor_ids == {"alice": ALICE_ID, "bob": BOB_ID}
+
+
+@pytest.mark.parametrize("name", ["\x00*", "a\nb", ""], ids=["edit-marker", "newline", "empty"])
+def test_behavior_names_with_control_characters_are_refused(name: str) -> None:
+    """Labels cannot be set under, or renamed to, a name a file could not hold."""
+    document = _doc()
+    with pytest.raises(ValueError, match="invalid behavior name"):
+        document.set_label(name, 0, 0, 5, B, ALICE)
+    document.set_label("g", 0, 0, 5, B, ALICE)
+    with pytest.raises(ValueError, match="invalid behavior name"):
+        document.rename_behavior("g", name)
+    assert document.behaviors() == ["g"]

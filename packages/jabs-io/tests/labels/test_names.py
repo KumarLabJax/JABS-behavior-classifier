@@ -7,6 +7,7 @@ import pytest
 from jabs.io.labels import (
     MAX_EDITOR_LENGTH,
     is_valid_agent_name,
+    is_valid_behavior_name,
     is_valid_editor_name,
     is_valid_user_id,
 )
@@ -145,3 +146,29 @@ def test_a_lowercase_uuid_is_a_user_id() -> None:
 def test_other_forms_are_not_user_ids(value: object) -> None:
     """Only one spelling of a UUID is accepted, so equal IDs are equal strings."""
     assert not is_valid_user_id(value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["grooming", "Grooming", "None", "a b", "élan", "日本", " padded "],
+    ids=["plain", "capital", "none-class", "space", "accent", "cjk", "padded"],
+)
+def test_valid_behavior_names(name: str) -> None:
+    """Any non-empty text without control characters names a behavior."""
+    assert is_valid_behavior_name(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["", "\x00*", "a\nb", "tab\tbed", "g\ud800", None, 3],
+    ids=["empty", "edit-marker", "newline", "tab", "lone-surrogate", "none", "int"],
+)
+def test_invalid_behavior_names(name: object) -> None:
+    """Control characters, such as in JABS's own edit marker, and lone surrogates are refused."""
+    assert not is_valid_behavior_name(name)
+
+
+def test_an_editor_name_cannot_hold_a_lone_surrogate() -> None:
+    """UTF-8 cannot store a lone surrogate, so a file naming it could not be saved."""
+    assert not is_valid_editor_name("alice\ud800")
+    assert is_valid_editor_name("alice\U0001f600")

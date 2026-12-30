@@ -38,7 +38,12 @@ from .document import LabelDocument
 from .errors import LabelFormatError
 from .legacy import from_v1
 from .model import Editor, LabelRun, LabelValue, TimelineAnnotation
-from .names import is_valid_agent_name, is_valid_editor_name, is_valid_user_id
+from .names import (
+    is_valid_agent_name,
+    is_valid_behavior_name,
+    is_valid_editor_name,
+    is_valid_user_id,
+)
 from .track import AttributedTrack
 
 logger = logging.getLogger(__name__)
@@ -55,6 +60,8 @@ LABEL_FILE_SUFFIX: Final = ".jsonl"
 POSE_HASH_RE: Final = re.compile(r"points-blake2b:[0-9a-f]{64}")
 """The form of the header's ``pose`` value in format 2."""
 
+# a JSON escape that can stand for half of a UTF-16 surrogate pair
+_SURROGATE_ESCAPE_RE: Final = re.compile(r"\\u[dD][89a-fA-F]")
 _HEADER_KEYS: Final = ("jabs_labels", "video", "num_frames", "pose", "migrated_from", "editors")
 _RUN_KEYS: Final = (
     "behavior",
@@ -327,8 +334,12 @@ class _Reader:
         """Read a run record."""
         self._check_keys(record, _RUN_KEYS, "run", line)
         behavior = record["behavior"]
-        if not isinstance(behavior, str) or not behavior:
-            raise self.error(f"behavior must be a non-empty string, not {behavior!r}", line)
+        if not is_valid_behavior_name(behavior):
+            raise self.error(
+                f"behavior must be a non-empty string without control characters, not "
+                f"{behavior!r}",
+                line,
+            )
         identity = self._int(record, "identity", line)
         if identity < 0:
             raise self.error(f"identity must not be negative: {identity}", line)
@@ -348,6 +359,8 @@ class _Reader:
             value = LabelValue.NONE
             if "proposed_by" in record:
                 raise self.error("a cleared run cannot have proposed_by", line)
+            if "legacy" in record:
+                raise self.error("a cleared run cannot be legacy", line)
         editor = self._editor(record, line)
         key = (behavior, identity)
         if self.document._frames_taken(behavior, identity, start, end):
@@ -506,6 +519,8 @@ def decode_jsonl(
             record = _loads(line)
         except ValueError as e:
             raise reader.error(f"not valid JSON: {e}", number) from None
+        if _SURROGATE_ESCAPE_RE.search(line) and _holds_lone_surrogate(record):
+            raise reader.error(_LONE_SURROGATE, number)
         if number == 1:
             reader.header(record, number)
         else:
@@ -526,6 +541,8 @@ def document_from_dict(data: Mapping[str, Any], *, exclusive: bool = False) -> L
     reader = _Reader("Hub document", exclusive)
     if not isinstance(data, Mapping):
         raise reader.error("a label document must be a JSON object", None)
+    if _holds_lone_surrogate(data):
+        raise reader.error(_LONE_SURROGATE, None)
     header = {key: value for key, value in data.items() if key not in ("runs", "annotations")}
     reader.header(header, None)
     for name in ("runs", "annotations"):
@@ -639,6 +656,20 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
 def _is_int(value: object) -> bool:
     """Return True for an int that is not a bool."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+_LONE_SURROGATE: Final = "a string holds a lone UTF-16 surrogate, which a UTF-8 file cannot store"
+
+
+def _holds_lone_surrogate(value: object) -> bool:
+    """Return whether a JSON value holds a string that UTF-8 cannot encode."""
+    try:
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    except (TypeError, ValueError):
+        return False
+    return False
 
 
 def _is_editor_ids(value: object) -> bool:

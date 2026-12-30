@@ -302,6 +302,22 @@ def _safe_name_or_none(behavior: str) -> str | None:
     return safe_name if len(longest) <= _MAX_FILE_NAME_BYTES else None
 
 
+def _write_label_archive(path: Path, videos: Mapping[str, dict]) -> None:
+    """Write a format 2 behavior archive, replacing any earlier version of it whole.
+
+    Args:
+        path: The archive, ``<behavior>_<time>.json.gz``.
+        videos: Each video's removed tracks, in the Hub document form.
+    """
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        with gzip.open(tmp, "wt") as f:
+            json.dump({"label_format": 2, "videos": dict(videos)}, f, indent=2)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class Project:
     """Represents a JABS project, managing data, settings, and operations for a project directory.
 
@@ -2131,7 +2147,9 @@ class Project:
         keeps who labeled every frame. It is written before any video's labels change.
         Each video is then changed and saved on its own, applying the removal again if
         someone saved the video meanwhile, so an archive that stopped part way can be run
-        again: the second archive holds the videos that still had the behavior.
+        again: the second archive holds the videos that still had the behavior. If a
+        removal took labels saved meanwhile, the archive is written again with what the
+        saved removals took, so it holds every label that was removed.
         """
         archived: dict[str, dict] = {}
         for video in self._video_manager.videos:
@@ -2139,20 +2157,27 @@ class Project:
             if document is None or behavior not in document.behaviors(include_cleared=True):
                 continue
             archived[video] = document.delete_behavior(behavior).to_dict()
-        with gzip.open(archive_path, "wt") as f:
-            json.dump({"label_format": 2, "videos": archived}, f, indent=2)
+        _write_label_archive(archive_path, archived)
+        removed: dict[str, dict] = {}
         for video in archived:
-            self._edit_label_document(video, lambda d: d.delete_behavior(behavior))
+            taken = self._edit_label_document(video, lambda d: d.delete_behavior(behavior))
+            if not taken.is_empty():
+                removed[video] = taken.to_dict()
+        if removed != archived:
+            _write_label_archive(archive_path, removed)
         if archived:
             self._settings_manager.update_version()
 
-    def _edit_label_document(self, video: str, edit: Callable[[LabelDocument], object]) -> None:
+    def _edit_label_document(self, video: str, edit: Callable[[LabelDocument], _T]) -> _T:
         """Change a format 2 video's labels, applying the change again after a conflict.
 
         For mechanical transforms such as a rename, which keep every frame's editor.
+
+        Returns:
+            What ``edit`` returned on the attempt that was saved.
         """
         self._sync_label_mode()
-        edit_labels(self._annotation_store, video, edit)
+        return edit_labels(self._annotation_store, video, edit)
 
     def _open_pose_for_annotations(self, video: str) -> PoseLike | None:
         """Open a video's pose to edit its annotations, or return None when it cannot be opened.

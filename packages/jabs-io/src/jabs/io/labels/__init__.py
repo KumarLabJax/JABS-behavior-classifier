@@ -71,6 +71,7 @@ from .model import (
 from .names import (
     MAX_EDITOR_LENGTH,
     is_valid_agent_name,
+    is_valid_behavior_name,
     is_valid_editor_name,
     is_valid_user_id,
 )
@@ -139,6 +140,7 @@ __all__ = [
     "invalid_v1_identities",
     "is_format_2",
     "is_valid_agent_name",
+    "is_valid_behavior_name",
     "is_valid_editor_name",
     "is_valid_user_id",
     "is_valid_v1_tag",

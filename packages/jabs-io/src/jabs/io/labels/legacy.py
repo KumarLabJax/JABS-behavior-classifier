@@ -23,7 +23,7 @@ import numpy.typing as npt
 from .document import LabelDocument
 from .errors import LabelFormatError
 from .model import UNKNOWN_EDITOR, Editor, LabelValue, TimelineAnnotation
-from .names import is_valid_editor_name
+from .names import is_valid_behavior_name, is_valid_editor_name
 
 logger = logging.getLogger(__name__)
 
@@ -192,7 +192,7 @@ def _convert_labels(
             continue
         for behavior, blocks in by_behavior.items():
             where = f"identity {identity} behavior {behavior!r}"
-            if not isinstance(behavior, str) or not behavior:
+            if not is_valid_behavior_name(behavior):
                 report.dropped.append(f"labels for invalid behavior {behavior!r} dropped")
                 continue
             if not isinstance(blocks, list):
