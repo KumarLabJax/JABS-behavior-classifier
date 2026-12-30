@@ -1,7 +1,8 @@
 """GUI entry point for JABS.
 
-All non-stdlib imports are deferred into :func:`main` rather than performed at
-module scope. On macOS the process pool uses the ``forkserver`` start method (see
+Every import other than the standard library and :mod:`jabs.scripts.startup`
+(which is itself stdlib-only) is deferred into :func:`main` rather than performed
+at module scope. On macOS the process pool uses the ``forkserver`` start method (see
 :func:`_select_start_method`): its server process imports this module to locate
 worker functions but never runs :func:`main`, so keeping the imports out of module
 scope keeps that server free of Qt/Foundation. Otherwise the workers it forks
@@ -13,21 +14,12 @@ import argparse
 import contextlib
 import logging
 import multiprocessing
-import os
 import sys
 
+# stdlib-only module, so importing it keeps this module's scope free of Qt
+from jabs.scripts.startup import configure_logging, configure_qtwebengine_environment
+
 logger = logging.getLogger("jabs.gui_entrypoint")
-
-
-def _configure_logging() -> None:
-    """Configure root logging from the ``JABS_LOG_LEVEL`` env var (default WARNING)."""
-    log_level_str = os.environ.get("JABS_LOG_LEVEL", "WARNING").upper()
-    log_level = getattr(logging, log_level_str, None)
-    if not isinstance(log_level, int):
-        logging.basicConfig(level=logging.WARNING)
-        logger.warning("Invalid JABS_LOG_LEVEL '%s', defaulting to WARNING.", log_level_str)
-        return
-    logging.basicConfig(level=log_level)
 
 
 def _select_start_method() -> None:
@@ -66,16 +58,13 @@ def main() -> None:
 
     Takes one optional positional argument: path to a project directory to open.
     """
-    _configure_logging()
+    configure_logging()
     _select_start_method()
 
     # Deferred imports (see module docstring). The QtWebEngine flags must be set
-    # before importing anything that pulls in QtWebEngine (jabs.ui), so these
-    # os.environ lines stay above the imports below.
-    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
-        "--disable-skia-graphite --disable-logging --log-level=3"
-    )
-    os.environ["QT_LOGGING_RULES"] = "qt.webenginecontext=false"
+    # before importing anything that pulls in QtWebEngine (jabs.ui), so this call
+    # stays above the imports below.
+    configure_qtwebengine_environment()
     from PySide6 import QtWidgets
     from PySide6.QtGui import QIcon
 
