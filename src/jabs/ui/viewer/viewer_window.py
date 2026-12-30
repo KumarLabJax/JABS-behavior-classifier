@@ -10,8 +10,8 @@ from typing import Any
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from jabs.core.pose_protocol import PoseLike
+from jabs.io.pose_estimation import get_pose_path, open_pose_file
 from jabs.overlay_drawing import pose_has_bounding_boxes, pose_has_landmarks
-from jabs.pose_estimation import get_pose_path, open_pose_file
 from jabs.ui.dialogs import MessageDialog
 from jabs.ui.dialogs.progress_dialog import create_progress_dialog
 from jabs.ui.player_widget import PlayerWidget

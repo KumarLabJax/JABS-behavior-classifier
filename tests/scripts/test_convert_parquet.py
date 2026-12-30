@@ -13,7 +13,7 @@ from click.testing import CliRunner
 
 from jabs.core.enums import PoseCapability
 from jabs.io.internal.pose_file.convert import ParquetConversionError, VideoOverrides
-from jabs.pose_estimation import open_pose_file, scan_pose_metadata
+from jabs.io.pose_estimation import open_pose_file, scan_pose_metadata
 from jabs.scripts.cli.cli import cli
 
 _CONVERT = "jabs.scripts.cli.convert_parquet.convert_parquet"

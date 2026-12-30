@@ -13,8 +13,8 @@ import pytest
 
 from jabs.core.utils import hash_file
 from jabs.feature_extraction import IdentityFeatures
-from jabs.pose_estimation import conversion_cache
-from jabs.pose_estimation.conversion_cache import ensure_converted, open_unified
+from jabs.io.pose_estimation import conversion_cache
+from jabs.io.pose_estimation.conversion_cache import ensure_converted, open_unified
 
 SAMPLE_V4 = Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5"
 

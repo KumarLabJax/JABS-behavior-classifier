@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 _JABS_NWB_FORMAT_VERSION = 1
 
+# The pynwb Subject fields that are free text; a number is written as text.
+SUBJECT_TEXT_FIELDS = ("subject_id", "genotype", "strain", "description")
+
 # Subject fields stored by ndx-jabs' JaxStudySubject (generic JAX study identifiers) and
 # JaxAgingSubject (aging study measurements, which extends JaxStudySubject). Numeric ones
 # are coerced with float(); the rest are written as text.
@@ -1197,6 +1200,10 @@ class PoseNWBAdapter(Adapter):
             for k, v in subject_meta.items()
             if k in _SUBJECT_FIELDS and not subject_value_is_absent(v)
         }
+        # A number, such as a numeric mouse ID, is written as text, as in the SubjectsTable.
+        for name in SUBJECT_TEXT_FIELDS:
+            if name in kwargs:
+                kwargs[name] = str(kwargs[name])
         dob_raw = subject_meta.get("date_of_birth")
         if not subject_value_is_absent(dob_raw):
             # Accept an already-parsed datetime as well as an ISO 8601 string, so a

@@ -14,7 +14,7 @@ import pytest
 from click.testing import CliRunner
 
 from jabs.core.utils import hash_file
-from jabs.pose_estimation import conversion_cache, open_pose_file
+from jabs.io.pose_estimation import conversion_cache, open_pose_file
 from jabs.scripts.cli.cli import cli
 
 try:

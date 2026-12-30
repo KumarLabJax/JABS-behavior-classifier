@@ -32,8 +32,8 @@ class PoseHDF5Adapter(HDF5Adapter):
     """Write PoseData to a legacy ``pose_est_vN`` HDF5 file.
 
     Overrides ``write`` directly (like PredictionHDF5Adapter) so it can branch on
-    the ``legacy`` version selector. ``read`` is not implemented in this increment;
-    the legacy readers live in the ``jabs.pose_estimation`` monolith.
+    the ``legacy`` version selector. ``read`` is not implemented: open a pose file with
+    :func:`jabs.io.pose_estimation.open_pose_file`, which converts a legacy one.
     """
 
     @classmethod
@@ -82,7 +82,7 @@ class PoseHDF5Adapter(HDF5Adapter):
     def read(self, path: str | Path, data_type: type | None = None, **kwargs):  # noqa: D102
         raise NotImplementedError(
             "Reading pose HDF5 into PoseData is not implemented; use "
-            "jabs.pose_estimation.open_pose_file to open a pose file as Pose, or "
+            "jabs.io.pose_estimation.open_pose_file to open a pose file as Pose, or "
             "jabs.io.internal.pose_file.read_pose_file for revision-1 files, which "
             "returns a PoseFile rather than PoseData."
         )

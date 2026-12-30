@@ -14,6 +14,7 @@ import numpy as np
 import numpy.typing as npt
 
 from jabs.core.utils import is_pose_file
+from jabs.io.pose_estimation import PoseOpenError, open_pose_file
 from jabs.path_image import (
     HULL_CENTROID,
     BGRColor,
@@ -25,7 +26,6 @@ from jabs.path_image import (
     point_choices,
     tracked_positions,
 )
-from jabs.pose_estimation import PoseOpenError, open_pose_file
 from jabs.video_reader import VideoReader
 
 from .pose_cache_options import pose_cache_dir_option

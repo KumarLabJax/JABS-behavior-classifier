@@ -16,7 +16,7 @@ import numpy as np
 import numpy.typing as npt
 
 from jabs.bale.bout_ops import probe_video_fps
-from jabs.pose_estimation.errors import PoseOpenError
+from jabs.io.pose_estimation.errors import PoseOpenError
 from jabs.video_reader.video_reader import VideoReader
 
 from .clip_cache import ClipBufferCache

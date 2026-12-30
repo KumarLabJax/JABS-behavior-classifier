@@ -27,7 +27,7 @@ import cv2
 import h5py
 import numpy as np
 
-from jabs.pose_estimation import get_pose_path, is_unified_pose_file
+from jabs.io.pose_estimation import get_pose_path, is_unified_pose_file
 from jabs.video_reader import VideoReader
 
 

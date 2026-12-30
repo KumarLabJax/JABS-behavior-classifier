@@ -187,7 +187,7 @@ def test_pose_overlay_paints_a_real_pose(segmentation_poses, kind) -> None:
     from PySide6 import QtCore, QtGui
     from PySide6.QtWidgets import QApplication
 
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
     from jabs.ui.player_widget.frame_with_overlays import FrameWithOverlaysWidget
     from jabs.ui.player_widget.overlays.pose_overlay import PoseOverlay
 

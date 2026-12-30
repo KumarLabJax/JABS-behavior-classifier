@@ -14,7 +14,7 @@ import numpy.typing as npt
 import pytest
 from shapely.geometry import Polygon
 
-import jabs.pose_estimation as pose_est
+import jabs.io.pose_estimation as pose_est
 from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex

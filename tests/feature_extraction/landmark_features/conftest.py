@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import jabs.pose_estimation
+import jabs.io.pose_estimation
 from jabs.feature_extraction.landmark_features.food_hopper import FoodHopper
 
 
@@ -30,7 +30,7 @@ def pose_est_v5_with_static_objects():
         # Copy pose file to tempdir
         shutil.copy(test_file, pose_path)
 
-        pose_est_v5 = jabs.pose_estimation.open_pose_file(pose_path)
+        pose_est_v5 = jabs.io.pose_estimation.open_pose_file(pose_path)
 
         # V5 pose file in the data directory does not currently have "lixit"
         # as one of its static objects, so we'll manually add it

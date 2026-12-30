@@ -15,14 +15,14 @@ import pytest
 
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import PoseFileError
-from jabs.pose_estimation import PoseOpenError, conversion_cache
-from jabs.pose_estimation.conversion_cache import (
+from jabs.io.pose_estimation import PoseOpenError, conversion_cache
+from jabs.io.pose_estimation.conversion_cache import (
     cache_root,
     converted_path,
     ensure_converted,
     open_unified,
 )
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation.pose import Pose
 
 from .conftest import build_pose_file
 from .contract import sample_path

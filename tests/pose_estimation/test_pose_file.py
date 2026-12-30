@@ -6,8 +6,8 @@ import h5py
 import numpy as np
 import pytest
 
-import jabs.pose_estimation
-from jabs.pose_estimation import PoseOpenError
+import jabs.io.pose_estimation
+from jabs.io.pose_estimation import PoseOpenError
 
 _TEST_FILES = [
     "sample_pose_est_v3.h5",
@@ -34,13 +34,13 @@ def tmpdir_with_pose_files():
 @pytest.fixture(scope="module")
 def pose_est_v4(tmpdir_with_pose_files):
     """The sample v4 file, opened with open_pose_file (as Pose: legacy files are converted)."""
-    return jabs.pose_estimation.open_pose_file(tmpdir_with_pose_files / "sample_pose_est_v4.h5")
+    return jabs.io.pose_estimation.open_pose_file(tmpdir_with_pose_files / "sample_pose_est_v4.h5")
 
 
 @pytest.fixture(scope="module")
 def pose_est_v5(tmpdir_with_pose_files):
     """The sample v5 file, opened with open_pose_file (as Pose: legacy files are converted)."""
-    return jabs.pose_estimation.open_pose_file(tmpdir_with_pose_files / "sample_pose_est_v5.h5")
+    return jabs.io.pose_estimation.open_pose_file(tmpdir_with_pose_files / "sample_pose_est_v5.h5")
 
 
 def test_v5_static_corners(pose_est_v5) -> None:
@@ -77,7 +77,7 @@ def test_open_pose_file_rejects_non_pose_file_names(filename: str) -> None:
     The name is checked before the file is read, so the file need not exist.
     """
     with pytest.raises(PoseOpenError, match="not a pose file name"):
-        jabs.pose_estimation.open_pose_file(Path(filename))
+        jabs.io.pose_estimation.open_pose_file(Path(filename))
 
 
 def test_get_points(pose_est_v4):
@@ -138,8 +138,8 @@ def test_v4_zero_instance_embed_id_is_a_tail_slot(tmpdir_with_pose_files, tmp_pa
     raised PoseIdEmbeddingException instead.
     """
     corrupt_path, frame, identity = _corrupt_v4_embed_id(tmpdir_with_pose_files)
-    pose = jabs.pose_estimation.open_pose_file(corrupt_path, tmp_path)
-    clean = jabs.pose_estimation.open_pose_file(
+    pose = jabs.io.pose_estimation.open_pose_file(corrupt_path, tmp_path)
+    clean = jabs.io.pose_estimation.open_pose_file(
         tmpdir_with_pose_files / "sample_pose_est_v4.h5", tmp_path
     )
     assert pose.identities == clean.identities
@@ -163,12 +163,12 @@ def test_v4_read_from_cache(tmpdir_with_pose_files):
         cache_dir_path = Path(temp_dir)
 
         # uncached: converts the legacy file into the cache directory
-        pose_v4 = jabs.pose_estimation.open_pose_file(
+        pose_v4 = jabs.io.pose_estimation.open_pose_file(
             tmpdir_with_pose_files / "sample_pose_est_v4.h5", cache_dir=cache_dir_path
         )
 
         # open it again: the cached conversion is reused
-        pose_v4_from_cache = jabs.pose_estimation.open_pose_file(
+        pose_v4_from_cache = jabs.io.pose_estimation.open_pose_file(
             tmpdir_with_pose_files / "sample_pose_est_v4.h5", cache_dir=cache_dir_path
         )
         assert len(list((cache_dir_path / "converted").glob("*.h5"))) == 1
@@ -213,10 +213,10 @@ def test_scan_lixit_keypoints(tmp_path: Path, lixit_shape: tuple[int, ...], expe
     with h5py.File(pose_path, "r+") as pose_h5:
         pose_h5.create_dataset("static_objects/lixit", data=np.zeros(lixit_shape, dtype=np.uint16))
 
-    assert jabs.pose_estimation.scan_pose_metadata(pose_path).lixit_keypoints == expected
+    assert jabs.io.pose_estimation.scan_pose_metadata(pose_path).lixit_keypoints == expected
 
 
 def test_scan_lixit_keypoints_without_a_lixit(tmpdir_with_pose_files) -> None:
     """A pose file with no lixit static object reports zero keypoints."""
     pose_path = tmpdir_with_pose_files / "sample_pose_est_v5.h5"
-    assert jabs.pose_estimation.scan_pose_metadata(pose_path).lixit_keypoints == 0
+    assert jabs.io.pose_estimation.scan_pose_metadata(pose_path).lixit_keypoints == 0

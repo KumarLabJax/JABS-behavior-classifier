@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-import jabs.pose_estimation as pose_est
+import jabs.io.pose_estimation as pose_est
 from jabs.feature_extraction.segmentation_features import SegmentationFeatureGroup
 
 

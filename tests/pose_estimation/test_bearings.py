@@ -12,8 +12,8 @@ import numpy.typing as npt
 import pytest
 
 from jabs.core.pose_skeleton import KeypointIndex
-from jabs.pose_estimation.conversion_cache import open_unified
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation.conversion_cache import open_unified
+from jabs.io.pose_estimation.pose import Pose
 
 _DATA_DIR = Path(__file__).parent.parent / "data"
 _SAMPLE_FILES = [f"sample_pose_est_v{v}.h5" for v in (2, 3, 4, 5, 6)]

@@ -87,7 +87,7 @@ from jabs.io.internal.pose_file import (
     write_pose_file,
 )
 from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.project import Project, TrackLabels, VideoLabels
 
 
@@ -702,7 +702,7 @@ def test_multi_animal_and_non_contiguous_identity_parity(tmp_path: Path) -> None
 def test_real_cage_2169_21_04_animal_id_parity_if_available() -> None:
     """Read-only parity check against study_275.cage_2169.2024-11-12.21.04.top annotations & pose."""
     from jabs.bale import collect_labeled_bout_records
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
     from jabs.project.project import Project
 
     proj_dir = Path("/Users/vkumar/Downloads/PBS jabs_project")
@@ -1303,7 +1303,7 @@ def test_pose_trajectory_loader_and_export_summary_all_projections(tmp_path: Pat
         _POSE_LRU_CACHE,
         load_bout_pose_trajectory,
     )
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
 
     _POSE_LRU_CACHE.clear()
     try:
@@ -2284,7 +2284,7 @@ def test_extract_bout_spatial_localization_v4_h5_and_cache(tmp_path: Path) -> No
 
     from jabs.bale import clear_spatial_cache, extract_bout_spatial_locations
     from jabs.bale.models import BoutRecord
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
 
     clear_spatial_cache()
     proj_dir = tmp_path / "spatial_proj"
@@ -2474,7 +2474,7 @@ def test_spatial_cache_v5_min_keypoints_truncated_and_mp4_header(tmp_path: Path)
     from jabs.bale import clear_spatial_cache, extract_bout_spatial_locations
     from jabs.bale.models import BoutRecord
     from jabs.bale.spatial_localization import _read_mp4_dimensions
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
 
     clear_spatial_cache()
     proj_dir = tmp_path / "tier2_proj"
@@ -2572,7 +2572,7 @@ def test_perf_sliced_pose_and_annotation_proxy_bypass_full_pose_load(tmp_path: P
         load_annotation_pose_proxy,
         load_bout_pose_trajectory,
     )
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
 
     assert _POSE_LRU_MAX == 4
     clear_pose_cache()
