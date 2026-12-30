@@ -102,6 +102,8 @@ class PoseLike(Protocol):
         fps: Frames per second.
         pose_file: Path of the pose file the user has.
         hash: Hash of that file (``jabs.core.utils.hash_file``).
+        data_hash: Hash of the pose itself, the same for two files that hold the same
+            pose. Available while the pose is open.
         identity_to_track: ``(I, F)`` int32 track id of each identity in each frame,
             -1 where it has no track; None when the file has no tracks (only legacy
             v3 files have them).
@@ -155,6 +157,11 @@ class PoseLike(Protocol):
     @property
     def hash(self) -> str:
         """Hash of the pose file."""
+        ...
+
+    @property
+    def data_hash(self) -> str:
+        """Hash of each identity's coordinates, whatever else the pose file holds."""
         ...
 
     @property
