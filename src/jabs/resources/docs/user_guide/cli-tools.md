@@ -1057,6 +1057,11 @@ jabs-cli convert-from-sleap INPUT.slp OUTPUT_pose.h5 [OPTIONS]
 JABS finds a pose file by its name, so name the output after the video: `mice.mp4` needs
 `mice_pose.h5`.
 
+JABS recognizes a pose file by its contents, and the file records when it was converted.
+Converting the same SLEAP file again therefore gives JABS a different pose file: cached features
+are recomputed, and labels are not merged between two projects whose pose files differ. Convert
+a SLEAP file once and share the pose file.
+
 ### Options
 
 | Option | Default | Description |
