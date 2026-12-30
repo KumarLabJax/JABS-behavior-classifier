@@ -1687,6 +1687,26 @@ def test_merge_from_exclusive_never_replaces_another_class() -> None:
     assert destination.validate() == []
 
 
+@pytest.mark.parametrize("strategy", list(MergeStrategy))
+def test_merge_from_exclusive_keeps_not_behavior_beside_another_class(
+    strategy: MergeStrategy,
+) -> None:
+    """NOT_BEHAVIOR labels from before a project was multi-class block no other behavior."""
+    destination = _doc()
+    destination.set_label("grooming", 0, 0, 49, NB, ALICE)
+    destination.set_label("rearing", 0, 60, 69, B, ALICE)
+    source = _doc()
+    source.set_label("rearing", 0, 10, 19, B, BOB)
+    source.set_label("grooming", 0, 60, 79, NB, BOB)
+    destination.exclusive = source.exclusive = True
+
+    destination.merge_from(source, strategy)
+
+    assert _runs(destination, "grooming") == [(0, 49, NB, ALICE), (60, 79, NB, BOB)]
+    assert _runs(destination, "rearing") == [(10, 19, B, BOB), (60, 69, B, ALICE)]
+    assert destination.validate() == []
+
+
 def test_merge_from_rejects_different_frame_counts() -> None:
     """Documents for different frame counts cannot be merged."""
     with pytest.raises(ValueError):

@@ -9,7 +9,12 @@ from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
 from jabs.io.annotations import PoseConflictError
 from jabs.io.internal.pose_file import PoseFileError
-from jabs.io.labels import invalid_v1_identities, v1_external_identities
+from jabs.io.labels import (
+    ABSENT,
+    LabelDocument,
+    invalid_v1_identities,
+    v1_external_identities,
+)
 from jabs.io.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
 
 if TYPE_CHECKING:
@@ -207,6 +212,7 @@ def _merge_annotations_with_pose(
     if destination_labels is None:
         # destination project does not have annotations for this video, so we can just copy the source annotations
         _report_progress(f"Adding annotations for video {video} to destination project...")
+        _make_new(source_labels.document)
         destination.save_annotations(source_labels, destination_pose)
     else:
         # both projects have annotations for this video so need to merge source into destination
@@ -222,6 +228,16 @@ def _merge_annotations_with_pose(
         except OSError as e:
             logger.error("Error saving annotations for video %s: %s", video, e, exc_info=True)
             return
+
+
+def _make_new(document: LabelDocument) -> None:
+    """Forget which stored version a document was loaded from, to save it in another project.
+
+    With the source's version, the save would look for that version in the destination, and
+    merge the labels with none as if the destination had deleted them.
+    """
+    document.version = ABSENT
+    document.base = None
 
 
 def _unusable_reason(video: str, *projects: "Project") -> str | None:
@@ -323,7 +339,9 @@ def _merge_annotations_without_pose(
 
     if destination.label_format != 1:
         merged = labels.document
-        if destination_document is not None:
+        if destination_document is None:
+            _make_new(merged)
+        else:
             merged.version = destination_document.version
             merged.base = destination_document.base
         destination.save_label_document(merged, None)

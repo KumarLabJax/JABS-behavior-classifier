@@ -2816,7 +2816,8 @@ class Project:
             (behavior, not behavior) pair. "Unfragmented" counts the labels as made;
             "fragmented" leaves out frames where the identity is missing from the pose,
             so a bout the identity drops out of is split. A format 2 video whose pose is
-            unusable has fragmented counts of zero, since its identity mask is unknown.
+            unusable, or covers another number of frames than the labels, has fragmented
+            counts of zero, since its identity mask is unknown.
         """
         video = Path(video).name
         if self.label_format == 1:
@@ -2849,9 +2850,18 @@ class Project:
             if cached is not None:
                 return cached
         masks = None if token is None else self._identity_masks(video, token)
+        fitting_masks = masks
+        if any(len(mask) != document.num_frames for mask in (masks or {}).values()):
+            logger.warning(
+                "The labels of %s cover %d frames, but its pose file has another number, so "
+                "they are not counted for training",
+                video,
+                document.num_frames,
+            )
+            fitting_masks = None
         counts = {
             behavior: count_document(
-                document, behavior, identity_masks=masks, label_filter=label_filter
+                document, behavior, identity_masks=fitting_masks, label_filter=label_filter
             )
             for behavior in document.behaviors()
         }
@@ -2951,11 +2961,6 @@ class Project:
         to_save: dict[str, dict] = {}
         if self.label_format == 1:
             to_save = self._renamed_v1_documents(old_name, new_name)
-        else:
-            # a format 2 save can fail on a busy lock or a conflict, so the labels are
-            # saved before the classifiers and predictions change; a rename that stopped
-            # part way can be run again
-            self._rename_labels_v2(old_name, new_name)
 
         # Imported here rather than at module scope because jabs.classifier
         # imports jabs.project, so a top-level import would be circular.
@@ -2985,14 +2990,26 @@ class Project:
                 in_use=not multiclass_mode,
             )
         # A binary project can use the name that is reserved in multi-class mode, where it
-        # is the background class and not this behavior. The multi-class classifier can
-        # also refuse the new name, so it is renamed first.
-        if MULTICLASS_NONE_BEHAVIOR not in (old_name, new_name):
+        # is the background class and not this behavior.
+        rename_multiclass = MULTICLASS_NONE_BEHAVIOR not in (old_name, new_name)
+        multiclass_classifier = None
+        if rename_multiclass:
             multiclass_classifier = self._load_classifier_to_rename(
                 self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME,
                 MultiClassClassifier.from_file,
                 in_use=multiclass_mode,
             )
+            self._check_multiclass_classifier_can_be_renamed(
+                old_name, new_name, multiclass_classifier
+            )
+
+        if self.label_format != 1:
+            # Nothing can refuse the rename after this. A format 2 save can still fail on a
+            # busy lock or a conflict, so the labels are saved before the classifiers and
+            # predictions change; a rename that stopped part way can be run again.
+            self._rename_labels_v2(old_name, new_name)
+
+        if rename_multiclass:
             self._rename_behavior_multiclass_artifacts(
                 old_name, new_name, multiclass_classifier, in_use=multiclass_mode
             )
@@ -3075,6 +3092,23 @@ class Project:
                 "archived. Classify them again in multi-class mode, or delete their prediction "
                 "files, before renaming."
             )
+
+    def _check_multiclass_classifier_can_be_renamed(
+        self, old_name: str, new_name: str, classifier: "MultiClassClassifier | None"
+    ) -> None:
+        """Refuse a rename that would give two classes of the multi-class classifier one name.
+
+        Raises:
+            ValueError: If the classifier has a class for each name.
+        """
+        if classifier is None or not {old_name, new_name} <= set(classifier.behavior_names):
+            return
+        path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
+        raise ValueError(
+            f"The saved multi-class classifier {saved_classifier_files(path)[0]} already has a "
+            f"class named {new_name!r}, probably from a behavior that was archived. Move or "
+            "delete the file, or train it again in multi-class mode, before renaming."
+        )
 
     def _load_classifier_to_rename(
         self, path: Path, load: Callable[[Path], _T], *, in_use: bool
@@ -3282,9 +3316,8 @@ class Project:
                 can't be saved is left as it is, which is logged.
 
         Raises:
-            ValueError: If the classifier already has a class named ``new_name``. Nothing
-                is changed then.
-            OSError: If the classifier is in use and can't be saved. Nothing is changed then.
+            OSError: If the classifier is in use and can't be saved. No classifier or
+                prediction is changed then.
         """
         # update behavior name inside the saved multi-class classifier
         save_path = self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
@@ -3292,13 +3325,6 @@ class Project:
         new_classifier_file: str | None = None
         new_classifier_hash: str | None = None
         if classifier is not None and old_name in classifier.behavior_names:
-            if new_name in classifier.behavior_names:
-                raise ValueError(
-                    f"The saved multi-class classifier "
-                    f"{saved_classifier_files(save_path)[0]} already has a class named "
-                    f"{new_name!r}, probably from a behavior that was archived. Move or delete "
-                    "the file, or train it again in multi-class mode, before renaming."
-                )
             old_classifier_hash = classifier.classifier_hash
             classifier.rename_behavior(old_name, new_name)
             # The file's contents change, so drop the stale file identity

@@ -2,6 +2,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jabs.core.enums import ClassifierMode
 from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import find_video_files
@@ -194,8 +195,7 @@ class VideoManager:
             jabs.io.labels.LabelFormatError: If the stored labels are invalid.
         """
         video_filename = Path(video_name).name
-        self.check_video_name(video_filename)
-        document = self._annotation_store.load_labels(video_filename)
+        document = self.load_label_document(video_filename)
         if document is None:
             return None
 
@@ -229,6 +229,10 @@ class VideoManager:
         """
         video_filename = Path(video_name).name
         self.check_video_name(video_filename)
+        # the mode can have changed since the store last loaded or saved labels
+        self._annotation_store.exclusive = (
+            self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+        )
         return self._annotation_store.load_labels(video_filename)
 
     def _open_pose_or_none(self, video_filename: str) -> PoseLike | None:

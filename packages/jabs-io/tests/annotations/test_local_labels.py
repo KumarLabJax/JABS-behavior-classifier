@@ -600,3 +600,38 @@ def test_read_only_store_reads_labels_and_refuses_saves(store: LocalAnnotationSt
     with pytest.raises(ProjectReadOnlyError):
         read_only.save_labels(document)
     assert store.label_version(VIDEO) == token
+
+
+# ---- videos whose files were renamed --------------------------------------------------
+
+
+def test_labels_of_a_renamed_video_are_saved_to_the_file_they_were_read_from(
+    store: LocalAnnotationStore, labels_dir: Path
+) -> None:
+    """The document takes the video's current name, and the next save records it."""
+    store.save_labels(_document())
+    (labels_dir / "video1.jsonl").rename(labels_dir / "renamed.jsonl")
+
+    document = store.load_labels("renamed.avi")
+    assert document is not None
+    assert document.video == "renamed.avi"
+    assert document.base is not None
+    assert document.base.video == "renamed.avi"
+    document.set_label("grooming", 0, 40, 50, B, ALICE)
+    store.save_labels(document)
+
+    assert [path.name for path in labels_dir.glob("*.jsonl")] == ["renamed.jsonl"]
+    saved = store.load_labels("renamed.jsonl")
+    assert saved is not None
+    assert saved.video == "renamed.avi"
+    assert [(run.start, run.end) for run in saved.runs()] == [(10, 20), (40, 50)]
+
+
+def test_loading_by_document_filename_keeps_the_video_name(store: LocalAnnotationStore) -> None:
+    """A document filename does not say what the video is called, so the header's name stays."""
+    store.save_labels(_document())
+
+    document = store.load_labels("video1.jsonl")
+
+    assert document is not None
+    assert document.video == VIDEO

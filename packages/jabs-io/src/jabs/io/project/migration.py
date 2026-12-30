@@ -288,10 +288,14 @@ def recover_migration(
             return MigrationResult(discarded_staging=True)
         if (
             status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE
-            or (paths.jabs_dir / HASH_RECORD).exists()
+            or status.recorded_format == 2
         ):
             logger.warning("Finishing an interrupted migration of %s", paths.project_dir)
             return _finish(paths, session, MigrationResult(), None, exclusive)
+        if status.recorded_format == 1:
+            # nothing is staged or in place, so there is nothing to finish: only the record
+            # of a migration that was being discarded is left
+            (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
         return None
 
 
@@ -318,9 +322,13 @@ def _is_multiclass(paths: ProjectPaths) -> bool:
 
 
 def _discard_staging(paths: ProjectPaths) -> None:
-    """Delete an interrupted migration's staging directory and hash record."""
-    shutil.rmtree(paths.labels_staging_dir, ignore_errors=True)
+    """Delete an interrupted migration's staging directory and hash record.
+
+    The record goes first: if this stops in between, the staging directory still shows what
+    is left to discard.
+    """
     (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
+    shutil.rmtree(paths.labels_staging_dir, ignore_errors=True)
 
 
 def _read_record(paths: ProjectPaths) -> dict[str, Any]:

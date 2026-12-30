@@ -142,6 +142,19 @@ class LabelDocument:
         """The video filename, with its extension."""
         return self._video
 
+    def rename_video(self, video: str) -> None:
+        """Give the document another video filename, for a video whose files were renamed.
+
+        Args:
+            video: The new video filename, with its extension.
+
+        Raises:
+            ValueError: If the name is empty or not a string.
+        """
+        if not isinstance(video, str) or not video:
+            raise ValueError(f"video must be a non-empty string, not {video!r}")
+        self._video = video
+
     @property
     def num_frames(self) -> int:
         """The number of frames in the video."""
@@ -1086,10 +1099,12 @@ class LabelDocument:
 
         A frame this document leaves unlabeled takes ``other``'s label and editor; a frame
         both label is resolved by the strategy. Cleared runs in ``other`` are not copied:
-        to a strategy they are unlabeled frames. In an exclusive document, a label from
-        ``other`` that clashes with another behavior of the identity is not copied, since
-        no strategy prefers one behavior over another. Annotations are merged by id; this
-        document's wins. Hub user IDs are merged by editor name; this document's wins.
+        to a strategy they are unlabeled frames. In an exclusive document, a BEHAVIOR label
+        from ``other`` is not copied where another behavior of the identity is BEHAVIOR,
+        since no strategy prefers one behavior over another. NOT_BEHAVIOR labels, left from
+        before the project was multi-class, clash with no other behavior. Annotations are
+        merged by id; this document's wins. Hub user IDs are merged by editor name; this
+        document's wins.
 
         Args:
             other: The document to merge from, for the same video.
@@ -1126,7 +1141,10 @@ class LabelDocument:
             if self.exclusive:
                 for rival_key, rival in self._tracks.items():
                     if rival_key.identity == key.identity and rival_key != key:
-                        take &= ~(rival._arrays()[0] != _NONE)
+                        take &= ~(
+                            (src_values == LabelValue.BEHAVIOR)
+                            & (rival._arrays()[0] == LabelValue.BEHAVIOR)
+                        )
             if not take.any():
                 continue
             mapped = self._map_editors(other._editors, src_index)
@@ -1136,9 +1154,11 @@ class LabelDocument:
             if self.exclusive:
                 for rival_key, rival in self._tracks.items():
                     if rival_key.identity == key.identity and rival_key != key:
-                        _, rival_index = rival._arrays()
-                        if np.any(rival_index[take] != NEVER_LABELED):
-                            rival_index[take] = NEVER_LABELED
+                        rival_values, rival_index = rival._arrays()
+                        # only markers: a NOT_BEHAVIOR label stays beside the copied one
+                        markers = take & (rival_values == _NONE) & (rival_index != NEVER_LABELED)
+                        if markers.any():
+                            rival_index[markers] = NEVER_LABELED
                             rival._touch()
         for annotation_id, annotation in other._annotations.items():
             self._annotations.setdefault(annotation_id, annotation)

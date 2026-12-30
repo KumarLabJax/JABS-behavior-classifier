@@ -268,6 +268,11 @@ def _pose_mismatch(document: LabelDocument, pose_est: "PoseLike") -> str | None:
             "its labels were made against a different pose file; put that pose file back or "
             "remap the labels with jabs-cli update-pose"
         )
+    if document.num_frames != pose_est.num_frames:
+        return (
+            f"its labels cover {document.num_frames} frames but its pose file has "
+            f"{pose_est.num_frames}; put back the pose file the labels were made with"
+        )
     return None
 
 

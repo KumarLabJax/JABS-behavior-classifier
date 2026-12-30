@@ -278,8 +278,13 @@ class LocalAnnotationStore(AnnotationStore):
     def load_labels(self, video_name: str) -> LabelDocument | None:
         """Read a video's labels as a document.
 
+        If the file still holds an earlier name of the video, because the video's files were
+        renamed, the document gets ``video_name``, so that it is saved to the file it was
+        read from.
+
         Args:
-            video_name: Video filename, or a document filename.
+            video_name: Video filename, or a document filename, with which the document keeps
+                the video name in the file.
 
         Returns:
             The document, with ``version`` and ``base`` set, or None if the video has no
@@ -295,6 +300,9 @@ class LocalAnnotationStore(AnnotationStore):
         except FileNotFoundError:
             return None
         document = self._decode(data, path)
+        video = Path(video_name).name
+        if video not in (path.name, document.video):
+            document.rename_video(video)
         document.version = content_hash(data)
         document.base = document.snapshot()
         return document

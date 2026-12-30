@@ -13,6 +13,7 @@ from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CrossValidationGroupingStrategy, ProjectDistanceUnit
 from jabs.project.unusable_report import UnusableNotice
+from jabs.project.video_labels import VideoLabels
 
 try:
     from PySide6 import QtCore
@@ -950,6 +951,7 @@ def test_mode_display_update_restores_the_search_highlights() -> None:
     stub = SimpleNamespace(
         _project=MagicMock(),
         _loaded_video=Path("a.avi"),
+        _labels=None,
         _controls=MagicMock(),
         _jabs_timeline=calls.timeline,
         _set_label_track=MagicMock(),
@@ -963,6 +965,20 @@ def test_mode_display_update_restores_the_search_highlights() -> None:
         "timeline.set_classifier_mode",
         "update_highlights",
     ]
+
+
+@pytest.mark.parametrize("mode_name", ["BINARY", "MULTICLASS"])
+def test_mode_change_applies_to_the_open_labels(mode_name: str) -> None:
+    """Whether "not behavior" can be labeled follows the new mode without a reload."""
+    mode = ClassifierMode[mode_name]
+    labels = VideoLabels("a.avi", 100)
+    labels.document.exclusive = mode == ClassifierMode.BINARY
+    stub = MagicMock(_labels=labels)
+    stub._project.settings_manager.classifier_mode = mode
+
+    CentralWidget.update_classifier_mode_display(stub)
+
+    assert labels.document.exclusive == (mode == ClassifierMode.MULTICLASS)
 
 
 def _stale_classifier_stub() -> SimpleNamespace:

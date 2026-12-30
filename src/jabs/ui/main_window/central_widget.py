@@ -2308,10 +2308,11 @@ class CentralWidget(QtWidgets.QWidget):
         """
         if self._project is None or self._loaded_video is None:
             return
-        self._jabs_timeline.set_classifier_mode(
-            self._project.settings_manager.classifier_mode,
-            self._controls.behaviors,
-        )
+        mode = self._project.settings_manager.classifier_mode
+        if self._labels is not None:
+            # the open labels were loaded in the old mode, which decides what they accept
+            self._labels.document.exclusive = mode == ClassifierMode.MULTICLASS
+        self._jabs_timeline.set_classifier_mode(mode, self._controls.behaviors)
         self._set_label_track()
         self._update_label_button_color()
         # the rebuilt rows start without search highlights
@@ -3584,7 +3585,14 @@ class CentralWidget(QtWidgets.QWidget):
         """
         if self._labels is None or self._project is None:
             return None
-        result = change(self._labels.document)
+        document = self._labels.document
+        result = change(document)
+        # rebuild the timeline annotations from the changed document: the save copies them
+        # back into it, which would bring back any that the change deleted
+        self._labels.replace_document(
+            document,
+            None if self._pose_est is None else self._pose_est.identity_index_to_display,
+        )
         if not save_or_report(self, self._save_labels):
             return None
         self._show_changed_labels()

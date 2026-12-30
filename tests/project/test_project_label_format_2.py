@@ -22,6 +22,9 @@ import numpy as np
 import pytest
 
 import jabs.project.project as project_module
+from jabs.classifier import MultiClassClassifier
+from jabs.core.constants import MULTICLASS_CLASSIFIER_FILENAME
+from jabs.core.enums import ClassifierMode, MergeStrategy
 from jabs.core.pose_protocol import PoseLike
 from jabs.io.annotations import (
     LocalAnnotationStore,
@@ -50,6 +53,7 @@ from jabs.io.project import (
     migrate_project,
 )
 from jabs.project import Project
+from jabs.project.project_merge import merge_projects
 from jabs.project.video_labels import VideoLabels
 
 POSE_SOURCE = (
@@ -61,6 +65,8 @@ POSE_SOURCE = (
     / "legacy-pose"
     / "v8-with-centers.h5"
 )
+UNUSABLE_POSE = POSE_SOURCE.with_name("v8-unknown-dataset.h5")
+"""A pose file that strict conversion refuses, so its video is unusable."""
 FRAMES = 120
 BEHAVIOR = "groom"
 AGENT = "claude-code/claude-opus-5-5"
@@ -615,6 +621,24 @@ def test_counts_cover_every_video(project: Project) -> None:
     assert counts["b.avi"] == {}
 
 
+def test_counts_when_the_labels_and_pose_differ_in_length(
+    project: Project, project_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """One such video has no labels to train on, and the other videos are still counted."""
+    _save_baseline(project, "b.avi")
+    longer = LabelDocument.new("a.avi", FRAMES + 10)
+    longer.pose = OTHER_POSE
+    longer.set_label(BEHAVIOR, 0, 10, 19, LabelValue.BEHAVIOR, ALICE)
+    _store(project_dir).save_labels(longer)
+
+    counts = project.counts(BEHAVIOR)
+
+    assert counts["a.avi"][0]["unfragmented_frame_counts"] == (10, 0)
+    assert counts["a.avi"][0]["fragmented_frame_counts"] == (0, 0)
+    assert counts["b.avi"][2]["fragmented_frame_counts"][0] > 0
+    assert any("a.avi" in record.getMessage() for record in caplog.records)
+
+
 def test_agent_only_identity_is_not_a_training_identity(project: Project) -> None:
     """An identity labeled only by an agent contributes nothing to training by default."""
     labels, pose = _labels(project)
@@ -751,6 +775,21 @@ def test_labeled_features_skip_labels_of_another_pose(project: Project, project_
     assert "a.avi" in project.training_skipped
 
 
+def test_labeled_features_skip_labels_of_another_length(
+    project: Project, project_dir: Path
+) -> None:
+    """Labels without a pose hash that don't fit the pose are skipped, not an error."""
+    document = LabelDocument("a.avi", FRAMES + 10)
+    document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE)
+    _label_file(project_dir).write_text(encode_jsonl(document), encoding="utf-8")
+    _save_baseline(project, "b.avi")
+
+    features, _ = project.get_labeled_features(BEHAVIOR)
+
+    assert len(features["labels"]) > 0
+    assert list(project.training_skipped) == ["a.avi"]
+
+
 # ---- rename and archive -------------------------------------------------------------------
 
 
@@ -800,6 +839,29 @@ def test_rename_behavior_keeps_editors(project: Project, project_dir: Path) -> N
         ) in runs
     assert "grooming" in bob_project.settings_manager.behavior_names
     assert BEHAVIOR not in bob_project.settings_manager.behavior_names
+
+
+@pytest.mark.parametrize("refused_by", ["binary classifier", "multi-class classifier"])
+def test_a_refused_rename_leaves_the_labels_alone(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch, refused_by: str
+) -> None:
+    """A classifier that refuses the rename does so before any label file is changed."""
+    _label_two_videos(project)
+    if refused_by == "binary classifier":
+        project.project_paths.classifier_dir.mkdir(exist_ok=True)
+        (project.project_paths.classifier_dir / f"{BEHAVIOR}.h5").write_bytes(b"not a classifier")
+    else:
+        classifier = MultiClassClassifier(behavior_names=[BEHAVIOR, "grooming"])
+        monkeypatch.setattr(MultiClassClassifier, "from_file", lambda _path: classifier)
+        (project.project_paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME).touch()
+    before = {video: _label_file(project_dir, video).read_bytes() for video in ("a.avi", "b.avi")}
+
+    with pytest.raises(ValueError, match="classifier"):
+        project.rename_behavior(BEHAVIOR, "grooming")
+
+    for video, content in before.items():
+        assert _label_file(project_dir, video).read_bytes() == content
+    assert BEHAVIOR in _open(project_dir).settings_manager.behavior_names
 
 
 def test_rename_behavior_runs_again_after_stopping(
@@ -1074,3 +1136,69 @@ def test_writable_open_discards_a_staged_migration(project_dir: Path) -> None:
     assert (jabs_dir / "annotations" / "a.json").is_file()
     labels, _ = _labels(project)
     assert labels.get_track_labels("0", BEHAVIOR).get_labels()[15] == LabelValue.BEHAVIOR
+
+
+# ---- merging projects ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source_format", [1, 2])
+@pytest.mark.parametrize("pose_opens", [True, False], ids=["usable-pose", "unusable-pose"])
+def test_merge_adds_labels_to_a_video_without_any(
+    project_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_format: int,
+    pose_opens: bool,
+) -> None:
+    """A video with no labels in the destination gets the source's, with their editors."""
+    if not pose_opens:
+        monkeypatch.setenv("JABS_STRICT_POSE_CONVERSION", "1")
+        shutil.copyfile(UNUSABLE_POSE, project_dir / "a_pose_est_v8.h5")
+    source_dir = tmp_path / "source"
+    shutil.copytree(project_dir, source_dir)
+    _open(source_dir, editor=BOB, new_label_format=source_format)
+    if source_format == 1:
+        document = _v1_document("a.avi", "bob", [(0, 10, 19, True), (1, 30, 39, False)])
+        path = source_dir / "jabs" / "annotations" / "a.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+    else:
+        document = LabelDocument.new("a.avi", FRAMES)
+        document.set_label(BEHAVIOR, 0, 10, 19, LabelValue.BEHAVIOR, BOB_VIA_AGENT)
+        _store(source_dir).save_labels(document)
+    source = _open(source_dir, editor=BOB)
+    assert source.is_usable("a.avi") == pose_opens
+    expected = [
+        (r.behavior, r.identity, r.start, r.end, r.value, r.editor)
+        for r in source.load_label_document("a.avi").runs()
+    ]
+    assert expected
+
+    merge_projects(_open(project_dir), source, MergeStrategy.DESTINATION_WINS)
+
+    assert _runs(project_dir) == expected
+    assert not (project_dir / "jabs" / "label-conflicts").exists()
+
+
+# ---- classifier mode ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("label_format", [1, 2])
+def test_labels_loaded_after_a_mode_change_follow_the_new_mode(
+    project_dir: Path, label_format: int
+) -> None:
+    """In binary mode "not behavior" can be labeled again; in multi-class mode it can't."""
+    project = _open(project_dir, new_label_format=label_format)
+    _save_baseline(project)
+
+    def switch(mode: ClassifierMode) -> VideoLabels:
+        """Save the mode as the settings dialog does, and load the video's labels."""
+        project.settings_manager.save_project_file({"settings": {"classifier_mode": mode}})
+        return _labels(project)[0]
+
+    with pytest.raises(ValueError, match="multi-class"):
+        track = switch(ClassifierMode.MULTICLASS).get_track_labels("0", BEHAVIOR)
+        track.label_not_behavior(100, 109)
+
+    labels = switch(ClassifierMode.BINARY)
+    labels.get_track_labels("0", BEHAVIOR).label_not_behavior(100, 109)
+    assert labels.document.blame(BEHAVIOR, 0, 100).value is LabelValue.NOT_BEHAVIOR

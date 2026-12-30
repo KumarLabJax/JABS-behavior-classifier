@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -501,6 +503,37 @@ def test_recover_discards_staging_and_the_project_stays_format_1(paths: ProjectP
     assert not (paths.jabs_dir / migration.HASH_RECORD).exists()
     assert _tree(paths.annotations_dir) == annotations
     assert _project_json(paths) == PROJECT_JSON
+
+
+def test_recover_discards_a_hash_record_left_without_staging(paths: ProjectPaths) -> None:
+    """A record alone in a format 1 project is deleted; there is no migration to finish."""
+    before = _tree(paths.project_dir)
+    _migrate_until(paths, _stopped_after_staging(paths))
+    shutil.rmtree(paths.labels_staging_dir)
+    assert (paths.jabs_dir / migration.HASH_RECORD).exists()
+
+    assert recover_migration(paths) is None
+
+    assert _tree(paths.project_dir) == before
+    assert migrate_project(paths).migrated
+
+
+def test_discarding_staging_can_stop_part_way(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recovery that stops while it deletes the staged files is run again by the next open."""
+    before = _tree(paths.project_dir)
+    _migrate_until(paths, _stopped_after_staging(paths))
+    with monkeypatch.context() as patch:
+        patch.setattr(migration.shutil, "rmtree", mock.Mock(side_effect=_Crash))
+        with pytest.raises(_Crash):
+            recover_migration(paths)
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.discarded_staging
+    assert _tree(paths.project_dir) == before
 
 
 def test_migrate_starts_over_after_an_interrupted_staging(paths: ProjectPaths) -> None:
