@@ -97,6 +97,38 @@ def test_core_requirements_with_markers_are_not_part_of_any_extra(fake_environme
     assert extras_status("app") == [ExtraStatus("x", ("alpha",), ())]
 
 
+def test_core_packages_do_not_make_an_extra_partial(fake_environment) -> None:
+    """A core dependency that an extra also names does not count as part of the extra.
+
+    JABS itself needs OpenCV, and so does jabs-io's ``nwb`` extra: without the extra
+    its other packages are missing, and it is not partially installed.
+    """
+    fake_environment(
+        {
+            "app": ("1.0", ["nwb"], ["open_cv>=4", "lib", "lib[nwb] ; extra == 'nwb'"]),
+            "lib": ("1.0", ["nwb"], ["pynwb ; extra == 'nwb'", "open-cv>=4 ; extra == 'nwb'"]),
+            "open-cv": ("4.8", [], []),
+        }
+    )
+
+    status = extras_status("app")[0]
+
+    assert status == ExtraStatus("nwb", ("pynwb",), ("pynwb",))
+    assert not status.installed and not status.partially_installed
+
+
+def test_core_package_too_old_for_the_extra_is_missing(fake_environment) -> None:
+    """A core dependency at a version the extra does not accept is still reported."""
+    fake_environment(
+        {
+            "app": ("1.0", ["x"], ["alpha", "alpha>=2.0 ; extra == 'x'"]),
+            "alpha": ("1.5", [], []),
+        }
+    )
+
+    assert extras_status("app")[0].missing == ("alpha",)
+
+
 def test_packages_excluded_by_their_marker_are_not_required(fake_environment) -> None:
     """A package the extra skips on this Python version does not count as missing."""
     fake_environment(

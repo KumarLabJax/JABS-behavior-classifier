@@ -40,6 +40,7 @@ from jabs.core.pose_skeleton import (
 from jabs.core.types import DynamicObjectData, SegmentationWindow
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import ComponentReader, HistoryEntry, PoseFileError
+from jabs.io.internal.pose_file.convert import PARQUET_SOURCE_FORMAT
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +275,9 @@ def is_social(path: Path, converted_from: str | None, slots: int, identities: in
       as a conversion's source) is social iff ``N >= 3``;
     - otherwise a conversion's recorded ``pose_est_v<N>`` source format
       decides the same way;
+    - a conversion from a parquet pose table is social: the table can hold
+      several animals, and earlier releases converted it to a ``pose_est_v8``
+      file;
     - otherwise (a native file, or one whose source records no version) it is
       social iff it has more than one slot or identity.
 
@@ -291,6 +295,8 @@ def is_social(path: Path, converted_from: str | None, slots: int, identities: in
         match = _LEGACY_FORMAT_RE.match(source_format or "")
         if match is not None:
             return int(match.group(1)) >= _FIRST_SOCIAL_LEGACY_VERSION
+    if converted_from == PARQUET_SOURCE_FORMAT:
+        return True
     return max(slots, identities) > 1
 
 
@@ -386,7 +392,8 @@ class Pose:
 
         video = manifest["video"]
         self._fps: int | float = DEFAULT_FPS
-        if video.get("fps") is None:
+        self._records_fps = video.get("fps") is not None
+        if not self._records_fps:
             logger.info("%s records no fps; using %d", self._path.name, DEFAULT_FPS)
         else:
             fps = float(video["fps"])
@@ -532,6 +539,11 @@ class Pose:
     def fps(self) -> int | float:
         """The manifest's ``video.fps``, 30 when absent; an int when whole."""
         return self._fps
+
+    @property
+    def records_fps(self) -> bool:
+        """False when the file records no frame rate, so :attr:`fps` is the default."""
+        return self._records_fps
 
     @property
     def pose_file(self) -> Path:

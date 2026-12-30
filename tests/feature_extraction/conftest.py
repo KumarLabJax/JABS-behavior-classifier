@@ -9,7 +9,7 @@ from pathlib import Path
 import h5py
 import pytest
 
-import jabs.pose_estimation as pose_est
+import jabs.io.pose_estimation as pose_est
 from jabs.core.pose_protocol import PoseLike
 
 _SAMPLE_POSE_V5 = Path(__file__).parent.parent / "data" / "sample_pose_est_v5.h5"

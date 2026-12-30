@@ -1474,7 +1474,7 @@ def test_bv_workers_handle_pose_open_error_and_skip_unstarted_drain_leak(
 ) -> None:
     """PoseOpenError emits worker error cleanly and shutdown does not leak unstarted runnables."""
     from jabs.continuum.clip_cache import ClipBufferCache
-    from jabs.pose_estimation.errors import PoseOpenError
+    from jabs.io.pose_estimation.errors import PoseOpenError
     from jabs.ui.continuum.worker_coordinator import _DRAINING_WORKERS, ContinuumWorkerCoordinator
     from jabs.ui.continuum.workers import ContinuumClipWorker, ContinuumCohortWorker
 
@@ -1588,7 +1588,7 @@ def test_relabel_controller_catches_pose_open_error_and_dialog_shows_refresh(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RelabelController catches PoseOpenError on undo, and BV shows Refresh after edits."""
-    from jabs.pose_estimation.errors import PoseOpenError
+    from jabs.io.pose_estimation.errors import PoseOpenError
 
     ensure_qapp()
     rec = BoutRecord(0, "labeled", "v1.mp4", 0, "HTR", "HTR", True, 10, 18, 9)

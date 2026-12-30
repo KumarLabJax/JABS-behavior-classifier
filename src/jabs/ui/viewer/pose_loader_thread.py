@@ -25,7 +25,7 @@ class PoseLoaderThread(QThread):
     Args:
         pose_path: Pose file to open.
         loader: Function that opens a pose file, normally
-            :func:`jabs.pose_estimation.open_pose_file`. It may return more than the
+            :func:`jabs.io.pose_estimation.open_pose_file`. It may return more than the
             pose, such as other slow lookups to keep off the GUI thread.
         parent: Optional parent object.
     """

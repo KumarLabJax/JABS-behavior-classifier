@@ -91,7 +91,7 @@ JABS reads every pose file in the unified pose format, so a legacy `*_pose_est_v
 file is converted when it is opened. The legacy file is never modified.
 
 - **Batch commands.** `jabs-classify`, `jabs-cli compute-features`, `jabs-cli export-video`
-  and `jabs-cli convert-to-nwb` convert a legacy file into a temporary directory that is
+  and `jabs-pose-file convert-to-nwb` convert a legacy file into a temporary directory that is
   removed when the command finishes, so a batch run over many files does not fill a cache
   with copies it will not reuse; each run converts again. The temporary directory is under
   the system temporary directory (`TMPDIR`); on a cluster with a small `/tmp`, point
@@ -237,15 +237,15 @@ Commands:
   classifier-info        Print what a trained classifier is and how it was trained, as JSON.
   compute-features       Compute and cache JABS features for a pose file.
   convert-from-sleap     Convert SLEAP tracking to a JABS pose file.
-  convert-parquet        Convert a parquet pose file to JABS HDF5 pose format.
-  convert-to-nwb         Convert a JABS pose estimation file to NWB format.
+  convert-parquet        Convert a parquet pose table to a JABS pose file.
+  convert-to-nwb         DEPRECATED: use jabs-pose-file convert-to-nwb.
   cross-validation       Run leave-one-group-out cross-validation for a JABS project.
   draw-path              Draw where each identity went in a video over its first frame.
   evaluate               Evaluate a trained JABS classifier against a densely labeled JABS project.
   export-classifier      Convert a classifier pickle from an earlier JABS release to a portable file.
   export-training        Export training data for a JABS project directory.
   export-video           Export a copy of a video with the JABS pose overlay drawn on every frame.
-  link-nwb-video         Link JABS pose NWB files to their source videos.
+  link-nwb-video         DEPRECATED: use jabs-pose-file link-nwb-video.
   merge                  Merge one JABS project into another.
   merge-behavior-tables  Merge the behavior tables of many videos into one table per behavior.
   postprocess            Apply a postprocessing pipeline to an existing JABS prediction HDF5 file.
@@ -257,10 +257,13 @@ Commands:
   update-pose            Update a JABS project in place to use an updated pose set while remapping labels.
 ```
 
-For full documentation of the `convert-to-nwb` command, including output modes, subjects
-and session metadata JSON formats, and NWB file structure, see [NWB Export](nwb-export.md).
-To add the videos to NWB files before uploading them to DANDI with `link-nwb-video`, see
-[Link the videos](nwb-export.md#3-link-the-videos).
+`jabs-cli convert-to-nwb` is deprecated: it logs a warning and runs
+`jabs-pose-file convert-to-nwb`, which takes the same arguments and options. For full
+documentation of NWB conversion, including output modes, subjects and session metadata
+JSON formats, and NWB file structure, see [NWB Export](nwb-export.md).
+`jabs-cli link-nwb-video` is deprecated the same way, in favor of
+`jabs-pose-file link-nwb-video`. To add the videos to NWB files before uploading them to
+DANDI, see [Link the videos](nwb-export.md#3-link-the-videos).
 
 To get help for a specific command, run:
 
@@ -1106,8 +1109,21 @@ jabs-cli convert-from-sleap mice.slp mice_pose.h5 --video mice.mp4 --num-animals
 
 ## jabs-cli convert-parquet
 
-The `jabs-cli convert-parquet` command converts a parquet pose file to the JABS HDF5 pose format (v5).
-The output file is named after the input with `.parquet` replaced by `_pose_est_v8.h5`.
+The `jabs-cli convert-parquet` command converts a parquet pose table to a JABS pose file.
+The output file is named after the input with `.parquet` replaced by `_pose.h5`, and JABS
+opens it without converting it first. Earlier releases wrote a legacy `_pose_est_v8.h5` file
+instead.
+
+The same conversion is available without the JABS application, from the `jabs-io` package with
+its `parquet` extra (`pip install "jabs-io[parquet]"`): `jabs-pose-file convert-parquet
+POSES.parquet OUT.h5` takes the same options, apart from `--out-dir` and `--overwrite` (it
+replaces an existing `OUT.h5`).
+
+JABS recognizes a pose file by its contents, and by default the file records when it was
+converted. Converting the same table again therefore gives JABS a different pose file: cached
+features are recomputed, and labels are not merged between two projects whose pose files differ.
+Convert a table once and share the pose file, or give every conversion the same `--created` time
+and use the same JABS version.
 
 ### Usage
 
@@ -1119,21 +1135,30 @@ jabs-cli convert-parquet PARQUET_PATH [OPTIONS]
 
 | Option | Default | Description |
 |---|---|---|
-| `--lixit-parquet PATH` | - | Single-row summary parquet with lixit keypoints. The `keypoints` value contains `(x, y)` pairs; each consecutive group of 3 keypoints (`tip`, `left_side`, `right_side`) defines one lixit. 6 keypoints = 2 lixits. |
-| `--num-frames INT` | 1800 | Total number of frames in the video. |
+| `--lixit-parquet PATH` | - | Summary parquet with lixit keypoints, one row only. The `keypoints` value contains `(x, y)` pairs; each consecutive group of 3 keypoints (`tip`, `left_side`, `right_side`) defines one lixit. 6 keypoints = 2 lixits; an empty list = no lixit. Every keypoint needs a coordinate. |
+| `--num-frames INT` | 1800 | Total number of frames in the video. The table lists only frames with a detection, so it cannot say how long the video is; a row past the last frame is refused. |
+| `--width INT`, `--height INT` | - | Video frame size, in pixels, recorded in the pose file. |
+| `--fps FLOAT` | - | Video frame rate, recorded in the pose file. |
+| `--created TIME` | now | Creation time recorded in the pose file, ISO 8601 (for example `2026-01-31T12:00:00Z`). |
+| `--overwrite` | off | Replace the output file if it exists. Without it, the command stops. |
 | `--out-dir PATH` | same as input | Output directory for the converted HDF5 file. Created if it does not exist. |
 
 ### Input format
 
-The input parquet file must have the following columns:
+The input parquet file has one row per detected animal per frame, with the following columns:
 
 - `frame` - frame number
-- `eartag_code` - external identity string (used for `external_identity_mapping`); rows with empty, `"00"`, or `"01"` values are treated as no-reads and excluded
+- `eartag_code` - external identity string; each distinct code is one identity, and the pose file records the codes as its external identities. Rows with empty, `"00"`, or `"01"` values are treated as no-reads and excluded, as are 0 and 1 in a numeric column. An identity with two rows in one frame is refused.
 - `kpt_1_x` / `kpt_1_y` - nose
 - `kpt_2_x` / `kpt_2_y` - left ear
 - `kpt_3_x` / `kpt_3_y` - right ear
 - `kpt_4_x` / `kpt_4_y` - base of tail
 - `kpt_5_x` / `kpt_5_y` - tip of tail
+- `bb_left`, `bb_top`, `bb_right`, `bb_bottom` - bounding box
+
+Keypoint coordinates are in pixels; a missing keypoint is `NaN` or null. The table records no
+keypoint confidence, so every keypoint with a coordinate is written with confidence 1. Other
+columns are ignored.
 
 ### Examples
 

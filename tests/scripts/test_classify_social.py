@@ -25,7 +25,7 @@ from jabs.feature_extraction import (
     PoseCapabilityError,
     require_pose_capabilities,
 )
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.scripts import classify
 from jabs.scripts.cli import evaluate
 

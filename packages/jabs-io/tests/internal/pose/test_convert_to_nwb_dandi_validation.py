@@ -2,7 +2,7 @@
 
 This is the guarantee KLAUS-706 exists to provide, asserted against the real
 validator rather than against our own reimplementation of its rules: the
-pre-flight check in :mod:`jabs.scripts.cli.dandi_subject_metadata` mirrors
+pre-flight check in :mod:`jabs.io.internal.pose.dandi_subject_metadata` mirrors
 ``nwbinspector``, and a mirror can drift. If nwbinspector adds or re-weights a
 subject check, this test fails and the pre-flight rules get updated to match.
 
@@ -21,9 +21,14 @@ pytest.importorskip("nwbinspector")
 
 from nwbinspector import inspect_nwbfile, load_config
 
-from jabs.scripts.cli.convert_to_nwb import run_conversion
+from jabs.io.internal.pose.convert_to_nwb import run_conversion
 
-POSE_FILE = Path(__file__).parent.parent / "data" / "sample_pose_est_v6.h5"
+# The public sample lives in the repository root's tests/data, outside this package.
+POSE_FILE = Path(__file__).parents[5] / "tests" / "data" / "sample_pose_est_v6.h5"
+
+pytestmark = pytest.mark.skipif(
+    not POSE_FILE.exists(), reason="the public pose samples are not in this checkout"
+)
 
 # The sample pose file has no external IDs, so identities fall back to subject_N.
 SUBJECTS = {
@@ -81,7 +86,9 @@ def test_critical_findings_are_reported_for_bad_metadata(tmp_path, monkeypatch) 
 
     The pre-flight check is bypassed so a file with metadata DANDI rejects gets written.
     """
-    monkeypatch.setattr("jabs.scripts.cli.convert_to_nwb.validate_subjects", lambda data: None)
+    monkeypatch.setattr(
+        "jabs.io.internal.pose.convert_to_nwb.validate_subjects", lambda data: None
+    )
     bad_subjects = {"subject_1": {"species": "mouse", "sex": "male", "age": "70 days"}}
 
     run_conversion(POSE_FILE, tmp_path / "session.nwb", subjects=bad_subjects)

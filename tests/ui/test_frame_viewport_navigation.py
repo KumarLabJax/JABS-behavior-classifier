@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from shapely.geometry import box
 
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 
 try:
     from PySide6 import QtCore, QtGui

@@ -270,7 +270,7 @@ JABS-behavior-classifier/
 │   │   ├── social_features/    # Multi-animal social features
 │   │   └── window_operations/  # Temporal window operations
 │   ├── overlay_drawing/    # Pose/segmentation overlay rendering
-│   ├── pose_estimation/    # Pose file handling and validation
+│   ├── pose_estimation/    # Re-exports jabs.io.pose_estimation (shim)
 │   ├── project/            # Project management and data organization
 │   ├── resources/          # Static resources (icons, docs, etc.)
 │   ├── schema/             # JSON schemas for validation
@@ -282,7 +282,7 @@ JABS-behavior-classifier/
 │   └── video_reader/       # Video file reading and processing
 ├── packages/               # Sub-packages
 │   ├── jabs-core/          # Shared types, enums, abstract base classes
-│   ├── jabs-io/            # File I/O (HDF5, JSON, Parquet, NWB)
+│   ├── jabs-io/            # File I/O (HDF5, JSON, Parquet, NWB) and the Pose class
 │   ├── jabs-behavior/      # Event processing & postprocessing filters
 │   └── jabs-vision/        # Deep-learning inference (PyTorch, HRNet, timm)
 ├── tests/                  # Root project tests
@@ -456,7 +456,7 @@ IdentityFeatures (per identity/video)
 
 2. **`FeatureGroup`** subclasses organize related features:
    - `BaseFeatureGroup`: Core features (angles, distances, velocities) - always available
-   - `SocialFeatureGroup`: Multi-animal social features (requires `PoseCapability.SOCIAL`: a pose format that can hold more than one animal, see `jabs.pose_estimation.pose.is_social`)
+   - `SocialFeatureGroup`: Multi-animal social features (requires `PoseCapability.SOCIAL`: a pose format that can hold more than one animal, see `jabs.io.pose_estimation.pose.is_social`)
    - `SegmentationFeatureGroup`: Spatial segmentation features (requires `PoseCapability.SEGMENTATION`)
    - `LandmarkFeatureGroup`: Static object/landmark features (extended features)
 
@@ -1108,7 +1108,11 @@ In the source, every command is registered on the `cli` group in
 
 **Why use `jabs-cli` for new utilities?**
 
-When adding new command-line functionality, prefer adding it to `jabs-cli` rather than creating a new standalone script because:
+A command that needs only pose files, and nothing from the JABS application, belongs in
+jabs-io's `jabs-pose-file` instead, so a pipeline can run it with only `jabs-io` installed.
+Add it as an argparse subcommand in `jabs.io.internal.pose_file.cli`.
+
+When adding other command-line functionality, prefer adding it to `jabs-cli` rather than creating a new standalone script because:
 
 1. **Better organization**: Related commands are grouped under a single namespace
 2. **Discoverability**: Users can find all utilities with `jabs-cli --help`
@@ -1215,7 +1219,7 @@ pass in CI:
 | `packages/jabs-io/tests` | the NWB and SLEAP test modules skip; the rest pass | `--extra nwb` for the NWB tests, `--extra sleap` for the SLEAP tests |
 | `packages/jabs-vision/tests` | every test module errors at collection | `--all-packages` (installs `jabs.vision` and torch) |
 | `tests/scripts/test_convert_from_sleap.py` | skipped | `--extra sleap` |
-| `tests/scripts/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
+| `packages/jabs-io/tests/internal/pose/test_convert_to_nwb_dandi_validation.py` | skipped | `--extra nwb --group nwb-test` (nwbinspector) |
 
 A collection error is the one to watch for: pytest aborts the **entire** directory run
 when a module fails to import, so a single missing extra takes every other test in that
@@ -1478,7 +1482,8 @@ See the detailed [Feature Extraction](#feature-extraction) section in Software A
 
 ### Adding New CLI Utilities
 
-**Prefer adding to `jabs-cli` over creating standalone scripts.**
+**Prefer adding to `jabs-cli` over creating standalone scripts.** A command that needs only
+pose files goes in jabs-io's `jabs-pose-file` (`jabs.io.internal.pose_file.cli`) instead.
 
 See the detailed [`jabs-cli` section](#about-jabs-cli-the-unified-command-line-interface) in Development Workflow for:
 - Why `jabs-cli` is the preferred approach

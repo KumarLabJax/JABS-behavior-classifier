@@ -1,9 +1,16 @@
 # NWB Export
 
-The `jabs-cli convert-to-nwb` command converts a JABS pose estimation HDF5 file to
+The `jabs-pose-file convert-to-nwb` command converts a JABS pose estimation HDF5 file to
 [NWB (Neurodata Without Borders)](https://www.nwb.org/) format using the
 [ndx-pose](https://github.com/rly/ndx-pose) extension (plus
 [ndx-jabs](https://github.com/KumarLabJax/ndx-jabs) for segmentation contours).
+`jabs-pose-file` is installed with JABS. It belongs to the `jabs-io` package, which can also
+be installed without JABS: `pip install "jabs-io[nwb]"`.
+
+!!! warning "`jabs-cli convert-to-nwb` is deprecated"
+    `jabs-cli convert-to-nwb` still works: it logs a deprecation warning and runs
+    `jabs-pose-file convert-to-nwb` with the same arguments. Switch scripts to
+    `jabs-pose-file convert-to-nwb`; the arguments and options are unchanged.
 
 !!! note "Optional dependency"
     NWB support is not installed by default. Install the `nwb` extra before use:
@@ -12,7 +19,9 @@ The `jabs-cli convert-to-nwb` command converts a JABS pose estimation HDF5 file 
 pip install "jabs-behavior-classifier[nwb]"
 ```
 
-The extra adds `pynwb`, `ndx-pose`, `ndx-jabs`, and `ndx-multisubjects` as dependencies.
+The extra adds `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`, and
+`opencv-python-headless` (which JABS already installs) as dependencies. It is needed by both
+`jabs-pose-file convert-to-nwb` and `jabs-pose-file link-nwb-video`.
 
 Two output modes are available. **Choose the mode based on how the files will be used:**
 
@@ -26,7 +35,7 @@ Two output modes are available. **Choose the mode based on how the files will be
 ## Command usage
 
 ```
-jabs-cli convert-to-nwb INPUT_PATH OUTPUT [OPTIONS]
+jabs-pose-file convert-to-nwb INPUT_PATH OUTPUT [OPTIONS]
 ```
 
 | Argument / Option            | Description                                                                                                                  |
@@ -44,22 +53,33 @@ jabs-cli convert-to-nwb INPUT_PATH OUTPUT [OPTIONS]
 
 ```bash
 # One NWB file per identity (default; recommended for DANDI upload)
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json
 
 # A single multi-subject file holding every identity
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json --multisubject
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb --subjects subjects.json --multisubject
 
 # Also set session start time and experimenter
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb \
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
     --subjects subjects.json --session-metadata session.json
 
 # Leave segmentation contours out of a pose file that has them
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb \
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
     --subjects subjects.json --no-segmentation
 ```
 
 `--subjects` appears in every example because the conversion fails without it; see
 [Subjects JSON format](#subjects-json-format).
+
+!!! warning "Frame rate"
+    NWB timestamps are computed from the pose file's frame rate. Legacy
+    `*_pose_est_v<N>.h5` files do not record one, and a unified file may not. The command
+    then assumes 30 frames per second and logs a warning. If the video has another frame
+    rate, record it in a unified pose file first, and convert that file:
+
+    ```bash
+    jabs-pose-file convert session_pose_est_v6.h5 session_pose.h5 --fps 60
+    jabs-pose-file convert-to-nwb session_pose.h5 session.nwb --subjects subjects.json
+    ```
 
 ---
 
@@ -244,7 +264,7 @@ clearing that gate.
 | Use per-identity mode (the default) | One `Subject` per file is what DANDI's subject checks expect. `--multisubject` is **not archive-eligible** — see [Limitations](#limitations-for-archive-submission). |
 | Pass `--subjects` with complete metadata | `species`, `sex`, and `age` or `date_of_birth` are mandatory. Without them every file fails three `CRITICAL` checks. |
 | Pass `--session-metadata` | Not mandatory, but it clears the remaining best-practice warnings and records provenance the archive displays. |
-| Link the videos with `jabs-cli link-nwb-video` | Only needed to upload the videos. DANDI accepts a video only when an NWB file points to it. See [step 3](#3-link-the-videos). |
+| Link the videos with `jabs-pose-file link-nwb-video` | Only needed to upload the videos. DANDI accepts a video only when an NWB file points to it. See [step 3](#3-link-the-videos). |
 
 ### 1. Prepare the metadata files
 
@@ -258,7 +278,7 @@ conversion ran, which is not the recording time.
 ### 2. Convert
 
 ```bash
-jabs-cli convert-to-nwb session_pose_est_v6.h5 session.nwb \
+jabs-pose-file convert-to-nwb session_pose_est_v6.h5 session.nwb \
     --subjects subjects.json \
     --session-metadata session.json
 ```
@@ -268,10 +288,10 @@ field is missing or malformed it reports every problem across every identity at 
 and writes no files:
 
 ```
-Error: Subject metadata required by the DANDI archive is missing or malformed:
-  subject_1: species is missing; sex is missing; age or date_of_birth is missing
-  subject_2: sex 'male' must be one of 'M', 'F', 'O', 'U'
+error: Subject metadata required by the DANDI archive is missing or malformed: subject_1: species is missing; sex is missing; age or date_of_birth is missing subject_2: sex 'male' must be one of 'M', 'F', 'O', 'U' Every identity needs subject_id, species, sex, and age or date_of_birth. Supply them with --subjects; see Subjects JSON format, on the NWB Export page of the JABS user guide.
 ```
+
+The message is printed as one line, so a script can read one error per line.
 
 A `--subjects` key that matches no identity is reported as a warning naming the valid
 identity names, which is the usual explanation for an identity that looks like it was
@@ -284,11 +304,17 @@ DANDI accepts a video only when an NWB file references it, and the converted pos
 do not. Videos uploaded on their own would be disconnected from their sessions.
 
 ```bash
-jabs-cli link-nwb-video /path/to/nwb_files /path/to/videos
+jabs-pose-file link-nwb-video /path/to/nwb_files /path/to/videos
 ```
 
+`jabs-cli link-nwb-video` is deprecated: it logs a warning and runs
+`jabs-pose-file link-nwb-video` with the same arguments and options.
+
 Each `<name>.nwb` in the first directory is matched with the `<name>.mp4` of the same
-name in the second. The two directories can be different or the same directory;
+name in the second. A per-identity file from step 2, such as `session_subject_1.nwb`, is
+matched with `session_subject_1.mp4` if there is one, and otherwise with the video of its
+session, `session.mp4`. So use the video's name for the output of `convert-to-nwb`, and do
+not rename the files before linking them. The two directories can be different or the same directory;
 subdirectories are not searched. For each match the command adds an `ImageSeries` named
 `video` to `acquisition` whose `external_file` is the path to the video, relative to the
 NWB file. The video is referenced, not copied or changed, and the pose data in the NWB
@@ -298,7 +324,8 @@ file is not touched.
   data. A video that disagrees is reported and its NWB file is left unchanged. Use
   `--no-verify` to skip the check.
 - A file that already links to its video is skipped, so the command is safe to re-run.
-- Use `--dry-run` to see what would be linked without modifying any file.
+- Use `--dry-run` to see what would be linked without modifying any file. Files that
+  could not be linked are always listed; `--verbose` lists every file.
 - The exit status is 1 if any file could not be linked, for example because its video
   is missing.
 - Requires pynwb 4.0 or newer.

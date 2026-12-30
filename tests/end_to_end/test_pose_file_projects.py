@@ -19,7 +19,7 @@ from jabs.classifier.inference import predict_identity
 from jabs.core.enums import ClassifierType
 from jabs.core.utils import hash_file
 from jabs.feature_extraction import FEATURE_VERSION, IdentityFeatures
-from jabs.pose_estimation.conversion_cache import ensure_converted
+from jabs.io.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import Project, TrackLabels, VideoLabels
 
 SAMPLE_V4 = Path(__file__).parents[1] / "data" / "sample_pose_est_v4.h5"

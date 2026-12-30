@@ -14,7 +14,7 @@ from jabs.feature_extraction import (
     PoseCapabilityError,
     require_pose_capabilities,
 )
-from jabs.pose_estimation import PoseOpenError
+from jabs.io.pose_estimation import PoseOpenError
 from jabs.project import Project
 
 from .classify_strategy import (

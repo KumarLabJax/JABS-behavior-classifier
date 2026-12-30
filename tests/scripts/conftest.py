@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from jabs.core.utils import hash_file
-from jabs.pose_estimation import conversion_cache
+from jabs.io.pose_estimation import conversion_cache
 
 LEGACY_CORPUS = (
     Path(__file__).parents[2] / "packages" / "jabs-io" / "tests" / "data" / "legacy-pose"

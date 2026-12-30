@@ -1,4 +1,8 @@
-"""Convert a JABS pose file (unified or legacy) to NWB format."""
+"""Convert a JABS pose file (unified or legacy) to NWB format.
+
+This is ``jabs-pose-file convert-to-nwb``. The package's ``__init__`` does not
+import it: it imports :mod:`jabs.io`, which imports that package.
+"""
 
 import collections
 import dataclasses
@@ -14,14 +18,32 @@ from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData, SegmentationData
 from jabs.io import save
 from jabs.io.internal.pose import (
+    PoseNWBAdapter,
     resolve_identity_subjects,
     sanitize_identity_name,
     subject_value_is_absent,
 )
-from jabs.pose_estimation import open_pose_file
-from jabs.scripts.cli.dandi_subject_metadata import validate_subjects
+from jabs.io.internal.pose.dandi_subject_metadata import validate_subjects
+from jabs.io.pose_estimation import open_pose_file
 
 logger = logging.getLogger(__name__)
+
+
+def require_nwb_support(*, multisubject: bool = False) -> None:
+    """Raise if the NWB packages, from the ``nwb`` extra, are not installed.
+
+    Lets a caller fail up front, before reading the pose file.
+
+    Args:
+        multisubject: Whether a multi-subject file will be written, which also
+            needs ndx-multisubjects.
+
+    Raises:
+        MissingOptionalDependencyError: If a package is not installed.
+    """
+    PoseNWBAdapter._require_nwb()
+    if multisubject:
+        PoseNWBAdapter._require_multisubjects()
 
 
 def _segments_to_edges(segments) -> list[tuple[int, int]]:
@@ -415,6 +437,43 @@ _SESSION_METADATA_FIELDS = frozenset(
 )
 
 
+# The session metadata pynwb takes only as text, and those it takes as a list of text.
+# batch and tester are written as text whatever they are.
+_SESSION_TEXT_FIELDS = (
+    "lab",
+    "institution",
+    "experiment_description",
+    "session_id",
+)
+_SESSION_TEXT_LIST_FIELDS = ("experimenter", "keywords")
+
+
+def _check_session_metadata(session_metadata: dict) -> None:
+    """Refuse session metadata of a type pynwb does not take, before any file is written.
+
+    Args:
+        session_metadata: The session metadata; None values count as not supplied.
+
+    Raises:
+        ValueError: If a value has the wrong type, naming its key.
+    """
+    for key in _SESSION_TEXT_FIELDS:
+        value = session_metadata.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(
+                f"session metadata {key!r} must be a string, got {type(value).__name__}: {value!r}"
+            )
+    for key in _SESSION_TEXT_LIST_FIELDS:
+        value = session_metadata.get(key)
+        if value is None or (key == "experimenter" and isinstance(value, str)):
+            continue
+        if not isinstance(value, list | tuple) or not all(isinstance(v, str) for v in value):
+            kinds = (
+                "a string or a list of strings" if key == "experimenter" else "a list of strings"
+            )
+            raise ValueError(f"session metadata {key!r} must be {kinds}, got {value!r}")
+
+
 def _parse_session_start_time(value: str) -> datetime.datetime:
     """Parse an ISO 8601 datetime string into a timezone-aware datetime.
 
@@ -496,13 +555,21 @@ def run_conversion(
             converts it into a temporary directory removed when done.
 
     Raises:
-        ValueError: If the input file is not a recognized JABS pose file, if
-            ``session_start_time`` cannot be parsed, or if any identity's subject
+        ValueError: If ``output_path`` is not named ``.nwb``, if the pose file has
+            no identities, if ``session_start_time`` cannot be parsed or another
+            session metadata value has the wrong type, or if any identity's subject
             metadata does not meet the DANDI archive's requirements (see
-            :mod:`jabs.scripts.cli.dandi_subject_metadata`).  Subject metadata is
+            :mod:`jabs.io.internal.pose.dandi_subject_metadata`).  Subject metadata is
             validated before any file is written.
-        FileNotFoundError: If the input file does not exist.
+        PoseOpenError: If the input file is not a pose file, does not exist or
+            cannot be read.
     """
+    # save() picks the format by the extension, and would write another one.
+    if output_path.suffix.lower() != ".nwb":
+        raise ValueError(f"{output_path}: the output file name must end in .nwb")
+    if session_metadata is not None:
+        _check_session_metadata(session_metadata)
+
     logger.info("Loading %s", input_path)
     with open_pose_file(input_path, cache_dir, temporary_conversion=cache_dir is None) as pose:
         identity_word = "identity" if pose.num_identities == 1 else "identities"
@@ -513,6 +580,16 @@ def run_conversion(
             pose.num_frames,
             pose.fps,
         )
+        if pose.num_identities == 0:
+            raise ValueError(
+                f"{input_path}: the pose file has no identities; there is nothing to export"
+            )
+        if not pose.records_fps:
+            logger.warning(
+                "%s records no frame rate; the NWB timestamps assume %d frames per second",
+                input_path,
+                pose.fps,
+            )
 
         pose_data = pose_to_pose_data(pose, subjects=subjects, segmentation=segmentation)
         if pose_data.segmentation_data is not None:

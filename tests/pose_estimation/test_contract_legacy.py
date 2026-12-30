@@ -17,8 +17,8 @@ from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import source_format_from_path
 from jabs.feature_extraction import IdentityFeatures
 from jabs.feature_extraction.social_features import SocialFeatureGroup
-from jabs.pose_estimation import open_pose_file
-from jabs.pose_estimation.metadata import scan_pose_metadata
+from jabs.io.pose_estimation import open_pose_file
+from jabs.io.pose_estimation.metadata import scan_pose_metadata
 
 from .contract import (
     sample_path,

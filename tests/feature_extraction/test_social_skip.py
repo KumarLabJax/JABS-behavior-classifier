@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-import jabs.pose_estimation as pose_est_module
+import jabs.io.pose_estimation as pose_est_module
 from jabs.core.enums import CacheFormat, PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.feature_extraction.features import IdentityFeatures
