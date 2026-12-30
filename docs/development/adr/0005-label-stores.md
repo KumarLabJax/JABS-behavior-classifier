@@ -300,6 +300,7 @@ own repository.
 | earlier versions | `GET .../annotations/history` |
 | keep the pose fixed | re-pinning a pose is refused (`pose_repin_requires_migration`) once labels exist |
 | a labeler ID for each project member | **missing** |
+| the user name from a member's SSO sign-in, to suggest as their labeler ID | **missing** |
 | upgrade a pose with its labels | **missing** (Hub spec 0006 section 5.7 describes it) |
 | reject labels made against another pose | **missing** |
 | check that the editors in a document match the signed-in user | **missing** (ADR 0004 asks for it) |
@@ -393,10 +394,24 @@ The `editor` on each run is written by the client.
 
 A Hub user record has a subject, a display name, and an email address, but no user name. None of
 these suits `editor`: the subject is unreadable, display names are not unique and change, and email
-has the problems described under *Labeler identity*. Each project member should therefore have a
-**labeler ID**, unique within the project, that Hub links to their subject. A member chooses it
-when they first open the project for labeling, with the display name as a hint. It cannot be reused
-after the member leaves.
+has the problems described under *Labeler identity*. Signing in with SSO verifies a corporate email
+address, but that solves none of those problems, and Hub's check of editors verifies a labeler ID
+just as well. Each project member should therefore have a **labeler ID**, unique within the
+project, that Hub links to their subject. A member confirms it when they first open the project
+for labeling. It cannot be reused after the member leaves.
+
+**The suggested ID is the SSO user name.** When the identity provider sends the member's account
+name, such as OIDC's `preferred_username` or a user principal name without its `@` domain, Hub
+keeps it and JABS fills the ID in with it. An SSO user name is readable and unique within its
+organization. At many institutions it is also the OS user name, which is ADR 0004's default editor,
+so labels made in a project folder before it was connected already carry the member's ID and need
+no reassigning. The member can replace the suggestion with any valid editor name, such as a name
+they labeled under before, or their email address if they want it in the labels: JABS just never
+suggests an email address itself. If the identity provider sends no user name, the field starts
+empty, with the display name as a hint. If another member of the project already holds the ID, as
+can happen when people from two organizations share a user name, Hub refuses it and the member
+chooses another. Once confirmed, the ID stays the same even if the user name later changes, because
+Hub links it to the subject.
 
 JABS always uses that ID for a Hub project. An explicit `--editor` or `JABS_EDITOR` that names
 someone else is an error. Names for papers come from Hub, so `people` is not used. ADR 0004
@@ -591,6 +606,8 @@ supports format 2.
 2. **An atomic pose upgrade**, as described above.
 3. **A labeler ID for each project member**, unique within the project, linked to the member's
    subject, and returned with the member list. The Hub store needs this before it can write labels.
+   Hub should also keep the user name from each member's SSO sign-in, where the identity provider
+   sends one, so that JABS can suggest it as the ID.
 4. **A check of editors** on label writes, as ADR 0004 describes (*Editors in JABS Hub*).
 
 ## Relationship to existing decisions
@@ -623,7 +640,8 @@ supports format 2.
 
 - `project.json` alone no longer says where the labels are. Moving a project to a new machine needs
   one extra step.
-- Joining a shared store asks one extra question, about the labeler ID.
+- Joining a shared store asks one extra question, about the labeler ID. In Hub, the suggested SSO
+  user name is usually the answer.
 - Git users must get matching pose files themselves. JABS detects a mismatch but cannot fix it.
 - Recovering a replaced or cleared label depends on it having been synced.
 - Git users need git installed and some understanding of it when a sync stops.
@@ -668,6 +686,12 @@ supports format 2.
     work.
 11. **Record the previous label in each run.** Goes back only one step, so excluding two people in
     a row finds nothing, and it splits runs wherever the previous labels differ.
+12. **Use the Hub email address as the editor in Hub projects.** It is unique and, with SSO,
+    verified. But it puts a personal address in every run of files that may be published, changes
+    when someone changes institution or name, and has aliases and case variants that would split
+    one person into several editors. Labels made in a project folder would also need reassigning
+    before they could be sent. A labeler ID linked to the sign-in is verified by Hub's check of
+    editors without these costs. See *Attribution*.
 
 ## Implementation phases
 
