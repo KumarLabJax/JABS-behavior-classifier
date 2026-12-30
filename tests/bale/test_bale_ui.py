@@ -10056,3 +10056,45 @@ def test_marking_a_map_selection_seen_adds_nothing_to_to_do(
     records = dlg._report.feature_matrix.records
     assert {records[i].bout_id for i in (todo_idx, clean_idx)} <= dlg._reviewed_bout_ids
     assert _table_bouts(dlg) == [todo_idx]
+
+
+def test_undoing_seen_keeps_a_working_bout_that_to_do_does_not_list(
+    closest_bouts_parity_harness: SimpleNamespace,
+) -> None:
+    """Undo stays on the bout JABS shows, as marking it Seen does."""
+    dlg = closest_bouts_parity_harness.dlg
+    todo_idx, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
+    dlg.auto_mark_viewed_action.setChecked(False)
+    bout_id = dlg._report.feature_matrix.records[clean_idx].bout_id
+    dlg._on_scatter_point_clicked(clean_idx)
+    title = dlg.card_title_lbl.text()
+    dlg._on_toggle_examined_v_clicked()
+    assert bout_id in dlg._reviewed_bout_ids
+
+    dlg._on_undo_clicked()
+    QtWidgets.QApplication.processEvents()
+
+    assert bout_id not in dlg._reviewed_bout_ids
+    assert dlg._selected_bout_idx == clean_idx
+    assert dlg.card_title_lbl.text() == title
+    assert _table_bouts(dlg) == [todo_idx]
+
+
+def test_clearing_a_map_selection_keeps_a_working_bout_that_to_do_does_not_list(
+    closest_bouts_parity_harness: SimpleNamespace,
+) -> None:
+    """The working bout was listed only as part of the selection, and JABS still shows it."""
+    dlg = closest_bouts_parity_harness.dlg
+    todo_idx, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
+    dlg.auto_mark_viewed_action.setChecked(False)
+    dlg._apply_custom_selection([todo_idx, clean_idx], "Map Selection")
+    dlg._select_and_scroll_row(dlg.table, dlg._find_table_row_for_bout(clean_idx))
+    title = dlg.card_title_lbl.text()
+    dlg._mark_cohort_examined([todo_idx, clean_idx])
+
+    dlg._on_clear_box_filter()
+    QtWidgets.QApplication.processEvents()
+
+    assert dlg._selected_bout_idx == clean_idx
+    assert dlg.card_title_lbl.text() == title
+    assert _table_bouts(dlg) == [todo_idx]

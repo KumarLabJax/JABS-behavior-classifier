@@ -8149,7 +8149,11 @@ class BaleDialog(QtWidgets.QDialog):
         had_sel = bool(self._lasso_selected_indices)
         self._clear_custom_selection_state()
         if had_sel:
-            self._populate_table(redraw_scatter_on_change=False)
+            working = self._selected_bout_idx
+            if working is not None and working not in self._filtered_bout_indices():
+                self._populate_table_without_working_bout(working)
+            else:
+                self._populate_table(redraw_scatter_on_change=False)
             self._draw_scatter()
         else:
             self._populate_table()
@@ -10609,7 +10613,10 @@ class BaleDialog(QtWidgets.QDialog):
                 self._update_bout_scatter_selection_ring()
                 self._schedule_scatter_redraw()
             else:
-                self._populate_table(redraw_scatter_on_change=False)
+                if not filter_switched and b_idx not in new_filtered:
+                    self._populate_table_without_working_bout(b_idx)
+                else:
+                    self._populate_table(redraw_scatter_on_change=False)
                 self._draw_scatter()
             if (
                 self.auto_seek_action.isChecked()
