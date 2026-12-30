@@ -384,6 +384,11 @@ class BehaviorTimelineWidget(QWidget):
         return self._multiclass_color_lut
 
     @property
+    def behavior_names(self) -> list[str]:
+        """Return the behaviors the timeline is laid out for."""
+        return list(self._behavior_names)
+
+    @property
     def behavior_color_map(self) -> dict[str, QColor]:
         """Return a copy of the behavior→color map (empty in binary mode)."""
         return dict(self._behavior_color_map)

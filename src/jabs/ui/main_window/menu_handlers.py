@@ -6,6 +6,7 @@ MainWindow to improve code organization and maintainability.
 """
 
 import contextlib
+import logging
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,6 +51,8 @@ from .constants import USE_NATIVE_FILE_DIALOG
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
+
+logger = logging.getLogger(__name__)
 
 # Keep the existing key so users retain the last-used directory across the rename.
 _SETTINGS_EXPORT_FRAME_DIR = "ui/save_frame_last_dir"
@@ -500,9 +503,34 @@ class MenuHandlers:
 
     def open_archive_behavior_dialog(self) -> None:
         """Open dialog to archive a behavior and its labels."""
-        archive_dialog = ArchiveBehaviorDialog(self.window._central_widget.behaviors, self.window)
+        archive_dialog = ArchiveBehaviorDialog(
+            self.window._central_widget.behaviors, self._save_labels_to_archive, self.window
+        )
         archive_dialog.behavior_archived.connect(self.archive_behavior_callback)
         archive_dialog.exec()
+
+    def _save_labels_to_archive(self) -> bool:
+        """Save label changes that could not be saved earlier, before archiving a behavior.
+
+        The archive is made from the label files, so it would not have them.
+
+        Returns:
+            False if they still can't be saved, which the user is told.
+        """
+        try:
+            self.window._central_widget.save_unsaved_labels()
+        except OSError as e:
+            logger.error("Unable to save labels before archiving a behavior", exc_info=e)
+            MessageDialog.error(
+                self.window,
+                title="Unable to Archive",
+                message="The behavior was not archived, because the open video has label changes "
+                "that could not be saved. Check that the project folder is still where it was "
+                "opened, and try again.",
+                details=str(e),
+            )
+            return False
+        return True
 
     def archive_behavior_callback(self, behavior: str) -> None:
         """Handle behavior archive completion.
