@@ -267,9 +267,12 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 | `num_frames` | int | Frame count. Every run satisfies `0 <= start <= end < num_frames`. |
 | `pose` | string, optional | Hash of the pose the labels were made against, `points-blake2b:<64 hex digits>` (see *The pose hash*). Absent after migration until the next save. |
 | `migrated_from` | object, optional | Written once by migration and never changed afterward: `{"version":1,"labeler":<string or null>}`. Tells an audit that runs older than the migration commit are attributed per file, not per frame. |
+| `editors` | object, optional | Maps editor names to JABS Hub user IDs, `{"gbeane":"<uuid>"}`, for the editors in this file that have one (see *Editor identity*). Only a Hub-backed store adds entries; every writer keeps them. |
 
-The header changes only when the pose does, and a pose update rewrites the labels anyway. It has no
-timestamp, application version, or last saver. A field that changed on every
+The header changes only when the pose does, and a pose update rewrites the labels anyway, or when
+the `editors` map gains or loses a name. Only Hub-backed projects add to that map, and Hub merges
+documents with `merge3`, not git's line merge. It has no timestamp, application version, or last
+saver. A field that changed on every
 save would turn every pair of concurrent sessions into a git conflict on line 1.
 
 #### The pose hash
@@ -384,13 +387,16 @@ unchanged, byte for byte.
    compared by Unicode code point and identity as an integer. Annotation lines come last, sorted
    by `(start, end, annotation)`.
 2. Each line is `json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":"))`,
-   with keys in the documented order, keys inside `extras` sorted by code point at every level, and
-   optional keys omitted rather than written as `null`. This is the same text `jq -c` produces, so
-   `jq -c . file` returns a canonical file unchanged.
+   with keys in the documented order, keys inside `extras` sorted by code point at every level,
+   keys inside `editors` sorted by code point, and optional keys omitted rather than written as
+   `null`. This is the same text `jq -c` produces, so `jq -c . file` returns a canonical file
+   unchanged.
 3. Runs are coalesced: two runs of the same track where `a.end + 1 == b.start` and `present`,
    `cleared`, `editor`, `agent`, `proposed_by`, and `legacy` all match are written as one. `cleared`
    takes the place of `present` in the key order.
 4. Frame numbers are JSON integers.
+5. `editors` holds exactly the names that some run or annotation names as `editor`. A writer drops
+   the other entries, and omits the key when none is left. User IDs are lowercase UUIDs.
 
 Sorting by behavior first is deliberate. The common way to split work on a shared project is by
 behavior, and behavior-major order keeps each behavior's labels in one contiguous block of lines,
@@ -407,7 +413,8 @@ Readers raise `LabelFormatError` (a `ValueError` with the offending line number)
 unparseable header; a version newer than supported; missing or mistyped keys; a number that is `NaN`
 or infinite; frames out of range or `start > end`; **overlapping runs within one track** (both line
 numbers are reported); a run with both or neither of `present` and `cleared`; `proposed_by` on a
-cleared run or beside an `agent`; duplicate annotation ids; and unrecognized record shapes. Cleared
+cleared run or beside an `agent`; duplicate annotation ids; an `editors` map whose keys are not
+valid editor names or whose values are not UUIDs; and unrecognized record shapes. Cleared
 runs count as runs in the overlap check.
 
 **Changing the format.** Readers reject unknown keys and unknown record types. Ignoring them would
@@ -453,6 +460,15 @@ order:
 
 For Hub-backed projects, the editor is always the signed-in user's labeler ID in that project. Hub
 accounts have no user name, so ADR 0005 asks Hub to provide one ID per project member.
+
+**Hub user IDs.** A labeler ID is unique only within one Hub project: the same ID can be two
+different people in two projects, and one person can label under two names. The header's optional
+`editors` map ties names to Hub user IDs, so that the file itself says which account made each
+label wherever it is read or copied. The Hub store adds the signed-in member's entry when it
+saves, and Hub checks it (*Editors in JABS Hub*). Several names may map to one user ID, but a name
+maps to only one. Runs keep the name: filters, `blame`, and the CLI select by name, and a file
+without the map, or with names that have no entry, such as legacy labels or labels made in a
+project folder, is just as valid. JABS never writes a user ID it did not get from Hub.
 
 The same person can appear under different tokens, for example `gbeane` on a laptop and
 `glen.beane` on the cluster. `JABS_EDITOR` prevents this, and
@@ -532,7 +548,8 @@ losslessly into that form, with the same record objects:
  "annotations":[]}
 ```
 
-`LabelDocument.to_dict()` and `from_dict()` produce and read this form. A Hub annotation store
+The header's keys, `editors` included, are top-level keys of the object. `LabelDocument.to_dict()`
+and `from_dict()` produce and read this form. A Hub annotation store
 sends it, the local store writes JSONL, and nothing above the store can tell the difference.
 
 ### Editors in JABS Hub
@@ -546,6 +563,9 @@ accepted in two cases only:
   those frames. That is what undo and `labels rebuild` (ADR 0005) put back.
 - **The caller is a curator of the project.** `reassign`, renaming a behavior, remapping labels to a
   new pose, and importing a project's existing labels all rewrite runs that name other people.
+
+The same rules cover the `editors` map. An entry for the caller's labeler ID must name the caller's
+user ID, and an entry for anyone else must have been there before or come from a curator.
 
 Anything else is rejected, with the runs at fault listed. Hub then has to read `runs` and
 `annotations`, which is an exception to storing the document opaquely (Hub ADR-0015), so it needs a
@@ -747,6 +767,7 @@ class LabelDocument:
     video: str
     num_frames: int
     pose: str | None  # the header's pose hash
+    editor_ids: Mapping[str, str]  # the header's editors map: editor name -> Hub user ID
     # True in multi-class projects: at most one behavior per (identity, frame). A project
     # setting, not stored in the file; whoever loads the document passes it.
     exclusive: bool
@@ -841,7 +862,12 @@ class LabelDocument:
         a filter that selects everything."""
     def reassign(self, old_user: str, new_user: str) -> int:
         """Rename a person on every run and annotation. Each keeps its agent, proposed_by, and
-        legacy values, so this cannot turn an agent's label into a person's."""
+        legacy values, so this cannot turn an agent's label into a person's. The person's
+        editors entry moves with them. Raises ValueError if both names have entries that name
+        different user IDs."""
+    def set_editor_id(self, name: str, user_id: str) -> None:
+        """Record the Hub user ID of an editor name. Raises ValueError if the name already
+        has another."""
 
     # ---- mechanical transforms: attribution preserved ---------------------
     def rename_behavior(self, old: str, new: str) -> None: ...
@@ -1032,9 +1058,20 @@ class PoseMergeConflict:
 
 
 @dataclass(frozen=True, slots=True)
+class EditorMergeConflict:
+    """The two sides' editors maps give one name different Hub user IDs."""
+
+    name: str
+    ours: str
+    theirs: str
+
+
+@dataclass(frozen=True, slots=True)
 class MergeResult:
     document: LabelDocument  # conflicts resolved as described below
-    conflicts: list[MergeConflict | AnnotationMergeConflict | PoseMergeConflict]
+    conflicts: list[
+        MergeConflict | AnnotationMergeConflict | PoseMergeConflict | EditorMergeConflict
+    ]
 
 
 def merge3(
@@ -1073,6 +1110,9 @@ def merge3(
     ours, with one PoseMergeConflict covering the whole document, and the caller decides which side
     to keep. Two documents without a pose hash are merged. assume_same_pose=True merges in spite
     of the hashes, for a user who has confirmed the pose. It does not allow different frame counts.
+
+    The editors maps are joined, then cut down to the names the merged document uses. A name
+    that the two sides map to different user IDs is an EditorMergeConflict, resolved to ours.
 
     base=None means an empty document (no labels, no annotations), so two first saves of a
     never-labeled video merge as two sets of additions.
@@ -1519,7 +1559,9 @@ and `QFileSystemWatcher` stops watching a file that is replaced, as every save d
    file per video isolates the same work. Rejected.
 9. **An editor table in the header, with runs referencing short indices.** Smaller, but two
    branches that each add a new editor conflict on the table, and lines stop standing on their
-   own. Rejected.
+   own. Rejected. The optional `editors` map is different: runs still carry the name, so every
+   line stands on its own, and only Hub-backed projects, which Hub merges with `merge3` rather than
+   git, add entries.
 10. **A single combined editor string** (`agent:claude@gbeane`). Every query would have to parse
     it, and nothing in the format would require the person. Rejected in favor of two fields.
 11. **Per-annotator label layers** (Hub ADR-0023's model for keypoints: each annotator keeps a full
@@ -1536,6 +1578,12 @@ and `QFileSystemWatcher` stops watching a file that is replaced, as every save d
     base cannot tell a removed label from one never made, so removed labels come back. And
     recovering earlier labels from history cannot look behind an excluded person's deletions.
     Rejected.
+14. **A name and a Hub user ID in each run's `editor`** (`{"name":"gbeane","id":"<uuid>"}`).
+    Every reader would have to handle two shapes of `editor`, and files that move between a
+    project folder and Hub would mix them. Each line grows by about 60 characters. If the user ID
+    is the identity, the name is a copy that goes stale when the person's name changes, unless
+    every run is rewritten, and two runs that differ only in that copy cannot coalesce. Rejected
+    in favor of the header's `editors` map.
 
 ## Implementation phases
 
@@ -1573,11 +1621,15 @@ and `QFileSystemWatcher` stops watching a file that is replaced, as every save d
    as the optional `proposed_by` key. It is in the first release of version 2 for the same reason as
    `cleared`: readers without it would reject files that use it.
 3. **Should Hub verify editors?** *Resolved: yes* (*Editors in JABS Hub*). The editor token is a
-   labeler ID per project member (ADR 0005).
+   labeler ID per project member (ADR 0005), and the header's `editors` map ties it to the
+   member's Hub user ID.
 4. **An editor registry for papers.** *Resolved:* ADR 0005 adds an optional `people` list to an
    external store's manifest, where each person may add their own name and ORCID.
 5. **A pose hash in the header.** *Resolved: yes*, as the header's `pose` key. It covers the pose
    data and not the file, so converting a file again does not change it.
+6. **Should a file record Hub user IDs?** *Resolved: yes*, as the header's optional `editors` map
+   (*Editor identity*). It is in the first release of version 2 for the same reason as `cleared`:
+   readers without it would reject files that use it.
 
 ## References
 
