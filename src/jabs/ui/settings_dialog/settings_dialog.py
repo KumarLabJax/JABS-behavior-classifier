@@ -539,7 +539,9 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         # save the postprocessing settings for the current behavior
         if not save_settings(
             self,
-            lambda: self._settings_manager.save_behavior(self._behavior, behavior_settings),
+            lambda: self._settings_manager.save_behavior(
+                self._behavior, behavior_settings, create=False
+            ),
         ):
             return
 

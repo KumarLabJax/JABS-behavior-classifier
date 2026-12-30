@@ -1063,7 +1063,8 @@ class MenuHandlers:
         behavior = self.window._central_widget.behavior
         settings_manager = self.window._project.settings_manager
         if not save_settings(
-            self.window, lambda: settings_manager.save_behavior(behavior, {setting: value})
+            self.window,
+            lambda: settings_manager.save_behavior(behavior, {setting: value}, create=False),
         ):
             # check the menu items for the values the project still has
             self.window.behavior_changed_event(behavior)

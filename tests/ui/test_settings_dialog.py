@@ -288,7 +288,7 @@ class _FakePostprocessingSettingsManager:
     def get_behavior(self, _behavior: str) -> dict:
         return dict(self._behavior_settings)
 
-    def save_behavior(self, behavior: str, data: dict) -> None:
+    def save_behavior(self, behavior: str, data: dict, *, create: bool = True) -> None:
         self.saved.append((behavior, data))
 
 
@@ -505,6 +505,7 @@ def test_dialogs_report_a_project_that_cannot_be_written(tmp_path, monkeypatch) 
     folder = tmp_path / "jabs"
     folder.mkdir()
     dialog, paths = _project_dialog(folder, {"cv_grouping": "Video"})
+    SettingsManager(paths).save_behavior("Walk", {})
     postprocessing = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
     folder.rename(tmp_path / "moved")
     error = MagicMock()

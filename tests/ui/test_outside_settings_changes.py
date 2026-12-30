@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -29,7 +30,7 @@ from jabs.project.settings_manager import SettingsManager
 
 try:
     from PySide6 import QtCore
-    from PySide6.QtWidgets import QApplication, QDialog
+    from PySide6.QtWidgets import QApplication, QDialog, QInputDialog
 
     from jabs.ui.dialogs import MessageDialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
@@ -105,6 +106,11 @@ def open_window(
     for kind in ("warning", "error", "information"):
         monkeypatch.setattr(MessageDialog, kind, MagicMock())
     windows: list[MainWindow] = []
+    # an exception in a slot doesn't reach the test: Qt only reports it here
+    slot_errors: list[BaseException] = []
+    monkeypatch.setattr(
+        sys, "excepthook", lambda _type, error, _traceback: slot_errors.append(error)
+    )
 
     def open_project() -> MainWindow:
         window = MainWindow("JABS-test", "JABS test", process_pool=MagicMock())
@@ -123,6 +129,7 @@ def open_window(
         window.close()
         window.deleteLater()
     QApplication.processEvents()
+    assert slot_errors == []
 
 
 def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
@@ -350,4 +357,51 @@ def test_window_reports_settings_it_cannot_save(
 
     assert controls.use_balance_labels is balance
     assert not project_dir.exists()
+    project_dir.with_name("moved").rename(project_dir)
+
+
+@pytest.mark.parametrize("change", ["menu", "checkbox", "new-behavior"])
+def test_changing_the_project_does_not_bring_back_a_renamed_behavior(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The first change after a rename elsewhere leaves only the new name."""
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("Added", True))
+    _other_session(project_dir).rename_behavior("Walk", "Zed")
+
+    if change == "menu":
+        window.menu_handlers.set_social_features_enabled(False)
+    elif change == "checkbox":
+        controls.use_balance_labels = not controls.use_balance_labels
+    else:
+        controls._new_label()
+    expected = ["Rear", "Zed"] if change != "new-behavior" else ["Added", "Rear", "Zed"]
+    _wait_for(lambda: controls.behaviors == expected)
+
+    assert sorted(_other_session(project_dir).behavior_names) == expected
+    assert controls.current_behavior == ("Added" if change == "new-behavior" else "Zed")
+
+
+def test_adding_a_behavior_that_cannot_be_saved_changes_nothing(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user is told, and the window stays on the behavior it had."""
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("New", True))
+    project_dir.rename(project_dir.with_name("moved"))
+
+    controls._new_label()
+
+    MessageDialog.error.assert_called_once()
+    assert controls.behaviors == ["Rear", "Walk"]
+    assert controls.current_behavior == "Walk"
+    # selecting another behavior works, although which one is selected can't be saved
+    controls.set_behavior("Rear")
+    MessageDialog.error.assert_called_once()
+    assert controls.current_behavior == "Rear"
     project_dir.with_name("moved").rename(project_dir)

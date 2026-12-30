@@ -19,7 +19,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from jabs.core.constants import DEFAULT_WINDOW_SIZE, WINDOW_SIZES_KEY
+from jabs.core.constants import (
+    BEHAVIORS_KEY,
+    DEFAULT_WINDOW_SIZE,
+    VIDEO_FILES_KEY,
+    WINDOW_SIZES_KEY,
+)
 from jabs.core.types import ProjectSettings
 from jabs.io._atomic import write_json
 
@@ -172,6 +177,10 @@ def merge_project_data(
     ``ours`` wins and the key is logged as a conflict. A key removed on one side and left
     unchanged on the other is removed.
 
+    A behavior or a video that either side removed stays removed, even if the other side
+    changed it, which is logged too. A renamed behavior would otherwise come back under
+    its old name, without the labels that went to the new one.
+
     Args:
         base: The version both sides started from.
         ours: The version being saved.
@@ -182,11 +191,9 @@ def merge_project_data(
     """
     conflicts: list[str] = []
     merged = _merge_value(base, ours, theirs, (), conflicts)
-    for key_path in conflicts:
+    for conflict in conflicts:
         logger.warning(
-            "Both this session and another program changed project setting %s; "
-            "keeping this session's value",
-            key_path,
+            "Both this session and another program changed project setting %s", conflict
         )
     return dict(merged) if isinstance(merged, Mapping) else {}
 
@@ -201,7 +208,7 @@ def _merge_value(
         ours: The value being saved.
         theirs: The value on disk now.
         key_path: Keys leading to this value, for conflict messages.
-        conflicts: List to append the dotted key path of each conflict to.
+        conflicts: List to append each conflict to: its dotted key path, and what is kept.
 
     Returns:
         The merged value, or ``_MISSING`` if the key should be absent.
@@ -224,7 +231,12 @@ def _merge_value(
             if value is not _MISSING:
                 merged[key] = value
         return merged
-    conflicts.append(".".join(key_path))
+    name = ".".join(key_path)
+    is_behavior_or_video = len(key_path) == 2 and key_path[0] in (BEHAVIORS_KEY, VIDEO_FILES_KEY)
+    if is_behavior_or_video and (ours is _MISSING or theirs is _MISSING):
+        conflicts.append(f"{name}; it stays removed")
+        return _MISSING
+    conflicts.append(f"{name}; keeping this session's value")
     return ours
 
 

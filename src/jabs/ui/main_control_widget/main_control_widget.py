@@ -77,7 +77,9 @@ class MainControlWidget(QtWidgets.QWidget):
         classifier_changed (Signal): Emitted when the classifier selection changes.
         behavior_changed (Signal): Emitted when the selected behavior changes.
         kfold_changed (Signal): Emitted when the k-fold value changes.
-        new_behavior_label (Signal): Emitted when a new behavior label is added.
+        new_behavior_label (Signal): Emitted with the name of a new behavior, before it is
+            added to the drop-down. A listener that can't save it calls
+            :meth:`discard_new_behavior`.
         window_size_changed (Signal): Emitted when the window size changes.
         new_window_sizes (Signal): Emitted when the list of window sizes changes.
         use_balance_labels_changed (Signal): Emitted when the balance labels option changes.
@@ -700,9 +702,15 @@ class MainControlWidget(QtWidgets.QWidget):
         if ok and text not in self._behaviors:
             self._behaviors.append(text)
             self._behaviors.sort()
-            self.new_behavior_label.emit(self._behaviors)
-            self.behavior_selection.addItem(text)
-            self.behavior_selection.setCurrentText(text)
+            self.new_behavior_label.emit([text])
+            if text in self._behaviors:
+                self.behavior_selection.addItem(text)
+                self.behavior_selection.setCurrentText(text)
+
+    def discard_new_behavior(self, behavior: str) -> None:
+        """Take back a behavior that a listener of new_behavior_label could not save."""
+        if behavior in self._behaviors:
+            self._behaviors.remove(behavior)
 
     def _get_first_label(self) -> None:
         """Show the new label dialog.
@@ -713,7 +721,8 @@ class MainControlWidget(QtWidgets.QWidget):
         label or to quit jabs (the Cancel button of the dialog has been renamed "Quit JABS").
 
         If the name is blank, or the quit is declined (the main window refuses to close),
-        the prompt is shown again, so this only returns once a behavior has been entered.
+        the prompt is shown again, so this only returns once a behavior has been entered. It
+        is also shown again if the behavior could not be saved.
 
         Doesn't emit behavior_changed; the caller does, once its setup is done.
         """
@@ -736,7 +745,11 @@ class MainControlWidget(QtWidgets.QWidget):
                 elif uses_multiclass_prediction_name(text):
                     dialog.setLabelText(f"{_multiclass_name_not_allowed(text)} {prompt}")
                 else:
-                    break
+                    self._behaviors = [text]
+                    self.new_behavior_label.emit([text])
+                    if self._behaviors:
+                        break
+                    dialog.setLabelText(f"The behavior could not be saved. {prompt}")
                 continue
             # Close the window holding this widget (the main window) first, so its
             # closeEvent runs -- stopping background threads and shutting down the
@@ -751,10 +764,8 @@ class MainControlWidget(QtWidgets.QWidget):
             logger.debug("Quit declined at the first-behavior prompt; asking again")
             dialog.setLabelText(prompt)
 
-        self._behaviors = [text]
         self.behavior_selection.addItem(text)
         self.behavior_selection.setCurrentText(text)
-        self.new_behavior_label.emit(self._behaviors)
 
     def _new_window_size(self):
         """callback for the "new window size" button

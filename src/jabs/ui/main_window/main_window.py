@@ -30,6 +30,7 @@ from ..dialogs.progress_dialog import create_progress_dialog
 from ..feature_cache_scan_thread import FeatureCacheScanThread
 from ..player_widget import PlayerWidget
 from ..project_loader_thread import ProjectLoaderThread
+from ..save_settings import save_settings
 from .central_widget import CentralWidget
 from .constants import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RECENT_PROJECTS_MAX
 from .menu_builder import MenuBuilder
@@ -353,11 +354,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def behavior_label_add_event(self, behaviors: list[str]) -> None:
         """handle project updates required when user adds new behavior labels"""
+        settings_manager = self._project.settings_manager
         # check for new behaviors
         for behavior in behaviors:
-            if behavior not in self._project.settings_manager.project_settings["behavior"]:
-                # save new behavior with default settings
-                self._project.settings_manager.save_behavior(behavior, {})
+            if behavior in settings_manager.behavior_names:
+                continue
+            # save new behavior with default settings
+            if not save_settings(self, partial(settings_manager.save_behavior, behavior, {})):
+                self._central_widget.controls.discard_new_behavior(behavior)
 
     def display_status_message(self, message: str, duration: int = 3000) -> None:
         """display a message in the main window status bar
@@ -782,13 +786,17 @@ class MainWindow(QtWidgets.QMainWindow):
                 partial(self._show_outside_settings_changes, project, changed),
             )
             return
+        message = "Loaded project settings changed by another program"
         if not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY}):
+            behavior = self._central_widget.behavior
             self._central_widget.reload_project_settings()
             self.menu_handlers.update_mc_layout_actions_enabled_state()
+            if self._central_widget.behavior != behavior:
+                message = f"Another program renamed or removed the behavior {behavior}"
         if VIDEO_FILES_KEY in changed:
             self.video_list.refresh_excluded()
             self._central_widget.set_train_button_enabled_state()
-        self.display_status_message("Loaded project settings changed by another program", 5000)
+        self.display_status_message(message, 5000)
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

@@ -1,9 +1,11 @@
 import json
 import logging
+import threading
 from unittest.mock import MagicMock
 
 import pytest
 
+import jabs.project.settings_manager as settings_manager_module
 from jabs.core.enums import CacheFormat, ClassifierMode, CrossValidationGroupingStrategy
 from jabs.core.types import ProjectSettingsError
 from jabs.project.settings_manager import SettingsManager
@@ -630,6 +632,34 @@ def test_save_never_shows_another_thread_an_empty_project(mock_project) -> None:
     assert settings_manager.classifier_mode == ClassifierMode.MULTICLASS
 
 
+def test_saves_from_two_threads_are_both_kept(mock_project, monkeypatch) -> None:
+    """A thread that saves while another is changing the settings doesn't undo the change."""
+    _write_project_file(mock_project, {"video_files": {"a.mp4": {}, "b.mp4": {}}})
+    settings_manager = SettingsManager(mock_project.project_paths)
+    other = threading.Thread(target=settings_manager.set_video_excluded, args=("b.mp4", True))
+    version = settings_manager_module.version_str
+
+    def save_in_other_thread() -> str:
+        # called when this thread has changed its copy, and before it saves it
+        if threading.current_thread() is not other and not other.is_alive():
+            monkeypatch.setattr(settings_manager_module, "version_str", version)
+            other.start()
+            other.join(timeout=0.5)
+        return version()
+
+    monkeypatch.setattr(settings_manager_module, "version_str", save_in_other_thread)
+
+    settings_manager.set_video_excluded("a.mp4", True)
+    other.join()
+
+    assert settings_manager.is_video_excluded("a.mp4")
+    assert settings_manager.is_video_excluded("b.mp4")
+    assert _read_project_file(mock_project)["video_files"].keys() == {"a.mp4", "b.mp4"}
+    reopened = SettingsManager(mock_project.project_paths)
+    assert reopened.is_video_excluded("a.mp4")
+    assert reopened.is_video_excluded("b.mp4")
+
+
 def test_changes_that_clash_once_merged_are_refused_and_can_be_retried(mock_project) -> None:
     """Two sessions' valid changes can combine into settings JABS can't use."""
     _write_project_file(
@@ -660,6 +690,23 @@ def test_a_default_window_size_does_not_replace_saved_ones(mock_project) -> None
 
     assert _read_project_file(mock_project)["window_sizes"] == [5, 10, 20]
     assert gui.project_settings["window_sizes"] == [5, 10, 20]
+
+
+@pytest.mark.parametrize("already_merged", [False, True], ids=["new-to-us", "already-merged"])
+def test_changing_a_behavior_does_not_bring_it_back(mock_project, already_merged: bool) -> None:
+    """A setting of a behavior that another program renamed is not saved under the old name."""
+    _write_project_file(
+        mock_project, {"behavior": {"Walking": {"window_size": 5}}, "defaults": {"social": True}}
+    )
+    gui = SettingsManager(mock_project.project_paths)
+    SettingsManager(mock_project.project_paths).rename_behavior("Walking", "Run")
+    if already_merged:
+        gui.save_project_file()
+
+    gui.save_behavior("Walking", {"window_size": 9}, create=False)
+
+    assert _read_project_file(mock_project)["behavior"] == {"Run": {"window_size": 5}}
+    assert gui.behavior_names == ["Run"]
 
 
 def test_a_save_reports_what_another_program_changed(mock_project) -> None:

@@ -292,6 +292,55 @@ def test_opening_a_project_without_behaviors_emits_behavior_changed_once(
     assert controls._label_behavior_button.text() == "Walk"
 
 
+def test_a_new_behavior_that_is_not_saved_is_not_added(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the new name is announced, and a listener can take it back."""
+    controls = MainControlWidget()
+    controls.update_project_settings({"window_sizes": [5], "behavior": {"Groom": {}, "Walk": {}}})
+    monkeypatch.setattr(
+        main_control_widget_module.QtWidgets.QInputDialog,
+        "getText",
+        lambda *_args: ("Rear", True),
+    )
+    new_labels: list[list[str]] = []
+    changes: list[str] = []
+    controls.behavior_changed.connect(changes.append)
+    controls.new_behavior_label.connect(new_labels.append)
+    controls.new_behavior_label.connect(
+        lambda names: controls.discard_new_behavior(names[0]) if len(new_labels) == 1 else None
+    )
+
+    controls._new_label()
+
+    assert new_labels == [["Rear"]]
+    assert controls.behaviors == ["Groom", "Walk"]
+    assert controls.behavior_selection.count() == 2
+    assert changes == []
+
+    controls._new_label()
+
+    assert controls.behaviors == ["Groom", "Rear", "Walk"]
+    assert changes == ["Rear"]
+
+
+def test_a_first_behavior_that_is_not_saved_is_asked_for_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A project needs a behavior, so the prompt stays until one is saved."""
+    controls = MainControlWidget()
+    monkeypatch.setattr(main_control_widget_module.QtWidgets, "QInputDialog", _AcceptedDialog)
+    new_labels: list[list[str]] = []
+    controls.new_behavior_label.connect(new_labels.append)
+    controls.new_behavior_label.connect(
+        lambda names: controls.discard_new_behavior(names[0]) if len(new_labels) == 1 else None
+    )
+
+    controls.update_project_settings({"window_sizes": [5]})
+
+    assert new_labels == [["Walk"], ["Walk"]]
+    assert controls.behaviors == ["Walk"]
+    assert controls.behavior_selection.count() == 1
+
+
 def test_archiving_the_last_behavior_emits_behavior_changed_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

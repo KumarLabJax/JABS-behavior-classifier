@@ -1,10 +1,12 @@
 """Read and change a JABS project's settings, stored in ``jabs/project.json``."""
 
 import copy
+import functools
 import logging
+import threading
 import typing
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from jabs.core.constants import (
     BEHAVIORS_KEY,
@@ -40,6 +42,27 @@ logger = logging.getLogger(__name__)
 _PER_SESSION_KEYS = frozenset({SELECTED_BEHAVIOR_KEY, PROJECT_VERSION_KEY})
 
 
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_at_a_time(
+    method: Callable[Concatenate["SettingsManager", _P], _R],
+) -> Callable[Concatenate["SettingsManager", _P], _R]:
+    """Let one thread at a time change a manager's settings.
+
+    A change is made on a copy of the settings, which would undo a change that another
+    thread saved after the copy was made.
+    """
+
+    @functools.wraps(method)
+    def locked(self: "SettingsManager", *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return locked
+
+
 class SettingsManager:
     """Class to manage project properties/settings.
 
@@ -66,6 +89,7 @@ class SettingsManager:
             project_paths: ProjectPaths object to manage file paths.
         """
         self._paths = project_paths
+        self._lock = threading.RLock()
         # the content as last read from or written to the file, which save_project_file
         # merges this session's changes against
         self._base: dict[str, Any] = {}
@@ -135,6 +159,7 @@ class SettingsManager:
         )
         self._use(written, expected=content)
 
+    @_one_at_a_time
     def save_project_file(self, data: dict | None = None):
         """Save project properties & settings to the project file.
 
@@ -275,6 +300,7 @@ class SettingsManager:
         entry = self._project_info.get(VIDEO_FILES_KEY, {}).get(video, {})
         return ProjectVideo.from_dict(entry).excluded_from_training
 
+    @_one_at_a_time
     def set_video_excluded(self, video: str, excluded: bool) -> None:
         """Mark a video as excluded from (or included in) classifier training.
 
@@ -293,6 +319,7 @@ class SettingsManager:
         metadata[EXCLUDE_FROM_TRAINING_KEY] = excluded
         self._save(content)
 
+    @_one_at_a_time
     def remove_video_from_project_file(self, video_name: str, sync=True) -> None:
         """Remove a video entry from the project if it exists.
 
@@ -311,6 +338,7 @@ class SettingsManager:
         else:
             self._project_info = content
 
+    @_one_at_a_time
     def set_project_metadata(self, metadata: dict, replace: bool = False) -> None:
         """Set or merge project and per-video metadata.
 
@@ -365,7 +393,8 @@ class SettingsManager:
 
         self._save(content)
 
-    def save_behavior(self, behavior: str, data: dict):
+    @_one_at_a_time
+    def save_behavior(self, behavior: str, data: dict, *, create: bool = True) -> None:
         """Save a behavior to project file.
 
         ``data`` is merged into the behavior's existing settings. A behavior
@@ -378,6 +407,9 @@ class SettingsManager:
         Args:
             behavior: Behavior name.
             data: Dictionary of behavior settings.
+            create: Whether to add the behavior if the project doesn't have it. If False,
+                nothing is saved then. Use that to change a behavior the user is working
+                with, which another program can have renamed or removed.
 
         Raises:
             ProjectSettingsError: If ``data`` holds a value JABS cannot use. Nothing is
@@ -386,6 +418,12 @@ class SettingsManager:
         content = copy.deepcopy(self._project_info)
         behaviors = content.setdefault(BEHAVIORS_KEY, {})
         if behavior not in behaviors:
+            if not create:
+                logger.warning(
+                    "Not saving settings of behavior %s, which another program renamed or removed",
+                    behavior,
+                )
+                return
             behaviors[behavior] = copy.deepcopy(content.get(DEFAULT_BEHAVIOR_SETTINGS_KEY, {}))
         behaviors[behavior].update(data)
         self._save(content)
@@ -433,6 +471,7 @@ class SettingsManager:
             defaults=self._project_info.get(DEFAULT_BEHAVIOR_SETTINGS_KEY),
         ).evaluate_postprocessing_in_cv
 
+    @_one_at_a_time
     def remove_behavior(self, behavior: str) -> None:
         """remove behavior from project settings"""
         content = copy.deepcopy(self._project_info)
@@ -441,12 +480,14 @@ class SettingsManager:
             del behaviors[behavior]
             self._save(content)
 
+    @_one_at_a_time
     def update_version(self):
         """Update the version number in the metadata if it differs from the current version."""
         current_version = self._project_info.get(PROJECT_VERSION_KEY)
         if current_version != version_str():
             self.save_project_file({PROJECT_VERSION_KEY: version_str()})
 
+    @_one_at_a_time
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior in the project settings.
 

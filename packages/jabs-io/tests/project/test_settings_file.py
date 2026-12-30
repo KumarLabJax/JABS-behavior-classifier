@@ -251,6 +251,24 @@ def test_merge_conflict_keeps_ours_and_warns(caplog: pytest.LogCaptureFixture) -
     assert "behavior.Grooming.window_size" in caplog.text
 
 
+@pytest.mark.parametrize("section", ["behavior", "video_files"])
+@pytest.mark.parametrize("removed_by", ["us", "them"])
+def test_merge_does_not_bring_back_a_removed_behavior_or_video(
+    section: str, removed_by: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An edit to a behavior or video that the other side removed is dropped, with a warning."""
+    base = {section: {"a": {"x": 1}, "b": {"x": 1}}}
+    edited = {section: {"a": {"x": 2}, "b": {"x": 1}}}
+    removed = {section: {"b": {"x": 1}, "c": {"x": 1}}}
+    ours, theirs = (removed, edited) if removed_by == "us" else (edited, removed)
+
+    with caplog.at_level(logging.WARNING):
+        merged = merge_project_data(base, ours, theirs)
+
+    assert merged == removed
+    assert f"{section}.a" in caplog.text
+
+
 def test_merge_keeps_a_value_we_changed_that_they_removed() -> None:
     """A change on one side and a removal on the other is a conflict; ours wins."""
     assert merge_project_data({"a": 1}, {"a": 2}, {}) == {"a": 2}

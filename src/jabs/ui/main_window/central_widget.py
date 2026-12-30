@@ -964,7 +964,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._update_label_button_color()
         self.set_train_button_enabled_state()
 
-        self._project.settings_manager.save_project_file({"selected_behavior": self.behavior})
+        try:
+            self._project.settings_manager.save_project_file({"selected_behavior": self.behavior})
+        except OSError as e:
+            # it only sets which behavior is selected when the project is opened again
+            logger.warning("Unable to save the selected behavior: %s", e)
+            self.status_message.emit("Unable to save which behavior is selected", 5000)
 
     def _update_label_button_color(self) -> None:
         """Tint the Label Behavior button to match the selected behavior.
@@ -2509,7 +2514,9 @@ class CentralWidget(QtWidgets.QWidget):
 
         saved = save_settings(
             self,
-            lambda: self._project.settings_manager.save_behavior(self.behavior, {key: val}),
+            lambda: self._project.settings_manager.save_behavior(
+                self.behavior, {key: val}, create=False
+            ),
         )
         if not saved:
             # show the value the project still has, without saving that one too
