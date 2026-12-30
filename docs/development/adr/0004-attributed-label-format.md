@@ -257,7 +257,7 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 ### Line 1: the header
 
 ```json
-{"jabs_labels":2,"video":"video1.mp4","num_frames":108150,"pose":"blake2b:<64 hex digits>"}
+{"jabs_labels":2,"video":"video1.mp4","num_frames":108150,"pose":"points-blake2b:<64 hex digits>"}
 ```
 
 | key | type | meaning |
@@ -265,12 +265,48 @@ history belongs to git (or JABS Hub). All reading, writing, querying, and mergin
 | `jabs_labels` | int | Format version. Identifies the file. Readers refuse a version newer than they support. |
 | `video` | string | Video filename, with extension. |
 | `num_frames` | int | Frame count. Every run satisfies `0 <= start <= end < num_frames`. |
-| `pose` | string, optional | Hash of the pose file the labels were made against, `blake2b:<64 hex digits>`. For a unified pose file converted from a legacy one it is the legacy file's hash, otherwise the file's own. It is the 256-bit digest the pose converter computes (`legacy_hash`), not the 160-bit `jabs.core.utils.hash_file` that `Pose.hash` holds. ADR 0005, *The pose check*, gives the details and what happens on a mismatch. Absent after migration until the next save. |
+| `pose` | string, optional | Hash of the pose the labels were made against, `points-blake2b:<64 hex digits>` (see *The pose hash*). Absent after migration until the next save. |
 | `migrated_from` | object, optional | Written once by migration and never changed afterward: `{"version":1,"labeler":<string or null>}`. Tells an audit that runs older than the migration commit are attributed per file, not per frame. |
 
 The header changes only when the pose does, and a pose update rewrites the labels anyway. It has no
 timestamp, application version, or last saver. A field that changed on every
 save would turn every pair of concurrent sessions into a git conflict on line 1.
+
+#### The pose hash
+
+`pose` identifies the pose by its data and not by its file. It is `Pose.data_hash`, also available
+as `pose_data_hash(path)` in `jabs.io.pose_estimation`: a 256-bit BLAKE2b hash of
+
+1. the number of frames, identities, and keypoints, as little-endian 64-bit integers, and then
+2. the coordinates in `jabs.pose.points` for the identity slots, as little-endian 32-bit floats in C
+   order, with every `NaN` the same and -0.0 as 0.0.
+
+A label belongs to an identity in a frame, so it fits any pose file that has the same coordinates in
+the same identity slots. A legacy `pose_est_v*.h5` file and its conversion have one pose hash. So do
+two conversions of one Parquet or SLEAP file, although their bytes differ, because each records when
+it was made. Changing the scale, objects, segmentation, or metadata does not change the hash either.
+Nor does a change to the identity mask, because labels are stored without it, and it is applied when
+they are used. If a later version of the converter places the animals of a legacy file differently,
+the hash does change, and the labels are checked as for any other new pose.
+
+The prefix names this rule. A different rule needs a different prefix and a higher `jabs_labels`
+version. The pose hash is not `Pose.hash`, which covers the whole file and decides when features are
+computed again.
+
+JABS checks the pose hash whenever it takes labels from the store: when it opens a video, reloads
+the open one, or continues from a merged document. If the labels name a pose other than the one in
+memory, JABS first loads the pose file again, because `update-pose` may have replaced both. If they
+still differ, the labels are not used. Neither a person nor an agent can label the video, and it is
+left out of training, with the reason shown. It counts as labeled for pruning. The user can:
+
+- put back the pose file that the labels were made with;
+- remap the labels with `update-pose`, which needs both the old and the new pose file, with bounding
+  boxes in each (a file converted from SLEAP has none); or
+- override the mismatch for that video and pose, if the identities are known to be the same. An
+  override is stored only on that machine and does not change the recorded hash.
+
+Labels without a hash are accepted, and the next save adds it. ADR 0005 has a stricter rule for
+external stores.
 
 ### Run lines
 
@@ -347,9 +383,10 @@ unchanged, byte for byte.
 1. Line 1 is the header. Run lines follow, sorted by `(behavior, identity, start)`, with behavior
    compared by Unicode code point and identity as an integer. Annotation lines come last, sorted
    by `(start, end, annotation)`.
-2. Each line is `json.dumps(record, ensure_ascii=False, separators=(",", ":"))`, with keys in the
-   documented order and optional keys omitted rather than written as `null`. This is the same text
-   `jq -c` produces, so `jq -c . file` returns a canonical file unchanged.
+2. Each line is `json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":"))`,
+   with keys in the documented order, keys inside `extras` sorted by code point at every level, and
+   optional keys omitted rather than written as `null`. This is the same text `jq -c` produces, so
+   `jq -c . file` returns a canonical file unchanged.
 3. Runs are coalesced: two runs of the same track where `a.end + 1 == b.start` and `present`,
    `cleared`, `editor`, `agent`, `proposed_by`, and `legacy` all match are written as one. `cleared`
    takes the place of `present` in the key order.
@@ -367,11 +404,11 @@ part of the core plan rather than optional.
 ### Validation
 
 Readers raise `LabelFormatError` (a `ValueError` with the offending line number) for: a missing or
-unparseable header; a version newer than supported; missing or mistyped keys; frames out of range or
-`start > end`; **overlapping runs within one track** (both line numbers are reported); a run with
-both or neither of `present` and `cleared`; `proposed_by` on a cleared run or beside an `agent`;
-duplicate annotation ids; and unrecognized record shapes. Cleared runs count as runs in the overlap
-check.
+unparseable header; a version newer than supported; missing or mistyped keys; a number that is `NaN`
+or infinite; frames out of range or `start > end`; **overlapping runs within one track** (both line
+numbers are reported); a run with both or neither of `present` and `cleared`; `proposed_by` on a
+cleared run or beside an `agent`; duplicate annotation ids; and unrecognized record shapes. Cleared
+runs count as runs in the overlap check.
 
 **Changing the format.** Readers reject unknown keys and unknown record types. Ignoring them would
 be worse, because the next save would erase them for everyone. Any new key or record type therefore
@@ -398,9 +435,11 @@ training already refuses them.
 #### Editor identity
 
 `editor` is a stable, case-sensitive string of 1 to 128 Unicode characters with no control
-characters and no leading or trailing whitespace, e.g. `gbeane`. Any OS user name and any v1
-`labeler` value therefore works as-is, with no normalization. The GUI, CLI, and API all resolve
-the current editor in one order:
+characters and no leading or trailing whitespace, e.g. `gbeane`. OS user names, and the v1 `labeler`
+values taken from them, therefore work as-is, with no normalization. A `labeler` that breaks the
+rule, which only a hand-edited file should have, counts as missing in a migration (step 2), and
+`migrated_from` keeps it as it was. The GUI, CLI, and API all resolve the current editor in one
+order:
 
 1. An explicit value (`--editor`, or an API argument).
 2. The `JABS_EDITOR` environment variable.
@@ -778,7 +817,8 @@ class LabelDocument:
     ) -> EditResult:
         """Remove labels and mark those frames as cleared by the editor."""
     def drop_unshared_clears(self, reference: LabelDocument | None) -> int:
-        """Drop markers on frames with neither a label nor a marker in the reference."""
+        """Drop markers on frames with neither a label nor a marker in the reference. None means
+        that the video is not in the last committed or synced version, so all of them go."""
     def confirm(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int:
         """Re-stamp existing labels, not cleared runs, as the editor's, and name the agent of a
         confirmed proposal in proposed_by. Raises ValueError for an agent editor."""
@@ -952,8 +992,9 @@ without opening the pose file. A v2 file holds them once:
   it never looks unlabeled.
 - **Counts that leave out frames where the identity is missing**, such as the ones that enable
   training, need the identity mask. They are cached in `jabs/cache/` by the label file's hash, the
-  pose hash, and the `LabelFilter`, so that opening a project opens pose files only for videos that
-  changed. For a video whose pose is unusable they are unknown, not zero.
+  pose file's own hash and converter revision, and the `LabelFilter`, so that opening a project
+  opens pose files only for videos that changed. The pose hash would not do here, because it does
+  not cover the mask. For a video whose pose is unusable the counts are unknown, not zero.
 
 These functions back `jabs-cli labels summary`, the training dialog's counts, the classifier's
 recorded training provenance, and MCP's `label_summary` tool. `labels summary` also counts timeline
@@ -1017,8 +1058,9 @@ def merge3(
     If either side is exclusive, a frame that then is BEHAVIOR on two tracks of one identity is one
     conflict between both tracks. A person's label is kept over an agent's, then ours over theirs,
     and then, if one side already had both, the behavior that sorts first. The other label is
-    removed without a marker, and so are markers on the identity's other tracks under the label that
-    was kept.
+    removed without a marker. Then, without a conflict, each frame keeps at most one marker per
+    identity: none where any track is BEHAVIOR, and otherwise a person's over an agent's, then the
+    one whose (user, agent, behavior) sorts first.
 
     Annotations, keyed by id: added on one side, kept; deleted on one side and unchanged on the
     other, deleted; changed on one side, that change; changed differently on both sides, a
@@ -1122,12 +1164,13 @@ save therefore re-encodes only the track the user just edited and concatenates t
   time, loaded at different times, so one token per project would let each of them overwrite the
   others' edits. `save_labels(document, unconditional=True)` skips the check, and is used only by
   migration and `labels check --fix`.
-- **Every JABS save names its pose.** The document's `pose` is set before it is saved or merged, so
-  in practice only files from other tools lack it, and a merge does not stop over a hash that JABS
-  could have written. `Pose` gets this hash as a cached property beside today's 160-bit `hash`, and
-  so does whatever stands in for a pose when labels are saved, such as BALE's
-  `_AnnotationPoseProxy`. A save that has no pose, for example a rename in a video whose pose is
-  unusable, keeps the hash that is there.
+- **Every JABS save names its pose.** A document without a pose hash gets one before it is saved or
+  merged, so in practice only files from other tools lack it, and a merge does not stop over a hash
+  that JABS could have written. JABS replaces one hash with another only when it remaps the labels.
+  Saving a document that names a pose other than the loaded one raises `PoseConflictError`, unless
+  the user has overridden the mismatch. Whatever stands in for a pose when labels are saved, such as
+  BALE's `_AnnotationPoseProxy`, needs `data_hash` too. A save that has no pose, for example a
+  rename in a video whose pose is unusable, keeps the hash that is there.
 - **The local check-and-replace is locked.** Reading the current hash, comparing it, and the
   `replace` all happen while the writer holds `<stem>.jsonl.lock`, and it removes the lock after the
   replace. The lock holds a random token, the host, and the pid. The writer puts them in a temporary
@@ -1208,9 +1251,10 @@ agent's, and otherwise to the GUI's version. The other version is written to
 approach as Hub plan D23.
 
 The GUI checks the open video's file every few seconds and reloads it if its token changed, so an
-agent's proposals appear without reopening the video. It polls because file-change notifications
-generally do not report another machine's writes on a network filesystem, and `QFileSystemWatcher`
-stops watching a file that is replaced, as every save does.
+agent's proposals appear without reopening the video. A reload checks the pose hash too, so labels
+that `update-pose` has remapped are never shown or edited on the old pose. The GUI polls because
+file-change notifications generally do not report another machine's writes on a network filesystem,
+and `QFileSystemWatcher` stops watching a file that is replaced, as every save does.
 
 ### Surfaces built on the API
 
@@ -1311,21 +1355,23 @@ stops watching a file that is replaced, as every save does.
    clipped. Frames before 0 are clipped too. Today a negative start counts from the end of the
    video, as Python slices do. A block that is reversed or whose frames are not integers is dropped.
    Timeline annotations are clipped to the video in the same way, and one with no frame in it is
-   dropped. Entries that today's loader skips, such as one with an invalid tag, are dropped, and an
-   identity it cannot read is kept in `extras` as `raw_identity`, as today. The returned
-   `MigrationReport` lists every overlap, clip, and drop per video, and `labels migrate` prints it.
-   Attribution is the file's `labeler` if present, otherwise `--assume-editor`, otherwise `unknown`.
-   Every converted run and annotation is marked `legacy`, because a v1 label written by an AI under
-   a person's name cannot be told apart, and filters and `blame` can select them. The header records
-   `migrated_from`. The masked `labels`, `external_identities`, and `metadata` are dropped, since
-   each is recomputed from its source. A timeline annotation without an id gets a deterministic one:
-   a `uuid5` in a fixed JABS namespace over the video name, the annotation's canonical v1 fields,
-   and its ordinal among exact duplicates. The canonical fields are the v1 entry as JSON with sorted
-   keys, without its id. The namespace and this rule never change once released, and a test pins the
-   ids they give. If several annotations share an id, the first in the file keeps it, the others get
-   ids made the same way, and the report lists them. Today's loader gives them random ids, so
-   migration does not use it. Separate migrations of the same project, and repeated reads of an
-   unmigrated file, therefore assign the same ids.
+   dropped. Entries that today's loader skips, such as one with an invalid tag, are dropped, and so
+   is an unknown field that holds `NaN` or an infinity. An identity the loader cannot read is kept
+   in `extras` as `raw_identity`, as today. The returned `MigrationReport` lists every overlap,
+   clip, and drop per video, and any `labeler` that is not a valid editor, and `labels migrate`
+   prints it. Attribution is the file's `labeler` if it is a valid editor, otherwise
+   `--assume-editor`, otherwise `unknown`. Every converted run and annotation is marked `legacy`,
+   because a v1 label written by an AI under a person's name cannot be told apart, and filters and
+   `blame` can select them. The header records `migrated_from`. The masked `labels`,
+   `external_identities`, and `metadata` are dropped, since each is recomputed from its source. A
+   timeline annotation without an id gets a deterministic one: a `uuid5` in a fixed JABS namespace
+   over the video name, the annotation's canonical v1 fields, and its ordinal among exact
+   duplicates. The canonical fields are the v1 entry as JSON with sorted keys, without its id. The
+   namespace and this rule never change once released, and a test pins the ids they give. If several
+   annotations share an id, the first in the file keeps it, the others get ids made the same way,
+   and the report lists them. Today's loader gives them random ids, so migration does not use it.
+   Separate migrations of the same project, and repeated reads of an unmigrated file, therefore
+   assign the same ids.
 3. **Trigger.** Migration is explicit, project-wide, and one time, because older JABS cannot read
    v2. The GUI offers it once when opening a v1 project, and `jabs-cli labels migrate <project>
    [--assume-editor NAME]` does the same from the CLI.
@@ -1333,9 +1379,11 @@ stops watching a file that is replaced, as every save does.
    One session at a time can migrate or recover a project. It holds `jabs/.migrate.lock` from before
    step 1 until after step 5, by the rules for a label file's lock (*Storage and concurrency*). A
    migration can take longer than the 30 seconds after which a lock counts as stale, so the session
-   puts a new token in it every few seconds, and before each step it checks that the lock is still
-   its own. Any other session that opens the project meanwhile waits, and says that the project is
-   being migrated. No v2 label can therefore be saved before step 5 is done. The steps are:
+   puts a new token in it every few seconds. Before each renewal and each step, it checks that the
+   lock is still its own. If it is not, for example after the computer slept, the session stops
+   without touching the lock, and whoever holds it recovers the migration. Any other session that
+   opens the project meanwhile waits, and says that the project is being migrated. No v2 label can
+   therefore be saved before step 5 is done. The steps are:
    1. Convert every video into `jabs/labels.staging/`, record each v1 file's hash in
       `jabs/migration-v1.json`, and validate all of it. Any failure stops here and changes nothing.
    2. Rename the staging directory to `jabs/labels/`. **This is the point of no return.**
@@ -1375,7 +1423,8 @@ stops watching a file that is replaced, as every save does.
 6. **Copying labels between projects.** `jabs-cli merge` and `update-labels` refuse to copy from a
    v2 project into a v1 one, which has nowhere to record editors or agents: AI labels would become
    the labels of whoever ran the command. The user migrates the destination first. A v1 source is
-   read through `from_v1`, so its labels arrive as `legacy`.
+   read through `from_v1`, so its labels arrive as `legacy`. `jabs-cli merge` compares the pose
+   hashes of the two projects, where today it compares the pose files' own hashes.
 7. **Classifiers and features are unaffected.** Labels are not features, so `FEATURE_VERSION` does
    not change. Training exports record the `LabelFilter` they used.
 
@@ -1505,7 +1554,8 @@ stops watching a file that is replaced, as every save does.
    through every edit path. Every remaining consumer moves off paths and the v1 dict (Migration,
    step 0). Mechanical transforms preserve attribution. Training, cross-validation,
    `export-training`, and `evaluate` accept a `LabelFilter`, leave out unconfirmed AI labels by
-   default, and record the filter and the counts.
+   default, and record the filter and the counts. Labels are checked against the pose hash
+   whenever they are loaded, and the user guide explains how to resolve a mismatch.
 4. **Migration:** the staged CLI command and its recovery on open, the GUI prompt and backup, v2
    as the default for new projects, `.gitattributes`, and the git merge driver with
    `labels git-setup`.
@@ -1526,7 +1576,8 @@ stops watching a file that is replaced, as every save does.
    labeler ID per project member (ADR 0005).
 4. **An editor registry for papers.** *Resolved:* ADR 0005 adds an optional `people` list to an
    external store's manifest, where each person may add their own name and ORCID.
-5. **A pose hash in the header.** *Resolved: yes*, as the header's `pose` key.
+5. **A pose hash in the header.** *Resolved: yes*, as the header's `pose` key. It covers the pose
+   data and not the file, so converting a file again does not change it.
 
 ## References
 
