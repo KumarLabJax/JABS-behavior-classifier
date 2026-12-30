@@ -5,6 +5,13 @@ from unittest import mock
 
 import pytest
 
+from jabs.behavior_search import (
+    BehaviorSearchQuery,
+    PredictionBehaviorSearchQuery,
+    PredictionSearchKind,
+    SearchHit,
+    TimelineAnnotationSearchQuery,
+)
 from jabs.core.enums import ClassifierMode
 
 try:
@@ -339,4 +346,57 @@ def test_an_old_animal_switching_press_does_not_redirect_a_double_click(
     _send_mouse_double_click(overview, overview.width() * 0.25, Qt.MouseButton.LeftButton)
     assert seek_frames == [250]
 
+    timeline.close()
+
+
+_PREDICTION_QUERY = PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION)
+
+
+@pytest.mark.parametrize(
+    ("mode", "query", "hit_behaviors", "expected"),
+    [
+        (
+            ClassifierMode.MULTICLASS,
+            _PREDICTION_QUERY,
+            ["Walk", "Run"],
+            {"combined": ["Walk", "Run"], "rows": [[], ["Run"], ["Walk"]]},
+        ),
+        (
+            ClassifierMode.MULTICLASS,
+            TimelineAnnotationSearchQuery(),
+            [None],
+            {"combined": [None], "rows": [[None], [None], [None]]},
+        ),
+        (ClassifierMode.BINARY, _PREDICTION_QUERY, ["Walk", "Run"], {"rows": [["Walk", "Run"]]}),
+    ],
+    ids=["multiclass-predictions", "multiclass-annotations", "binary-predictions"],
+)
+def test_search_results_go_to_the_rows_of_their_class(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ClassifierMode,
+    query: BehaviorSearchQuery,
+    hit_behaviors: list[str | None],
+    expected: dict[str, list],
+) -> None:
+    """In multi-class mode, a class's row shows only its own hits and the annotations."""
+    pose = mock.Mock(num_identities=1, num_frames=100)
+    pose.identity_index_to_display.side_effect = str
+    timeline = BehaviorTimelineWidget()
+    timeline.pose = pose
+    timeline.set_classifier_mode(mode, ["Run", "Walk"])
+    shown: dict[int, list[str | None]] = {}
+    monkeypatch.setattr(
+        timeline_module.PredictionTrackWidget,
+        "set_search_results",
+        lambda self, hits: shown.update({id(self): [hit.behavior for hit in hits]}),
+    )
+
+    timeline.set_search_results(
+        query, [SearchHit("a.avi", "0", behavior, 5, 9) for behavior in hit_behaviors]
+    )
+
+    rows = timeline._prediction_overview_widgets[0]
+    assert [shown[id(row)] for row in rows] == expected["rows"]
+    combined = timeline._combined_prediction_widgets[0]
+    assert (None if combined is None else shown[id(combined)]) == expected.get("combined")
     timeline.close()

@@ -16,6 +16,7 @@ from shapely.geometry import Point
 import jabs.feature_extraction
 from jabs.behavior_search import (
     CustomBoutListSearchQuery,
+    LabelBehaviorSearchQuery,
     SearchHit,
     TimelineAnnotationSearchQuery,
 )
@@ -855,13 +856,18 @@ class CentralWidget(QtWidgets.QWidget):
 
     def remove_behavior(self, behavior: str) -> None:
         """remove a behavior from the list of behaviors"""
-        names = self._project.settings_manager.behavior_names
-        if set(names) <= set(self._controls.behaviors):
+        remaining = set(self._controls.behaviors) - {behavior}
+        if remaining == set(self._project.settings_manager.behavior_names):
             self._controls.remove_behavior(behavior)
         else:
-            # The save that removed it picked up behaviors another program added. Without
-            # them, the controls could ask for a first behavior the project doesn't need.
+            # The save that removed it picked up behaviors another program added or
+            # removed. The controls would select one that is gone, or ask for a first
+            # behavior that the project doesn't need.
             self.reload_project_settings()
+
+    def lists_project_behaviors(self) -> bool:
+        """Return whether the controls list the behaviors the project has now."""
+        return set(self._controls.behaviors) == set(self._project.settings_manager.behavior_names)
 
     @property
     def controls(self) -> MainControlWidget:
@@ -928,11 +934,6 @@ class CentralWidget(QtWidgets.QWidget):
     def _on_behavior_changed(self) -> None:
         """make UI changes to reflect the currently selected behavior"""
         if self._project is None:
-            return
-
-        if self.behavior not in self._project.settings_manager.behavior_names:
-            # A save just picked up that another program renamed or removed it. The main
-            # window calls reload_project_settings once the current event is handled.
             return
 
         self._project.session_tracker.behavior_selected(self.behavior)
@@ -2266,6 +2267,10 @@ class CentralWidget(QtWidgets.QWidget):
         self._jabs_timeline.set_current_frame(self._player_widget.current_frame)
         self._update_timeline_search_results()
 
+    def refresh_search_after_mode_change(self) -> None:
+        """Run the current search again if the classifier mode changed what it matches."""
+        self._search_bar_widget.refresh_after_mode_change()
+
     def _included_counts(self, counts: dict | None) -> dict:
         """Return a counts dict restricted to the videos training uses.
 
@@ -2805,8 +2810,15 @@ class CentralWidget(QtWidgets.QWidget):
                 self._controls.set_identity_index(selected_id)
 
             # update the behavior in the controls to match the search hit
-            if search_hit.behavior is not None:
-                self._controls.set_behavior(search_hit.behavior)
+            behavior = search_hit.behavior
+            if behavior == MULTICLASS_NONE_BEHAVIOR:
+                # a negative label in a multi-class project: "None" can't be selected, so
+                # select the behavior that was searched for
+                query = self._search_bar_widget.behavior_search_query
+                if isinstance(query, LabelBehaviorSearchQuery) and query.behavior_label:
+                    behavior = query.behavior_label
+            if behavior is not None:
+                self._controls.set_behavior(behavior)
 
             self.search_hit_loaded.emit(search_hit)
 

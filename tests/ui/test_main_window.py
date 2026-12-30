@@ -529,3 +529,18 @@ def test_outside_settings_changes_of_a_closed_project_are_ignored() -> None:
     MainWindow._show_outside_settings_changes(stub, MagicMock(), frozenset({"behavior"}))
 
     stub._central_widget.reload_project_settings.assert_not_called()
+
+
+def test_a_failed_search_does_not_stop_a_mode_change() -> None:
+    """The timeline, controls and menus show the new mode even if the search can't run again."""
+    stub = MagicMock()
+    stub._central_widget.refresh_search_after_mode_change.side_effect = OSError("truncated file")
+
+    with pytest.raises(OSError, match="truncated file"):
+        MainWindow.on_project_settings_changed(stub)
+
+    stub._central_widget.update_classifier_mode_display.assert_called_once_with()
+    stub._central_widget.controls.set_classifier_mode.assert_called_once_with(
+        stub._project.settings_manager.classifier_mode
+    )
+    stub.menu_handlers.update_mc_layout_actions_enabled_state.assert_called_once_with()

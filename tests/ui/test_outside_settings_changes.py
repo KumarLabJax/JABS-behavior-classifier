@@ -521,9 +521,13 @@ def test_a_behavior_that_is_gone_is_not_shown_before_the_window_refreshes(
         window.menu_handlers.archive_behavior_callback("Walk")
         expected = ["Rear"]
 
-    _wait_for(lambda: controls.behaviors == expected)
-
+    # at once, not only after the queued refresh
+    assert controls.behaviors == expected
     assert controls.current_behavior in expected
+    assert sorted(window._project.settings_manager.behavior_names) == expected
+    for _ in range(5):
+        QApplication.processEvents()
+    assert controls.behaviors == expected
     # the open_window fixture checks that no slot raised an error
 
 
@@ -579,3 +583,21 @@ def test_selecting_a_behavior_does_not_undo_another_programs_change(
 
     stored = _other_session(project_dir).get_behavior("Rear")
     assert (stored["balance_labels"], stored["symmetric_behavior"]) == (True, True)
+
+
+def test_window_searches_again_after_another_program_changes_the_mode(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """What a label search matches depends on the mode, so its old hits can be wrong."""
+    window = open_window()
+    search_bar = window._central_widget._search_bar_widget
+    search_bar.update_search(LabelBehaviorSearchQuery(behavior_label="Walk", positive=True))
+    assert search_bar._search_mode == ClassifierMode.BINARY
+    other = _other_session(project_dir)
+    other.save_project_file(
+        {"settings": {**other.project_settings["settings"], "classifier_mode": "multiclass"}}
+    )
+
+    _save_and_refresh(window)
+
+    assert search_bar._search_mode == ClassifierMode.MULTICLASS

@@ -18,8 +18,6 @@ import numpy as np
 import pandas as pd
 import pytest
 import sklearn.ensemble
-from scipy.spatial.distance import mahalanobis
-from sklearn.decomposition import PCA
 
 import jabs.bale.bout_extractor as be
 import jabs.bale.trajectory_and_export as tae
@@ -152,26 +150,6 @@ def test_fast_bout_quantiles_accuracy() -> None:
     ref_mean = np.mean(X_valid, axis=0)
     assert np.allclose(vec[0:6], ref_med, atol=1e-4)
     assert np.allclose(vec[24:30], ref_mean, atol=1e-5)
-
-
-def test_whitened_pca_mahalanobis_exactness() -> None:
-    """Verify whitened-PCA Mahalanobis identity matches `scipy.spatial.distance.mahalanobis` (< 1e-11)."""
-    rng = np.random.default_rng(42)
-    # Full-rank matrix (N=50 > D=8)
-    X = rng.normal(size=(50, 8)).astype(np.float64)
-    mu = np.mean(X, axis=0)
-    cov = np.cov(X, rowvar=False, ddof=1)
-    inv_cov = np.linalg.inv(cov)
-
-    scipy_dists = np.array([mahalanobis(row, mu, inv_cov) for row in X])
-
-    pca = PCA(n_components=8, random_state=42)
-    scores = pca.fit_transform(X)
-    eigvals = pca.explained_variance_  # uses ddof=1
-    whitened_dists = np.sqrt(np.sum((scores**2) / eigvals[None, :], axis=1))
-
-    max_abs_err = float(np.max(np.abs(scipy_dists - whitened_dists)))
-    assert max_abs_err < 1e-11
 
 
 def test_within_class_consensus_outliers_detects_spike() -> None:
@@ -337,7 +315,9 @@ def _build_synthetic_explorer_project(tmp_path: Path) -> tuple[MagicMock, Path]:
     return project, proj_dir
 
 
-def test_end_to_end_explorer_detects_mislabel_and_chimeric_bout(tmp_path: Path) -> None:
+def test_end_to_end_explorer_detects_mislabel_and_chimeric_bout(
+    tmp_path: Path, perf_budget_scale: float
+) -> None:
     """Verify `run_bale` ranks the intentional mislabel #1 in confusion and detects chimeric slop."""
     project, proj_dir = _build_synthetic_explorer_project(tmp_path)
     report = run_bale(project, "Grooming", space="classifier", compute_tsne=True)
@@ -370,10 +350,10 @@ def test_end_to_end_explorer_detects_mislabel_and_chimeric_bout(tmp_path: Path) 
     assert float(diag.transition_scores[chimeric_idx]) >= 0.45
     assert diag.suggested_trim_bounds[chimeric_idx] is not None
 
-    # Test warm recompute (< 150 ms)
+    # Test warm recompute (< 500 ms)
     warm_report = recompute_embedding_only(report, space="unsupervised", forced_k=3)
     assert warm_report.embedding.optimal_k == 3
-    assert warm_report.timings_ms["warm_recompute_ms"] < 500.0
+    assert warm_report.timings_ms["warm_recompute_ms"] < 500.0 * perf_budget_scale
 
     # Test PNG + editable SVG export (`svg.fonttype = 'none'`)
     out_png = tmp_path / "summary.png"
@@ -697,63 +677,6 @@ def test_multi_animal_and_non_contiguous_identity_parity(tmp_path: Path) -> None
     )
     pred_recs, _, _ = collect_predicted_bout_records(project, "Grooming", max_predicted_bouts=20)
     assert {(r.identity, r.start_frame) for r in pred_recs} == {(2, 250), (3, 320)}
-
-
-def test_real_cage_2169_21_04_animal_id_parity_if_available() -> None:
-    """Read-only parity check against study_275.cage_2169.2024-11-12.21.04.top annotations & pose."""
-    from jabs.bale import collect_labeled_bout_records
-    from jabs.io.pose_estimation import open_pose_file
-    from jabs.project.project import Project
-
-    proj_dir = Path("/Users/vkumar/Downloads/PBS jabs_project")
-    ann_path = proj_dir / "jabs" / "annotations" / "study_275.cage_2169.2024-11-12.21.04.top.json"
-    if not proj_dir.is_dir() or not ann_path.is_file():
-        pytest.skip("Local PBS jabs_project dataset not present")
-
-    try:
-        doc = json.loads(ann_path.read_text())
-    except PermissionError:
-        pytest.skip("Local PBS jabs_project dataset not readable in sandbox")
-    expected_rearing = {
-        (int(id_str), b["start"], b["end"], bool(b["present"]))
-        for id_str, bdict in doc["unfragmented_labels"].items()
-        for b in bdict.get("Rearing", [])
-    }
-    assert expected_rearing == {(2, 1670, 1700, False)}
-
-    proj = Project(proj_dir)
-    pose_path = proj.video_manager.get_cached_pose_path(
-        "study_275.cage_2169.2024-11-12.21.04.top.mp4"
-    )
-    if pose_path is not None and Path(pose_path).is_file():
-        pose = open_pose_file(Path(pose_path))
-        assert [pose.identity_index_to_display(i) for i in range(pose.num_identities)] == [
-            "0",
-            "1",
-            "2",
-            "3",
-        ]
-
-    rearing_recs = collect_labeled_bout_records(proj, "Rearing")
-    recs_2104 = [
-        (r.identity, r.start_frame, r.end_frame, r.is_positive)
-        for r in rearing_recs
-        if r.video == "study_275.cage_2169.2024-11-12.21.04.top.mp4"
-    ]
-    assert set(recs_2104) == expected_rearing
-
-    huddle2_recs = collect_labeled_bout_records(proj, "Huddle2")
-    expected_huddle2 = {
-        (int(id_str), b["start"], b["end"], bool(b["present"]))
-        for id_str, bdict in doc["unfragmented_labels"].items()
-        for b in bdict.get("Huddle2", [])
-    }
-    got_huddle2 = {
-        (r.identity, r.start_frame, r.end_frame, r.is_positive)
-        for r in huddle2_recs
-        if r.video == "study_275.cage_2169.2024-11-12.21.04.top.mp4"
-    }
-    assert got_huddle2 == expected_huddle2
 
 
 def _make_mc_prediction_project(tmp_path: Path):

@@ -757,16 +757,24 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         # changing the settings can affect training thresholds, so the train button state needs to be updated
         self._central_widget.set_train_button_enabled_state()
-        # Rebuild the timeline layout before updating the controls mode.
-        # controls.set_classifier_mode emits behavior_changed → _on_behavior_changed →
-        # _set_prediction_vis, which validates against the stacked timeline layout.
-        # The layout must match the new mode before that signal fires.
-        self._central_widget.update_classifier_mode_display()
-        # classifier mode change is reflected immediately on the labeling buttons
-        self._central_widget.controls.set_classifier_mode(
-            self._project.settings_manager.classifier_mode
-        )
+        if self._central_widget.lists_project_behaviors():
+            # Rebuild the timeline layout before updating the controls mode.
+            # controls.set_classifier_mode emits behavior_changed → _on_behavior_changed →
+            # _set_prediction_vis, which validates against the stacked timeline layout.
+            # The layout must match the new mode before that signal fires.
+            self._central_widget.update_classifier_mode_display()
+            # classifier mode change is reflected immediately on the labeling buttons
+            self._central_widget.controls.set_classifier_mode(
+                self._project.settings_manager.classifier_mode
+            )
+        else:
+            # The save picked up behaviors another program changed. The selected one may be
+            # gone, so it can't be shown again in the new mode.
+            self._central_widget.reload_project_settings()
         self.menu_handlers.update_mc_layout_actions_enabled_state()
+        # last, because reading the project's files can fail, and the rest of the window has
+        # to show the new mode even then
+        self._central_widget.refresh_search_after_mode_change()
 
     def _show_outside_settings_changes(self, project: "Project", changed: frozenset[str]) -> None:
         """Show settings that another program changed, once a save has picked them up.
@@ -797,6 +805,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.video_list.refresh_excluded()
             self._central_widget.set_train_button_enabled_state()
         self.display_status_message(message, 5000)
+        if PROJECT_SETTINGS_KEY in changed:
+            # last, as in on_project_settings_changed
+            self._central_widget.refresh_search_after_mode_change()
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.
