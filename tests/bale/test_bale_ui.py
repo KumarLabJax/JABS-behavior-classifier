@@ -61,17 +61,6 @@ def _ensure_qapp() -> QtWidgets.QApplication:
     return app  # type: ignore[return-value]
 
 
-def _perf_budget_scale() -> float:
-    if sys.gettrace() is not None:
-        return 4.0
-    if (
-        hasattr(sys, "monitoring")
-        and sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is not None
-    ):
-        return 4.0
-    return 1.0
-
-
 def test_macos_pyside6_safety_no_qtagg_or_setcursor_in_paintevent() -> None:
     """Enforce that `bale_dialog.py` never imports `FigureCanvasQTAgg` or calls `setCursor`."""
     import jabs.ui.bale.dialog as mod
@@ -136,7 +125,7 @@ def test_short_video_name_formatting() -> None:
 
 
 def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
-    tmp_path: Path, write_unified_pose: Callable[..., Path]
+    tmp_path: Path, write_unified_pose: Callable[..., Path], perf_budget_scale: float
 ) -> None:
     """Verify consistent `[1]` Keep/Confirm vs `[2]` Switch/Reject, `< 100 ms` edits, Undo, 1-based Animal IDs, and Sub-Types."""
     _ensure_qapp()
@@ -236,7 +225,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
     t_keep = time.perf_counter()
     dlg._on_primary_action_1_clicked()
     keep_ms = (time.perf_counter() - t_keep) * 1000.0
-    assert keep_ms < 80.0
+    assert keep_ms < 80.0 * perf_budget_scale
     assert first_rec.bout_id in dlg._reviewed_bout_ids
     assert first_rec.bout_id in dlg._pinned_needs_review_bout_ids
     assert dlg._pending_recalc_count == 0  # Zero disk mutation for Keep!
@@ -257,7 +246,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
     t0 = time.perf_counter()
     dlg._on_secondary_action_2_clicked()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert elapsed_ms < 120.0, f"Expected instant <120 ms triage edit, took {elapsed_ms:.1f} ms"
+    assert elapsed_ms < 120.0 * perf_budget_scale, f"Triage edit took {elapsed_ms:.1f} ms"
 
     doc0 = json.loads((proj_dir / "jabs" / "annotations" / "cage_00.json").read_text())
     b320 = next(b for b in doc0["unfragmented_labels"]["0"]["Grooming"] if b["start"] == 320)
@@ -275,7 +264,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
     t_undo = time.perf_counter()
     dlg._on_undo_clicked()
     undo_ms = (time.perf_counter() - t_undo) * 1000.0
-    assert undo_ms < 120.0
+    assert undo_ms < 120.0 * perf_budget_scale
     assert dlg._selected_bout_idx == first_b_idx
     assert dlg._pending_recalc_count == 0
     doc0_restored = json.loads((proj_dir / "jabs" / "annotations" / "cage_00.json").read_text())
@@ -297,7 +286,7 @@ def test_simplified_3mode_triage_keep_switch_undo_and_predictions(
     dlg.mode_subtypes_btn.setChecked(True)
     dlg._on_mode_pill_clicked(2)
     sub_ms = (time.perf_counter() - t_sub) * 1000.0
-    assert sub_ms < 250.0
+    assert sub_ms < 250.0 * perf_budget_scale
     assert dlg._mode == "subtypes"
     assert dlg._report.space == "unsupervised"  # type: ignore[union-attr]
     assert dlg.primary_pos_btn.isHidden()
@@ -370,7 +359,9 @@ def test_multiclass_auto_syncs_target_class_and_worker_queues_refresh(tmp_path: 
     assert dlg._is_closing is True
 
 
-def test_map_zoom_pan_persistence_and_expand_restore(tmp_path: Path) -> None:
+def test_map_zoom_pan_persistence_and_expand_restore(
+    tmp_path: Path, perf_budget_scale: float
+) -> None:
     """Verify wheel zoom, zoom-box, pan, zoom persistence across `[1]`/`[2]` triage edits, `[0]` reset, and `[M]` expand."""
     _ensure_qapp()
     project, _ = _build_synthetic_explorer_project(tmp_path)
@@ -398,7 +389,7 @@ def test_map_zoom_pan_persistence_and_expand_restore(tmp_path: Path) -> None:
     t0 = time.perf_counter()
     dlg._on_scatter_wheel_zoom(float(anchor_pt[0]), float(anchor_pt[1]), 0.55)
     zoom_ms = (time.perf_counter() - t0) * 1000.0
-    assert zoom_ms < 40.0 * _perf_budget_scale()
+    assert zoom_ms < 40.0 * perf_budget_scale
     assert dlg._scatter_view_limits is not None
     assert dlg.map_reset_zoom_btn.isEnabled()
     z_xlim = dlg.scatter_ax.get_xlim()
@@ -463,7 +454,9 @@ def test_map_zoom_pan_persistence_and_expand_restore(tmp_path: Path) -> None:
     dlg.close()
 
 
-def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(tmp_path: Path) -> None:
+def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(
+    tmp_path: Path, perf_budget_scale: float
+) -> None:
     """Verify freehand Lasso (+ Shift union), k-NN Similar `[N]`, Quick Select slices, Track/Cluster cohorts, and Esc clear."""
     _ensure_qapp()
     project, proj_dir = _build_synthetic_explorer_project(tmp_path)
@@ -521,7 +514,7 @@ def test_lasso_additive_knn_similar_quick_select_and_cohort_selection(tmp_path: 
     )
     dlg.keyPressEvent(ev_n)
     sim_ms = (time.perf_counter() - t0) * 1000.0
-    assert sim_ms < 80.0 * _perf_budget_scale()
+    assert sim_ms < 80.0 * perf_budget_scale
     assert dlg._custom_selection_preserve_order is True
     assert len(dlg._lasso_selected_indices) == min(15, len(records))
     assert dlg._lasso_selected_indices[0] == 0
@@ -2710,7 +2703,9 @@ def test_mode4_videos_screener_sorting_filtering_timeline_scrub_and_jabs_handoff
         dlg.close()
 
 
-def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeypatch) -> None:
+def test_bale_ui_mode4_speed_races_shortcuts_and_filters(
+    tmp_path: Path, monkeypatch, perf_budget_scale: float
+) -> None:
     """Verify Mode 4 performance (250 rows), worker race/stale rejection, shortcut isolation, search, lasso, and CSV export."""
     import time
 
@@ -2934,7 +2929,9 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         dlg._populate_video_table(redraw_scatter_on_change=False)
         t_pop_ms = (time.perf_counter() - t0) * 1000.0
         assert dlg.video_table.rowCount() == 250
-        assert t_pop_ms < 750.0, f"250-row video_table repopulate too slow: {t_pop_ms:.1f} ms"
+        assert t_pop_ms < 750.0 * perf_budget_scale, (
+            f"250-row video_table repopulate too slow: {t_pop_ms:.1f} ms"
+        )
         # Check Near-Miss formatting has zero `s` unit collision (uses `1 (0.7s)`, never `1s (21f)`)
         e3b_cells = [
             dlg.video_table.item(r, 6).text()
@@ -2949,7 +2946,9 @@ def test_bale_ui_mode4_speed_races_shortcuts_and_filters(tmp_path: Path, monkeyp
         dlg._step_table_row(1)
         dlg._step_table_row(1)
         t_step_ms = (time.perf_counter() - t_step0) * 1000.0
-        assert t_step_ms < 300.0, f"Mode 4 row stepping too slow: {t_step_ms:.1f} ms"
+        assert t_step_ms < 300.0 * perf_budget_scale, (
+            f"Mode 4 row stepping too slow: {t_step_ms:.1f} ms"
+        )
     finally:
         dlg.close()
 

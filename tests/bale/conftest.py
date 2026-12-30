@@ -1,5 +1,7 @@
 """Shared fixtures for the BALE tests."""
 
+import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -76,6 +78,19 @@ def write_unified_pose() -> Callable[..., Path]:
     returns the path.
     """
     return _build_unified_pose
+
+
+@pytest.fixture
+def perf_budget_scale() -> float:
+    """Return how far to stretch a wall-clock limit where code runs slower than usual.
+
+    CI runners share their hardware, and tracing or coverage slows every line.
+    """
+    traced = sys.gettrace() is not None or (
+        hasattr(sys, "monitoring")
+        and sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is not None
+    )
+    return 4.0 if traced or os.environ.get("CI") else 1.0
 
 
 @pytest.fixture

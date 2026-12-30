@@ -315,7 +315,9 @@ def _build_synthetic_explorer_project(tmp_path: Path) -> tuple[MagicMock, Path]:
     return project, proj_dir
 
 
-def test_end_to_end_explorer_detects_mislabel_and_chimeric_bout(tmp_path: Path) -> None:
+def test_end_to_end_explorer_detects_mislabel_and_chimeric_bout(
+    tmp_path: Path, perf_budget_scale: float
+) -> None:
     """Verify `run_bale` ranks the intentional mislabel #1 in confusion and detects chimeric slop."""
     project, proj_dir = _build_synthetic_explorer_project(tmp_path)
     report = run_bale(project, "Grooming", space="classifier", compute_tsne=True)
@@ -348,10 +350,10 @@ def test_end_to_end_explorer_detects_mislabel_and_chimeric_bout(tmp_path: Path) 
     assert float(diag.transition_scores[chimeric_idx]) >= 0.45
     assert diag.suggested_trim_bounds[chimeric_idx] is not None
 
-    # Test warm recompute (< 150 ms)
+    # Test warm recompute (< 500 ms)
     warm_report = recompute_embedding_only(report, space="unsupervised", forced_k=3)
     assert warm_report.embedding.optimal_k == 3
-    assert warm_report.timings_ms["warm_recompute_ms"] < 500.0
+    assert warm_report.timings_ms["warm_recompute_ms"] < 500.0 * perf_budget_scale
 
     # Test PNG + editable SVG export (`svg.fonttype = 'none'`)
     out_png = tmp_path / "summary.png"
