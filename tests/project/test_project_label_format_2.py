@@ -33,6 +33,7 @@ from jabs.io.labels import (
     AGENT_ENV_VAR,
     EDITOR_ENV_VAR,
     Editor,
+    EditorMergeConflict,
     LabelDocument,
     LabelFilter,
     LabelSource,
@@ -445,6 +446,53 @@ def test_losing_agent_edit_is_kept_aside(project: Project, project_dir: Path) ->
         and document.blame(BEHAVIOR, 0, 15).editor == ALICE_VIA_AGENT
         for document in kept
     )
+
+
+ALICE_ID = "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11"
+OTHER_ID = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+
+
+def test_save_keeps_the_hub_user_ids_it_loaded(project: Project, project_dir: Path) -> None:
+    """A project never adds Hub user IDs, but keeps the ones a label file holds."""
+    _save_baseline(project)
+
+    def hub_write(document: LabelDocument) -> None:
+        document.set_editor_id("alice", ALICE_ID)
+        document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE)
+
+    edit_labels(_store(project_dir), "a.avi", hub_write)
+    labels, pose = _labels(project)
+
+    labels.get_track_labels("1", BEHAVIOR).label_behavior(30, 40)
+    project.save_annotations(labels, pose)
+
+    assert read_labels(_label_file(project_dir)).editor_ids == {"alice": ALICE_ID}
+
+
+def test_save_merge_keeps_our_user_id_and_sets_theirs_aside(
+    project: Project, project_dir: Path
+) -> None:
+    """Two user IDs for one name are a conflict: ours is saved, the other version kept aside."""
+    _save_baseline(project)
+    labels, pose = _labels(project)
+
+    def other_write(document: LabelDocument) -> None:
+        document.set_editor_id("alice", OTHER_ID)
+        document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE)
+
+    edit_labels(_store(project_dir), "a.avi", other_write)
+    labels.document.set_editor_id("alice", ALICE_ID)
+    labels.get_track_labels("1", BEHAVIOR).label_behavior(30, 40)
+
+    saved = project.save_annotations(labels, pose)
+
+    assert saved.merged
+    assert saved.conflicts == [EditorMergeConflict("alice", ALICE_ID, OTHER_ID)]
+    assert read_labels(_label_file(project_dir)).editor_ids == {"alice": ALICE_ID}
+    kept = [
+        read_labels(path) for path in (project_dir / "jabs" / "label-conflicts").glob("a-*.jsonl")
+    ]
+    assert [document.editor_ids for document in kept] == [{"alice": OTHER_ID}]
 
 
 def test_save_refuses_when_labels_saved_meanwhile_name_another_pose(

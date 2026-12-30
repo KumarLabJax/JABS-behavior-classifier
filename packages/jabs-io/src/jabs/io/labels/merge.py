@@ -115,6 +115,34 @@ class PoseMergeConflict:
 
 
 @dataclass(frozen=True, slots=True)
+class EditorMergeConflict:
+    """The two sides give one editor name different JABS Hub user IDs.
+
+    The merged document keeps ours.
+
+    Attributes:
+        name: The editor name.
+        ours: Our side's user ID for the name.
+        theirs: Their side's user ID for the name.
+    """
+
+    name: str
+    ours: str
+    theirs: str
+
+    def describe(self) -> str:
+        """Describe the conflict in one line."""
+        return (
+            f"editor {self.name!r} has the Hub user ID {self.ours} on our side and "
+            f"{self.theirs} on theirs; kept ours"
+        )
+
+
+Conflict = MergeConflict | AnnotationMergeConflict | PoseMergeConflict | EditorMergeConflict
+"""Any conflict a merge can report."""
+
+
+@dataclass(frozen=True, slots=True)
 class MergeResult:
     """The merged document, and every conflict the merge resolved.
 
@@ -124,7 +152,7 @@ class MergeResult:
     """
 
     document: LabelDocument
-    conflicts: list[MergeConflict | AnnotationMergeConflict | PoseMergeConflict]
+    conflicts: list[Conflict]
 
     @property
     def pose_conflict(self) -> PoseMergeConflict | None:
@@ -161,6 +189,10 @@ def merge3(
     unchanged on the other, deleted; changed on one side, that change; changed differently
     on both sides, a conflict resolved to ours; changed on one side and deleted on the
     other, a conflict that keeps the changed annotation.
+
+    The header's ``editors`` maps are joined, then cut down to the names the merged
+    document uses. A name the two sides give different Hub user IDs is an
+    :class:`EditorMergeConflict`, resolved to ours.
 
     If one side is the same as base, the other is the result, whatever their poses.
     Otherwise, if the sides name different poses, only one names a pose, or their frame
@@ -202,13 +234,36 @@ def merge3(
         if ours.migrated_from is not None
         else theirs.migrated_from,
     )
-    conflicts: list[MergeConflict | AnnotationMergeConflict | PoseMergeConflict] = []
+    conflicts: list[Conflict] = []
     _merge_tracks(base, ours, theirs, result, conflicts)
     if exclusive:
         _resolve_behavior_clashes(ours, result, conflicts)
         _keep_one_marker(result)
     conflicts.extend(_merge_annotations(base, ours, theirs, result))
+    conflicts.extend(_merge_editor_ids(ours, theirs, result))
     return MergeResult(result, conflicts)
+
+
+def _merge_editor_ids(
+    ours: LabelDocument, theirs: LabelDocument, result: LabelDocument
+) -> list[EditorMergeConflict]:
+    """Join the two sides' Hub user IDs into ``result``, keeping ours where they disagree.
+
+    Only names the merged document uses are reported, since the others are not written.
+    """
+    ours_ids = ours.editor_ids
+    theirs_ids = theirs.editor_ids
+    for name, user_id in ours_ids.items():
+        result.set_editor_id(name, user_id)
+    for name, user_id in theirs_ids.items():
+        if name not in ours_ids:
+            result.set_editor_id(name, user_id)
+    used = result.editor_ids
+    return [
+        EditorMergeConflict(name, ours_ids[name], user_id)
+        for name, user_id in sorted(theirs_ids.items())
+        if name in used and name in ours_ids and ours_ids[name] != user_id
+    ]
 
 
 def _with_mode(document: LabelDocument, exclusive: bool) -> LabelDocument:
@@ -242,7 +297,7 @@ def _merge_tracks(
     ours: LabelDocument,
     theirs: LabelDocument,
     result: LabelDocument,
-    conflicts: list[MergeConflict | AnnotationMergeConflict | PoseMergeConflict],
+    conflicts: list[Conflict],
 ) -> None:
     """Merge every track frame by frame into ``result``."""
     table = result.editor_table
@@ -346,7 +401,7 @@ def _describe_run(run: LabelRun | None) -> str:
 def _resolve_behavior_clashes(
     ours: LabelDocument,
     result: LabelDocument,
-    conflicts: list[MergeConflict | AnnotationMergeConflict | PoseMergeConflict],
+    conflicts: list[Conflict],
 ) -> None:
     """Keep one behavior per identity and frame, recording each clash as a conflict."""
     table = result.editor_table

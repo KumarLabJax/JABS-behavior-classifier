@@ -45,3 +45,20 @@ def is_valid_agent_name(name: object) -> bool:
         True if it is a valid agent name.
     """
     return isinstance(name, str) and _AGENT_RE.fullmatch(name) is not None
+
+
+_USER_ID_RE: Final = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def is_valid_user_id(value: object) -> bool:
+    """Return whether a value can be a Hub user ID in a label file's ``editors`` map.
+
+    A user ID is a UUID written in lowercase, with hyphens: the form JABS Hub returns.
+
+    Args:
+        value: The candidate user ID.
+
+    Returns:
+        True if it is a valid user ID.
+    """
+    return isinstance(value, str) and _USER_ID_RE.fullmatch(value) is not None

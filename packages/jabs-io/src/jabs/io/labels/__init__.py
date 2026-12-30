@@ -45,6 +45,7 @@ from .legacy import (
 )
 from .merge import (
     AnnotationMergeConflict,
+    EditorMergeConflict,
     MergeConflict,
     MergeResult,
     PoseMergeConflict,
@@ -67,7 +68,12 @@ from .model import (
     TrackKey,
     resolve_editor_name,
 )
-from .names import MAX_EDITOR_LENGTH, is_valid_agent_name, is_valid_editor_name
+from .names import (
+    MAX_EDITOR_LENGTH,
+    is_valid_agent_name,
+    is_valid_editor_name,
+    is_valid_user_id,
+)
 from .preferences import read_labeler_name, write_labeler_name
 from .provenance import LabelProvenance, LabelSource, label_source
 from .query import (
@@ -99,6 +105,7 @@ __all__ = [
     "EditOp",
     "EditResult",
     "Editor",
+    "EditorMergeConflict",
     "EditorTable",
     "LabelDocument",
     "LabelEdit",
@@ -133,6 +140,7 @@ __all__ = [
     "is_format_2",
     "is_valid_agent_name",
     "is_valid_editor_name",
+    "is_valid_user_id",
     "is_valid_v1_tag",
     "iter_documents",
     "iter_runs",

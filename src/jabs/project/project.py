@@ -52,6 +52,7 @@ from jabs.io.labels import (
     TRAINING_FILTER,
     AnnotationMergeConflict,
     Editor,
+    EditorMergeConflict,
     LabelDocument,
     LabelFilter,
     LabelProvenance,
@@ -127,7 +128,7 @@ class SavedLabels:
 
     document: LabelDocument | None
     merged: bool
-    conflicts: list[MergeConflict | AnnotationMergeConflict]
+    conflicts: list[MergeConflict | AnnotationMergeConflict | EditorMergeConflict]
 
 
 def _run_state(run: LabelRun | None) -> tuple[LabelValue, Editor] | None:
@@ -136,7 +137,8 @@ def _run_state(run: LabelRun | None) -> tuple[LabelValue, Editor] | None:
 
 
 def _losing_sides(
-    merged: LabelDocument, conflicts: Sequence[MergeConflict | AnnotationMergeConflict]
+    merged: LabelDocument,
+    conflicts: Sequence[MergeConflict | AnnotationMergeConflict | EditorMergeConflict],
 ) -> tuple[bool, bool]:
     """Return whether this session's side, and the side saved meanwhile, lost any conflict.
 
@@ -149,6 +151,10 @@ def _losing_sides(
     """
     ours_lost = theirs_lost = False
     for conflict in conflicts:
+        if isinstance(conflict, EditorMergeConflict):
+            # the merge keeps our side's user ID
+            theirs_lost = True
+            continue
         if isinstance(conflict, AnnotationMergeConflict):
             if conflict.ours is None:
                 ours_lost = True
@@ -1380,7 +1386,7 @@ class Project:
         if pose_hash is not None:
             self._stamp_pose(document, pose_hash)
         merged = False
-        conflicts: list[MergeConflict | AnnotationMergeConflict] = []
+        conflicts: list[MergeConflict | AnnotationMergeConflict | EditorMergeConflict] = []
         for _attempt in range(_SAVE_ATTEMPTS):
             try:
                 self._annotation_store.save_labels(document)
@@ -1408,7 +1414,7 @@ class Project:
 
     def _merge_after_conflict(
         self, ours: LabelDocument, conflict: AnnotationConflict, pose: PoseLike | None
-    ) -> tuple[LabelDocument, list[MergeConflict | AnnotationMergeConflict]]:
+    ) -> tuple[LabelDocument, list[MergeConflict | AnnotationMergeConflict | EditorMergeConflict]]:
         """Merge an open document with the labels saved since it was loaded.
 
         Returns:
@@ -1438,7 +1444,9 @@ class Project:
                 ),
             )
         found = [
-            c for c in result.conflicts if isinstance(c, MergeConflict | AnnotationMergeConflict)
+            c
+            for c in result.conflicts
+            if isinstance(c, MergeConflict | AnnotationMergeConflict | EditorMergeConflict)
         ]
         if found:
             ours_lost, theirs_lost = _losing_sides(result.document, found)

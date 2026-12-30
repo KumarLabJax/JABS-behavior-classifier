@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ NB = LabelValue.NOT_BEHAVIOR
 BEHAVIORS = ["grooming", "Grooming", "rearing", "None", "élan", "z_walk", "日本", "a b"]
 USERS = ["alice", "bob", "Glen Beane", "ünï"]
 AGENTS = ["claude-code/claude-opus-5-5", "jabs-mcp/x", "bot@1"]
+HEADER_KEY_ORDER = ["jabs_labels", "video", "num_frames", "pose", "migrated_from", "editors"]
 RUN_KEY_ORDER = [
     "behavior",
     "identity",
@@ -88,7 +90,7 @@ def _random_document(seed: int) -> LabelDocument:
     """Return a document built by random edits, so that it holds every kind of record.
 
     Half start from a v1 conversion, for legacy runs, legacy annotations and a
-    migrated_from header.
+    migrated_from header. Half give some editors Hub user IDs, one of them unused.
     """
     rng = np.random.default_rng(seed)
     num_frames = int(rng.integers(1, 300))
@@ -153,6 +155,10 @@ def _random_document(seed: int) -> LabelDocument:
             ),
             _random_editor(rng),
         )
+    if rng.random() < 0.5:
+        for name in [*USERS, "nobody"]:
+            if rng.random() < 0.7:
+                document.set_editor_id(name, str(uuid.UUID(bytes=rng.bytes(16), version=4)))
     return document
 
 
@@ -160,7 +166,8 @@ def _scramble(text: str, seed: int) -> str:
     """Return a valid, non-canonical form of a canonical file.
 
     Body lines are shuffled, runs are split at random frames into uncoalesced pieces,
-    keys are reordered, whitespace is added inside lines, and line endings are CRLF.
+    keys are reordered, whitespace is added inside lines, and line endings are CRLF. The
+    header's editors map is reversed and given an entry for a name no line uses.
     """
     rng = np.random.default_rng(seed + 1000)
     header, *body = text.splitlines()
@@ -174,7 +181,10 @@ def _scramble(text: str, seed: int) -> str:
         else:
             records.append(record)
     rng.shuffle(records)  # type: ignore[arg-type]
-    lines = [header]
+    header_record = json.loads(header)
+    editors = header_record.get("editors", {})
+    editors = {**dict(reversed(editors.items())), "unused": str(uuid.UUID(int=seed))}
+    lines = [json.dumps({**header_record, "editors": editors})]
     for record in records:
         keys = list(record)
         rng.shuffle(keys)
@@ -221,6 +231,11 @@ def test_canonical_form_invariants(seed: int) -> None:
     lines = text[:-1].split("\n")
     header = json.loads(lines[0])
     assert list(header)[:3] == ["jabs_labels", "video", "num_frames"]
+    assert list(header) == [k for k in HEADER_KEY_ORDER if k in header]
+    editors = header.get("editors")
+    assert editors != {}, "an empty editors map is omitted"
+    if editors is not None:
+        _assert_sorted_keys(editors)
     runs: list[dict[str, Any]] = []
     annotations: list[dict[str, Any]] = []
     for line in lines[1:]:
@@ -240,6 +255,8 @@ def test_canonical_form_invariants(seed: int) -> None:
             annotations.append(record)
     run_keys = [(r["behavior"], r["identity"], r["start"]) for r in runs]
     assert run_keys == sorted(run_keys)
+    used = {record["editor"] for record in runs + annotations}
+    assert set(editors or {}) <= used, "editors lists only names the file uses"
     annotation_keys = [(a["start"], a["end"], a["annotation"]) for a in annotations]
     assert annotation_keys == sorted(annotation_keys)
     for a, b in itertools.pairwise(runs):
@@ -430,6 +447,27 @@ INVALID_FILES = [
     ("float-version", '{"jabs_labels":2.0,"video":"v.mp4","num_frames":100}', 1, "integer"),
     ("version-one", '{"jabs_labels":1,"video":"v.mp4","num_frames":100}', 1, "unsupported"),
     ("header-missing-video", '{"jabs_labels":2,"num_frames":100}', 1, "video"),
+    ("editors-not-an-object", HEADER[:-1] + ',"editors":["alice"]}', 1, "editors"),
+    ("editors-null", HEADER[:-1] + ',"editors":null}', 1, "editors"),
+    (
+        "editors-invalid-name",
+        HEADER[:-1] + f',"editors":{{" alice":"{uuid.UUID(int=1)}"}}}}',
+        1,
+        "editors",
+    ),
+    (
+        "editors-uppercase-id",
+        HEADER[:-1] + f',"editors":{{"alice":"{str(uuid.UUID(int=10)).upper()}"}}}}',
+        1,
+        "lowercase",
+    ),
+    ("editors-name-as-id", HEADER[:-1] + ',"editors":{"alice":"alice"}}', 1, "editors"),
+    (
+        "editors-duplicate-name",
+        HEADER[:-1] + f',"editors":{{"a":"{uuid.UUID(int=1)}","a":"{uuid.UUID(int=2)}"}}}}',
+        1,
+        "duplicate",
+    ),
     ("header-missing-frames", '{"jabs_labels":2,"video":"v.mp4"}', 1, "num_frames"),
     (
         "header-negative-frames",
@@ -756,3 +794,76 @@ def test_read_labels_errors(tmp_path: Path) -> None:
         read_labels(bad_v2)
     assert excinfo.value.line == 2
     assert str(bad_v2) in str(excinfo.value)
+
+
+# ---- the header's editors map ---------------------------------------------------------
+
+ALICE_ID = "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11"
+BOB_ID = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+
+
+def test_editors_map_is_written_last_in_the_header() -> None:
+    """The map follows migrated_from, sorted by name, and reads back the same."""
+    document, _ = from_v1(
+        {"file": "v.mp4", "num_frames": 100, "labeler": "gbeane", "unfragmented_labels": {}}
+    )
+    document.set_editor_id("bob", BOB_ID)
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 0, 5, B, Editor("bob"))
+    document.set_label("g", 0, 6, 9, B, Editor("alice"))
+
+    text = encode_jsonl(document)
+
+    assert text.splitlines()[0] == (
+        '{"jabs_labels":2,"video":"v.mp4","num_frames":100,'
+        '"migrated_from":{"version":1,"labeler":"gbeane"},'
+        f'"editors":{{"alice":"{ALICE_ID}","bob":"{BOB_ID}"}}}}'
+    )
+    assert decode_jsonl(text).editor_ids == {"alice": ALICE_ID, "bob": BOB_ID}
+
+
+def test_a_document_without_user_ids_has_no_editors_key() -> None:
+    """Local projects never add entries, so their headers do not change."""
+    document = LabelDocument.new("v.mp4", 100)
+    document.set_label("g", 0, 0, 5, B, Editor("alice"))
+
+    assert encode_jsonl(document).splitlines()[0] == HEADER
+
+
+@pytest.mark.parametrize(
+    "editors",
+    ["{}", f'{{"nobody":"{ALICE_ID}"}}'],
+    ids=["empty", "unused-name"],
+)
+def test_editors_map_entries_no_line_uses_are_dropped_on_write(editors: str) -> None:
+    """A map with nothing a line uses is valid input, and is not written back."""
+    text = HEADER[:-1] + f',"editors":{editors}}}\n' + _run() + "\n"
+
+    document = decode_jsonl(text)
+
+    assert encode_jsonl(document).splitlines()[0] == HEADER
+
+
+def test_editors_map_survives_the_hub_form() -> None:
+    """The map is a top-level key of the Hub document form."""
+    document = LabelDocument.new("v.mp4", 100)
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 0, 5, B, Editor("alice"))
+
+    data = json.loads(json.dumps(document.to_dict()))
+
+    assert data["editors"] == {"alice": ALICE_ID}
+    assert LabelDocument.from_dict(data).editor_ids == {"alice": ALICE_ID}
+    with pytest.raises(LabelFormatError, match="editors"):
+        LabelDocument.from_dict({**data, "editors": {"alice": "nobody"}})
+
+
+def test_editors_map_with_an_agent_run_names_the_person() -> None:
+    """An agent's run names its person as editor, and the map is keyed by that name."""
+    document = LabelDocument.new("v.mp4", 100)
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 0, 5, B, Editor.agent_for(agent=AGENTS[0], user="alice"))
+
+    header = json.loads(encode_jsonl(document).splitlines()[0])
+
+    assert header["editors"] == {"alice": ALICE_ID}

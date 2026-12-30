@@ -7,6 +7,7 @@ import pytest
 from jabs.io.labels import (
     AnnotationMergeConflict,
     Editor,
+    EditorMergeConflict,
     LabelDocument,
     LabelValue,
     MergeConflict,
@@ -747,3 +748,103 @@ def test_annotations_added_on_both_sides_with_one_id_conflict() -> None:
 
     assert len(result.conflicts) == 1
     assert result.document.annotation("a").tag == "ours"  # type: ignore[union-attr]
+
+
+# ---- Hub user IDs (the header's editors map) ------------------------------------------
+
+ALICE_ID = "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11"
+BOB_ID = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+
+
+def _with_ids(document: LabelDocument, **ids: str) -> LabelDocument:
+    """Return the document after giving editor names Hub user IDs."""
+    for name, user_id in ids.items():
+        document.set_editor_id(name, user_id)
+    return document
+
+
+def test_editor_ids_of_both_sides_are_joined() -> None:
+    """Each side's labels keep their editor's user ID in the merged file."""
+    base = _base_with_alice()
+    ours = _with_ids(base.copy(), alice=ALICE_ID)
+    ours.set_label("g", 0, 30, 40, B, ALICE)
+    theirs = _with_ids(base.copy(), bob=BOB_ID)
+    theirs.set_label("g", 0, 60, 70, B, BOB)
+
+    for result in (merge3(base, ours, theirs), merge3(base, theirs, ours)):
+        assert result.conflicts == []
+        assert result.document.editor_ids == {"alice": ALICE_ID, "bob": BOB_ID}
+    texts = _merge_both_ways(base, ours, theirs)
+    assert texts[0] == texts[1]
+
+
+def test_editor_ids_agreeing_on_both_sides_are_not_a_conflict() -> None:
+    """Both sides recording the same user ID for a name is no conflict."""
+    base = _base_with_alice()
+    ours = _with_ids(base.copy(), alice=ALICE_ID)
+    ours.set_label("g", 0, 30, 40, B, ALICE)
+    theirs = _with_ids(base.copy(), alice=ALICE_ID)
+    theirs.set_label("g", 0, 60, 70, B, ALICE)
+
+    result = merge3(base, ours, theirs)
+
+    assert result.conflicts == []
+    assert result.document.editor_ids == {"alice": ALICE_ID}
+
+
+def test_a_name_with_two_user_ids_is_a_conflict_resolved_to_ours() -> None:
+    """Two accounts under one name can't both be right; ours is kept and the clash reported."""
+    base = _base_with_alice()
+    ours = _with_ids(base.copy(), alice=ALICE_ID)
+    ours.set_label("g", 0, 30, 40, B, ALICE)
+    theirs = _with_ids(base.copy(), alice=BOB_ID)
+    theirs.set_label("g", 0, 60, 70, B, ALICE)
+
+    result = merge3(base, ours, theirs)
+
+    assert result.conflicts == [EditorMergeConflict("alice", ALICE_ID, BOB_ID)]
+    assert result.document.editor_ids == {"alice": ALICE_ID}
+    assert "kept ours" in result.conflicts[0].describe()
+    assert [r.start for r in result.document.runs("g", 0)] == [10, 30, 60]
+
+
+def test_a_user_id_clash_for_a_name_the_merge_drops_is_not_reported() -> None:
+    """A name both sides use but no merged label does is not written, so its clash is moot."""
+    base = _doc()
+    base.set_label("g", 0, 10, 20, B, BOB)
+    base.set_label("g", 0, 50, 60, B, BOB)
+    ours = _with_ids(base.copy(), bob=BOB_ID, alice=ALICE_ID)
+    ours.set_label("g", 0, 50, 60, B, ALICE)
+    theirs = _with_ids(base.copy(), bob=ALICE_ID, carol=BOB_ID)
+    theirs.set_label("g", 0, 10, 20, B, CAROL)
+    assert "bob" in ours.editor_ids and "bob" in theirs.editor_ids
+
+    result = merge3(base, ours, theirs)
+
+    assert result.conflicts == []
+    assert result.document.editor_ids == {"alice": ALICE_ID, "carol": BOB_ID}
+
+
+def test_editor_ids_come_through_when_one_side_is_unchanged() -> None:
+    """When only one side changed, the result is that side, map included."""
+    base = _base_with_alice()
+    theirs = _with_ids(base.copy(), alice=ALICE_ID)
+    theirs.set_label("g", 0, 30, 40, B, ALICE)
+
+    result = merge3(base, base.copy(), theirs)
+
+    assert result.document.editor_ids == {"alice": ALICE_ID}
+
+
+def test_an_added_user_id_alone_is_a_change() -> None:
+    """Hub recording a user ID for labels already there changes the file, and merges."""
+    base = _base_with_alice()
+    ours = base.copy()
+    ours.set_label("g", 0, 30, 40, B, BOB)
+    theirs = _with_ids(base.copy(), alice=ALICE_ID)
+
+    result = merge3(base, ours, theirs)
+
+    assert result.conflicts == []
+    assert result.document.editor_ids == {"alice": ALICE_ID}
+    assert [r.start for r in result.document.runs("g", 0)] == [10, 30]

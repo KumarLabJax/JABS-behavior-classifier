@@ -13,8 +13,9 @@ The writer produces exactly one byte sequence for a given document: runs sorted 
 ``(behavior, identity, start)`` with behavior compared by code point, then annotations
 sorted by ``(start, end, id)``; each line written with
 ``json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":"))``, keys in
-the documented order, optional keys omitted, and keys inside ``extras`` sorted at every
-level. Readers accept any valid file, canonical or not, and reject anything else with a
+the documented order, optional keys omitted, keys inside ``extras`` sorted at every level,
+and the header's ``editors`` map sorted and cut down to the editor names the file uses.
+Readers accept any valid file, canonical or not, and reject anything else with a
 :class:`~jabs.io.labels.errors.LabelFormatError` naming the line.
 """
 
@@ -37,7 +38,7 @@ from .document import LabelDocument
 from .errors import LabelFormatError
 from .legacy import from_v1
 from .model import Editor, LabelRun, LabelValue, TimelineAnnotation
-from .names import is_valid_agent_name, is_valid_editor_name
+from .names import is_valid_agent_name, is_valid_editor_name, is_valid_user_id
 from .track import AttributedTrack
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,7 @@ LABEL_FILE_SUFFIX: Final = ".jsonl"
 POSE_HASH_RE: Final = re.compile(r"points-blake2b:[0-9a-f]{64}")
 """The form of the header's ``pose`` value in format 2."""
 
-_HEADER_KEYS: Final = ("jabs_labels", "video", "num_frames", "pose", "migrated_from")
+_HEADER_KEYS: Final = ("jabs_labels", "video", "num_frames", "pose", "migrated_from", "editors")
 _RUN_KEYS: Final = (
     "behavior",
     "identity",
@@ -114,6 +115,9 @@ def header_record(document: LabelDocument) -> dict[str, Any]:
         record["pose"] = document.pose
     if document.migrated_from is not None:
         record["migrated_from"] = document.migrated_from
+    editor_ids = document.editor_ids
+    if editor_ids:
+        record["editors"] = editor_ids
     return record
 
 
@@ -291,8 +295,19 @@ class _Reader:
             raise self.error(
                 'migrated_from must be {"version":1,"labeler":<string or null>}', line
             )
+        editor_ids = record.get("editors", {})
+        if not _is_editor_ids(editor_ids):
+            raise self.error(
+                "editors must map editor names to Hub user IDs, which are lowercase UUIDs",
+                line,
+            )
         self._document = LabelDocument(
-            video, num_frames, exclusive=self._exclusive, pose=pose, migrated_from=migrated_from
+            video,
+            num_frames,
+            exclusive=self._exclusive,
+            pose=pose,
+            migrated_from=migrated_from,
+            editor_ids=editor_ids,
         )
 
     def record(self, record: Any, line: int | None) -> None:
@@ -624,6 +639,13 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
 def _is_int(value: object) -> bool:
     """Return True for an int that is not a bool."""
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_editor_ids(value: object) -> bool:
+    """Return whether a value is a valid ``editors`` header value."""
+    return isinstance(value, dict) and all(
+        is_valid_editor_name(name) and is_valid_user_id(user_id) for name, user_id in value.items()
+    )
 
 
 def _is_migration_record(value: object) -> bool:

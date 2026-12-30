@@ -1266,6 +1266,30 @@ def test_reassign_refuses_an_invalid_name(project: Path) -> None:
     assert "--to" in result.output
 
 
+def test_reassign_moves_a_hub_user_id_and_refuses_two_people(project: Path) -> None:
+    """A name's Hub user ID goes with it, and names of two Hub accounts are not joined."""
+
+    def edit(document: LabelDocument) -> None:
+        document.set_editor_id("asmith", "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11")
+        document.set_editor_id("bob", "a1b2c3d4-e5f6-4789-abcd-ef0123456789")
+        document.set_label("grooming", 0, 10, 20, LabelValue.BEHAVIOR, Editor("asmith"))
+        document.set_label("grooming", 0, 30, 40, LabelValue.BEHAVIOR, Editor("bob"))
+
+    _seed(project, "a.avi", edit)
+
+    refused = _invoke("reassign", project, "--from", "asmith", "--to", "bob", "--as-human")
+    assert refused.exit_code == 1
+    assert "different Hub user IDs" in refused.output
+
+    _invoke("reassign", project, "--from", "asmith", "--to", "alice", "--as-human")
+    document = _load(project, "a.avi")
+    assert document is not None
+    assert document.editor_ids == {
+        "alice": "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11",
+        "bob": "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+    }
+
+
 # ---- migrate ------------------------------------------------------------------------------
 
 

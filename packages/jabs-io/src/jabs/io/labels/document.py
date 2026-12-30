@@ -45,6 +45,7 @@ from .model import (
     TimelineAnnotation,
     TrackKey,
 )
+from .names import is_valid_editor_name, is_valid_user_id
 from .track import NEVER_LABELED, AttributedTrack, EditorTable
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ class LabelDocument:
             per frame. A project setting, not stored in the file.
         pose: The hash of the pose the labels were made against, or None.
         migrated_from: The header's record of a migration from format 1, or None.
+        editor_ids: The header's ``editors`` map: the JABS Hub user ID of each editor name
+            that has one. Only a Hub-backed store adds entries.
 
     Attributes:
         pose: The header's pose hash.
@@ -101,6 +104,7 @@ class LabelDocument:
         exclusive: bool = False,
         pose: str | None = None,
         migrated_from: Mapping[str, Any] | None = None,
+        editor_ids: Mapping[str, str] | None = None,
     ) -> None:
         if not isinstance(video, str) or not video:
             raise ValueError(f"video must be a non-empty string, not {video!r}")
@@ -111,6 +115,9 @@ class LabelDocument:
         self.exclusive = exclusive
         self.pose = pose
         self._migrated_from = None if migrated_from is None else dict(migrated_from)
+        self._editor_ids: dict[str, str] = {}
+        for name, user_id in (editor_ids or {}).items():
+            self.set_editor_id(name, user_id)
         self._editors = EditorTable()
         self._tracks: dict[TrackKey, AttributedTrack] = {}
         self._annotations: dict[str, TimelineAnnotation] = {}
@@ -146,6 +153,51 @@ class LabelDocument:
         return None if self._migrated_from is None else dict(self._migrated_from)
 
     @property
+    def editor_ids(self) -> dict[str, str]:
+        """The header's ``editors`` map, as the file holds it.
+
+        Each editor name that a run (cleared ones included) or an annotation names and that
+        has a Hub user ID, sorted by name. Entries for names the document no longer uses
+        are left out.
+        """
+        if not self._editor_ids:
+            return {}
+        used = self._editor_names()
+        return {name: self._editor_ids[name] for name in sorted(self._editor_ids) if name in used}
+
+    def set_editor_id(self, name: str, user_id: str) -> None:
+        """Record the JABS Hub user ID of an editor name.
+
+        Several names may have one user ID, but a name has only one.
+
+        Args:
+            name: The editor name.
+            user_id: The Hub user ID: a lowercase UUID.
+
+        Raises:
+            ValueError: If the name or user ID is invalid, or the name already has another
+                user ID.
+        """
+        if not is_valid_editor_name(name):
+            raise ValueError(f"invalid editor name: {name!r}")
+        if not is_valid_user_id(user_id):
+            raise ValueError(f"a Hub user ID must be a lowercase UUID, not {user_id!r}")
+        current = self._editor_ids.get(name)
+        if current is not None and current != user_id:
+            raise ValueError(f"editor {name!r} already has the Hub user ID {current}")
+        self._editor_ids[name] = user_id
+
+    def _editor_names(self) -> set[str]:
+        """Return the editor names on runs, cleared ones included, and annotations."""
+        codes: set[int] = set()
+        for track in self._tracks.values():
+            _, index = track._arrays()
+            codes.update(int(code) for code in np.unique(index) if code != NEVER_LABELED)
+        names = {self._editors[code].user for code in codes}
+        names.update(annotation.editor.user for annotation in self._annotations.values())
+        return names
+
+    @property
     def editor_table(self) -> EditorTable:
         """The document's editors, indexed as the tracks' ``editor_index`` arrays are."""
         return self._editors
@@ -165,6 +217,7 @@ class LabelDocument:
             exclusive=self.exclusive,
             pose=self.pose,
             migrated_from=self._migrated_from,
+            editor_ids=self._editor_ids,
         )
         other._editors = EditorTable(self._editors)
         other._tracks = {key: track._copy(other._editors) for key, track in self._tracks.items()}
@@ -714,7 +767,8 @@ class LabelDocument:
         """Rename a person on every run and annotation.
 
         Each keeps its agent, ``proposed_by`` and legacy values, so this cannot turn an
-        agent's label into a person's.
+        agent's label into a person's. The old name's Hub user ID, if it has one, moves to
+        the new name.
 
         Args:
             old_user: The editor name to replace.
@@ -724,11 +778,21 @@ class LabelDocument:
             The number of frames, labels and markers, whose editor changed.
 
         Raises:
-            ValueError: If ``new_user`` is not a valid editor name.
+            ValueError: If ``new_user`` is not a valid editor name, or the two names have
+                different Hub user IDs. Nothing is changed then.
         """
         if old_user == new_user:
             return 0
         Editor(new_user)  # validates the name
+        user_id = self._editor_ids.get(old_user)
+        if user_id is not None:
+            if self._editor_ids.get(new_user, user_id) != user_id:
+                raise ValueError(
+                    f"{old_user!r} and {new_user!r} have different Hub user IDs, so they are "
+                    "different people"
+                )
+            self._editor_ids[new_user] = user_id
+            del self._editor_ids[old_user]
         mapping: dict[int, int] = {}
         for i, old in enumerate(list(self._editors)):
             if old.user == old_user:
@@ -801,7 +865,11 @@ class LabelDocument:
             A document holding only the removed tracks, for archiving with their editors.
         """
         removed = LabelDocument(
-            self._video, self._num_frames, exclusive=self.exclusive, pose=self.pose
+            self._video,
+            self._num_frames,
+            exclusive=self.exclusive,
+            pose=self.pose,
+            editor_ids=self._editor_ids,
         )
         removed._editors = EditorTable(self._editors)
         kept: dict[TrackKey, AttributedTrack] = {}
@@ -825,7 +893,11 @@ class LabelDocument:
             to: Put the track under this key in the new document, or None to keep its own.
         """
         extracted = LabelDocument(
-            self._video, self._num_frames, exclusive=self.exclusive, pose=self.pose
+            self._video,
+            self._num_frames,
+            exclusive=self.exclusive,
+            pose=self.pose,
+            editor_ids=self._editor_ids,
         )
         extracted._editors = EditorTable(self._editors)
         track = self._tracks.get(TrackKey(behavior, identity))
@@ -1017,7 +1089,7 @@ class LabelDocument:
         to a strategy they are unlabeled frames. In an exclusive document, a label from
         ``other`` that clashes with another behavior of the identity is not copied, since
         no strategy prefers one behavior over another. Annotations are merged by id; this
-        document's wins.
+        document's wins. Hub user IDs are merged by editor name; this document's wins.
 
         Args:
             other: The document to merge from, for the same video.
@@ -1070,6 +1142,8 @@ class LabelDocument:
                             rival._touch()
         for annotation_id, annotation in other._annotations.items():
             self._annotations.setdefault(annotation_id, annotation)
+        for name, user_id in other._editor_ids.items():
+            self._editor_ids.setdefault(name, user_id)
 
     # ---- timeline annotations -----------------------------------------------------
 

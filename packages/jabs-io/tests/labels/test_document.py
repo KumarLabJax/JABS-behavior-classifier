@@ -1818,3 +1818,159 @@ def test_annotations_order_and_filter() -> None:
     assert [a.id for a in document.annotations()] == ["d", "c", "a", "b"]
     excluded = document.annotations(label_filter=LabelFilter(agents=AgentPolicy.EXCLUDE))
     assert [a.id for a in excluded] == ["d", "c", "b"]
+
+
+# ---- Hub user IDs (the header's editors map) ------------------------------------------
+
+ALICE_ID = "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11"
+BOB_ID = "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
+
+
+def test_editor_ids_list_only_names_the_document_uses() -> None:
+    """Entries for names with no run or annotation are left out of the header's map."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_editor_id("bob", BOB_ID)
+    assert document.editor_ids == {}
+
+    document.set_label("g", 0, 10, 20, B, ALICE)
+
+    assert document.editor_ids == {"alice": ALICE_ID}
+
+
+def test_editor_ids_include_cleared_runs_and_annotations() -> None:
+    """A name on a cleared run or an annotation still appears in the file, so it keeps its ID."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_editor_id("bob", BOB_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+    document.clear("g", 0, 10, 20, BOB)
+    assert document.editor_ids == {"bob": BOB_ID}
+
+    document.upsert_annotation(_annotation(), ALICE)
+
+    assert document.editor_ids == {"alice": ALICE_ID, "bob": BOB_ID}
+
+
+def test_an_agent_acting_for_a_person_uses_the_persons_id() -> None:
+    """The map is keyed by editor name, which an agent's label names as its user."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 10, 20, B, CLAUDE_FOR_ALICE)
+
+    assert document.editor_ids == {"alice": ALICE_ID}
+
+
+def test_editor_ids_are_sorted_by_name() -> None:
+    """The map is written sorted by code point, whatever order the IDs were set in."""
+    document = _doc()
+    for name, user_id in (("bob", BOB_ID), ("Zed", ALICE_ID), ("alice", ALICE_ID)):
+        document.set_editor_id(name, user_id)
+        document.set_label("g", 0, 0, 0, B, Editor(name))
+        document.set_label(name, 0, 0, 0, B, Editor(name))
+
+    assert list(document.editor_ids) == ["Zed", "alice", "bob"]
+
+
+def test_several_names_may_share_a_user_id() -> None:
+    """One person may have labeled under two names."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_editor_id("alice.smith", ALICE_ID)
+    document.set_label("g", 0, 0, 5, B, ALICE)
+    document.set_label("g", 0, 6, 9, B, Editor("alice.smith"))
+
+    assert document.editor_ids == {"alice": ALICE_ID, "alice.smith": ALICE_ID}
+
+
+def test_a_name_has_only_one_user_id() -> None:
+    """Setting the same ID again is allowed, another one is refused."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_editor_id("alice", ALICE_ID)
+
+    with pytest.raises(ValueError, match="already has the Hub user ID"):
+        document.set_editor_id("alice", BOB_ID)
+
+
+@pytest.mark.parametrize(
+    ("name", "user_id"),
+    [("alice", ALICE_ID.upper()), ("alice", "alice"), (" alice", ALICE_ID), ("", ALICE_ID)],
+    ids=["uppercase-id", "name-as-id", "padded-name", "empty-name"],
+)
+def test_set_editor_id_refuses_invalid_values(name: str, user_id: str) -> None:
+    """Names follow the editor name rules, and IDs are lowercase UUIDs."""
+    with pytest.raises(ValueError, match="invalid editor name|lowercase UUID"):
+        _doc().set_editor_id(name, user_id)
+
+
+def test_constructor_validates_editor_ids() -> None:
+    """A map passed to the constructor is checked like one built with set_editor_id."""
+    with pytest.raises(ValueError, match="lowercase UUID"):
+        LabelDocument("video1.mp4", 10, editor_ids={"alice": "not-a-uuid"})
+
+
+def test_copies_keep_editor_ids() -> None:
+    """A copy, a snapshot and the documents split off a document keep the IDs."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+    document.set_label("h", 0, 30, 40, B, ALICE)
+
+    assert document.copy().editor_ids == {"alice": ALICE_ID}
+    assert document.snapshot().editor_ids == {"alice": ALICE_ID}
+    assert document.extract_track("g", 0).editor_ids == {"alice": ALICE_ID}
+    assert document.delete_behavior("h").editor_ids == {"alice": ALICE_ID}
+
+
+def test_reassign_moves_the_user_id_to_the_new_name() -> None:
+    """Renaming a person keeps their Hub user ID with their labels."""
+    document = _doc()
+    document.set_editor_id("asmith", ALICE_ID)
+    document.set_label("g", 0, 10, 20, B, Editor("asmith"))
+
+    document.reassign("asmith", "alice")
+
+    assert document.editor_ids == {"alice": ALICE_ID}
+
+
+def test_reassign_onto_a_name_with_the_same_user_id() -> None:
+    """Joining two names of one person is allowed."""
+    document = _doc()
+    document.set_editor_id("asmith", ALICE_ID)
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 10, 20, B, Editor("asmith"))
+    document.set_label("g", 0, 30, 40, B, ALICE)
+
+    assert document.reassign("asmith", "alice") == 11
+    assert document.editor_ids == {"alice": ALICE_ID}
+
+
+def test_reassign_refuses_two_people_and_changes_nothing() -> None:
+    """Names with different Hub user IDs belong to different people."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_editor_id("bob", BOB_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+    document.set_label("g", 0, 30, 40, B, BOB)
+    before = encode_jsonl(document)
+
+    with pytest.raises(ValueError, match="different Hub user IDs"):
+        document.reassign("alice", "bob")
+
+    assert encode_jsonl(document) == before
+
+
+def test_merge_from_adds_the_other_documents_user_ids() -> None:
+    """A project merge keeps the IDs of the labels it copies; this document's win."""
+    document = _doc()
+    document.set_editor_id("alice", ALICE_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+    other = _doc()
+    other.set_editor_id("alice", BOB_ID)
+    other.set_editor_id("bob", BOB_ID)
+    other.set_label("g", 0, 30, 40, B, BOB)
+
+    document.merge_from(other, MergeStrategy.BEHAVIOR_WINS)
+
+    assert document.editor_ids == {"alice": ALICE_ID, "bob": BOB_ID}
