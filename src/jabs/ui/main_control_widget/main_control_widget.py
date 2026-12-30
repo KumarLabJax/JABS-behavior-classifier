@@ -577,7 +577,7 @@ class MainControlWidget(QtWidgets.QWidget):
         # project (otherwise it gets unnecessarily called multiple times)
         self.behavior_selection.currentIndexChanged.disconnect()
 
-        self._set_window_sizes(project_settings["window_sizes"])
+        self.set_window_sizes(project_settings["window_sizes"])
         self._add_label_button.setEnabled(True)
 
         # select the behavior
@@ -622,6 +622,9 @@ class MainControlWidget(QtWidgets.QWidget):
         """set the current window size"""
         if self._window_size.findData(size) == -1:
             self._add_window_size(size)
+        if self._window_size.findData(size) == -1:
+            # the list could not be saved, but this size is the one in use
+            self.set_window_sizes(sorted([*self._window_sizes(), size]))
         self._window_size.setCurrentText(str(size))
 
     def initialize_classifier_choices(self) -> None:
@@ -667,7 +670,7 @@ class MainControlWidget(QtWidgets.QWidget):
             self.behavior_selection.currentIndexChanged.connect(self._behavior_changed)
         self._behavior_changed()
 
-    def _set_window_sizes(self, sizes: list[int]):
+    def set_window_sizes(self, sizes: list[int]):
         """set the list of available window sizes
 
         Args:
@@ -675,13 +678,21 @@ class MainControlWidget(QtWidgets.QWidget):
 
         Temporarily block signals to prevent currentIndexChanged from firing
         when clear() sets the index to -1. When loading project settings, JABS should set
-        the window size, which will emit the signal appropriately.
+        the window size, which will emit the signal appropriately. The selected size stays
+        selected if it is still listed.
         """
+        selected = self._window_size.currentData()
         self._window_size.blockSignals(True)
         self._window_size.clear()
         for w in sizes:
             self._window_size.addItem(str(w), userData=w)
+        if selected in sizes:
+            self._window_size.setCurrentIndex(self._window_size.findData(selected))
         self._window_size.blockSignals(False)
+
+    def _window_sizes(self) -> list[int]:
+        """Return the window sizes in the drop-down."""
+        return [self._window_size.itemData(i) for i in range(self._window_size.count())]
 
     def _new_label(self):
         """callback for the "new behavior" button
@@ -780,6 +791,9 @@ class MainControlWidget(QtWidgets.QWidget):
             # if this window size is not already in the drop-down, add it.
             if self._window_size.findData(val) == -1:
                 self._add_window_size(val)
+                if self._window_size.findData(val) == -1:
+                    # it could not be saved, which the user was told
+                    return
 
             # select new window size
             self.set_window_size(val)
@@ -796,23 +810,12 @@ class MainControlWidget(QtWidgets.QWidget):
         if new_size is None:
             return
 
-        # we clear and reset the contents of the combo box so that we
-        # can re sort it with the new size
+        # reset the contents of the combo box so that they are sorted with the new size
+        sizes = sorted([*self._window_sizes(), new_size])
+        self.set_window_sizes(sizes)
 
-        # grab the old sizes, grabbing the data (int) instead of the
-        # text
-        sizes = [self._window_size.itemData(i) for i in range(self._window_size.count())]
-
-        # add our new value and sort
-        sizes.append(new_size)
-        sizes.sort()
-
-        # clear and add in the new list of sizes
-        self._window_size.clear()
-        for s in sizes:
-            self._window_size.addItem(str(s), userData=s)
-
-        # send a signal that we have an updated list of window sizes
+        # Send a signal that we have an updated list of window sizes. A listener that can't
+        # save it sets the previous list again.
         self.new_window_sizes.emit(sizes)
 
     @property

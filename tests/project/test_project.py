@@ -2,6 +2,7 @@ import gzip
 import json
 import logging
 import os
+import pickle
 import shutil
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -150,6 +151,22 @@ def test_create(tmp_path: Path) -> None:
 
     # make sure the jabs/predictions directory was created
     assert project.project_paths.prediction_dir.exists()
+
+
+def test_project_can_be_sent_to_a_worker_process(tmp_path: Path) -> None:
+    """update-pose and update-labels pickle projects; the copy can read and save settings."""
+    project = _bare_project(tmp_path)
+    project.settings_manager.on_outside_change = lambda _changed: None
+    project.settings_manager.save_behavior("Walk", {"window_size": 9})
+
+    copied = pickle.loads(pickle.dumps(project))
+
+    assert copied.settings_manager.get_behavior("Walk")["window_size"] == 9
+    copied.settings_manager.save_behavior("Run", {})
+    assert set(Project(tmp_path, enable_session_tracker=False).settings["behavior"]) == {
+        "Walk",
+        "Run",
+    }
 
 
 def test_get_video_list(project_with_data):

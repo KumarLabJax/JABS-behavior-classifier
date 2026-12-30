@@ -2499,12 +2499,12 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_window_sizes(self, window_sizes: list[int]) -> None:
         """save the window sizes to the project settings"""
-        save_settings(
-            self,
-            lambda: self._project.settings_manager.save_project_file(
-                {"window_sizes": window_sizes}
-            ),
-        )
+        settings_manager = self._project.settings_manager
+        if not save_settings(
+            self, lambda: settings_manager.save_project_file({"window_sizes": window_sizes})
+        ):
+            # list the sizes the project still has
+            self._controls.set_window_sizes(settings_manager.project_settings["window_sizes"])
 
     def update_behavior_settings(self, key: str, val: Any) -> None:
         """propagates an updated setting to the project"""
