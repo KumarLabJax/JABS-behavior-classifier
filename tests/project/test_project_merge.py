@@ -278,12 +278,12 @@ def test_merge_projects_unique_labeled_video_falls_back_to_direct_pose_path(tmp_
 
 
 def _real_project(project_dir: Path, videos: dict[str, Path]) -> "Project":
-    """Create a project whose videos are stubs beside copies of the given pose files."""
+    """Create a format 1 project whose videos are stubs beside copies of the given pose files."""
     project_dir.mkdir(parents=True, exist_ok=True)
     for video, pose in videos.items():
         (project_dir / video).touch()
         shutil.copyfile(pose, project_dir / f"{Path(video).stem}_pose_est_v8.h5")
-    return Project(project_dir, enable_session_tracker=False)
+    return Project(project_dir, enable_session_tracker=False, new_label_format=1)
 
 
 def _labels_document(project: "Project", video: str) -> dict:
@@ -408,11 +408,11 @@ def test_merge_of_an_unusable_video_with_another_frame_count_in_each_project(
 
 
 def _unified_project(project_dir: Path, video: str, pose: PoseFile, created: str) -> "Project":
-    """Create a project with one stub video and a unified pose file written at ``created``."""
+    """Create a format 1 project with one stub video and a pose file written at ``created``."""
     project_dir.mkdir(parents=True, exist_ok=True)
     (project_dir / video).touch()
     write_pose_file(pose, project_dir / f"{Path(video).stem}_pose.h5", created=created)
-    return Project(project_dir, enable_session_tracker=False)
+    return Project(project_dir, enable_session_tracker=False, new_label_format=1)
 
 
 @pytest.fixture

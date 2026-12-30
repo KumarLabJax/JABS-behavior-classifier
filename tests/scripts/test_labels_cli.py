@@ -97,7 +97,9 @@ def format_2_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
 def format_1_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A format 1 project whose a.avi alice labeled, made once per module."""
     directory = _make_project_dir(tmp_path_factory.mktemp("format-1") / "project")
-    project = Project(directory, enable_session_tracker=False, editor=Editor("alice"))
+    project = Project(
+        directory, enable_session_tracker=False, new_label_format=1, editor=Editor("alice")
+    )
     _define_behaviors(project)
     pose = project.load_pose_est(project.video_manager.video_path("a.avi"))
     labels = VideoLabels("a.avi", FRAMES, editor=project.editor)

@@ -327,6 +327,23 @@ def test_update_labels_refuses_format2_labels_into_a_format1_target(tmp_path: Pa
     assert not list(target.glob("jabs/annotations/*.json"))
 
 
+def test_update_labels_makes_a_new_target_a_format_2_project(tmp_path: Path) -> None:
+    """A target that is not a project yet is created in format 2, so format 2 labels arrive."""
+    source = _make_project(tmp_path / "source")
+    _save_labels(source)
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "video1.avi").touch()
+    _write_swapped_pose(target / "video1_pose_est_v8.h5")
+
+    update_labels.update_project_labels_in_place(target, source, min_iou=0.5)
+
+    assert json.loads((target / "jabs" / "project.json").read_text())["label_format"] == 2
+    document = _store(target).load_labels("video1.avi")
+    assert document is not None
+    _assert_remapped_to_swapped_identities(document)
+
+
 def test_update_labels_imports_format1_labels_as_legacy(tmp_path: Path) -> None:
     """Labels from a format 1 source arrive in a format 2 target as legacy labels."""
     source = _make_project(tmp_path / "source", label_format=1)

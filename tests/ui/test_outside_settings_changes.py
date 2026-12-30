@@ -23,6 +23,7 @@ import pytest
 
 from jabs.behavior_search import LabelBehaviorSearchQuery, SearchHit
 from jabs.core.enums import ClassifierMode
+from jabs.io.labels import read_labels
 from jabs.project import Project
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
@@ -386,7 +387,11 @@ def test_a_behavior_with_an_unusable_window_size_can_be_shown(
 def test_labels_saved_under_a_renamed_behavior_stay_visible(
     project_dir: Path, open_window: Callable[[], MainWindow]
 ) -> None:
-    """The user is told at the first label edit, and the old name is listed with its labels."""
+    """The user is told at the first label edit, and the old name is listed with its labels.
+
+    The save merges with the rename: the labels saved before it moved to the new name, and
+    the label made after it, under the only name the window knew, keeps the old one.
+    """
     window = open_window()
     central = window._central_widget
     central.controls.set_identity_index(0)
@@ -409,8 +414,8 @@ def test_labels_saved_under_a_renamed_behavior_stay_visible(
     _save(window)
     reopened = Project(project_dir, enable_session_tracker=False)
     assert set(reopened.settings_manager.behavior_names) == {"Rear", "Walk", "Zed"}
-    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
-    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+    assert _bout_starts(project_dir, "Zed") == [10]
+    assert _bout_starts(project_dir, "Walk") == [40]
 
 
 def test_labels_are_not_saved_where_the_project_was_moved_from(
@@ -438,8 +443,7 @@ def test_labels_are_not_saved_where_the_project_was_moved_from(
     central._start_selection(True)
     central._selection_start, central._selection_end = 40, 50
     central._label_behavior()
-    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
-    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+    assert _bout_starts(project_dir) == [10, 40]
     MessageDialog.error.assert_called_once()
 
 
@@ -639,6 +643,12 @@ def test_exports_are_off_after_opening_again_without_a_usable_video(
     assert not window._menu_refs.export_overlay_video.isEnabled()
 
 
+def _bout_starts(project_dir: Path, behavior: str = "Walk") -> list[int]:
+    """Return the first frame of each bout of ``behavior`` saved for identity 0 of a.avi."""
+    document = read_labels(project_dir / "jabs/labels/a.jsonl")
+    return [bout.start for bout in document.bouts(behavior, 0)]
+
+
 def _question() -> str:
     """Return the text of the question that was asked last."""
     return MessageDialog.confirm.call_args.kwargs["message"]
@@ -652,8 +662,8 @@ def test_the_question_says_that_unsaved_labels_would_be_lost(
     central = window._central_widget
     central.controls.set_identity_index(0)
     store = window._project.annotation_store
-    save = store.save_document
-    monkeypatch.setattr(store, "save_document", MagicMock(side_effect=OSError("disk full")))
+    save = store.save_labels
+    monkeypatch.setattr(store, "save_labels", MagicMock(side_effect=OSError("disk full")))
 
     def label(start: int, end: int) -> None:
         central.controls.toggle_select_button()
@@ -662,7 +672,7 @@ def test_the_question_says_that_unsaved_labels_would_be_lost(
         central._label_behavior()
 
     label(10, 20)
-    monkeypatch.setattr(store, "save_document", save)
+    monkeypatch.setattr(store, "save_labels", save)
     _other_session(project_dir).save_behavior("Added", {})
     _save(window)
 
@@ -672,10 +682,9 @@ def test_the_question_says_that_unsaved_labels_would_be_lost(
     # the label file is written whole
     assert "replaces any label changes the other program made in that video" in _question()
     # nothing was written meanwhile, and the next label edit saves them all, as it says
-    assert not (project_dir / "jabs/annotations/a.json").exists()
+    assert not (project_dir / "jabs/labels/a.jsonl").exists()
     label(40, 50)
-    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
-    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+    assert _bout_starts(project_dir) == [10, 40]
 
 
 @pytest.mark.parametrize("companion", ["_bale_dialog", "continuum_dialog", None])

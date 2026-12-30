@@ -229,6 +229,35 @@ def test_new_project_opens_again_in_format_2(project_dir: Path) -> None:
     assert (project_dir / "jabs" / "annotations").is_file()
 
 
+def test_new_project_is_format_2_by_default(project_dir: Path) -> None:
+    """A fresh directory opened without new_label_format becomes a format 2 project."""
+    project = _open(project_dir)
+
+    assert project.label_format == 2
+    assert (project_dir / "jabs" / "annotations").is_file()
+    settings = json.loads((project_dir / "jabs" / "project.json").read_text(encoding="utf-8"))
+    assert settings["label_format"] == 2
+
+
+def test_new_label_format_1_creates_a_format_1_project(project_dir: Path) -> None:
+    """Asking for format 1 creates a project an earlier JABS version can open."""
+    project = _open(project_dir, new_label_format=1)
+
+    assert project.label_format == 1
+    assert (project_dir / "jabs" / "annotations").is_dir()
+    assert not (project_dir / "jabs" / "labels").exists()
+    assert _open(project_dir).label_format == 1
+
+
+@pytest.mark.parametrize("label_format", [0, 3, "2"])
+def test_new_label_format_must_be_1_or_2(project_dir: Path, label_format: object) -> None:
+    """Any other label format is refused before anything is written."""
+    with pytest.raises(ValueError, match="new_label_format"):
+        _open(project_dir, new_label_format=label_format)
+
+    assert not (project_dir / "jabs").exists()
+
+
 def test_new_label_format_ignored_with_format_1_labels(project_dir: Path) -> None:
     """A directory that already holds format 1 label files stays in format 1."""
     annotations = project_dir / "jabs" / "annotations"
@@ -246,7 +275,7 @@ def test_new_label_format_ignored_with_format_1_labels(project_dir: Path) -> Non
 
 def test_new_label_format_ignored_for_existing_project(project_dir: Path) -> None:
     """An existing format 1 project is not converted by passing new_label_format=2."""
-    _open(project_dir)
+    _open(project_dir, new_label_format=1)
 
     project = _open(project_dir, new_label_format=2)
 
@@ -869,7 +898,7 @@ def test_archive_behavior_runs_again_after_stopping(
 
 def test_format_1_session_refuses_to_save_after_migration(project_dir: Path) -> None:
     """A session that opened the project in format 1 does not save once it was migrated."""
-    project = _open(project_dir)
+    project = _open(project_dir, new_label_format=1)
     assert project.label_format == 1
     labels, pose = _labels(project)
     labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
@@ -893,7 +922,7 @@ def test_format_1_session_refuses_to_save_after_migration(project_dir: Path) -> 
 
 def test_format_1_session_refuses_to_save_once_labels_dir_exists(project_dir: Path) -> None:
     """A format 1 save is refused as soon as jabs/labels exists, mid-migration too."""
-    project = _open(project_dir)
+    project = _open(project_dir, new_label_format=1)
     labels, pose = _labels(project)
     (project_dir / "jabs" / "labels").mkdir()
 
@@ -909,7 +938,7 @@ def test_format_1_session_refuses_to_save_once_labels_dir_exists(project_dir: Pa
 
 def _format_1_project_with_labels(project_dir: Path) -> None:
     """Make a format 1 project whose a.avi alice labeled."""
-    project = _open(project_dir)
+    project = _open(project_dir, new_label_format=1)
     project.settings_manager.save_behavior(BEHAVIOR, {})
     labels, pose = _labels(project)
     labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)

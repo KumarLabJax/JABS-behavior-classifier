@@ -335,15 +335,16 @@ class Project:
         editor: Who label edits made through the project are attributed to. By default the
             current user, resolved as ``jabs.io.labels.resolve_editor_name`` describes. A
             project is always edited by a person: the GUI ignores ``JABS_AGENT``.
-        new_label_format: The label format for a project that has no ``project.json`` and
-            no format 1 labels yet. The GUI and ``jabs-init`` create projects in format 2.
+        new_label_format: The label format, 1 or 2, for a project that has no
+            ``project.json`` and no format 1 labels yet. Format 2 by default; pass 1 only
+            for a project that an earlier JABS version must open.
 
     A writable open first recovers a label migration that was interrupted (see
     :mod:`jabs.io.project.migration`), before anything else is written.
 
     Raises:
-        ValueError: If ``validate_project_dir`` is True and the directory has no
-            ``jabs`` directory, videos or pose files.
+        ValueError: If ``new_label_format`` is not 1 or 2, or ``validate_project_dir`` is
+            True and the directory has no ``jabs`` directory, videos or pose files.
         jabs.io.project.UnsupportedLabelFormatError: If the labels are in a format this
             release cannot read, or, on a read-only open, a migration that moved them into
             ``jabs/labels/`` was interrupted. Nothing is written.
@@ -377,8 +378,10 @@ class Project:
         *,
         read_only: bool = False,
         editor: Editor | None = None,
-        new_label_format: int = 1,
+        new_label_format: int = 2,
     ):
+        if new_label_format not in (1, 2):
+            raise ValueError(f"new_label_format must be 1 or 2, not {new_label_format!r}")
         self._read_only = read_only
         self._editor = editor if editor is not None else Editor(resolve_editor_name())
         self._training_label_filter: LabelFilter = TRAINING_FILTER

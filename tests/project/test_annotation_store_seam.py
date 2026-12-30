@@ -123,12 +123,13 @@ def _document(behavior: str = "Walk") -> AnnotationDocumentContent:
 
 @pytest.fixture
 def project(tmp_path: Path) -> Project:
-    """A project with no videos, enough to exercise the annotation seam."""
+    """A format 1 project with no videos, enough to exercise the annotation seam."""
     return Project(
         tmp_path,
         enable_video_check=False,
         enable_session_tracker=False,
         validate_project_dir=False,
+        new_label_format=1,
     )
 
 
