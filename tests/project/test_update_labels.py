@@ -12,6 +12,8 @@ import jabs.scripts.cli.update_labels as update_labels
 import jabs.scripts.cli.update_pose as update_pose
 from jabs.core.enums import PoseCapability
 from jabs.io.pose_estimation import conversion_cache
+from jabs.project.project_paths import ProjectPaths
+from jabs.project.settings_manager import SettingsManager
 from jabs.scripts.cli.cli import cli
 from jabs.scripts.cli.label_remap_matching import MatchMetric, MatchSettings
 
@@ -441,7 +443,7 @@ def test_apply_live_label_update_replaces_annotations_and_clears_predictions(tmp
     live_annotation = live_annotations_dir / "video1.json"
     live_annotation.write_text("live-annotation")
     live_project_file = project_dir / "jabs" / "project.json"
-    live_project_file.write_text("live-project")
+    live_project_file.write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
     pose_file = project_dir / "video1_pose_est_v8.h5"
     pose_file.write_text("pose-v8")
     (live_predictions_dir / "video1.h5").write_text("prediction")
@@ -453,7 +455,7 @@ def test_apply_live_label_update_replaces_annotations_and_clears_predictions(tmp
     staged_annotation = staged_annotations_dir / "video1.json"
     staged_annotation.write_text("staged-annotation")
     staged_project_file = stage_root / "jabs" / "project.json"
-    staged_project_file.write_text("staged-project")
+    staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
         project_paths=SimpleNamespace(
@@ -467,10 +469,15 @@ def test_apply_live_label_update_replaces_annotations_and_clears_predictions(tmp
         label_dest_project,
         ["video1.avi"],
         project_dir / ".backup" / "update_labels_test.zip",
+        {"behavior": {"Walk": {}}},
     )
 
     assert live_annotation.read_text() == "staged-annotation"
-    assert live_project_file.read_text() == "staged-project"
+    assert json.loads(live_project_file.read_text()) == {
+        "behavior": {"Walk": {}, "Rear": {}},
+        "staged": 1,
+        "window_sizes": [5],
+    }
     assert pose_file.read_text() == "pose-v8"
     assert not live_predictions_dir.exists()
     assert (live_cache_dir / "cache.bin").read_text() == "cache"
@@ -492,14 +499,14 @@ def test_apply_live_label_update_failure_prints_cleanup_instructions(
     live_annotations_dir.mkdir(parents=True)
     live_predictions_dir.mkdir(parents=True)
     (live_predictions_dir / "video1.h5").write_text("prediction")
-    (project_dir / "jabs" / "project.json").write_text("live-project")
+    (project_dir / "jabs" / "project.json").write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
 
     stage_root = tmp_path / "stage"
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
     (staged_annotations_dir / "video1.json").write_text("staged-annotation")
     staged_project_file = stage_root / "jabs" / "project.json"
-    staged_project_file.write_text("staged-project")
+    staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
         project_paths=SimpleNamespace(
@@ -519,6 +526,7 @@ def test_apply_live_label_update_failure_prints_cleanup_instructions(
             label_dest_project,
             ["video1.avi"],
             project_dir / ".backup" / "update_labels_test.zip",
+            {"behavior": {"Walk": {}}},
         )
 
     stderr = capsys.readouterr().err
@@ -533,14 +541,14 @@ def test_apply_live_label_update_no_op_when_predictions_dir_absent(tmp_path, mon
     project_dir = tmp_path / "project"
     (project_dir / "jabs" / "annotations").mkdir(parents=True)
     # Intentionally do not create jabs/predictions.
-    (project_dir / "jabs" / "project.json").write_text("live-project")
+    (project_dir / "jabs" / "project.json").write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
 
     stage_root = tmp_path / "stage"
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
     (staged_annotations_dir / "video1.json").write_text("staged-annotation")
     staged_project_file = stage_root / "jabs" / "project.json"
-    staged_project_file.write_text("staged-project")
+    staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
         project_paths=SimpleNamespace(
@@ -560,6 +568,7 @@ def test_apply_live_label_update_no_op_when_predictions_dir_absent(tmp_path, mon
         label_dest_project,
         ["video1.avi"],
         project_dir / ".backup" / "update_labels_test.zip",
+        {"behavior": {"Walk": {}}},
     )
 
 
@@ -571,7 +580,7 @@ def test_apply_live_label_update_raises_when_staged_annotation_missing(tmp_path)
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
     staged_project_file = stage_root / "jabs" / "project.json"
-    staged_project_file.write_text("staged-project")
+    staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
         project_paths=SimpleNamespace(
@@ -586,6 +595,7 @@ def test_apply_live_label_update_raises_when_staged_annotation_missing(tmp_path)
             label_dest_project,
             ["video1.avi"],
             project_dir / ".backup" / "update_labels_test.zip",
+            {"behavior": {"Walk": {}}},
         )
 
 
@@ -779,6 +789,62 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
     # The preflighted videos and the update-labels description phrase reach the remap.
     assert captured_remap["videos"] == ["video1.avi"]
     assert captured_remap["failure_description_phrase"] == "label update"
+
+
+def test_an_update_keeps_settings_saved_while_it_runs(tmp_path, monkeypatch):
+    """Settings the GUI saves during the update are kept beside the imported behaviors."""
+    target = _make_valid_project_dir(tmp_path / "target", behaviors={"Walk": {"window_size": 5}})
+    source = _make_valid_project_dir(
+        tmp_path / "source",
+        # an unusable value in the source is imported as it is, not refused part way
+        behaviors={"Groom": {"window_size": "big"}},
+        write_annotation=True,
+    )
+    for project_dir in (target, source):
+        shutil.copyfile(_V8_POSE, project_dir / "video1_pose_est_v8.h5")
+    monkeypatch.setattr(
+        update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
+    )
+    gui = SettingsManager(ProjectPaths(target))
+
+    def save_during_remap(_source, dest, *_args, videos, **_kwargs):
+        gui.save_behavior("Rear", {"window_size": 9})
+        for video in videos:
+            dest.annotation_store.document_path(video).write_text("{}")
+        return 0, 0
+
+    monkeypatch.setattr(update_labels, "_run_staged_label_remap", save_during_remap)
+
+    update_labels.update_project_labels_in_place(target, source, min_iou=0.5)
+    gui.save_project_file()
+
+    saved = json.loads((target / "jabs" / "project.json").read_text())
+    assert set(saved["behavior"]) == {"Walk", "Rear", "Groom"}
+
+
+def test_applying_labels_stops_if_a_behavior_was_removed(tmp_path):
+    """A behavior archived while the update ran is not given labels again."""
+    target = _make_valid_project_dir(tmp_path / "target", behaviors={"Rear": {}})
+    stage = _make_valid_project_dir(
+        tmp_path / "stage", behaviors={"Walk": {}, "Rear": {}}, write_annotation=True
+    )
+    staged = SimpleNamespace(
+        project_paths=SimpleNamespace(
+            annotations_dir=stage / "jabs" / "annotations",
+            project_file=stage / "jabs" / "project.json",
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="renamed or removed behaviors.*: Walk"):
+        update_labels._apply_live_label_update(
+            target,
+            staged,
+            ["video1.avi"],
+            target / ".backup" / "update_labels_test.zip",
+            {"behavior": {"Walk": {}, "Rear": {}}},
+        )
+
+    assert not list((target / "jabs" / "annotations").iterdir())
 
 
 def test_update_project_labels_in_place_rejects_identical_dirs(tmp_path):

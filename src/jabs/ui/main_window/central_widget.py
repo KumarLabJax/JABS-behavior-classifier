@@ -52,6 +52,7 @@ from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
 from ..main_control_widget import MainControlWidget
 from ..player_widget import PlayerWidget
+from ..save_or_report import report_save_error, save_or_report
 from ..search_bar_widget import SearchBarWidget
 from ..training_thread import TrainingThread
 from . import central_widget_mode
@@ -958,7 +959,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._update_label_button_color()
         self.set_train_button_enabled_state()
 
-        self._project.settings_manager.save_project_file({"selected_behavior": self.behavior})
+        try:
+            self._project.settings_manager.save_project_file({"selected_behavior": self.behavior})
+        except OSError as e:
+            # it only sets which behavior is selected when the project is opened again
+            logger.warning("Unable to save the selected behavior: %s", e)
+            self.status_message.emit("Unable to save which behavior is selected", 5000)
 
     def _update_label_button_color(self) -> None:
         """Tint the Label Behavior button to match the selected behavior.
@@ -1177,7 +1183,7 @@ class CentralWidget(QtWidgets.QWidget):
         update while it is switched off. Callers that change something else the frame
         does show, such as a timeline annotation, repaint it themselves.
         """
-        self._project.save_annotations(self._labels, self._pose_est)
+        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
         self._controls.disable_label_buttons()
         self._jabs_timeline.clear_selection()
         self._update_label_counts()
@@ -2488,7 +2494,12 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_window_sizes(self, window_sizes: list[int]) -> None:
         """save the window sizes to the project settings"""
-        self._project.settings_manager.save_project_file({"window_sizes": window_sizes})
+        settings_manager = self._project.settings_manager
+        if not save_or_report(
+            self, lambda: settings_manager.save_project_file({"window_sizes": window_sizes})
+        ):
+            # list the sizes the project still has
+            self._controls.set_window_sizes(settings_manager.project_settings["window_sizes"])
 
     def update_behavior_settings(self, key: str, val: Any) -> None:
         """propagates an updated setting to the project"""
@@ -2496,7 +2507,14 @@ class CentralWidget(QtWidgets.QWidget):
         if self.behavior == "":
             return
 
-        self._project.settings_manager.save_behavior(self.behavior, {key: val})
+        saved = save_or_report(
+            self,
+            lambda: self._project.settings_manager.save_behavior(self.behavior, {key: val}),
+        )
+        if not saved:
+            # show the value the project still has, without saving that one too
+            with QtCore.QSignalBlocker(self._controls):
+                self._update_controls_from_project_settings()
 
     def _on_use_balance_labels_changed(self) -> None:
         if self.behavior == "":
@@ -2520,11 +2538,22 @@ class CentralWidget(QtWidgets.QWidget):
         if self._project is None or self.behavior is None:
             return
 
-        behavior_metadata = self._project.settings_manager.get_behavior(self.behavior)
-        self._window_size = behavior_metadata["window_size"]
-        self._controls.set_window_size(behavior_metadata["window_size"])
-        self._controls.use_balance_labels = behavior_metadata["balance_labels"]
-        self._controls.use_symmetric = behavior_metadata["symmetric_behavior"]
+        settings_manager = self._project.settings_manager
+        # a stored value that JABS can't use, such as a null window size, reads as the default
+        settings = settings_manager.behavior_settings(self.behavior)
+        shown = {
+            "window_size": settings.window_size,
+            "balance_labels": settings.balance_labels,
+            "symmetric_behavior": settings.symmetric_behavior,
+        }
+        stored = settings_manager.get_behavior(self.behavior)
+        if any(stored.get(key) != value for key, value in shown.items()):
+            # training uses the stored values, so store the ones that are shown
+            save_or_report(self, lambda: settings_manager.save_behavior(self.behavior, shown))
+        self._window_size = settings.window_size
+        self._controls.set_window_size(settings.window_size)
+        self._controls.use_balance_labels = settings.balance_labels
+        self._controls.use_symmetric = settings.symmetric_behavior
 
     def _load_cached_classifier(self) -> None:
         self._ensure_classifier_for_mode()
@@ -3002,7 +3031,9 @@ class CentralWidget(QtWidgets.QWidget):
             self._labels.add_annotation(annotation)
             try:
                 self._project.save_annotations(self._labels, self._pose_est)
-            except Exception:
+            except Exception as e:
+                if isinstance(e, OSError):
+                    report_save_error(self, e)
                 if annotation.id is not None:
                     self._labels.timeline_annotations.remove_annotation_by_id(annotation.id)
                 else:
@@ -3121,7 +3152,9 @@ class CentralWidget(QtWidgets.QWidget):
         # make sure the changes are saved before updating session caches or UI
         try:
             self._project.save_annotations(self._labels, self._pose_est)
-        except Exception:
+        except Exception as e:
+            if isinstance(e, OSError):
+                report_save_error(self, e)
             if preserved_id is not None:
                 self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
             else:
@@ -3182,7 +3215,7 @@ class CentralWidget(QtWidgets.QWidget):
             )
 
         # make sure the changes are saved
-        self._project.save_annotations(self._labels, self._pose_est)
+        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
 
         # refresh timeline and video player to show updated annotation
         self._jabs_timeline.set_timeline_annotations(
@@ -3192,7 +3225,7 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_and_refresh_annotations(self) -> None:
         """Persist annotation changes and update UI widgets."""
-        self._project.save_annotations(self._labels, self._pose_est)
+        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
         self._jabs_timeline.set_timeline_annotations(
             self._labels.timeline_annotations if self._labels is not None else None
         )

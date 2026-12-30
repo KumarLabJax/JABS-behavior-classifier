@@ -77,7 +77,9 @@ class MainControlWidget(QtWidgets.QWidget):
         classifier_changed (Signal): Emitted when the classifier selection changes.
         behavior_changed (Signal): Emitted when the selected behavior changes.
         kfold_changed (Signal): Emitted when the k-fold value changes.
-        new_behavior_label (Signal): Emitted when a new behavior label is added.
+        new_behavior_label (Signal): Emitted with the name of a new behavior, before it is
+            added to the drop-down. A listener that can't save it calls
+            :meth:`discard_new_behavior`.
         window_size_changed (Signal): Emitted when the window size changes.
         new_window_sizes (Signal): Emitted when the list of window sizes changes.
         use_balance_labels_changed (Signal): Emitted when the balance labels option changes.
@@ -573,7 +575,7 @@ class MainControlWidget(QtWidgets.QWidget):
         # project (otherwise it gets unnecessarily called multiple times)
         self.behavior_selection.currentIndexChanged.disconnect()
 
-        self._set_window_sizes(project_settings["window_sizes"])
+        self.set_window_sizes(project_settings["window_sizes"])
         self._add_label_button.setEnabled(True)
 
         # select the behavior
@@ -617,6 +619,9 @@ class MainControlWidget(QtWidgets.QWidget):
         """set the current window size"""
         if self._window_size.findData(size) == -1:
             self._add_window_size(size)
+        if self._window_size.findData(size) == -1:
+            # the list could not be saved, but this size is the one in use
+            self.set_window_sizes(sorted([*self._window_sizes(), size]))
         self._window_size.setCurrentText(str(size))
 
     def initialize_classifier_choices(self) -> None:
@@ -662,7 +667,7 @@ class MainControlWidget(QtWidgets.QWidget):
             self.behavior_selection.currentIndexChanged.connect(self._behavior_changed)
         self._behavior_changed()
 
-    def _set_window_sizes(self, sizes: list[int]):
+    def set_window_sizes(self, sizes: list[int]):
         """set the list of available window sizes
 
         Args:
@@ -670,13 +675,21 @@ class MainControlWidget(QtWidgets.QWidget):
 
         Temporarily block signals to prevent currentIndexChanged from firing
         when clear() sets the index to -1. When loading project settings, JABS should set
-        the window size, which will emit the signal appropriately.
+        the window size, which will emit the signal appropriately. The selected size stays
+        selected if it is still listed.
         """
+        selected = self._window_size.currentData()
         self._window_size.blockSignals(True)
         self._window_size.clear()
         for w in sizes:
             self._window_size.addItem(str(w), userData=w)
+        if selected in sizes:
+            self._window_size.setCurrentIndex(self._window_size.findData(selected))
         self._window_size.blockSignals(False)
+
+    def _window_sizes(self) -> list[int]:
+        """Return the window sizes in the drop-down."""
+        return [self._window_size.itemData(i) for i in range(self._window_size.count())]
 
     def _new_label(self):
         """callback for the "new behavior" button
@@ -697,9 +710,15 @@ class MainControlWidget(QtWidgets.QWidget):
         if ok and text not in self._behaviors:
             self._behaviors.append(text)
             self._behaviors.sort()
-            self.new_behavior_label.emit(self._behaviors)
-            self.behavior_selection.addItem(text)
-            self.behavior_selection.setCurrentText(text)
+            self.new_behavior_label.emit([text])
+            if text in self._behaviors:
+                self.behavior_selection.addItem(text)
+                self.behavior_selection.setCurrentText(text)
+
+    def discard_new_behavior(self, behavior: str) -> None:
+        """Take back a behavior that a listener of new_behavior_label could not save."""
+        if behavior in self._behaviors:
+            self._behaviors.remove(behavior)
 
     def _get_first_label(self) -> None:
         """Show the new label dialog.
@@ -710,7 +729,8 @@ class MainControlWidget(QtWidgets.QWidget):
         label or to quit jabs (the Cancel button of the dialog has been renamed "Quit JABS").
 
         If the name is blank, or the quit is declined (the main window refuses to close),
-        the prompt is shown again, so this only returns once a behavior has been entered.
+        the prompt is shown again, so this only returns once a behavior has been entered. It
+        is also shown again if the behavior could not be saved.
 
         Doesn't emit behavior_changed; the caller does, once its setup is done.
         """
@@ -733,7 +753,11 @@ class MainControlWidget(QtWidgets.QWidget):
                 elif uses_multiclass_prediction_name(text):
                     dialog.setLabelText(f"{_multiclass_name_not_allowed(text)} {prompt}")
                 else:
-                    break
+                    self._behaviors = [text]
+                    self.new_behavior_label.emit([text])
+                    if self._behaviors:
+                        break
+                    dialog.setLabelText(f"The behavior could not be saved. {prompt}")
                 continue
             # Close the window holding this widget (the main window) first, so its
             # closeEvent runs -- stopping background threads and shutting down the
@@ -748,10 +772,8 @@ class MainControlWidget(QtWidgets.QWidget):
             logger.debug("Quit declined at the first-behavior prompt; asking again")
             dialog.setLabelText(prompt)
 
-        self._behaviors = [text]
         self.behavior_selection.addItem(text)
         self.behavior_selection.setCurrentText(text)
-        self.new_behavior_label.emit(self._behaviors)
 
     def _new_window_size(self):
         """callback for the "new window size" button
@@ -766,6 +788,9 @@ class MainControlWidget(QtWidgets.QWidget):
             # if this window size is not already in the drop-down, add it.
             if self._window_size.findData(val) == -1:
                 self._add_window_size(val)
+                if self._window_size.findData(val) == -1:
+                    # it could not be saved, which the user was told
+                    return
 
             # select new window size
             self.set_window_size(val)
@@ -782,23 +807,12 @@ class MainControlWidget(QtWidgets.QWidget):
         if new_size is None:
             return
 
-        # we clear and reset the contents of the combo box so that we
-        # can re sort it with the new size
+        # reset the contents of the combo box so that they are sorted with the new size
+        sizes = sorted([*self._window_sizes(), new_size])
+        self.set_window_sizes(sizes)
 
-        # grab the old sizes, grabbing the data (int) instead of the
-        # text
-        sizes = [self._window_size.itemData(i) for i in range(self._window_size.count())]
-
-        # add our new value and sort
-        sizes.append(new_size)
-        sizes.sort()
-
-        # clear and add in the new list of sizes
-        self._window_size.clear()
-        for s in sizes:
-            self._window_size.addItem(str(s), userData=s)
-
-        # send a signal that we have an updated list of window sizes
+        # Send a signal that we have an updated list of window sizes. A listener that can't
+        # save it sets the previous list again.
         self.new_window_sizes.emit(sizes)
 
     def set_classifier_mode(self, mode: ClassifierMode, emit: bool = True) -> None:

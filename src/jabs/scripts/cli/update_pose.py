@@ -55,12 +55,13 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from multiprocessing import Pool
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import click
 import numpy as np
 
 from jabs.core.enums import PoseCapability
+from jabs.core.types import ProjectSettings
 from jabs.core.utils import copy_file_atomic, find_video_files
 from jabs.io.annotations import annotation_filename
 from jabs.io.internal.pose_file import PoseFileError
@@ -76,6 +77,7 @@ from jabs.io.pose_estimation import (
 )
 from jabs.io.pose_estimation.conversion_cache import converted_path
 from jabs.io.pose_estimation.pose import Pose
+from jabs.io.project import load_project_settings, read_project_file, save_project_file
 from jabs.project import Project
 from jabs.project.parallel_workers import PoseConversionJobSpec, convert_pose
 from jabs.project.timeline_annotations import (
@@ -1330,6 +1332,28 @@ def _print_manual_restore(project_dir: Path, backup_path: Path, cleanup_paths: l
     )
 
 
+def _require_behaviors_kept(project_dir: Path, base_settings: dict[str, Any]) -> None:
+    """Refuse to apply an update if a behavior was renamed or removed while it ran.
+
+    The staged annotations use the names the project had when it was staged, so their labels
+    would belong to no behavior.
+
+    Args:
+        project_dir: Live project directory.
+        base_settings: Content of ``project.json`` when it was staged.
+
+    Raises:
+        RuntimeError: If the live project no longer has one of the staged behaviors.
+    """
+    live = load_project_settings(project_dir / "jabs" / "project.json").behaviors
+    missing = sorted(set(ProjectSettings.from_dict(base_settings).behaviors) - set(live))
+    if missing:
+        raise RuntimeError(
+            "The project was not changed, because another program renamed or removed "
+            f"behaviors while the update ran: {', '.join(missing)}. Run the update again."
+        )
+
+
 def _apply_live_update(
     project_dir: Path,
     label_dest_project: Project,
@@ -1337,8 +1361,24 @@ def _apply_live_update(
     replacement_pose_files: dict[str, Path],
     live_annotation_videos: set[str],
     backup_path: Path,
+    base_settings: dict[str, Any],
 ) -> None:
-    """Apply staged pose-update output back to the live project."""
+    """Apply staged pose-update output back to the live project.
+
+    Args:
+        project_dir: Live project directory.
+        label_dest_project: Staged project that holds the output.
+        videos: Videos to update.
+        replacement_pose_files: Replacement pose file of each video.
+        live_annotation_videos: Videos that have annotations in the live project.
+        backup_path: Backup archive of the live project.
+        base_settings: Content of ``project.json`` when it was staged. Changes another
+            program has saved to the live file since then are kept.
+
+    Raises:
+        RuntimeError: If annotations are missing from the output, or if a behavior was
+            renamed or removed since the project was staged. Nothing is changed.
+    """
     live_annotations_dir = project_dir / "jabs" / "annotations"
     staged_annotations_dir = label_dest_project.project_paths.annotations_dir
 
@@ -1351,6 +1391,7 @@ def _apply_live_update(
         raise RuntimeError(
             "staged pose update did not produce annotations for: " + ", ".join(missing_annotations)
         )
+    _require_behaviors_kept(project_dir, base_settings)
 
     cleanup_paths = _restore_cleanup_paths(
         project_dir,
@@ -1368,8 +1409,10 @@ def _apply_live_update(
                     live_annotations_dir / Path(video).with_suffix(".json"),
                 )
 
-        copy_file_atomic(
-            label_dest_project.project_paths.project_file, project_dir / "jabs" / "project.json"
+        save_project_file(
+            project_dir / "jabs" / "project.json",
+            read_project_file(label_dest_project.project_paths.project_file),
+            base=base_settings,
         )
 
         for video in videos:
@@ -1651,6 +1694,7 @@ def update_project_pose_in_place(
 
         _seed_stage_project(source_stage, project_dir, copy_annotations=True)
         _seed_stage_project(dest_stage, project_dir, copy_annotations=False)
+        base_settings = read_project_file(dest_stage / "jabs" / "project.json")
 
         label_source_project = Project(
             source_stage,
@@ -1692,6 +1736,7 @@ def update_project_pose_in_place(
             replacement_pose_files,
             live_annotation_videos,
             backup_path,
+            base_settings,
         )
 
     feature_regen_status = _regenerate_features_after_update(

@@ -1,21 +1,37 @@
+"""Read and change a JABS project's settings, stored in ``jabs/project.json``."""
+
 import copy
+import functools
 import json
 import logging
+import threading
 import typing
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, Concatenate, ParamSpec, TypeVar
 
-import jabs.feature_extraction as feature_extraction
 from jabs.core.constants import (
-    CLASSIFIER_MODE_KEY,
-    CV_GROUPING_KEY,
-    CV_GROUPING_REGEX_KEY,
-    EVALUATE_POSTPROCESSING_IN_CV_KEY,
-    POSTPROCESSING_KEY,
+    BEHAVIORS_KEY,
+    DEFAULT_BEHAVIOR_SETTINGS_KEY,
+    DEFAULT_WINDOW_SIZE,
+    EXCLUDE_FROM_TRAINING_KEY,
+    PROJECT_METADATA_KEY,
+    PROJECT_SETTINGS_KEY,
+    PROJECT_VERSION_KEY,
+    SELECTED_BEHAVIOR_KEY,
+    VIDEO_FILES_KEY,
+    VIDEO_METADATA_KEY,
+    WINDOW_SIZES_KEY,
 )
-from jabs.core.enums.classifier_mode import DEFAULT_CLASSIFIER_MODE, ClassifierMode
-from jabs.core.enums.cv_grouping import (
-    DEFAULT_CV_GROUPING_STRATEGY,
-    CrossValidationGroupingStrategy,
+from jabs.core.enums.classifier_mode import ClassifierMode
+from jabs.core.enums.cv_grouping import CrossValidationGroupingStrategy
+from jabs.core.types import (
+    BehaviorSettings,
+    ProjectSettings,
+    ProjectSettingsError,
+    ProjectVideo,
+    new_settings_problems,
 )
+from jabs.io.project import read_project_file, save_project_file
 from jabs.version import version_str
 
 if typing.TYPE_CHECKING:
@@ -23,12 +39,57 @@ if typing.TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Per-video metadata key marking a video as held out of classifier training.
-EXCLUDE_FROM_TRAINING_KEY = "exclude_from_training"
+# each session saves its own value of these, so another program changing one is not news
+_PER_SESSION_KEYS = frozenset({SELECTED_BEHAVIOR_KEY, PROJECT_VERSION_KEY})
+
+
+def _with_default_keys(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a file's content with the keys JABS expects to exist."""
+    return {BEHAVIORS_KEY: {}, WINDOW_SIZES_KEY: [DEFAULT_WINDOW_SIZE], **content}
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+def _one_at_a_time(
+    method: Callable[Concatenate["SettingsManager", _P], _R],
+) -> Callable[Concatenate["SettingsManager", _P], _R]:
+    """Let one thread at a time change a manager's settings.
+
+    A change is made on a copy of the settings, which would undo a change that another
+    thread saved after the copy was made.
+    """
+
+    @functools.wraps(method)
+    def locked(self: "SettingsManager", *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return locked
 
 
 class SettingsManager:
-    """Class to manage project properties/settings."""
+    """Class to manage project properties/settings.
+
+    The settings are held in memory as the dict stored in ``project.json``, and the dict
+    methods here read and change it. :attr:`settings` and :meth:`behavior_settings` give
+    typed views (see :mod:`jabs.core.types.project_settings`).
+
+    Saving writes only this session's changes: other programs can save the file while
+    the project is open, and :func:`jabs.io.project.save_project_file` merges their
+    changes with this session's. A save that would store a value JABS cannot use raises
+    :class:`~jabs.core.types.ProjectSettingsError` and writes nothing; values that were
+    already in the file are only logged when it is read. A save that raises any error
+    leaves the settings in memory as they were.
+
+    The session keeps using its own settings, so that they don't change while it is in
+    the middle of something. Open the project again to use another program's changes.
+
+    Attributes:
+        on_outside_change: Called when a save finds that the file has changes from another
+            program, in the thread that saved.
+    """
 
     def __init__(self, project_paths: "ProjectPaths"):
         """Initialize the ProjectProperties.
@@ -37,43 +98,155 @@ class SettingsManager:
             project_paths: ProjectPaths object to manage file paths.
         """
         self._paths = project_paths
-        self._project_info = self._load_project_file()
+        self._lock = threading.RLock()
+        # the settings as last read or saved, without other programs' changes, which
+        # save_project_file merges this session's changes against
+        self._base: dict[str, Any] = {}
+        self._project_info: dict[str, Any] = {}
+        # what the file held when this session last looked: its behaviors, and its
+        # modification time and size, which tell whether it has changed since
+        self._listed_behaviors: frozenset[str] = frozenset()
+        self._file_state: tuple[int, int] | None = None
+        self.on_outside_change: Callable[[], None] | None = None
 
-    def _load_project_file(self) -> dict:
-        """Load project properties from the project file.
+        self._file_state = self._read_file_state()
+        content = read_project_file(self._paths.project_file)
+        for problem in sorted(ProjectSettings.from_dict(content).problems):
+            logger.warning("%s: %s", self._paths.project_file, problem)
+        self._use(content)
+        self._found(content)
 
-        Returns:
-            Dictionary of project properties.
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to pickle, for a project that is sent to a worker process.
+
+        The lock can't be pickled, and the listener belongs to this process.
+        """
+        return {**self.__dict__, "_lock": None, "on_outside_change": None}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickled manager, with a lock of its own."""
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
+    def _use(self, content: Mapping[str, Any]) -> None:
+        """Make ``content`` this session's settings, as last read or saved."""
+        self._base = copy.deepcopy(dict(content))
+        # one assignment, because other threads read the settings
+        self._project_info = _with_default_keys(content)
+
+    def _refuse_new_problems(self, content: Mapping[str, Any], on_disk: Mapping[str, Any]) -> None:
+        """Refuse to save a value JABS cannot use, unless the file already holds it.
+
+        Args:
+            content: The content about to be written.
+            on_disk: The content of the file now.
+
+        Raises:
+            ProjectSettingsError: If ``content`` adds such a value.
+        """
+        if problems := new_settings_problems(content, self._base, on_disk):
+            raise ProjectSettingsError(problems)
+
+    def _read_file_state(self) -> tuple[int, int] | None:
+        """Return the file's modification time and size, or None if there is no file."""
+        try:
+            status = self._paths.project_file.stat()
+        except OSError:
+            return None
+        return status.st_mtime_ns, status.st_size
+
+    def _found(self, on_disk: Mapping[str, Any]) -> None:
+        """Remember what the file holds, and report another program's changes in it.
+
+        Args:
+            on_disk: The file's content.
+        """
+        listed = on_disk.get(BEHAVIORS_KEY)
+        self._listed_behaviors = frozenset(listed if isinstance(listed, Mapping) else ())
+        own = self._project_info
+        on_disk = _with_default_keys(on_disk)
+        if self.on_outside_change is not None and any(
+            on_disk.get(key) != own.get(key) for key in {*on_disk, *own} - _PER_SESSION_KEYS
+        ):
+            self.on_outside_change()
+
+    @_one_at_a_time
+    def keep_labeled_behaviors(self, labeled: Iterable[str]) -> None:
+        """List a behavior again if another program renamed or removed it.
+
+        Call this after saving labels. They are saved under the names this session has, and
+        would otherwise belong to no behavior.
+
+        Args:
+            labeled: Names that labels were saved for. Any that aren't one of this
+                session's behaviors are ignored.
         """
         try:
-            with self._paths.project_file.open(mode="r", newline="\n") as f:
-                settings = json.load(f)
-        except FileNotFoundError:
-            settings = {}
+            state = self._read_file_state()
+            if state is None:
+                return
+            if state != self._file_state:
+                on_disk = read_project_file(self._paths.project_file)
+                self._file_state = state
+                # a damaged file can hold something else, which the next save replaces
+                self._found(on_disk if isinstance(on_disk, dict) else {})
+            behaviors = self._project_info[BEHAVIORS_KEY]
+            missing = {name for name in labeled if name in behaviors} - self._listed_behaviors
+            if missing:
+                logger.warning(
+                    "Listing %s again, which another program renamed or removed, because "
+                    "labels were saved for it",
+                    ", ".join(sorted(missing)),
+                )
+                kept = {k: v for k, v in self._base[BEHAVIORS_KEY].items() if k not in missing}
+                # without them in the base, they count as behaviors this session adds
+                self._save(dict(self._project_info), base={**self._base, BEHAVIORS_KEY: kept})
+        except (OSError, ValueError) as e:
+            # the labels are saved, and the next save of the settings reports the problem
+            logger.warning("Unable to check %s: %s", self._paths.project_file, e)
 
-        # Ensure default keys exist
-        settings.setdefault("behavior", {})
-        settings.setdefault("window_sizes", [feature_extraction.DEFAULT_WINDOW_SIZE])
+    def _save(self, content: dict[str, Any], base: Mapping[str, Any] | None = None) -> None:
+        """Save the project's settings, and use them once they are saved.
 
-        return settings
+        Args:
+            content: All of the settings: a changed copy of the current ones, never the
+                current ones themselves, so that a failed save changes nothing.
+            base: Settings that the changes were made to, if not the ones last read or
+                saved.
 
+        Raises:
+            ProjectSettingsError: If the save would store a value JABS cannot use.
+            OSError: If the file cannot be read or written.
+        """
+        content[PROJECT_VERSION_KEY] = version_str()
+        # plain JSON values, so that they can be compared with the file's
+        content = json.loads(json.dumps(content))
+        written = save_project_file(
+            self._paths.project_file,
+            content,
+            base=self._base if base is None else base,
+            check=self._refuse_new_problems,
+        )
+        self._file_state = self._read_file_state()
+        self._use(content)
+        self._found(written)
+
+    @_one_at_a_time
     def save_project_file(self, data: dict | None = None):
         """Save project properties & settings to the project file.
 
+        Changes another program saved to the file since this session last read or wrote
+        it are kept; see :func:`jabs.io.project.save_project_file`.
+
         Args:
-            data: Dictionary with state information to save.
+            data: Top-level keys to set before saving. Each replaces the stored value
+                whole.
+
+        Raises:
+            ProjectSettingsError: If the save would store a value JABS cannot use, on its
+                own or together with another program's changes. Nothing is written.
         """
-        # Merge data with current metadata
-        if data is not None:
-            self._project_info.update(data)
-
-        self._project_info["version"] = version_str()
-
-        # atomically save combined info to file
-        tmp = self._paths.project_file.with_suffix(".json.tmp")
-        with tmp.open("w") as f:
-            json.dump(self._project_info, f, indent=2, sort_keys=True)
-        tmp.replace(self._paths.project_file)
+        self._save({**self._project_info, **(data or {})})
 
     @property
     def project_settings(self) -> dict:
@@ -85,13 +258,55 @@ class SettingsManager:
         return dict(self._project_info)
 
     @property
+    def settings(self) -> ProjectSettings:
+        """Typed snapshot of the current settings, including changes not saved yet."""
+        return ProjectSettings.from_dict(self._project_info)
+
+    def behavior_settings(self, behavior: str) -> BehaviorSettings:
+        """Get a behavior's settings, resolved over the project defaults.
+
+        Unlike :meth:`get_behavior`, every value is filled in: a key the behavior does
+        not store comes from the project defaults, then from the value feature extraction
+        uses when it is missing.
+
+        Args:
+            behavior: Behavior name.
+
+        Returns:
+            The resolved settings.
+
+        Raises:
+            KeyError: If the project has no behavior with that name.
+        """
+        behaviors = self._project_info.get(BEHAVIORS_KEY, {})
+        if behavior not in behaviors:
+            raise KeyError(f"Behavior '{behavior}' not found in project.")
+        return BehaviorSettings.from_dict(
+            behaviors[behavior], defaults=self._project_info.get(DEFAULT_BEHAVIOR_SETTINGS_KEY)
+        )
+
+    def default_behavior_settings(self) -> BehaviorSettings:
+        """Get the project's default behavior settings, resolved.
+
+        Returns:
+            The settings a new behavior starts with.
+        """
+        return BehaviorSettings.from_dict(self._project_info.get(DEFAULT_BEHAVIOR_SETTINGS_KEY))
+
+    def _project_section(self) -> ProjectSettings:
+        """Read only the ``settings`` section, which is quicker than reading every video."""
+        return ProjectSettings.from_dict(
+            {PROJECT_SETTINGS_KEY: self._project_info.get(PROJECT_SETTINGS_KEY, {})}
+        )
+
+    @property
     def behavior_names(self) -> list[str]:
         """Get a list of all behaviors defined in the project settings.
 
         Returns:
             List of behavior names.
         """
-        return list(self._project_info.get("behavior", {}).keys())
+        return list(self._project_info.get(BEHAVIORS_KEY, {}).keys())
 
     @property
     def project_metadata(self) -> dict:
@@ -100,7 +315,7 @@ class SettingsManager:
         Returns:
             Dictionary of project-level metadata, or empty dict if none exists.
         """
-        return self._project_info.get("metadata", {})
+        return self._project_info.get(PROJECT_METADATA_KEY, {})
 
     @property
     def classifier_mode(self) -> ClassifierMode:
@@ -109,14 +324,7 @@ class SettingsManager:
         Returns:
             ClassifierMode: The configured classifier mode, defaulting to BINARY.
         """
-        mode_str = self._project_info.get("settings", {}).get(
-            CLASSIFIER_MODE_KEY, DEFAULT_CLASSIFIER_MODE.value
-        )
-        try:
-            return ClassifierMode(mode_str)
-        except ValueError:
-            logger.warning("Invalid classifier mode %r in project file, using default", mode_str)
-            return DEFAULT_CLASSIFIER_MODE
+        return self._project_section().classifier_mode
 
     @property
     def cv_grouping_strategy(self) -> CrossValidationGroupingStrategy:
@@ -125,16 +333,7 @@ class SettingsManager:
         Returns:
             CrossValidationGroupingStrategy: The CV grouping strategy.
         """
-        grouping_str = self._project_info.get("settings", {}).get(
-            CV_GROUPING_KEY, DEFAULT_CV_GROUPING_STRATEGY.value
-        )
-        try:
-            return CrossValidationGroupingStrategy(grouping_str)
-        except ValueError:
-            logger.warning(
-                "Invalid CV grouping strategy %r in project file, using default", grouping_str
-            )
-            return DEFAULT_CV_GROUPING_STRATEGY
+        return self._project_section().cv_grouping_strategy
 
     @property
     def cv_grouping_regex(self) -> str:
@@ -146,7 +345,7 @@ class SettingsManager:
         Returns:
             The configured regular expression, or an empty string if none is set.
         """
-        return self._project_info.get("settings", {}).get(CV_GROUPING_REGEX_KEY, "")
+        return self._project_section().cv_grouping_regex
 
     def video_metadata(self, video: str) -> dict:
         """Get metadata for a specific video.
@@ -157,7 +356,9 @@ class SettingsManager:
         Returns:
             Dictionary of metadata for the specified video, or empty dict if none exists.
         """
-        return self._project_info.get("video_files", {}).get(video, {}).get("metadata", {})
+        return (
+            self._project_info.get(VIDEO_FILES_KEY, {}).get(video, {}).get(VIDEO_METADATA_KEY, {})
+        )
 
     def is_video_excluded(self, video: str) -> bool:
         """Return whether a video is excluded from classifier training.
@@ -168,8 +369,10 @@ class SettingsManager:
         Returns:
             True if the video has been marked to be held out of training.
         """
-        return bool(self.video_metadata(video).get(EXCLUDE_FROM_TRAINING_KEY, False))
+        entry = self._project_info.get(VIDEO_FILES_KEY, {}).get(video, {})
+        return ProjectVideo.from_dict(entry).excluded_from_training
 
+    @_one_at_a_time
     def set_video_excluded(self, video: str, excluded: bool) -> None:
         """Mark a video as excluded from (or included in) classifier training.
 
@@ -181,12 +384,14 @@ class SettingsManager:
             video: Name of the video file.
             excluded: True to exclude the video from training, False to include it.
         """
-        video_files = self._project_info.setdefault("video_files", {})
+        content = copy.deepcopy(self._project_info)
+        video_files = content.setdefault(VIDEO_FILES_KEY, {})
         video_entry = video_files.setdefault(video, {})
-        metadata = video_entry.setdefault("metadata", {})
+        metadata = video_entry.setdefault(VIDEO_METADATA_KEY, {})
         metadata[EXCLUDE_FROM_TRAINING_KEY] = excluded
-        self.save_project_file()
+        self._save(content)
 
+    @_one_at_a_time
     def remove_video_from_project_file(self, video_name: str, sync=True) -> None:
         """Remove a video entry from the project if it exists.
 
@@ -197,12 +402,15 @@ class SettingsManager:
             video_name: Name of the video file to remove.
             sync: If True, save the project file after removal to sync the on-disk copy. Defaults to True.
         """
-        video_files = self._project_info.get("video_files", {})
-        video_files.pop(video_name, None)
+        content = copy.deepcopy(self._project_info)
+        content.get(VIDEO_FILES_KEY, {}).pop(video_name, None)
 
         if sync:
-            self.save_project_file()
+            self._save(content)
+        else:
+            self._project_info = content
 
+    @_one_at_a_time
     def set_project_metadata(self, metadata: dict, replace: bool = False) -> None:
         """Set or merge project and per-video metadata.
 
@@ -228,20 +436,21 @@ class SettingsManager:
         Note:
             See src/jabs/schema/metadata.py for metadata schema.
         """
-        video_files = self._project_info.get("video_files", {})
+        content = copy.deepcopy(self._project_info)
+        video_files = content.get(VIDEO_FILES_KEY, {})
 
         if replace:
             # Remove all existing metadata
-            self._project_info.pop("metadata", None)
+            content.pop(PROJECT_METADATA_KEY, None)
             for video_entry in video_files.values():
-                video_entry.pop("metadata", None)
+                video_entry.pop(VIDEO_METADATA_KEY, None)
 
         # Merge or replace project-level metadata
         if "project" in metadata:
-            existing_project_meta = self._project_info.get("metadata", {}) if not replace else {}
+            existing_project_meta = content.get(PROJECT_METADATA_KEY, {}) if not replace else {}
             merged_project_meta = dict(existing_project_meta)
             merged_project_meta.update(metadata["project"])
-            self._project_info["metadata"] = merged_project_meta
+            content[PROJECT_METADATA_KEY] = merged_project_meta
 
         # Merge or replace per-video metadata
         for video_name, video_metadata in metadata.get("videos", {}).items():
@@ -249,14 +458,15 @@ class SettingsManager:
                 raise KeyError(f"Video '{video_name}' not found in project.")
 
             video_entry = video_files[video_name]
-            existing_video_meta = video_entry.get("metadata", {}) if not replace else {}
+            existing_video_meta = video_entry.get(VIDEO_METADATA_KEY, {}) if not replace else {}
             merged_video_meta = dict(existing_video_meta)
             merged_video_meta.update(video_metadata)
-            video_entry["metadata"] = merged_video_meta
+            video_entry[VIDEO_METADATA_KEY] = merged_video_meta
 
-        self.save_project_file()
+        self._save(content)
 
-    def save_behavior(self, behavior: str, data: dict):
+    @_one_at_a_time
+    def save_behavior(self, behavior: str, data: dict) -> None:
         """Save a behavior to project file.
 
         ``data`` is merged into the behavior's existing settings. A behavior
@@ -269,16 +479,17 @@ class SettingsManager:
         Args:
             behavior: Behavior name.
             data: Dictionary of behavior settings.
-        """
-        all_behavior_data = self._project_info.get("behavior", {})
-        if behavior in all_behavior_data:
-            merged_data = all_behavior_data[behavior]
-        else:
-            merged_data = copy.deepcopy(self._project_info.get("defaults", {}))
-        merged_data.update(data)
 
-        all_behavior_data[behavior] = merged_data
-        self.save_project_file({"behavior": all_behavior_data})
+        Raises:
+            ProjectSettingsError: If ``data`` holds a value JABS cannot use. Nothing is
+                saved and the behavior's settings are left as they were.
+        """
+        content = copy.deepcopy(self._project_info)
+        behaviors = content.setdefault(BEHAVIORS_KEY, {})
+        if behavior not in behaviors:
+            behaviors[behavior] = copy.deepcopy(content.get(DEFAULT_BEHAVIOR_SETTINGS_KEY, {}))
+        behaviors[behavior].update(data)
+        self._save(content)
 
     def get_behavior(self, behavior: str) -> dict:
         """Get metadata specific to a requested behavior.
@@ -289,7 +500,7 @@ class SettingsManager:
         Returns:
             Dictionary of behavior metadata.
         """
-        return self._project_info.get("behavior", {}).get(behavior, {})
+        return self._project_info.get(BEHAVIORS_KEY, {}).get(behavior, {})
 
     def postprocessing_config(self, behavior: str) -> list[dict]:
         """Get the prediction postprocessing stage configuration for a behavior.
@@ -302,7 +513,11 @@ class SettingsManager:
             :class:`~jabs.behavior.postprocessing.PostprocessingPipeline`. Empty
             when the behavior has no postprocessing configured.
         """
-        return self.get_behavior(behavior).get(POSTPROCESSING_KEY, [])
+        settings = BehaviorSettings.from_dict(
+            self.get_behavior(behavior),
+            defaults=self._project_info.get(DEFAULT_BEHAVIOR_SETTINGS_KEY),
+        )
+        return [dict(stage) for stage in settings.postprocessing]
 
     def evaluate_postprocessing_in_cv(self, behavior: str) -> bool:
         """Return whether cross-validation should also report postprocessed metrics.
@@ -314,22 +529,28 @@ class SettingsManager:
             True if the behavior is configured to evaluate its postprocessing
             pipeline during cross-validation. Defaults to False.
         """
-        return bool(self.get_behavior(behavior).get(EVALUATE_POSTPROCESSING_IN_CV_KEY, False))
+        return BehaviorSettings.from_dict(
+            self.get_behavior(behavior),
+            defaults=self._project_info.get(DEFAULT_BEHAVIOR_SETTINGS_KEY),
+        ).evaluate_postprocessing_in_cv
 
+    @_one_at_a_time
     def remove_behavior(self, behavior: str) -> None:
         """remove behavior from project settings"""
-        try:
-            del self._project_info["behavior"][behavior]
-            self.save_project_file()
-        except KeyError:
-            pass
+        content = copy.deepcopy(self._project_info)
+        behaviors = content.get(BEHAVIORS_KEY, {})
+        if behavior in behaviors:
+            del behaviors[behavior]
+            self._save(content)
 
+    @_one_at_a_time
     def update_version(self):
         """Update the version number in the metadata if it differs from the current version."""
-        current_version = self._project_info.get("version")
+        current_version = self._project_info.get(PROJECT_VERSION_KEY)
         if current_version != version_str():
-            self.save_project_file({"version": version_str()})
+            self.save_project_file({PROJECT_VERSION_KEY: version_str()})
 
+    @_one_at_a_time
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior in the project settings.
 
@@ -341,16 +562,17 @@ class SettingsManager:
             KeyError: If the old behavior name does not exist or
                 the new behavior name already exists.
         """
-        if old_name not in self._project_info.get("behavior", {}):
+        if old_name not in self._project_info.get(BEHAVIORS_KEY, {}):
             raise KeyError(f"Behavior '{old_name}' not found in project.")
 
-        if new_name in self._project_info.get("behavior", {}):
+        if new_name in self._project_info.get(BEHAVIORS_KEY, {}):
             raise KeyError(f"Behavior '{new_name}' already exists in project.")
 
-        self._project_info["behavior"][new_name] = self._project_info["behavior"].pop(old_name)
+        content = copy.deepcopy(self._project_info)
+        content[BEHAVIORS_KEY][new_name] = content[BEHAVIORS_KEY].pop(old_name)
 
         # if the old behavior was the selected behavior, update to new name
-        if self._project_info.get("selected_behavior") == old_name:
-            self._project_info["selected_behavior"] = new_name
+        if content.get(SELECTED_BEHAVIOR_KEY) == old_name:
+            content[SELECTED_BEHAVIOR_KEY] = new_name
 
-        self.save_project_file()
+        self._save(content)

@@ -1,5 +1,6 @@
 import logging
 import traceback
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,7 @@ from ..dialogs.progress_dialog import create_progress_dialog
 from ..feature_cache_scan_thread import FeatureCacheScanThread
 from ..player_widget import PlayerWidget
 from ..project_loader_thread import ProjectLoaderThread
+from ..save_or_report import save_or_report
 from .central_widget import CentralWidget
 from .constants import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RECENT_PROJECTS_MAX
 from .menu_builder import MenuBuilder
@@ -75,6 +77,9 @@ class MainWindow(QtWidgets.QMainWindow):
         *args: Additional positional arguments for QMainWindow.
         **kwargs: Additional keyword arguments for QMainWindow.
     """
+
+    # emitted with a project when a save finds that another program changed its settings
+    _outside_settings_changed = QtCore.Signal(object)
 
     def __init__(
         self,
@@ -135,6 +140,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # Connect central widget signals to behavior events
         self._central_widget.controls.behavior_changed.connect(self.behavior_changed_event)
         self._central_widget.controls.new_behavior_label.connect(self.behavior_label_add_event)
+        # queued, because the save can be part of an update of the window, or in another thread
+        self._outside_settings_changed.connect(
+            self._report_outside_settings_change, Qt.ConnectionType.QueuedConnection
+        )
 
         # Setup dock widgets
         self._setup_dock_widgets()
@@ -335,11 +344,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def behavior_label_add_event(self, behaviors: list[str]) -> None:
         """handle project updates required when user adds new behavior labels"""
+        settings_manager = self._project.settings_manager
         # check for new behaviors
         for behavior in behaviors:
-            if behavior not in self._project.settings_manager.project_settings["behavior"]:
-                # save new behavior with default settings
-                self._project.settings_manager.save_behavior(behavior, {})
+            if behavior in settings_manager.behavior_names:
+                continue
+            # save new behavior with default settings
+            if not save_or_report(self, partial(settings_manager.save_behavior, behavior, {})):
+                self._central_widget.controls.discard_new_behavior(behavior)
 
     def display_status_message(self, message: str, duration: int = 3000) -> None:
         """display a message in the main window status bar
@@ -423,6 +435,9 @@ class MainWindow(QtWidgets.QMainWindow):
         """Callback function to be called when the project is loaded."""
         self._project = self._project_loader_thread.project
         self._project_loader_thread = None
+        self._project.settings_manager.on_outside_change = partial(
+            self._outside_settings_changed.emit, self._project
+        )
 
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
@@ -745,6 +760,26 @@ class MainWindow(QtWidgets.QMainWindow):
         # last, because reading the project's files can fail, and the rest of the window has
         # to show the new mode even then
         self._central_widget.refresh_search_after_mode_change()
+
+    def _report_outside_settings_change(self, project: "Project") -> None:
+        """Tell the user once that another program changed the open project's settings.
+
+        Args:
+            project: Project whose settings changed.
+        """
+        if project is not self._project or project.settings_manager.on_outside_change is None:
+            return
+        project.settings_manager.on_outside_change = None
+        MessageDialog.information(
+            self,
+            title="Project Changed",
+            message=(
+                "Another program changed this project's settings, and this window doesn't "
+                "show its changes. If it renamed or removed a behavior, labels you add to it "
+                "here are saved under its old name, and changes to its settings may not be "
+                "saved. Open the project again before you go on."
+            ),
+        )
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

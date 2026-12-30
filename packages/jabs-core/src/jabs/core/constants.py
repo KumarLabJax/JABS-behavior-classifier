@@ -11,6 +11,25 @@ FINAL_TRAIN_SEED = 0xAB3BDB
 COMPRESSION = "gzip"
 COMPRESSION_OPTS_DEFAULT = 6
 
+# window size, in frames on each side of a frame, used when a project sets none
+DEFAULT_WINDOW_SIZE = 5
+
+# top-level keys of a project's jabs/project.json file
+BEHAVIORS_KEY = "behavior"
+DEFAULT_BEHAVIOR_SETTINGS_KEY = "defaults"
+PROJECT_SETTINGS_KEY = "settings"
+WINDOW_SIZES_KEY = "window_sizes"
+SELECTED_BEHAVIOR_KEY = "selected_behavior"
+VIDEO_FILES_KEY = "video_files"
+PROJECT_METADATA_KEY = "metadata"
+PROJECT_VERSION_KEY = "version"
+
+# keys of each entry under VIDEO_FILES_KEY
+VIDEO_IDENTITIES_KEY = "identities"
+VIDEO_METADATA_KEY = "metadata"
+# per-video metadata key marking a video as held out of classifier training
+EXCLUDE_FROM_TRAINING_KEY = "exclude_from_training"
+
 # settings keys for project settings stored in the project.json file
 CV_GROUPING_KEY = "cv_grouping"
 # regex used when CV_GROUPING_KEY is the "Filename Pattern" strategy

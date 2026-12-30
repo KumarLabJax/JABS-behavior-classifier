@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import sys
-import time
-import uuid
 from pathlib import Path
+
+from jabs.io._atomic import write_json
 
 from .base import (
     UNVERSIONED,
@@ -19,34 +17,6 @@ from .base import (
 )
 
 logger = logging.getLogger(__name__)
-
-_IS_WINDOWS = sys.platform == "win32"
-# seconds to wait before each new attempt to replace a file that Windows says is in use
-_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
-
-
-def _replace(source: Path, destination: Path) -> None:
-    """Rename a file over another one.
-
-    Windows refuses while anything has the destination open, such as a background scan or a
-    worker process reading the labels. They read it whole and close it, so wait briefly and
-    try again.
-
-    Args:
-        source: File to rename.
-        destination: File to replace.
-
-    Raises:
-        OSError: If the file cannot be replaced.
-    """
-    if _IS_WINDOWS:
-        for delay in _REPLACE_RETRY_DELAYS:
-            try:
-                source.replace(destination)
-                return
-            except PermissionError:
-                time.sleep(delay)
-    source.replace(destination)
 
 
 def read_document(path: Path) -> AnnotationDocumentContent | None:
@@ -76,24 +46,9 @@ def read_document(path: Path) -> AnnotationDocumentContent | None:
 def write_document(path: Path, document: AnnotationDocumentContent) -> None:
     """Write a serialized annotation document to a JSON file.
 
-    The document goes to a sibling temporary file which is then renamed over the
-    destination, so a reader never sees a half-written document and a failed
-    write leaves the previous one intact. Missing parent directories are
-    created.
-
-    The temporary name is **unique per write**, not a fixed ``<video>.json.tmp``.
-    Two writers against the same project directory - a GUI session alongside
-    ``jabs-cli merge`` or ``update_labels``, or simply two GUI instances - would
-    otherwise share one temporary file and could interleave into a published
-    document that is a mixture of both. With distinct temporaries the rename
-    decides, so one write wins whole.
-
-    The rename is deliberately **not** fsynced. A process crash cannot corrupt
-    the document, but a power loss or kernel panic can still lose the most
-    recent save, because the rename may reach disk before the data blocks do.
-    The GUI writes this file on every label edit, so an fsync would put disk
-    latency directly in the labeling path; durability against power loss is not
-    worth that here.
+    The write is atomic, with a temporary file unique to this write, and is not
+    fsynced; :func:`jabs.io._atomic.write_json` explains both. Missing parent
+    directories are created.
 
     Args:
         path: Path to write the annotation JSON file to.
@@ -103,20 +58,7 @@ def write_document(path: Path, document: AnnotationDocumentContent) -> None:
         OSError: If the file cannot be written.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    # os.open/Path.open rather than tempfile.mkstemp: mkstemp forces 0600, which
-    # would make annotation files unreadable to other members of a lab sharing a
-    # project directory. A normal create respects the user's umask, as this has
-    # always done.
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        with tmp.open("w") as f:
-            json.dump(document, f, indent=2)
-        _replace(tmp, path)
-    except BaseException:
-        # a unique temporary would otherwise accumulate in the project directory
-        # on every failed write
-        tmp.unlink(missing_ok=True)
-        raise
+    write_json(path, document)
 
 
 class LocalAnnotationStore(AnnotationStore):

@@ -20,6 +20,8 @@ from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.pose_estimation import conversion_cache
 from jabs.io.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import TimelineAnnotations, VideoLabels
+from jabs.project.project_paths import ProjectPaths
+from jabs.project.settings_manager import SettingsManager
 from jabs.project.timeline_annotations import is_valid_tag
 from jabs.scripts.cli.cli import cli
 from jabs.scripts.cli.label_remap_matching import MatchMetric, MatchSettings
@@ -1477,7 +1479,7 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
     live_annotation = live_annotations_dir / "video1.json"
     live_annotation.write_text("live-annotation")
     live_project_file = project_dir / "jabs" / "project.json"
-    live_project_file.write_text("live-project")
+    live_project_file.write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
     (project_dir / "video1_pose_est_v8.h5").write_text("old-v8")
     (project_dir / "video1_pose_est_v6.h5").write_text("old-v6")
     (live_predictions_dir / "video1.h5").write_text("prediction")
@@ -1489,7 +1491,7 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
     staged_annotation = staged_annotations_dir / "video1.json"
     staged_annotation.write_text("staged-annotation")
     staged_project_file = stage_root / "jabs" / "project.json"
-    staged_project_file.write_text("staged-project")
+    staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     new_pose_dir = tmp_path / "new_pose"
     new_pose_dir.mkdir()
@@ -1510,10 +1512,15 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
         {"video1.avi": replacement_pose},
         {"video1.avi"},
         project_dir / ".backup" / "update_pose_test.zip",
+        {"behavior": {"Walk": {}}},
     )
 
     assert live_annotation.read_text() == "staged-annotation"
-    assert live_project_file.read_text() == "staged-project"
+    assert json.loads(live_project_file.read_text()) == {
+        "behavior": {"Walk": {}, "Rear": {}},
+        "staged": 1,
+        "window_sizes": [5],
+    }
     assert not (project_dir / "video1_pose_est_v8.h5").exists()
     assert not (project_dir / "video1_pose_est_v6.h5").exists()
     assert (project_dir / "video1_pose_est_v7.h5").read_text() == "new-v7"
@@ -1555,7 +1562,7 @@ def test_apply_live_update_failure_prints_cleanup_and_restore_instructions(
     live_annotations_dir.mkdir(parents=True)
     live_predictions_dir.mkdir(parents=True)
 
-    (project_dir / "jabs" / "project.json").write_text("live-project")
+    (project_dir / "jabs" / "project.json").write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
     (project_dir / "video1_pose_est_v8.h5").write_text("old-v8")
     (live_predictions_dir / "video1.h5").write_text("prediction")
 
@@ -1564,7 +1571,7 @@ def test_apply_live_update_failure_prints_cleanup_and_restore_instructions(
     staged_annotations_dir.mkdir(parents=True)
     (staged_annotations_dir / "video1.json").write_text("staged-annotation")
     staged_project_file = stage_root / "jabs" / "project.json"
-    staged_project_file.write_text("staged-project")
+    staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     new_pose_dir = tmp_path / "new_pose"
     new_pose_dir.mkdir()
@@ -1591,6 +1598,7 @@ def test_apply_live_update_failure_prints_cleanup_and_restore_instructions(
             {"video1.avi": replacement_pose},
             set(),
             project_dir / ".backup" / "update_pose_test.zip",
+            {"behavior": {"Walk": {}}},
         )
 
     stderr = capsys.readouterr().err
@@ -2251,6 +2259,74 @@ def test_an_update_converts_each_replacement_once(tmp_path, monkeypatch):
 
     converted = sorted(call.args[0].name for call in convert.call_args_list)
     assert converted == ["a_pose_est_v8.h5", "b_pose_est_v8.h5"]
+
+
+def test_an_update_keeps_settings_saved_while_it_runs(tmp_path, monkeypatch):
+    """Settings the GUI saves during the update are kept, on disk and in the open session."""
+    project_dir = tmp_path / "project"
+    new_pose_dir = tmp_path / "new_pose"
+    (project_dir / "jabs" / "annotations").mkdir(parents=True)
+    new_pose_dir.mkdir()
+    project_file = project_dir / "jabs" / "project.json"
+    project_file.write_text('{"behavior": {"Walk": {"window_size": 5}}}')
+    (project_dir / "a.avi").touch()
+    shutil.copyfile(_V8_POSE, project_dir / "a_pose_est_v8.h5")
+    shutil.copyfile(_V8_POSE, new_pose_dir / "a_pose_est_v8.h5")
+    monkeypatch.setattr(
+        update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
+    )
+    gui = SettingsManager(ProjectPaths(project_dir))
+    remap = update_pose._run_staged_label_remap
+
+    def save_during_remap(*args, **kwargs):
+        gui.save_behavior("Rear", {"window_size": 9})
+        gui.save_project_file({"window_sizes": [5, 9]})
+        return remap(*args, **kwargs)
+
+    monkeypatch.setattr(update_pose, "_run_staged_label_remap", save_during_remap)
+
+    update_pose.update_project_pose_in_place(
+        project_dir, new_pose_dir, min_iou=0.5, skip_feature_gen=True
+    )
+    gui.save_project_file()
+
+    saved = json.loads(project_file.read_text())
+    assert set(saved["behavior"]) == {"Walk", "Rear"}
+    assert saved["window_sizes"] == [5, 9]
+    assert saved["video_files"]["a.avi"]["identities"] > 0
+    assert set(gui.behavior_names) == {"Rear", "Walk"}
+
+
+def test_an_update_stops_if_a_behavior_was_renamed_while_it_ran(tmp_path, monkeypatch):
+    """The staged labels use the old name, so nothing is applied."""
+    project_dir = tmp_path / "project"
+    new_pose_dir = tmp_path / "new_pose"
+    annotations = project_dir / "jabs" / "annotations"
+    annotations.mkdir(parents=True)
+    new_pose_dir.mkdir()
+    project_file = project_dir / "jabs" / "project.json"
+    project_file.write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
+    (project_dir / "a.avi").touch()
+    shutil.copyfile(_V8_POSE, project_dir / "a_pose_est_v8.h5")
+    shutil.copyfile(_V8_POSE, new_pose_dir / "a_pose_est_v8.h5")
+    monkeypatch.setattr(
+        update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
+    )
+    remap = update_pose._run_staged_label_remap
+
+    def rename_during_remap(*args, **kwargs):
+        SettingsManager(ProjectPaths(project_dir)).rename_behavior("Walk", "Run")
+        return remap(*args, **kwargs)
+
+    monkeypatch.setattr(update_pose, "_run_staged_label_remap", rename_during_remap)
+
+    with pytest.raises(RuntimeError, match="renamed or removed behaviors.*: Walk"):
+        update_pose.update_project_pose_in_place(
+            project_dir, new_pose_dir, min_iou=0.5, skip_feature_gen=True
+        )
+
+    assert set(json.loads(project_file.read_text())["behavior"]) == {"Run", "Rear"}
+    assert not list(annotations.iterdir())
 
 
 def test_a_conversion_pose_refuses_is_not_installed(tmp_path, monkeypatch):

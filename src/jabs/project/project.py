@@ -1,4 +1,5 @@
 import copy
+import errno
 import getpass
 import gzip
 import json
@@ -37,7 +38,7 @@ from jabs.io.pose_estimation import (
     get_pose_path,
     open_pose_file,
 )
-from jabs.io.trained_classifier import read_classifier_info
+from jabs.io.trained_classifier import TrainedClassifierInfo, read_classifier_info
 
 from . import pose_attribute_cache
 from .feature_cache_status import (
@@ -1169,9 +1170,24 @@ class Project:
 
         Returns:
             None
+
+        Raises:
+            OSError: If the labels can't be written, or if the project folder is gone.
         """
-        self._save_annotation_documents(
-            {annotations.filename: self._annotation_document(annotations, pose)}
+        if not self._paths.jabs_dir.is_dir():
+            # saving would create it again, in the place that the project was moved from
+            raise FileNotFoundError(
+                errno.ENOENT, "The project was moved or deleted", str(self._paths.jabs_dir)
+            )
+        document = self._annotation_document(annotations, pose)
+        self._save_annotation_documents({annotations.filename: document})
+        self._settings_manager.keep_labeled_behaviors(
+            {
+                behavior
+                for by_behavior in document["unfragmented_labels"].values()
+                for behavior, bouts in by_behavior.items()
+                if bouts
+            }
         )
 
     def _annotation_document(self, annotations: VideoLabels, pose: PoseLike | None) -> dict:
@@ -1321,6 +1337,49 @@ class Project:
             key=lambda file: file.stat().st_mtime,
             reverse=True,
         )
+
+    def saved_classifier_info(self, behavior: str | None = None) -> TrainedClassifierInfo | None:
+        """Describe the classifier saved for a behavior, without loading its model.
+
+        The description includes the classifier type, the settings and ``FEATURE_VERSION``
+        it was trained with, and the JABS version that saved it. If a newer pickle from an
+        earlier release is saved beside the classifier, the pickle is loaded, because
+        :meth:`load_classifier` uses the classifier only if the pickle can't be loaded.
+
+        Args:
+            behavior: Behavior name for binary classifiers. Ignored in multi-class mode,
+                where the project has one classifier.
+
+        Returns:
+            The description, or None if no classifier is saved, or if the one in use is a
+            pickle from an earlier release (``jabs-cli export-classifier`` converts it),
+            or if the file cannot be read.
+
+        Raises:
+            ValueError: If binary mode is active and no behavior name is provided.
+        """
+        # Imported here rather than at module scope because jabs.classifier
+        # imports jabs.project, so a top-level import would be circular.
+        from jabs.classifier import Classifier, MultiClassClassifier
+
+        # newest first, which is the order load_classifier tries them in
+        files = self._saved_classifier_files(self._classifier_path(behavior))
+        if len(files) == 2 and files[0].suffix == LEGACY_CLASSIFIER_SUFFIX:
+            multiclass = self.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+            load = MultiClassClassifier.from_file if multiclass else Classifier.from_file
+            try:
+                load(files[0])
+            except Exception as e:
+                logger.warning("Unable to load classifier %s: %s", files[0], e)
+                files = files[1:]
+        if not files or files[0].suffix == LEGACY_CLASSIFIER_SUFFIX:
+            return None
+        try:
+            return read_classifier_info(files[0])
+        except Exception as e:
+            # reading a damaged file raises other errors too, e.g. KeyError
+            logger.warning("Unable to read classifier %s: %s", files[0], e)
+            return None
 
     @staticmethod
     def _load_saved_classifier(

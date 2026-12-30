@@ -38,6 +38,7 @@ from ..dialogs import (
 from ..dialogs.progress_dialog import create_progress_dialog
 from ..export_training_thread import ExportTrainingDataThread
 from ..player_widget import PlayerWidget
+from ..save_or_report import save_or_report
 from ..settings_dialog import (
     JabsSettingsDialog,
     PostprocessingSettingsDialog,
@@ -1001,8 +1002,7 @@ class MenuHandlers:
         Args:
             checked: Whether to use CM units
         """
-        behavior = self.window._central_widget.behavior
-        self.window._project.settings_manager.save_behavior(behavior, {"cm_units": checked})
+        self._save_behavior_setting("cm_units", checked)
 
     def set_social_features_enabled(self, checked: bool) -> None:
         """Toggle social features.
@@ -1010,8 +1010,7 @@ class MenuHandlers:
         Args:
             checked: Whether social features are enabled
         """
-        behavior = self.window._central_widget.behavior
-        self.window._project.settings_manager.save_behavior(behavior, {"social": checked})
+        self._save_behavior_setting("social", checked)
 
     def set_window_features_enabled(self, checked: bool) -> None:
         """Toggle window features.
@@ -1019,8 +1018,7 @@ class MenuHandlers:
         Args:
             checked: Whether window features are enabled
         """
-        behavior = self.window._central_widget.behavior
-        self.window._project.settings_manager.save_behavior(behavior, {"window": checked})
+        self._save_behavior_setting("window", checked)
 
     def set_fft_features_enabled(self, checked: bool) -> None:
         """Toggle FFT/signal features.
@@ -1028,8 +1026,7 @@ class MenuHandlers:
         Args:
             checked: Whether FFT features are enabled
         """
-        behavior = self.window._central_widget.behavior
-        self.window._project.settings_manager.save_behavior(behavior, {"fft": checked})
+        self._save_behavior_setting("fft", checked)
 
     def set_segmentation_features_enabled(self, checked: bool) -> None:
         """Toggle segmentation features.
@@ -1037,8 +1034,7 @@ class MenuHandlers:
         Args:
             checked: Whether segmentation features are enabled
         """
-        behavior = self.window._central_widget.behavior
-        self.window._project.settings_manager.save_behavior(behavior, {"segmentation": checked})
+        self._save_behavior_setting("segmentation", checked)
 
     def set_static_object_features_enabled(self, checked: bool, landmark_name: str) -> None:
         """Toggle static object (landmark) features.
@@ -1053,10 +1049,25 @@ class MenuHandlers:
         all_object_settings = self.window._project.settings_manager.get_behavior(behavior).get(
             "static_objects", {}
         )
-        all_object_settings[landmark_name] = checked
-        self.window._project.settings_manager.save_behavior(
-            behavior, {"static_objects": all_object_settings}
+        self._save_behavior_setting(
+            "static_objects", {**all_object_settings, landmark_name: checked}
         )
+
+    def _save_behavior_setting(self, setting: str, value: bool | dict[str, bool]) -> None:
+        """Save one of the selected behavior's settings, and tell the user if it can't be.
+
+        Args:
+            setting: Name of the setting.
+            value: Its new value.
+        """
+        behavior = self.window._central_widget.behavior
+        settings_manager = self.window._project.settings_manager
+        if not save_or_report(
+            self.window,
+            lambda: settings_manager.save_behavior(behavior, {setting: value}),
+        ):
+            # check the menu items for the values the project still has
+            self.window.behavior_changed_event(behavior)
 
     # ========== Window Menu Handlers ==========
 

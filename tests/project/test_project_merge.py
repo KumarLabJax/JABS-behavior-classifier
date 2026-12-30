@@ -77,7 +77,7 @@ def mock_projects_with_labels(tmp_path):
 
     dest.settings_manager.behavior_names = ["foo"]
     src.settings_manager.behavior_names = ["foo", "bar"]
-    src.settings_manager.get_behavior.side_effect = lambda b: {"name": b}
+    src.settings_manager.settings.behaviors = {"foo": {"name": "foo"}, "bar": {"name": "bar"}}
     dest.settings_manager.save_behavior = MagicMock()
 
     def pose_obj(hash_val):
@@ -777,3 +777,26 @@ def test_merge_survives_a_video_name_stdout_cannot_encode(
     output = stdout.buffer.getvalue().decode("cp1252")
     assert r"Adding annotations for video \u30de\u30a6\u30b9.avi" in output
     assert _foo_blocks(_labels_document(dest, video)) == [(10, 20, True)]
+
+
+def test_merge_leaves_out_behavior_settings_jabs_cannot_use(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unusable setting in the source is dropped with a warning, and the merge finishes."""
+    _write_labels(tmp_path / "src", "a.avi", [(10, 20, True)])
+    _real_project(tmp_path / "src", {"a.avi": USABLE_POSE})
+    project_file = tmp_path / "src" / "jabs" / "project.json"
+    content = json.loads(project_file.read_text())
+    content["behavior"] = {"foo": {"balance_labels": "no", "window_size": 9, "later": 1}}
+    project_file.write_text(json.dumps(content))
+    src = _real_project(tmp_path / "src", {})
+    dest = _real_project(tmp_path / "dest", {"ok.avi": USABLE_POSE})
+
+    with caplog.at_level(logging.WARNING):
+        merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    merged = dest.settings_manager.get_behavior("foo")
+    assert (merged["window_size"], merged["later"]) == (9, 1)
+    assert merged["balance_labels"] is dest.get_project_defaults()["balance_labels"]
+    assert "balance_labels must be true or false" in caplog.text
+    assert _foo_blocks(_labels_document(dest, "a.avi")) == [(10, 20, True)]

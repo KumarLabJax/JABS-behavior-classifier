@@ -1,0 +1,439 @@
+"""Tests for saving project settings from the main window.
+
+They drive a real MainWindow with a real project, which another program can be changing, or
+which can't be written.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
+
+import cv2
+import numpy as np
+import pytest
+
+from jabs.core.enums import ClassifierMode
+from jabs.project import Project
+from jabs.project.project_paths import ProjectPaths
+from jabs.project.settings_manager import SettingsManager
+
+try:
+    from PySide6 import QtCore
+    from PySide6.QtWidgets import QApplication, QInputDialog
+
+    from jabs.ui.dialogs import MessageDialog
+    from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
+    from jabs.ui.main_window.main_window import MainWindow
+
+    SKIP_UI_TESTS = False
+    SKIP_REASON = None
+except ImportError as e:
+    SKIP_UI_TESTS = True
+    SKIP_REASON = f"Qt/UI dependencies not available: {e}"
+
+pytestmark = pytest.mark.skipif(
+    SKIP_UI_TESTS,
+    reason=SKIP_REASON if SKIP_UI_TESTS else "",
+)
+
+_FRAMES = 120
+# a legacy pose file with 120 frames
+_POSE = Path(__file__).parents[2] / "packages/jabs-io/tests/data/legacy-pose/v8-with-centers.h5"
+
+
+class _MemorySettings:
+    """Stands in for QSettings, so tests don't change the user's own JABS settings."""
+
+    def __init__(self, *_args: object) -> None:
+        self._values: dict[str, Any] = {}
+
+    def value(self, key: str, default: Any = None, type: type | None = None) -> Any:
+        """Return a stored value, or the default."""
+        return self._values.get(key, default)
+
+    def setValue(self, key: str, value: Any) -> None:
+        """Store a value."""
+        self._values[key] = value
+
+    def sync(self) -> None:
+        """Do nothing: the values are only in memory."""
+
+
+@pytest.fixture(scope="module")
+def project_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A project with two short videos and the behaviors Rear and Walk."""
+    root = tmp_path_factory.mktemp("template")
+    for name in ("a", "b"):
+        writer = cv2.VideoWriter(
+            str(root / f"{name}.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 30, (64, 64)
+        )
+        for _ in range(_FRAMES):
+            writer.write(np.zeros((64, 64, 3), np.uint8))
+        writer.release()
+        shutil.copyfile(_POSE, root / f"{name}_pose_est_v8.h5")
+    project = Project(root, enable_session_tracker=False)
+    for behavior in ("Rear", "Walk"):
+        project.settings_manager.save_behavior(behavior, {})
+    project.settings_manager.save_project_file({"selected_behavior": "Walk"})
+    return root
+
+
+@pytest.fixture
+def project_dir(project_template: Path, tmp_path: Path) -> Path:
+    """A copy of the template project."""
+    return shutil.copytree(project_template, tmp_path / "project")
+
+
+@pytest.fixture
+def open_window(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[], MainWindow]]:
+    """Return a function that opens the project in a main window."""
+    _app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(QtCore, "QSettings", _MemorySettings)
+    for kind in ("warning", "error", "information"):
+        monkeypatch.setattr(MessageDialog, kind, MagicMock())
+    windows: list[MainWindow] = []
+    # an exception in a slot doesn't reach the test: Qt only reports it here
+    slot_errors: list[BaseException] = []
+    monkeypatch.setattr(
+        sys, "excepthook", lambda _type, error, _traceback: slot_errors.append(error)
+    )
+
+    def open_project() -> MainWindow:
+        window = MainWindow("JABS-test", "JABS test", process_pool=MagicMock())
+        windows.append(window)
+        project = Project(project_dir, enable_session_tracker=False)
+        window._project_loader_thread = SimpleNamespace(project=project)
+        window._progress_dialog = MagicMock()
+        window.refresh_feature_cache_status = lambda: None
+        window._project_loaded_callback()
+        _wait_for(lambda: window._central_widget._loaded_video is not None)
+        return window
+
+    yield open_project
+
+    for window in windows:
+        window.close()
+        window.deleteLater()
+    QApplication.processEvents()
+    assert slot_errors == []
+
+
+def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
+    """Process events until a condition holds, or fail."""
+    end = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < end, "timed out"
+        QApplication.processEvents()
+        time.sleep(0.002)
+
+
+def _change_mode(project_dir: Path, mode: ClassifierMode) -> None:
+    """Change the project's classifier mode from another program."""
+    other = _other_session(project_dir)
+    settings = other.project_settings["settings"]
+    other.save_project_file({"settings": {**settings, "classifier_mode": mode.value}})
+
+
+def _save(window: MainWindow) -> None:
+    """Save from the window's session, and let it handle what the save found."""
+    window._project.settings_manager.save_project_file()
+    for _ in range(5):
+        QApplication.processEvents()
+
+
+def _other_session(project_dir: Path) -> SettingsManager:
+    """Return another program's view of the project's settings."""
+    return SettingsManager(ProjectPaths(project_dir))
+
+
+def test_window_reports_settings_it_cannot_save(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """When the project folder is gone, a change is reported and shown as not made."""
+    window = open_window()
+    controls = window._central_widget.controls
+    settings = window._project.settings_manager
+    before = json.dumps(settings.project_settings, sort_keys=True)
+    balance = controls.use_balance_labels
+    landmark = next(iter(settings.get_behavior("Walk").get("static_objects", {"lixit": False})))
+    project_dir.rename(project_dir.with_name("moved"))
+
+    for change, item in (
+        (
+            lambda: window.menu_handlers.set_social_features_enabled(False),
+            window._menu_refs.enable_social_features,
+        ),
+        (
+            lambda: window.menu_handlers.set_static_object_features_enabled(
+                not settings.get_behavior("Walk").get("static_objects", {}).get(landmark), landmark
+            ),
+            None,
+        ),
+        (lambda: setattr(controls, "use_balance_labels", not balance), None),
+    ):
+        MessageDialog.error.reset_mock()
+        checked = item.isChecked() if item is not None else None
+        change()
+        MessageDialog.error.assert_called_once()
+        assert json.dumps(settings.project_settings, sort_keys=True) == before
+        if item is not None:
+            assert item.isChecked() is checked
+
+    assert controls.use_balance_labels is balance
+    assert not project_dir.exists()
+    project_dir.with_name("moved").rename(project_dir)
+
+
+def test_adding_a_behavior_that_cannot_be_saved_changes_nothing(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user is told, and the window stays on the behavior it had."""
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("New", True))
+    project_dir.rename(project_dir.with_name("moved"))
+
+    controls._new_label()
+
+    MessageDialog.error.assert_called_once()
+    assert controls.behaviors == ["Rear", "Walk"]
+    assert controls.current_behavior == "Walk"
+    # selecting another behavior works, although which one is selected can't be saved
+    controls.set_behavior("Rear")
+    MessageDialog.error.assert_called_once()
+    assert controls.current_behavior == "Rear"
+    project_dir.with_name("moved").rename(project_dir)
+
+
+def _window_sizes(controls: MainControlWidget) -> list[int]:
+    """Return the sizes the window size drop-down lists."""
+    return [controls._window_size.itemData(i) for i in range(controls._window_size.count())]
+
+
+def test_adding_a_window_size_saves_it_once(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rebuilding the list saves only the new list and the new selection."""
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (20, True))
+    changes: list[int] = []
+    controls.window_size_changed.connect(changes.append)
+
+    controls._new_window_size()
+
+    assert _window_sizes(controls) == [5, 20]
+    assert changes == [20]
+    saved = _other_session(project_dir)
+    assert saved.project_settings["window_sizes"] == [5, 20]
+    assert saved.get_behavior("Walk")["window_size"] == 20
+    MessageDialog.warning.assert_called_once()
+
+
+def test_adding_a_window_size_that_cannot_be_saved_changes_nothing(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user gets one error, and no message that the size was added."""
+    other = _other_session(project_dir)
+    other.save_project_file({"window_sizes": [5, 10]})
+    other.save_behavior("Walk", {"window_size": 10})
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (20, True))
+    project_dir.rename(project_dir.with_name("moved"))
+
+    controls._new_window_size()
+
+    MessageDialog.error.assert_called_once()
+    MessageDialog.warning.assert_not_called()
+    assert _window_sizes(controls) == [5, 10]
+    assert controls._window_size.currentData() == 10
+
+    # selecting a listed size reports the failure once, and goes back
+    MessageDialog.error.reset_mock()
+    controls.set_window_size(5)
+    MessageDialog.error.assert_called_once()
+    assert controls._window_size.currentData() == 10
+    assert window._central_widget.window_size == 10
+    project_dir.with_name("moved").rename(project_dir)
+
+
+def test_the_user_is_told_once_that_another_program_changed_the_project(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The window keeps its own settings, and says which of its changes aren't saved."""
+    window = open_window()
+    controls = window._central_widget.controls
+    _save(window)
+    MessageDialog.information.assert_not_called()
+    other = _other_session(project_dir)
+    other.rename_behavior("Rear", "Zed")
+    other.set_video_excluded("b.avi", True)
+
+    controls.use_balance_labels = not controls.use_balance_labels
+    _save(window)
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+    _save(window)
+
+    MessageDialog.information.assert_called_once()
+    message = MessageDialog.information.call_args.kwargs["message"]
+    assert "saved under its old name" in message
+    assert controls.behaviors == ["Rear", "Walk"]
+    assert window._project.settings_manager.classifier_mode == ClassifierMode.BINARY
+    saved = _other_session(project_dir)
+    assert set(saved.behavior_names) == {"Walk", "Zed"}
+    assert saved.get_behavior("Walk")["balance_labels"] is controls.use_balance_labels
+    assert saved.is_video_excluded("b.avi")
+    assert saved.classifier_mode == ClassifierMode.MULTICLASS
+
+
+def test_a_save_in_another_thread_reports_the_change_in_the_windows_thread(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """A dialog can only be shown from the main thread."""
+    window = open_window()
+    _other_session(project_dir).save_behavior("Added", {})
+    threads: list[threading.Thread] = []
+    MessageDialog.information.side_effect = lambda *_args, **_kwargs: threads.append(
+        threading.current_thread()
+    )
+
+    worker = threading.Thread(target=window._project.settings_manager.save_project_file)
+    worker.start()
+    worker.join()
+    _wait_for(lambda: bool(threads))
+
+    assert threads == [threading.main_thread()]
+
+
+@pytest.mark.parametrize("change", ["select", "archive", "new-behavior", "window-size", "menu"])
+def test_changing_the_window_keeps_another_programs_changes(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """Nothing the user does undoes the other changes or fails because of them."""
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("Added", True))
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (20, True))
+    other = _other_session(project_dir)
+    other.save_behavior("Rear", {"symmetric_behavior": True, "window_size": 60})
+    other.save_project_file({"window_sizes": [5, 60, 90]})
+    other.rename_behavior("Walk", "Zed")
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+
+    if change == "select":
+        controls.set_behavior("Rear")
+    elif change == "archive":
+        window.menu_handlers.archive_behavior_callback("Walk")
+    elif change == "new-behavior":
+        controls._new_label()
+    elif change == "window-size":
+        controls._new_window_size()
+    else:
+        window._menu_refs.enable_social_features.trigger()
+    _save(window)
+
+    saved = _other_session(project_dir)
+    assert set(saved.behavior_names) == {"Rear", "Zed"} | (
+        {"Added"} if change == "new-behavior" else set()
+    )
+    assert saved.get_behavior("Rear")["symmetric_behavior"] is True
+    assert saved.get_behavior("Rear")["window_size"] == 60
+    assert {5, 60, 90} <= set(saved.project_settings["window_sizes"])
+    assert (20 in saved.project_settings["window_sizes"]) is (change == "window-size")
+    assert saved.classifier_mode == ClassifierMode.MULTICLASS
+    # the open_window fixture checks that no slot raised an error
+
+
+@pytest.mark.parametrize("stored", [None, "big", 0], ids=["null", "text", "zero"])
+def test_a_behavior_with_an_unusable_window_size_can_be_shown(
+    project_dir: Path, open_window: Callable[[], MainWindow], stored: object
+) -> None:
+    """It is shown with the default window size, which training then uses too."""
+    project_file = project_dir / "jabs" / "project.json"
+    content = json.loads(project_file.read_text())
+    content["behavior"]["Walk"]["window_size"] = stored
+    project_file.write_text(json.dumps(content))
+
+    window = open_window()
+
+    assert window._central_widget.controls.current_behavior == "Walk"
+    assert window._central_widget.window_size == 5
+    assert window._central_widget._counts is not None
+    # training reads the stored value
+    assert window._project.settings_manager.get_behavior("Walk")["window_size"] == 5
+    assert json.loads(project_file.read_text())["behavior"]["Walk"]["window_size"] == 5
+
+
+def test_labels_saved_under_a_renamed_behavior_stay_visible(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The user is told at the first label edit, and the old name is listed with its labels."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+
+    def label(start: int, end: int) -> None:
+        central.controls.toggle_select_button()
+        central._start_selection(True)
+        central._selection_start, central._selection_end = start, end
+        central._label_behavior()
+        for _ in range(5):
+            QApplication.processEvents()
+
+    label(10, 20)
+    MessageDialog.information.assert_not_called()
+    Project(project_dir, enable_session_tracker=False).rename_behavior("Walk", "Zed")
+
+    label(40, 50)
+
+    MessageDialog.information.assert_called_once()
+    _save(window)
+    reopened = Project(project_dir, enable_session_tracker=False)
+    assert set(reopened.settings_manager.behavior_names) == {"Rear", "Walk", "Zed"}
+    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
+    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+
+
+def test_labels_are_not_saved_where_the_project_was_moved_from(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The user is told, rather than going on in a new folder at the old place."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    project_dir.rename(project_dir.with_name("moved"))
+
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 10, 20
+    central._label_behavior()
+    for _ in range(5):
+        QApplication.processEvents()
+
+    MessageDialog.error.assert_called_once()
+    MessageDialog.information.assert_not_called()
+    assert not project_dir.exists()
+    # the label is kept in the window, and saved with the next one once the folder is back
+    project_dir.with_name("moved").rename(project_dir)
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
+    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+    MessageDialog.error.assert_called_once()

@@ -1,3 +1,5 @@
+from typing import Any
+
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QResizeEvent, QShowEvent
@@ -23,9 +25,11 @@ from jabs.core.constants import (
     POSTPROCESSING_KEY,
 )
 from jabs.core.enums import ClassifierMode
+from jabs.core.types import ProjectSettingsError
 from jabs.project import Project
 from jabs.project.settings_manager import SettingsManager
 from jabs.ui.dialogs.message_dialog import MessageDialog
+from jabs.ui.save_or_report import save_or_report
 
 from .cache_format_settings_group import CacheFormatSettingsGroup
 from .classifier_mode_settings_group import ClassifierModeSettingsGroup
@@ -217,10 +221,27 @@ class BaseSettingsDialog(QDialog):
         if self._settings_manager is None:
             raise RuntimeError("Settings manager is not set for this dialog.")
 
-        all_project_data = self._settings_manager.project_settings
-        current_settings = all_project_data.get("settings", {})
+        current_settings = self._stored_settings()
         for group in self._settings_groups:
             group.set_values(current_settings)
+        # A stored value that JABS can't use is shown as its default. It is left out here,
+        # so that saving replaces it with the default.
+        self._loaded_values = {
+            key: value
+            for key, value in self._group_values().items()
+            if current_settings.get(key, value) == value
+        }
+
+    def _stored_settings(self) -> dict:
+        """Return the project's settings section as it is stored."""
+        return self._settings_manager.project_settings.get("settings", {})
+
+    def _group_values(self) -> dict:
+        """Return the values all settings groups show."""
+        values: dict = {}
+        for group in self._settings_groups:
+            values.update(group.get_values())
+        return values
 
     def _validate_all_groups(self) -> bool:
         """Validate every settings group, warning on the first invalid one.
@@ -237,7 +258,10 @@ class BaseSettingsDialog(QDialog):
         return True
 
     def _on_save(self) -> None:
-        """Save settings from all groups to project and close dialog.
+        """Save the settings the user changed to the project and close the dialog.
+
+        Only those are saved, so that this doesn't undo a change another program made to
+        any other setting while the dialog was open.
 
         Raises:
             RuntimeError: If the settings manager is not set. If derived classes don't
@@ -248,14 +272,31 @@ class BaseSettingsDialog(QDialog):
         if not self._validate_all_groups():
             return
         # Collect settings from all groups
-        all_settings = {}
-        for group in self._settings_groups:
-            all_settings.update(group.get_values())
+        all_settings = self._group_values()
 
         # Save to project if there are any settings
         if all_settings:
-            settings = {"settings": all_settings}
-            self._settings_manager.save_project_file(settings)
+            edited = {
+                key: value
+                for key, value in all_settings.items()
+                if key not in self._loaded_values or value != self._loaded_values[key]
+            }
+            settings = {"settings": {**self._stored_settings(), **edited}}
+            try:
+                if not save_or_report(
+                    self, lambda: self._settings_manager.save_project_file(settings)
+                ):
+                    return
+            except ProjectSettingsError as e:
+                MessageDialog.warning(
+                    self,
+                    message=(
+                        "The settings were not saved, because another program changed the "
+                        f"project and they no longer fit together: {e}. Open the project "
+                        "again to see its changes, then change the settings."
+                    ),
+                )
+                return
             self.settings_changed.emit()
 
         self.accept()
@@ -478,22 +519,63 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         # to it based on stage_name
         for group in self._settings_groups:
             group.set_values(all_settings)
+        # A stored value that is shown differently, because JABS can't use it as it is, is
+        # left out here, so that saving replaces it with the one shown.
+        self._loaded_values = {
+            key: value
+            for key, value in self._behavior_values().items()
+            if self._is_shown_as_stored(key, value, behavior_settings)
+        }
 
-    def _on_save(self) -> None:
-        """Save postprocessing settings"""
-        if not self._validate_all_groups():
-            return
+    @staticmethod
+    def _is_shown_as_stored(key: str, shown: Any, stored: dict) -> bool:
+        """Return whether the dialog shows a setting as the behavior stores it.
 
+        Args:
+            key: Name of the setting.
+            shown: Value the dialog shows.
+            stored: The behavior's stored settings.
+
+        Returns:
+            True if they are the same, or if the behavior doesn't store the setting. A
+            stage it doesn't store is shown as disabled, which is the same too.
+        """
+        if key not in stored:
+            return True
+        if key == POSTPROCESSING_KEY:
+            names = [stage["stage_name"] for stage in stored[key]]
+            shown = [stage for stage in shown if stage["stage_name"] in names]
+        return stored[key] == shown
+
+    def _behavior_values(self) -> dict:
+        """Return the settings the dialog shows, as a behavior stores them."""
         # Order matters, since it determines the order stages are applied.
         # To preserve order they are saved as a list of dicts, each dict representing a stage with its
         # config so that order will be maintained even though the project.json file is sorted by key.
         ordered_stages = [group.get_values() for group in self._stage_groups]
+        return {POSTPROCESSING_KEY: ordered_stages, **self._evaluation_group.get_values()}
 
-        behavior_settings: dict = {POSTPROCESSING_KEY: ordered_stages}
-        behavior_settings.update(self._evaluation_group.get_values())
+    def _on_save(self) -> None:
+        """Save the postprocessing settings the user changed.
+
+        Only those are saved, so that this doesn't undo a change another program made to
+        the others while the dialog was open.
+        """
+        if not self._validate_all_groups():
+            return
+
+        behavior_settings = {
+            key: value
+            for key, value in self._behavior_values().items()
+            if key not in self._loaded_values or value != self._loaded_values[key]
+        }
 
         # save the postprocessing settings for the current behavior
-        self._settings_manager.save_behavior(self._behavior, behavior_settings)
+        if behavior_settings and not save_or_report(
+            self,
+            lambda: self._settings_manager.save_behavior(self._behavior, behavior_settings),
+        ):
+            return
 
         self.accept()
 

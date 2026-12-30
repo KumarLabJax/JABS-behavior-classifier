@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,6 +12,7 @@ from jabs.core.constants import (
     POSTPROCESSING_KEY,
 )
 from jabs.core.enums import ClassifierMode, CrossValidationGroupingStrategy
+from jabs.project.settings_manager import SettingsManager
 
 try:
     from PySide6.QtCore import Qt
@@ -27,7 +29,9 @@ try:
         PostprocessingEvaluationSettingsGroup,
     )
     from jabs.ui.settings_dialog.settings_dialog import (
+        MessageDialog,
         PostprocessingSettingsDialog,
+        ProjectSettingsDialog,
         _OverlapCheckThread,
     )
 
@@ -311,6 +315,8 @@ def test_postprocessing_dialog_saves_stages_and_flag_separately() -> None:
     dialog = PostprocessingSettingsDialog(settings_manager, behavior="Walk")
 
     dialog._evaluation_group.set_values({EVALUATE_POSTPROCESSING_IN_CV_KEY: True})
+    stage = dialog._stage_groups[0].get_values()
+    dialog._stage_groups[0].set_values({stage["stage_name"]: {**stage, "enabled": True}})
     dialog._on_save()
 
     assert len(settings_manager.saved) == 1
@@ -399,3 +405,172 @@ def test_propagate_size_change_without_parent_stops_at_the_group() -> None:
     group._propagate_size_change()
 
     group._find_parent_dialog.assert_not_called()
+
+
+def _project_dialog(tmp_path, settings: dict) -> tuple["ProjectSettingsDialog", SimpleNamespace]:
+    """Return a Project Settings dialog on a real settings file, and the file's paths."""
+    paths = SimpleNamespace(project_file=tmp_path / "project.json")
+    paths.project_file.write_text(json.dumps({"settings": settings}))
+    project = SimpleNamespace(video_manager=SimpleNamespace(videos=[]))
+    return ProjectSettingsDialog(SettingsManager(paths), project), paths
+
+
+def _group(dialog: "ProjectSettingsDialog", kind: type):
+    """Return the dialog's settings group of a type."""
+    return next(group for group in dialog._settings_groups if isinstance(group, kind))
+
+
+def test_project_dialog_saves_only_what_the_user_changed(tmp_path) -> None:
+    """Settings another program changed, and ones the dialog doesn't know, are kept."""
+    dialog, paths = _project_dialog(
+        tmp_path, {"cache_format": "hdf5", "cv_grouping": "Video", "later": 1}
+    )
+    SettingsManager(paths).save_project_file(
+        {"settings": {"cache_format": "parquet", "cv_grouping": "Video", "later": 1}}
+    )
+    _select_filename_pattern(_group(dialog, CrossValidationSettingsGroup), "cage_(1)")
+
+    dialog._on_save()
+
+    assert json.loads(paths.project_file.read_text())["settings"] == {
+        "cache_format": "parquet",
+        "cv_grouping": "Filename Pattern",
+        "cv_grouping_regex": "cage_(1)",
+        "later": 1,
+    }
+
+
+def test_project_dialog_replaces_an_unusable_value_with_the_default_it_shows(tmp_path) -> None:
+    """Saving stores what the dialog shows in place of a value JABS can't use."""
+    dialog, paths = _project_dialog(tmp_path, {"cv_grouping": "By Cage", "cache_format": "hdf5"})
+
+    dialog._on_save()
+
+    saved = json.loads(paths.project_file.read_text())["settings"]
+    assert saved["cv_grouping"] == CrossValidationGroupingStrategy.INDIVIDUAL.value
+
+
+def test_project_dialog_reports_settings_that_clash_with_another_programs(
+    tmp_path, monkeypatch
+) -> None:
+    """A save that doesn't fit with another program's change is explained, not lost silently."""
+    dialog, paths = _project_dialog(
+        tmp_path, {"cv_grouping": "Individual Animal", "cv_grouping_regex": "cage_(1)"}
+    )
+    # the pattern is already there, so the user changes only the grouping
+    _select_filename_pattern(_group(dialog, CrossValidationSettingsGroup), "cage_(1)")
+    SettingsManager(paths).save_project_file({"settings": {"cv_grouping": "Individual Animal"}})
+    before = paths.project_file.read_text()
+    warning = MagicMock()
+    monkeypatch.setattr(MessageDialog, "warning", warning)
+    changed = MagicMock()
+    dialog.settings_changed.connect(changed)
+
+    dialog._on_save()
+
+    warning.assert_called_once()
+    assert "cv_grouping_regex" in warning.call_args.kwargs["message"]
+    assert "Open the project again" in warning.call_args.kwargs["message"]
+    changed.assert_not_called()
+    assert dialog.result() == 0
+    assert paths.project_file.read_text() == before
+
+
+_DURATION = {
+    "stage_name": "BoutDurationFilterStage",
+    "enabled": True,
+    "parameters": {"min_duration": 4},
+}
+_STITCHING = {
+    "stage_name": "BoutStitchingStage",
+    "enabled": True,
+    "parameters": {"max_stitch_gap": 3},
+}
+
+
+@pytest.mark.parametrize(
+    ("stored", "saved"),
+    [
+        (
+            {POSTPROCESSING_KEY: [{**_DURATION, "parameters": {"min_duration": 0}}]},
+            {"min_duration": 1},
+        ),
+        ({EVALUATE_POSTPROCESSING_IN_CV_KEY: "yes"}, {EVALUATE_POSTPROCESSING_IN_CV_KEY: True}),
+        ({POSTPROCESSING_KEY: [_DURATION, _STITCHING]}, {"order": ["stitch", "duration"]}),
+        ({POSTPROCESSING_KEY: [_STITCHING, _DURATION]}, {}),
+        ({POSTPROCESSING_KEY: [_DURATION]}, {}),
+        ({}, {}),
+    ],
+    ids=["parameter", "flag", "order", "as-shown", "only-some-stages", "nothing-stored"],
+)
+def test_postprocessing_dialog_stores_what_it_shows(tmp_path, stored: dict, saved: dict) -> None:
+    """Saving without an edit replaces only what the dialog shows differently from the file."""
+    paths = SimpleNamespace(project_file=tmp_path / "project.json")
+    paths.project_file.write_text(json.dumps({"behavior": {"Walk": stored}}))
+    dialog = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+
+    dialog._on_save()
+
+    now = json.loads(paths.project_file.read_text())["behavior"]["Walk"]
+    if not saved:
+        assert now == stored
+    elif "min_duration" in saved:
+        stage = next(
+            s for s in now[POSTPROCESSING_KEY] if s["stage_name"] == _DURATION["stage_name"]
+        )
+        assert stage["parameters"] == saved
+    elif "order" in saved:
+        enabled = [s["stage_name"] for s in now[POSTPROCESSING_KEY] if s["enabled"]]
+        assert enabled == [_STITCHING["stage_name"], _DURATION["stage_name"]]
+    else:
+        assert now == saved
+
+
+@pytest.mark.parametrize("edit", ["flag", "stage", "nothing"])
+def test_postprocessing_dialog_saves_only_what_the_user_changed(tmp_path, edit: str) -> None:
+    """Stages another program configured while the dialog was open are kept."""
+    paths = SimpleNamespace(project_file=tmp_path / "project.json")
+    SettingsManager(paths).save_behavior("Walk", {"window_size": 5})
+    dialog = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+    theirs = [{"stage_name": "GapInterpolationStage", "enabled": True, "parameters": {}}]
+    SettingsManager(paths).save_behavior("Walk", {POSTPROCESSING_KEY: theirs})
+    if edit == "flag":
+        dialog._evaluation_group.set_values({EVALUATE_POSTPROCESSING_IN_CV_KEY: True})
+    elif edit == "stage":
+        name = dialog._stage_groups[-1].get_values()["stage_name"]
+        dialog._stage_groups[-1].set_values(
+            {name: {**dialog._stage_groups[-1].get_values(), "enabled": True}}
+        )
+
+    dialog._on_save()
+
+    stored = json.loads(paths.project_file.read_text())["behavior"]["Walk"]
+    assert stored.get(EVALUATE_POSTPROCESSING_IN_CV_KEY, False) is (edit == "flag")
+    if edit == "stage":
+        # the stages are one ordered list, so the user's version replaces the other
+        assert [stage["enabled"] for stage in stored[POSTPROCESSING_KEY]][-1] is True
+    else:
+        assert stored[POSTPROCESSING_KEY] == theirs
+
+
+def test_dialogs_report_a_project_that_cannot_be_written(tmp_path, monkeypatch) -> None:
+    """Saving to a project folder that is gone shows an error and keeps the dialog open."""
+    folder = tmp_path / "jabs"
+    folder.mkdir()
+    dialog, paths = _project_dialog(folder, {"cv_grouping": "Video"})
+    SettingsManager(paths).save_behavior("Walk", {})
+    postprocessing = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+    postprocessing._evaluation_group.set_values({EVALUATE_POSTPROCESSING_IN_CV_KEY: True})
+    folder.rename(tmp_path / "moved")
+    error = MagicMock()
+    monkeypatch.setattr(MessageDialog, "error", error)
+
+    for shown in (dialog, postprocessing):
+        error.reset_mock()
+        accept = MagicMock()
+        monkeypatch.setattr(shown, "accept", accept)
+        shown._on_save()
+        error.assert_called_once()
+        accept.assert_not_called()
+
+    assert not folder.exists()
