@@ -4,12 +4,16 @@ import logging
 import os
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import h5py
 import pytest
 
+from jabs.core.utils import hash_file
+from jabs.io.internal.pose_file import PoseFile, read_pose_file, write_pose_file
+from jabs.io.internal.pose_file.convert import convert_legacy
 from jabs.project import Project, TimelineAnnotations
 from jabs.project.project_merge import MergeStrategy, merge_projects
 from jabs.project.video_labels import VideoLabels
@@ -77,6 +81,7 @@ def mock_projects_with_labels(tmp_path):
     def pose_obj(hash_val):
         obj = MagicMock()
         obj.hash = hash_val
+        obj.num_identities = 1
         return obj
 
     dest.load_pose_est.side_effect = lambda p: pose_obj("hash1")
@@ -248,6 +253,7 @@ def test_merge_projects_unique_labeled_video_falls_back_to_direct_pose_path(tmp_
 
     src_pose = MagicMock()
     src_pose.hash = "hash1"
+    src_pose.num_identities = 1
     src.load_pose_est.return_value = src_pose
 
     # Destination check_video_name-gated path can fail for unique videos.
@@ -255,6 +261,7 @@ def test_merge_projects_unique_labeled_video_falls_back_to_direct_pose_path(tmp_
 
     dest_pose = MagicMock()
     dest_pose.hash = "hash1"
+    dest_pose.num_identities = 1
     with patch("jabs.project.project_merge.open_pose_file", return_value=dest_pose):
         merge_projects(dest, src, MergeStrategy.DESTINATION_WINS)
 
@@ -360,18 +367,62 @@ def test_merge_skips_annotations_of_an_unusable_video_whose_pose_differs(
     assert _foo_blocks(_labels_document(dest, "bad.avi")) == [(15, 30, False)]
 
 
-# a second usable pose, so one video name can carry a different pose in each project
-OTHER_USABLE_POSE = LEGACY_CORPUS / "v8-without-centers.h5"
+def _unified_project(project_dir: Path, video: str, pose: PoseFile, created: str) -> "Project":
+    """Create a project with one stub video and a unified pose file written at ``created``."""
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / video).touch()
+    write_pose_file(pose, project_dir / f"{Path(video).stem}_pose.h5", created=created)
+    return Project(project_dir, enable_session_tracker=False)
+
+
+@pytest.fixture
+def converted_pose(tmp_path: Path) -> PoseFile:
+    """``USABLE_POSE`` as a unified pose file."""
+    path = tmp_path / "converted_pose.h5"
+    convert_legacy(USABLE_POSE, path)
+    return read_pose_file(path)
+
+
+@pytest.mark.parametrize("source_is_legacy", [False, True], ids=["converted-again", "legacy"])
+def test_merge_compares_the_poses_and_not_the_files(
+    tmp_path: Path, converted_pose: PoseFile, source_is_legacy: bool
+) -> None:
+    """Labels are merged when two different pose files hold the same pose."""
+    _write_labels(tmp_path / "src", "shared.avi", [(10, 20, True)])
+    _write_labels(tmp_path / "dest", "shared.avi", [(15, 30, False)])
+    if source_is_legacy:
+        src = _real_project(tmp_path / "src", {"shared.avi": USABLE_POSE})
+    else:
+        src = _unified_project(
+            tmp_path / "src", "shared.avi", converted_pose, "2026-01-01T00:00:00Z"
+        )
+    dest = _unified_project(
+        tmp_path / "dest", "shared.avi", converted_pose, "2026-02-01T00:00:00Z"
+    )
+    paths = [p.video_manager.get_cached_pose_path("shared.avi") for p in (src, dest)]
+    assert hash_file(paths[0]) != hash_file(paths[1])
+
+    merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert _foo_blocks(_labels_document(dest, "shared.avi")) == [(10, 20, True), (21, 30, False)]
 
 
 def test_merge_skips_annotations_of_a_usable_video_whose_pose_differs(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, converted_pose: PoseFile, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A pose-hash mismatch on the usable path warns and leaves the destination alone."""
+    """With the animals under other identities, it warns and leaves the destination alone."""
     _write_labels(tmp_path / "src", "shared.avi", [(10, 20, True)])
     _write_labels(tmp_path / "dest", "shared.avi", [(15, 30, False)])
-    src = _real_project(tmp_path / "src", {"shared.avi": USABLE_POSE})
-    dest = _real_project(tmp_path / "dest", {"shared.avi": OTHER_USABLE_POSE})
+    created = "2026-01-01T00:00:00Z"
+    src = _unified_project(tmp_path / "src", "shared.avi", converted_pose, created)
+    swapped = replace(
+        converted_pose,
+        components=tuple(
+            replace(c, data=c.data[:, ::-1].copy()) if "slot" in c.axes else c
+            for c in converted_pose.components
+        ),
+    )
+    dest = _unified_project(tmp_path / "dest", "shared.avi", swapped, created)
     assert src.is_usable("shared.avi")
     assert dest.is_usable("shared.avi")
 
@@ -380,6 +431,46 @@ def test_merge_skips_annotations_of_a_usable_video_whose_pose_differs(
 
     assert any("shared.avi" in r.getMessage() for r in caplog.records)
     assert _foo_blocks(_labels_document(dest, "shared.avi")) == [(15, 30, False)]
+
+
+@pytest.mark.parametrize("identity", ["7", "-1", "mouse"])
+@pytest.mark.parametrize(
+    ("labeled_in", "stray_in"),
+    [("src", "src"), ("both", "src"), ("both", "dest")],
+    ids=["new-to-destination", "in-source", "in-destination"],
+)
+def test_merge_skips_labels_of_an_identity_the_pose_lacks(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    labeled_in: str,
+    stray_in: str,
+    identity: str,
+) -> None:
+    """Such a video is skipped with a warning, and later videos are still merged."""
+    _write_labels(tmp_path / "src", "a.avi", [(10, 20, True)])
+    _write_labels(tmp_path / "src", "b.avi", [(30, 40, True)])
+    if labeled_in == "both":
+        _write_labels(tmp_path / "dest", "a.avi", [(15, 30, False)])
+    annotations = tmp_path / "dest" / "jabs" / "annotations"
+    stray = tmp_path / stray_in / "jabs" / "annotations" / "a.json"
+    document = json.loads(stray.read_text())
+    for section in ("labels", "unfragmented_labels"):
+        document[section][identity] = document[section]["0"]
+    stray.write_text(json.dumps(document))
+    poses = {"a.avi": USABLE_POSE, "b.avi": USABLE_POSE}
+    src = _real_project(tmp_path / "src", poses)
+    dest = _real_project(tmp_path / "dest", poses)
+    before = (annotations / "a.json").read_bytes() if labeled_in == "both" else None
+
+    with caplog.at_level(logging.WARNING, logger="jabs.project.project_merge"):
+        merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    assert any("a.avi" in r.getMessage() and identity in r.getMessage() for r in caplog.records)
+    if before is None:
+        assert not (annotations / "a.json").exists()
+    else:
+        assert (annotations / "a.json").read_bytes() == before
+    assert _foo_blocks(_labels_document(dest, "b.avi")) == [(30, 40, True)]
 
 
 # passes the metadata scan, but the converter refuses it: identity 2 is held twice
