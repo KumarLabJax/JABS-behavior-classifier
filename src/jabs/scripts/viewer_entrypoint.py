@@ -5,12 +5,11 @@ environment flags can be set before anything imports ``jabs.ui`` (which pulls in
 """
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
 # stdlib-only module, so importing it keeps this module's scope free of Qt
-from jabs.scripts.gui_entrypoint import _configure_logging
+from jabs.scripts.startup import configure_logging, configure_qtwebengine_environment
 
 VIEWER_APP_NAME = "JABS Viewer"
 
@@ -20,13 +19,10 @@ def main() -> None:
 
     Takes one optional positional argument: path to a video or pose file to open.
     """
-    _configure_logging()
+    configure_logging()
 
-    # Must be set before importing anything that pulls in QtWebEngine (jabs.ui).
-    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
-        "--disable-skia-graphite --disable-logging --log-level=3"
-    )
-    os.environ["QT_LOGGING_RULES"] = "qt.webenginecontext=false"
+    # Must be called before importing anything that pulls in QtWebEngine (jabs.ui).
+    configure_qtwebengine_environment()
     from PySide6 import QtWidgets
     from PySide6.QtGui import QIcon
 
