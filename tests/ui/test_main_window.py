@@ -382,6 +382,7 @@ def _selection_stub(project) -> SimpleNamespace:
     """Build a stub self for _video_list_selection."""
     return SimpleNamespace(
         _project=project,
+        _return_to=None,
         _central_widget=MagicMock(),
         _menu_refs=MagicMock(),
         display_status_message=MagicMock(),

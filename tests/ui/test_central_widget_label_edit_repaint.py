@@ -32,7 +32,7 @@ def qapp():
 
 def _widget() -> SimpleNamespace:
     """Stand-in exposing what _label_button_common() touches."""
-    return SimpleNamespace(
+    widget = SimpleNamespace(
         _project=SimpleNamespace(save_annotations=MagicMock()),
         _labels=object(),
         _pose_est=object(),
@@ -44,6 +44,8 @@ def _widget() -> SimpleNamespace:
         _player_widget=SimpleNamespace(reload_frame=MagicMock(), update=MagicMock()),
         labels_modified=SimpleNamespace(emit=MagicMock()),
     )
+    widget._save_labels = lambda: CentralWidget._save_labels(widget)
+    return widget
 
 
 def test_a_label_edit_does_not_reload_the_frame_itself() -> None:

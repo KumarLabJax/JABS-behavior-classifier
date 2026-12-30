@@ -41,14 +41,17 @@ def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespa
     project = SimpleNamespace(save_annotations=MagicMock())
     labels = SimpleNamespace(timeline_annotations=annotations)
     pose_est = SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}")
-    return SimpleNamespace(
+    stub = SimpleNamespace(
         _project=project,
         _pose_est=pose_est,
         _labels=labels,
+        _labels_unsaved=False,
         _jabs_timeline=SimpleNamespace(set_timeline_annotations=MagicMock()),
         _player_widget=SimpleNamespace(update=MagicMock()),
         _record_annotation_tags=MagicMock(),
     )
+    stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    return stub
 
 
 def test_on_annotation_edited_preserves_id_and_extras_and_targets_single_id() -> None:

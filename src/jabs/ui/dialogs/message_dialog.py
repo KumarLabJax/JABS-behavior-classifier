@@ -40,6 +40,8 @@ class MessageDialog(QDialog):
         details: str | None = None,
         message_type: MessageType = MessageType.ERROR,
         parent=None,
+        accept_text: str = "Yes",
+        reject_text: str = "No",
     ):
         """Initialize the message dialog.
 
@@ -49,6 +51,8 @@ class MessageDialog(QDialog):
             details: Optional detailed information (e.g., stack trace) that can be expanded
             message_type: Type of message (ERROR, WARNING, INFO, or CONFIRM)
             parent: Parent widget
+            accept_text: Text of the button that accepts a CONFIRM dialog
+            reject_text: Text of the button that rejects a CONFIRM dialog
         """
         super().__init__(parent)
 
@@ -177,12 +181,12 @@ class MessageDialog(QDialog):
         button_layout.addStretch()
 
         if message_type == MessageType.CONFIRM:
-            no_button = QPushButton("No")
+            no_button = QPushButton(reject_text)
             no_button.clicked.connect(self.reject)
             no_button.setDefault(True)
             button_layout.addWidget(no_button)
 
-            yes_button = QPushButton("Yes")
+            yes_button = QPushButton(accept_text)
             yes_button.clicked.connect(self.accept)
             button_layout.addWidget(yes_button)
         else:
@@ -258,17 +262,22 @@ class MessageDialog(QDialog):
         title: str | None = None,
         message: str = "",
         details: str | None = None,
+        accept_text: str = "Yes",
+        reject_text: str = "No",
     ) -> bool:
-        """Show a Yes/No confirmation dialog.
+        """Show a confirmation dialog, with Yes and No buttons unless others are given.
 
         Args:
             parent: Parent widget
             title: Dialog window title (default: "Confirm")
             message: The question to display
             details: Optional additional context
+            accept_text: Text of the button that answers yes
+            reject_text: Text of the button that answers no, which is the default
 
         Returns:
-            True if Yes was clicked, False if No or the dialog was closed.
+            True if the accept button was clicked, False if the reject button was or the
+            dialog was closed.
         """
         dialog = cls(
             message=message,
@@ -276,6 +285,8 @@ class MessageDialog(QDialog):
             details=details,
             message_type=MessageType.CONFIRM,
             parent=parent,
+            accept_text=accept_text,
+            reject_text=reject_text,
         )
         return dialog.exec() == QDialog.DialogCode.Accepted
 
