@@ -87,8 +87,8 @@ class MainWindow(QtWidgets.QMainWindow):
         **kwargs: Additional keyword arguments for QMainWindow.
     """
 
-    # the project, and the settings another program changed in it (a frozenset of keys)
-    _outside_settings_changed = QtCore.Signal(object, object)
+    # emitted with a project when a save finds that another program changed its settings
+    _outside_settings_changed = QtCore.Signal(object)
 
     def __init__(
         self,
@@ -755,33 +755,29 @@ class MainWindow(QtWidgets.QMainWindow):
 
         Called when settings are changed, in case any UI updates are needed.
         """
+        # the save can have found another program's changes too
+        self.load_outside_settings_changes()
         # changing the settings can affect training thresholds, so the train button state needs to be updated
         self._central_widget.set_train_button_enabled_state()
-        if self._central_widget.lists_project_behaviors():
-            # Rebuild the timeline layout before updating the controls mode.
-            # controls.set_classifier_mode emits behavior_changed → _on_behavior_changed →
-            # _set_prediction_vis, which validates against the stacked timeline layout.
-            # The layout must match the new mode before that signal fires.
-            self._central_widget.update_classifier_mode_display()
-            # classifier mode change is reflected immediately on the labeling buttons
-            self._central_widget.controls.set_classifier_mode(
-                self._project.settings_manager.classifier_mode
-            )
-        else:
-            # The save picked up behaviors another program changed. The selected one may be
-            # gone, so it can't be shown again in the new mode.
-            self._central_widget.reload_project_settings()
+        # Rebuild the timeline layout before updating the controls mode.
+        # controls.set_classifier_mode emits behavior_changed → _on_behavior_changed →
+        # _set_prediction_vis, which validates against the stacked timeline layout.
+        # The layout must match the new mode before that signal fires.
+        self._central_widget.update_classifier_mode_display()
+        # classifier mode change is reflected immediately on the labeling buttons
+        self._central_widget.controls.set_classifier_mode(
+            self._project.settings_manager.classifier_mode
+        )
         self.menu_handlers.update_mc_layout_actions_enabled_state()
         # last, because reading the project's files can fail, and the rest of the window has
         # to show the new mode even then
         self._central_widget.refresh_search_after_mode_change()
 
-    def _show_outside_settings_changes(self, project: "Project", changed: frozenset[str]) -> None:
-        """Show settings that another program changed, once a save has picked them up.
+    def _show_outside_settings_changes(self, project: "Project") -> None:
+        """Use and show settings that another program changed, once no dialog is open.
 
         Args:
             project: Project whose settings changed.
-            changed: Top-level keys of ``project.json`` that changed.
         """
         if project is not self._project:
             return
@@ -791,8 +787,15 @@ class MainWindow(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(
                 _MODAL_RETRY_MS,
                 self,
-                partial(self._show_outside_settings_changes, project, changed),
+                partial(self._show_outside_settings_changes, project),
             )
+            return
+        self.load_outside_settings_changes()
+
+    def load_outside_settings_changes(self) -> None:
+        """Use and show settings that another program changed, if a save has found any."""
+        changed = self._project.settings_manager.accept_outside_changes()
+        if not changed:
             return
         message = "Loaded project settings changed by another program"
         if not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY}):

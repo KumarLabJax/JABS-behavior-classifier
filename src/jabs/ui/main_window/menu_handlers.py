@@ -511,6 +511,9 @@ class MenuHandlers:
             behavior: Name of the archived behavior
         """
         self.window._project.archive_behavior(behavior)
+        # Before the controls drop the behavior: if it was the only one they list, they ask
+        # for a first behavior, although another program can have added one.
+        self.window.load_outside_settings_changes()
         self.window._central_widget.remove_behavior(behavior)
 
     def show_project_pruning_dialog(self) -> None:

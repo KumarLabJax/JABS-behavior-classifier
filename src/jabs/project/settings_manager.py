@@ -2,6 +2,7 @@
 
 import copy
 import functools
+import json
 import logging
 import threading
 import typing
@@ -42,6 +43,11 @@ logger = logging.getLogger(__name__)
 _PER_SESSION_KEYS = frozenset({SELECTED_BEHAVIOR_KEY, PROJECT_VERSION_KEY})
 
 
+def _with_default_keys(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a file's content with the keys JABS expects to exist."""
+    return {BEHAVIORS_KEY: {}, WINDOW_SIZES_KEY: [DEFAULT_WINDOW_SIZE], **content}
+
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -77,9 +83,14 @@ class SettingsManager:
     already in the file are only logged when it is read. A save that raises any error
     also leaves the settings in memory as the file has them.
 
+    Another program's changes are used as soon as a save finds them, unless
+    :attr:`on_outside_change` is set. A window sets it so that the settings don't change
+    while it is in the middle of showing them.
+
     Attributes:
-        on_outside_change: Called with the top-level keys another program changed, after
-            a save picks its changes up. It runs in the thread that saved.
+        on_outside_change: Called when a save finds that another program changed the
+            settings, in the thread that saved. The changes are kept in the file, and this
+            session uses them once :meth:`accept_outside_changes` is called.
     """
 
     def __init__(self, project_paths: "ProjectPaths"):
@@ -94,12 +105,14 @@ class SettingsManager:
         # merges this session's changes against
         self._base: dict[str, Any] = {}
         self._project_info: dict[str, Any] = {}
-        self.on_outside_change: Callable[[frozenset[str]], None] | None = None
+        # the file's content, if it has changes this session doesn't use yet
+        self._outside: dict[str, Any] | None = None
+        self.on_outside_change: Callable[[], None] | None = None
 
         content = read_project_file(self._paths.project_file)
         for problem in sorted(ProjectSettings.from_dict(content).problems):
             logger.warning("%s: %s", self._paths.project_file, problem)
-        self._use(content, expected=content)
+        self._use(content)
 
     def __getstate__(self) -> dict[str, Any]:
         """Return the state to pickle, for a project that is sent to a worker process.
@@ -113,27 +126,45 @@ class SettingsManager:
         self.__dict__.update(state)
         self._lock = threading.RLock()
 
-    def _use(self, content: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
-        """Make what the file holds now this session's settings.
+    def _use(self, content: Mapping[str, Any]) -> None:
+        """Make ``content`` this session's settings, as last read from or written to the file."""
+        self._base = copy.deepcopy(dict(content))
+        # one assignment, because other threads read the settings
+        self._project_info = _with_default_keys(content)
+
+    def _outside_changes(self) -> frozenset[str]:
+        """Return the top-level keys that another program changed and this session doesn't use."""
+        if self._outside is None:
+            return frozenset()
+        outside, own = _with_default_keys(self._outside), _with_default_keys(self._base)
+        return frozenset(
+            key for key in {*outside, *own} - _PER_SESSION_KEYS if outside.get(key) != own.get(key)
+        )
+
+    def _found(self, on_disk: Mapping[str, Any]) -> None:
+        """Handle what the file holds now, which can include another program's changes.
 
         Args:
-            content: The file's content.
-            expected: What the file would hold if no other program had changed it.
+            on_disk: The file's content.
         """
-        self._base = copy.deepcopy(dict(content))
-        # keys JABS expects to exist
-        defaults = {BEHAVIORS_KEY: {}, WINDOW_SIZES_KEY: [DEFAULT_WINDOW_SIZE]}
-        info = {**defaults, **content}
-        expected = {**defaults, **expected}
-        # one assignment, because other threads read the settings during a save
-        self._project_info = info
-        changed = frozenset(
-            key
-            for key in {*info, *expected} - _PER_SESSION_KEYS
-            if info.get(key) != expected.get(key)
-        )
-        if changed and self.on_outside_change is not None:
-            self.on_outside_change(changed)
+        self._outside = dict(on_disk)
+        if self.on_outside_change is None or not self._outside_changes():
+            self.accept_outside_changes()
+        else:
+            self.on_outside_change()
+
+    @_one_at_a_time
+    def accept_outside_changes(self) -> frozenset[str]:
+        """Start using the changes other programs saved, which :attr:`on_outside_change` reported.
+
+        Returns:
+            The top-level keys that changed, empty if there was nothing to accept.
+        """
+        changed = self._outside_changes()
+        if self._outside is not None:
+            self._use(self._outside)
+            self._outside = None
+        return changed
 
     def _refuse_new_problems(self, content: Mapping[str, Any], on_disk: Mapping[str, Any]) -> None:
         """Refuse to save a value JABS cannot use, unless the file already holds it.
@@ -151,7 +182,7 @@ class SettingsManager:
         if on_disk != self._base:
             # Two programs' changes may not fit together. Start from the other program's,
             # so that saving again counts every value given as a change of this session's.
-            self._use(on_disk, expected=self._project_info)
+            self._found(on_disk)
         raise ProjectSettingsError(problems)
 
     def _save(self, content: dict[str, Any]) -> None:
@@ -166,10 +197,13 @@ class SettingsManager:
             OSError: If the file cannot be read or written.
         """
         content[PROJECT_VERSION_KEY] = version_str()
+        # plain JSON values, so that they can be compared with the file's
+        content = json.loads(json.dumps(content))
         written = save_project_file(
             self._paths.project_file, content, base=self._base, check=self._refuse_new_problems
         )
-        self._use(written, expected=content)
+        self._use(content)
+        self._found(written)
 
     @_one_at_a_time
     def save_project_file(self, data: dict | None = None):

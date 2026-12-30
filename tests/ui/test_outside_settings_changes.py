@@ -142,6 +142,25 @@ def _wait_for(condition: Callable[[], bool], timeout: float = 5.0) -> None:
         time.sleep(0.002)
 
 
+def _change_mode(project_dir: Path, mode: ClassifierMode) -> None:
+    """Change the project's classifier mode from another program."""
+    other = _other_session(project_dir)
+    settings = other.project_settings["settings"]
+    other.save_project_file({"settings": {**settings, "classifier_mode": mode.value}})
+
+
+def _train(project: Project, behavior: str, classifier_type: ClassifierType) -> None:
+    """Train a classifier for a behavior on made-up values, and save it."""
+    classifier = Classifier(classifier_type)
+    classifier.behavior_name = behavior
+    classifier.set_dict_settings(project.settings_manager.get_behavior(behavior))
+    values = np.repeat([0.0, 1.0], 20)
+    classifier.train(
+        {"training_data": pd.DataFrame({"a": values}), "training_labels": values.astype(np.int8)}
+    )
+    project.save_classifier(classifier, behavior)
+
+
 def _save_and_refresh(window: MainWindow) -> None:
     """Save from the window's session, and let it show what the save picked up."""
     window._project.settings_manager.save_project_file()
@@ -601,3 +620,103 @@ def test_window_searches_again_after_another_program_changes_the_mode(
     _save_and_refresh(window)
 
     assert search_bar._search_mode == ClassifierMode.MULTICLASS
+
+
+@pytest.mark.parametrize("change", ["archive", "new-behavior", "select", "window-size"])
+def test_changing_the_window_while_the_mode_changes_elsewhere(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The save that finds the new mode doesn't mix it with the old timeline."""
+    window = open_window()
+    central = window._central_widget
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("Added", True))
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (20, True))
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+
+    if change == "archive":
+        window.menu_handlers.archive_behavior_callback("Walk")
+    elif change == "new-behavior":
+        central.controls._new_label()
+    elif change == "select":
+        central.controls.set_behavior("Rear")
+    else:
+        central.controls._new_window_size()
+    _wait_for(lambda: central.controls.classifier_mode == ClassifierMode.MULTICLASS)
+
+    expected = {"archive": ["Rear"], "new-behavior": ["Added", "Rear", "Walk"]}
+    assert central.controls.behaviors == expected.get(change, ["Rear", "Walk"])
+    assert central._jabs_timeline._classifier_mode == ClassifierMode.MULTICLASS
+    # the open_window fixture checks that no slot raised an error
+
+
+def test_window_uses_a_classifier_another_program_trained(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """A newly trained classifier is ready, unless the user is choosing another type."""
+    _train(
+        Project(project_dir, enable_session_tracker=False), "Walk", ClassifierType.RANDOM_FOREST
+    )
+    window = open_window()
+    controls = window._central_widget.controls
+    assert controls.classifier_type == ClassifierType.RANDOM_FOREST
+    assert controls.classify_button_enabled
+    other = Project(project_dir, enable_session_tracker=False)
+    other.settings_manager.save_behavior("Walk", {"balance_labels": True})
+    _train(other, "Walk", ClassifierType.HIST_GRADIENT_BOOSTING)
+
+    _save_and_refresh(window)
+
+    assert controls.use_balance_labels
+    assert controls.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING
+    assert controls.classify_button_enabled
+
+
+@pytest.mark.parametrize("change", ["settings-dialog", "archive"])
+def test_window_sizes_another_program_added_are_kept(
+    project_dir: Path, open_window: Callable[[], MainWindow], change: str
+) -> None:
+    """Showing a behavior with a size the drop-down lacks doesn't save the old list."""
+    window = open_window()
+    controls = window._central_widget.controls
+    shown = "Walk" if change == "settings-dialog" else "Rear"
+    other = _other_session(project_dir)
+    other.save_project_file({"window_sizes": [5, 60, 90]})
+    other.save_behavior(shown, {"window_size": 60})
+
+    if change == "settings-dialog":
+        window._project.settings_manager.save_project_file()
+        window.on_project_settings_changed()
+    else:
+        window.menu_handlers.archive_behavior_callback("Walk")
+    _wait_for(lambda: _window_sizes(controls) == [5, 60, 90])
+
+    assert controls._window_size.currentData() == 60
+    assert _other_session(project_dir).project_settings["window_sizes"] == [5, 60, 90]
+
+
+@pytest.mark.parametrize("archived", ["Rear", "Walk"], ids=["not-selected", "selected"])
+def test_the_multiclass_timeline_follows_added_and_archived_behaviors(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    archived: str,
+) -> None:
+    """Each behavior has rows in the timeline, also right after it is added or archived."""
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+    window = open_window()
+    central = window._central_widget
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("Added", True))
+
+    central.controls._new_label()
+    assert central._jabs_timeline.behavior_names == ["Added", "Rear", "Walk"]
+
+    central.controls.set_behavior("Walk")
+    window.menu_handlers.archive_behavior_callback(archived)
+    remaining = [name for name in ("Added", "Rear", "Walk") if name != archived]
+    assert central.controls.behaviors == remaining
+    assert central._jabs_timeline.behavior_names == remaining
+    # one row for each behavior, and one for None
+    assert len(central._jabs_timeline._prediction_overview_widgets[0]) == 3

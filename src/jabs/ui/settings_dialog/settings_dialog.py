@@ -286,8 +286,10 @@ class BaseSettingsDialog(QDialog):
                 ):
                     return
             except ProjectSettingsError as e:
-                # another program's change doesn't fit with these: show both, so that the
-                # user can correct them
+                # Another program's change doesn't fit with these. Show both, so that the
+                # user can correct them. The main window loads that change when told that
+                # the settings changed.
+                self.settings_changed.emit()
                 self._load_settings()
                 for group in self._settings_groups:
                     group.set_values({**self._stored_settings(), **edited})

@@ -714,6 +714,7 @@ def _behavior_change_stub(mode, prediction_manager) -> SimpleNamespace:
         _multiclass_class_names=None,
         _counts={},
         _update_controls_from_project_settings=MagicMock(),
+        _timeline_behaviors_changed=MagicMock(return_value=False),
         _load_cached_classifier=MagicMock(),
         _update_label_counts=MagicMock(),
         _set_label_track=MagicMock(),

@@ -481,7 +481,8 @@ def test_project_dialog_shows_settings_that_clash_with_another_programs(
 
     warning.assert_called_once()
     assert "cv_grouping_regex" in warning.call_args.kwargs["message"]
-    changed.assert_not_called()
+    # the other program's changes are used now, which the main window has to show
+    changed.assert_called_once_with()
     assert cv_group.get_values() == {
         CV_GROUPING_KEY: CrossValidationGroupingStrategy.FILENAME_PATTERN,
         CV_GROUPING_REGEX_KEY: "",
@@ -494,7 +495,7 @@ def test_project_dialog_shows_settings_that_clash_with_another_programs(
     dialog._on_save()
 
     warning.assert_called_once()
-    changed.assert_called_once_with()
+    assert changed.call_count == 2
     assert json.loads(paths.project_file.read_text())["settings"] == {
         **theirs,
         "cv_grouping": "Filename Pattern",
