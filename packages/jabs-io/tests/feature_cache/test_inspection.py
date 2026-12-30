@@ -10,7 +10,7 @@ import pytest
 
 from jabs.core.enums import CacheFormat
 from jabs.core.types import FeatureCacheMetadata, PerFrameCacheData
-from jabs.io.feature_cache import inspect_identity_cache
+from jabs.io.feature_cache import identity_cache_dirs, inspect_identity_cache, inspect_video_cache
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheWriter
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheWriter
 
@@ -209,3 +209,40 @@ def test_inspect_survives_an_unreadable_cache_directory(tmp_path, monkeypatch):
     assert info is not None
     assert info.window_sizes == frozenset({5})
     assert info.size_bytes == 0
+
+
+def test_identity_cache_dirs_walks_both_layouts(tmp_path):
+    """Identity directories are found directly under the video and under a pose hash."""
+    video_dir = tmp_path / "video"
+    for relative in ("1", "0", "abc123/2", "abc123/not_an_identity", "notes"):
+        (video_dir / relative).mkdir(parents=True)
+    (video_dir / "stray.txt").write_text("not a directory")
+
+    found = [path.relative_to(video_dir).as_posix() for path in identity_cache_dirs(video_dir)]
+
+    assert found == ["0", "1", "abc123/2"]
+
+
+def test_identity_cache_dirs_of_missing_directory(tmp_path):
+    """A video without a cache directory has no identity directories."""
+    assert list(identity_cache_dirs(tmp_path / "missing")) == []
+
+
+def test_inspect_video_cache_sorts_by_identity_and_skips_unreadable(tmp_path):
+    """Readable caches are returned in identity order; an empty identity directory is left out."""
+    video_dir = tmp_path / "video"
+    _write_cache(video_dir / "1", CacheFormat.PARQUET, identity=1)
+    _write_cache(video_dir / "0", CacheFormat.HDF5, identity=0)
+    (video_dir / "2").mkdir()
+
+    caches = inspect_video_cache(video_dir)
+
+    assert [(cache.identity, cache.cache_format) for cache in caches] == [
+        (0, CacheFormat.HDF5),
+        (1, CacheFormat.PARQUET),
+    ]
+
+
+def test_inspect_video_cache_of_missing_directory(tmp_path):
+    """A video without cached features has no caches."""
+    assert inspect_video_cache(tmp_path / "missing") == ()

@@ -305,7 +305,11 @@ def ensure_converted(
 
 
 def open_unified(
-    path: Path, cache_dir: Path | None = None, *, temporary_conversion: bool = False
+    path: Path,
+    cache_dir: Path | None = None,
+    *,
+    temporary_conversion: bool = False,
+    read_only_cache: bool = False,
 ) -> Pose:
     """Open a pose file as ``Pose``, converting a legacy file through the cache.
 
@@ -327,6 +331,9 @@ def open_unified(
             per-user cache: for a batch command, so a run over many files does
             not fill the cache with conversions it will not reuse. Ignored with
             ``cache_dir``.
+        read_only_cache: Never write to ``cache_dir``: open the conversion it holds,
+            and convert a legacy file it holds no usable conversion of as if
+            ``cache_dir`` were None. For a project opened read-only.
 
     Returns:
         The opened ``Pose``; the caller closes it.
@@ -352,6 +359,11 @@ def open_unified(
 
     # read once, so every step of this open uses one mode
     strict = strict_conversion()
+    if cache_dir is not None and read_only_cache:
+        pose = _open_existing_conversion(path, source_hash, cache_dir, strict)
+        if pose is not None:
+            return pose
+        cache_dir = None
     if cache_dir is None and temporary_conversion:
         return _open_in_temporary_cache(path, source_hash, _temporary_directory(path), strict)
     if cache_dir is None:
@@ -426,6 +438,40 @@ def _is_damage(error: BaseException) -> bool:
         seen.add(id(current))
         current = current.__cause__
     return False
+
+
+def _open_existing_conversion(
+    path: Path, source_hash: str, cache_dir: Path, strict: bool
+) -> Pose | None:
+    """Open a legacy file's conversion in ``cache_dir`` without writing to it.
+
+    Returns:
+        The opened conversion, or None if ``cache_dir`` holds none, or holds a
+        damaged one, which is left in place.
+
+    Raises:
+        PoseOpenError: If ``Pose`` refuses an intact conversion.
+    """
+    pose_path = converted_path(path, source_hash, cache_dir, strict=strict)
+    if not _exists(pose_path):
+        return None
+    try:
+        return Pose(
+            pose_path,
+            source_path=path,
+            source_hash=source_hash,
+            converter_revision=_converter_revision(),
+        )
+    except _OPEN_ERRORS as error:
+        if not _is_damage(error):
+            raise PoseOpenError(path, _reason(pose_path, error)) from error
+        logger.warning(
+            "Cannot open conversion %s (%s); converting %s outside its project",
+            pose_path.name,
+            error,
+            path.name,
+        )
+        return None
 
 
 def _open_converted(path: Path, source_hash: str, cache_dir: Path | None, strict: bool) -> Pose:

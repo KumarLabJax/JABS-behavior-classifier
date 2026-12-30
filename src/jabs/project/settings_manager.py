@@ -20,6 +20,7 @@ from jabs.core.constants import (
 )
 from jabs.core.enums.classifier_mode import ClassifierMode
 from jabs.core.enums.cv_grouping import CrossValidationGroupingStrategy
+from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.types import (
     BehaviorSettings,
     ProjectSettings,
@@ -31,7 +32,7 @@ from jabs.io.project import read_project_file, save_project_file
 from jabs.version import version_str
 
 if typing.TYPE_CHECKING:
-    from .project_paths import ProjectPaths
+    from jabs.io.project import ProjectPaths
 
 logger = logging.getLogger(__name__)
 
@@ -48,15 +49,21 @@ class SettingsManager:
     changes with this session's. A save that would store a value JABS cannot use raises
     :class:`~jabs.core.types.ProjectSettingsError` and writes nothing; values that were
     already in the file are only logged when it is read.
+
+    A read-only manager reads the file the same way, and every method that would change
+    the settings raises :class:`~jabs.core.exceptions.ProjectReadOnlyError` before it
+    changes anything.
     """
 
-    def __init__(self, project_paths: "ProjectPaths"):
+    def __init__(self, project_paths: "ProjectPaths", *, read_only: bool = False):
         """Initialize the ProjectProperties.
 
         Args:
             project_paths: ProjectPaths object to manage file paths.
+            read_only: Whether the project was opened read-only.
         """
         self._paths = project_paths
+        self._read_only = read_only
         # the content as last read from or written to the file, which save_project_file
         # merges this session's changes against
         self._base: dict[str, Any] = {}
@@ -79,6 +86,17 @@ class SettingsManager:
         settings.setdefault(WINDOW_SIZES_KEY, [DEFAULT_WINDOW_SIZE])
 
         return settings
+
+    def _check_writable(self) -> None:
+        """Raise if the project was opened read-only.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
+        if self._read_only:
+            raise ProjectReadOnlyError(
+                f"Cannot change {self._paths.project_file}: the project was opened read-only."
+            )
 
     def _set_base(self, content: dict[str, Any]) -> None:
         """Record what the file holds now, and the problems already in it."""
@@ -111,7 +129,9 @@ class SettingsManager:
         Raises:
             ProjectSettingsError: If the save would store a value JABS cannot use. Nothing
                 is written and the in-memory settings are left as they were.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable()
         updated = dict(self._project_info)
         if data is not None:
             updated.update(data)
@@ -258,7 +278,11 @@ class SettingsManager:
         Args:
             video: Name of the video file.
             excluded: True to exclude the video from training, False to include it.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable()
         video_files = self._project_info.setdefault(VIDEO_FILES_KEY, {})
         video_entry = video_files.setdefault(video, {})
         metadata = video_entry.setdefault(VIDEO_METADATA_KEY, {})
@@ -274,7 +298,11 @@ class SettingsManager:
         Args:
             video_name: Name of the video file to remove.
             sync: If True, save the project file after removal to sync the on-disk copy. Defaults to True.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable()
         video_files = self._project_info.get(VIDEO_FILES_KEY, {})
         video_files.pop(video_name, None)
 
@@ -305,7 +333,9 @@ class SettingsManager:
 
         Note:
             See src/jabs/schema/metadata.py for metadata schema.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable()
         video_files = self._project_info.get(VIDEO_FILES_KEY, {})
 
         if replace:
@@ -353,7 +383,9 @@ class SettingsManager:
         Raises:
             ProjectSettingsError: If ``data`` holds a value JABS cannot use. Nothing is
                 saved and the behavior's settings are left as they were.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable()
         all_behavior_data = self._project_info.setdefault(BEHAVIORS_KEY, {})
         existing = all_behavior_data.get(behavior)
         start = (
@@ -422,7 +454,15 @@ class SettingsManager:
         ).evaluate_postprocessing_in_cv
 
     def remove_behavior(self, behavior: str) -> None:
-        """remove behavior from project settings"""
+        """Remove a behavior from the project settings.
+
+        Args:
+            behavior: Name of the behavior. A name the project does not have is ignored.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
+        self._check_writable()
         try:
             del self._project_info[BEHAVIORS_KEY][behavior]
             self.save_project_file()
@@ -430,7 +470,12 @@ class SettingsManager:
             pass
 
     def update_version(self):
-        """Update the version number in the metadata if it differs from the current version."""
+        """Update the version number in the metadata if it differs from the current version.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
+        self._check_writable()
         current_version = self._project_info.get(PROJECT_VERSION_KEY)
         if current_version != version_str():
             self.save_project_file({PROJECT_VERSION_KEY: version_str()})
@@ -445,7 +490,9 @@ class SettingsManager:
         Raises:
             KeyError: If the old behavior name does not exist or
                 the new behavior name already exists.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable()
         if old_name not in self._project_info.get(BEHAVIORS_KEY, {}):
             raise KeyError(f"Behavior '{old_name}' not found in project.")
 

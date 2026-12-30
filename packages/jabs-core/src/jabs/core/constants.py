@@ -23,6 +23,9 @@ SELECTED_BEHAVIOR_KEY = "selected_behavior"
 VIDEO_FILES_KEY = "video_files"
 PROJECT_METADATA_KEY = "metadata"
 PROJECT_VERSION_KEY = "version"
+# format of the project's label files (ADR 0004, proposed): absent means 1, the
+# jabs/annotations/<video>.json files; 2 is jabs/labels/<video>.jsonl
+LABEL_FORMAT_KEY = "label_format"
 
 # keys of each entry under VIDEO_FILES_KEY
 VIDEO_IDENTITIES_KEY = "identities"
@@ -42,6 +45,12 @@ CACHE_FORMAT_KEY = "cache_format"
 POSTPROCESSING_KEY = "postprocessing"
 # when true, cross-validation also reports metrics with the postprocessing pipeline applied
 EVALUATE_POSTPROCESSING_IN_CV_KEY = "evaluate_postprocessing_in_cv"
+
+# file names of saved classifiers under a project's jabs/classifiers directory: a
+# multi-class project's one classifier, and the suffix of the pickles earlier releases
+# saved, which JABS reads but no longer writes
+MULTICLASS_CLASSIFIER_FILENAME = "_multiclass.h5"
+LEGACY_CLASSIFIER_SUFFIX = ".pickle"
 
 # frame rate assumed for a video or pose file that does not record one
 DEFAULT_FPS = 30

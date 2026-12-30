@@ -2,6 +2,7 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import find_video_files
 from jabs.io.annotations import AnnotationStore
@@ -10,8 +11,8 @@ from jabs.io.pose_estimation import (
     get_pose_path,
     open_pose_file,
 )
+from jabs.io.project import ProjectPaths
 
-from .project_paths import ProjectPaths
 from .settings_manager import SettingsManager
 from .video_labels import VideoLabels
 
@@ -50,6 +51,9 @@ class VideoManager:
             let a future Hub-backed path that forgot to pass it read local JSON
             files while appearing to work. :class:`~jabs.project.Project` passes
             its own.
+        read_only: Whether the project was opened read-only. A read-only manager
+            never writes a pose conversion into the project's cache, and refuses to
+            remove a video.
     """
 
     def __init__(
@@ -60,8 +64,10 @@ class VideoManager:
         *,
         scan_results: "dict[str, VideoScanResult]",
         annotation_store: AnnotationStore,
+        read_only: bool = False,
     ):
         self._paths = paths
+        self._read_only = read_only
         self._settings_manager = settings_manager
         self._annotation_store = annotation_store
         self._videos = []
@@ -119,7 +125,14 @@ class VideoManager:
 
         Args:
             video_name: Name of the video file to remove.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        if self._read_only:
+            raise ProjectReadOnlyError(
+                f"Cannot remove {video_name}: the project was opened read-only."
+            )
         try:
             self.check_video_name(video_name)
         except ValueError as e:
@@ -174,7 +187,9 @@ class VideoManager:
         if pose is None:
             try:
                 pose = open_pose_file(
-                    self.get_cached_pose_path(video_filename), self._paths.cache_dir
+                    self.get_cached_pose_path(video_filename),
+                    self._paths.cache_dir,
+                    read_only_cache=self._read_only,
                 )
             except PoseOpenError as e:
                 # the pose only maps identities to display names; the labels do not need it

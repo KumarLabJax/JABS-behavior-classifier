@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from jabs.core.exceptions import ProjectReadOnlyError
+
 if TYPE_CHECKING:
     from .project import Project
 
@@ -44,6 +46,11 @@ class SessionTracker:
         project (Project): The project instance to track activity for.
         tracking_enabled (bool): Whether to enable tracking of activities. Defaults to True.
           If False, all session tracking methods will be no-ops.
+        read_only (bool): Whether the project was opened read-only. A read-only tracker
+          must be created disabled, and cannot be enabled. Defaults to False.
+
+    Raises:
+        ValueError: If ``read_only`` and ``tracking_enabled`` are both True.
 
     Activity tracked includes:
     - session start time: timestamp the project was opened
@@ -55,11 +62,18 @@ class SessionTracker:
     - classifier trained: each time a user trains a classifier
     """
 
-    def __init__(self, project: "Project", tracking_enabled: bool = True):
+    def __init__(
+        self, project: "Project", tracking_enabled: bool = True, *, read_only: bool = False
+    ):
         self._project = project
         self._session_file: Path | None = None
         self._session: dict | None = None
         self._tracking_enabled = tracking_enabled
+        self._read_only = read_only
+        if read_only and tracking_enabled:
+            # the attributes are set first so __del__ can run on the half-made tracker
+            self._tracking_enabled = False
+            raise ValueError("a read-only project cannot track sessions")
 
     def __del__(self):
         """Ensure session log is completed and flushed when the tracker is deleted
@@ -76,7 +90,15 @@ class SessionTracker:
 
     @enabled.setter
     def enabled(self, value: bool) -> None:
-        """Sets whether session tracking is enabled."""
+        """Sets whether session tracking is enabled.
+
+        Raises:
+            ProjectReadOnlyError: If enabling tracking for a project opened read-only.
+        """
+        if value and self._read_only:
+            raise ProjectReadOnlyError(
+                "Cannot track the session: the project was opened read-only."
+            )
         # If disabling session tracking, end the session if it exists
         if not value:
             self.end_session()
