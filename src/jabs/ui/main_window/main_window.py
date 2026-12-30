@@ -210,6 +210,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.centralWidget().keyPressEvent(event)
             return
 
+        if key == Qt.Key.Key_NumberSign:
+            mods = event.modifiers()
+            has_ctrl_only = bool(mods & Qt.KeyboardModifier.ControlModifier) and not bool(
+                mods & Qt.KeyboardModifier.AltModifier
+            )
+            if not (mods & Qt.KeyboardModifier.MetaModifier) and not has_ctrl_only:
+                self.centralWidget().keyPressEvent(event)
+                return
+
         match key:
             case Qt.Key.Key_T:
                 self._menu_refs.show_track.trigger()
@@ -709,6 +718,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # drop any queued rescan first so the finished thread does not start one
         self._feature_cache_scan_pending = False
         self._stop_feature_cache_scan()
+        self._central_widget.stop_background_workers()
+        from ..dialogs.behavior_search_dialog import GatherTimelineAnnotationTagsThread
+
+        GatherTimelineAnnotationTagsThread.drain_all_threads()
         logger.debug("[MainWindow] closeEvent: shutting down process pool")
         self._process_pool.shutdown(wait=False, cancel_futures=True)
 
