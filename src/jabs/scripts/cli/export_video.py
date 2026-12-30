@@ -15,7 +15,7 @@ import click
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 
-from jabs.pose_estimation import get_pose_path, open_pose_file
+from jabs.io.pose_estimation import get_pose_path, open_pose_file
 
 from .pose_cache_options import pose_cache_dir_option
 

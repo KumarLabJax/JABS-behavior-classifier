@@ -1,7 +1,7 @@
 """The shared ``--cache-dir`` Click option for commands that open a pose file.
 
 ``convert-to-nwb``, ``compute-features``, ``draw-path`` and ``export-video`` all
-hand their ``--cache-dir`` value to :func:`~jabs.pose_estimation.open_pose_file`,
+hand their ``--cache-dir`` value to :func:`~jabs.io.pose_estimation.open_pose_file`,
 which uses it to keep the converted form of a legacy ``*_pose_est_v<N>.h5`` file
 so a later run can reuse it. The flag therefore has to mean the same thing in
 every one of those commands, but it was declared separately in each, so its

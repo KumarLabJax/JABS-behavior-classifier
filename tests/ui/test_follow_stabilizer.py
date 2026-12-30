@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from shapely.geometry import Polygon, box
 
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 
 try:
     from jabs.ui.player_widget.follow_stabilizer import (

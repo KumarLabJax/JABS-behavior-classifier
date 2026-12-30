@@ -15,9 +15,9 @@ from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import ComponentReader
 from jabs.io.internal.pose_file import reader as pose_file_reader
 from jabs.io.internal.pose_file.convert import LegacyConversionError
-from jabs.pose_estimation import PoseOpenError, metadata, open_pose_file
-from jabs.pose_estimation.conversion_cache import ensure_converted
-from jabs.pose_estimation.metadata import (
+from jabs.io.pose_estimation import PoseOpenError, metadata, open_pose_file
+from jabs.io.pose_estimation.conversion_cache import ensure_converted
+from jabs.io.pose_estimation.metadata import (
     PoseMetadata,
     read_external_identities,
     scan_model_metadata,

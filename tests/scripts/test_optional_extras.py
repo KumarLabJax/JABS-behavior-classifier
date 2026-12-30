@@ -34,7 +34,7 @@ def test_convert_to_nwb_gives_jabs_install_advice(
 ) -> None:
     """convert-to-nwb replaces the library's advice with the JABS extra."""
     monkeypatch.setattr(
-        "jabs.scripts.cli.cli.run_conversion", mock.Mock(side_effect=_missing_nwb())
+        "jabs.scripts.cli.cli.require_nwb_support", mock.Mock(side_effect=_missing_nwb())
     )
     input_path = tmp_path / "session_pose_est_v6.h5"
     input_path.write_bytes(b"")  # must exist for click.Path(exists=True)
@@ -53,7 +53,7 @@ def test_link_nwb_video_gives_jabs_install_advice(
 ) -> None:
     """link-nwb-video replaces the library's advice with the JABS extra."""
     monkeypatch.setattr(
-        link_nwb_video, "require_video_link_support", mock.Mock(side_effect=_missing_nwb())
+        link_nwb_video, "require_link_support", mock.Mock(side_effect=_missing_nwb())
     )
     (tmp_path / "session.nwb").write_bytes(b"")  # only needs to be found, never read
 
@@ -70,7 +70,7 @@ def test_link_nwb_video_passes_other_import_errors_through(
     """An ImportError that is not a missing extra (e.g. pynwb too old) is shown as-is."""
     monkeypatch.setattr(
         link_nwb_video,
-        "require_video_link_support",
+        "require_link_support",
         mock.Mock(side_effect=ImportError("requires pynwb>=4.0")),
     )
     (tmp_path / "session.nwb").write_bytes(b"")

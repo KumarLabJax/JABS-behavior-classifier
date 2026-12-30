@@ -20,7 +20,7 @@ from jsonschema.exceptions import ValidationError
 from rich.progress import Progress
 
 import jabs.feature_extraction
-import jabs.pose_estimation
+import jabs.io.pose_estimation
 import jabs.project
 from jabs.core.constants import CACHE_FORMAT_KEY
 from jabs.core.enums import CacheFormat, ProjectDistanceUnit
@@ -105,10 +105,10 @@ def validate_video_worker(params: dict) -> dict:
             "message": "Unable to open video",
         }
 
-    pose_path = jabs.pose_estimation.get_pose_path(vid_path)
+    pose_path = jabs.io.pose_estimation.get_pose_path(vid_path)
     try:
         # make sure the video and pose file have the same number of frames
-        if jabs.pose_estimation.scan_pose_metadata(pose_path).frames != vid_frames:
+        if jabs.io.pose_estimation.scan_pose_metadata(pose_path).frames != vid_frames:
             return {
                 "video": params["video"],
                 "okay": False,
@@ -116,9 +116,9 @@ def validate_video_worker(params: dict) -> dict:
             }
 
         # make sure the pose file can be opened
-        with jabs.pose_estimation.open_pose_file(pose_path, params["cache_dir"]):
+        with jabs.io.pose_estimation.open_pose_file(pose_path, params["cache_dir"]):
             pass
-    except jabs.pose_estimation.PoseOpenError as e:
+    except jabs.io.pose_estimation.PoseOpenError as e:
         return {
             "video": params["video"],
             "okay": True,
@@ -135,7 +135,7 @@ def match_to_pose(video: str, project_dir: Path):
     path = project_dir / video
 
     try:
-        _ = jabs.pose_estimation.get_pose_path(path)
+        _ = jabs.io.pose_estimation.get_pose_path(path)
     except ValueError:
         return {"video": video, "okay": False, "message": "Pose file not found"}
     return {"video": video, "okay": True}

@@ -25,7 +25,7 @@ from jabs.core.enums import (
 )
 from jabs.core.utils import hash_file, hide_stderr
 from jabs.feature_extraction import FEATURE_VERSION
-from jabs.pose_estimation.conversion_cache import ensure_converted
+from jabs.io.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import Project, VideoLabels
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY
 from jabs.project.project_utils import to_safe_name

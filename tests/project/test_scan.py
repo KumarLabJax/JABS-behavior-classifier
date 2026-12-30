@@ -9,7 +9,7 @@ import pytest
 
 from jabs.core.enums import PoseCapability
 from jabs.core.utils import hash_file
-from jabs.pose_estimation.conversion_cache import ensure_converted
+from jabs.io.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import Project
 
 DATA_DIR = Path(__file__).parent.parent / "data"

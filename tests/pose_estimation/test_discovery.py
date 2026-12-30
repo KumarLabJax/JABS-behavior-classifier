@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from jabs.pose_estimation import get_pose_path, open_pose_file
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation import get_pose_path, open_pose_file
+from jabs.io.pose_estimation.pose import Pose
 
 from .conftest import build_pose_file
 from .contract import sample_path

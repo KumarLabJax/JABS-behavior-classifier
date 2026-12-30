@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import jabs.pose_estimation as pose_est
+import jabs.io.pose_estimation as pose_est
 from jabs.core.enums import PoseCapability
 from jabs.feature_extraction import IdentityFeatures
 from jabs.feature_extraction.base_features.point_speeds import PointSpeeds

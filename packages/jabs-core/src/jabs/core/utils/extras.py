@@ -18,7 +18,8 @@ class ExtraStatus:
         name: Name of the extra, as declared by the distribution.
         required: Names of the packages the extra installs on this Python version and
             platform, including those pulled in through nested extras. Packages whose
-            environment markers exclude this platform are left out.
+            environment markers exclude this platform are left out, and so are those the
+            distribution installs without the extra.
         missing: The subset of ``required`` that is not installed, or is installed at a
             version the extra does not accept.
     """
@@ -60,12 +61,30 @@ def extras_status(distribution: str) -> list[ExtraStatus]:
         logger.debug("Distribution %s is not installed; no extras to report", distribution)
         return []
 
+    core = _core_requirements(distribution)
     statuses = []
     for extra in sorted(set(metadata.get_all("Provides-Extra") or [])):
-        required = _extra_requirements(distribution, extra, seen=set())
+        # A core package is there without the extra, so it does not show the extra is.
+        required = {
+            name: satisfied
+            for name, satisfied in _extra_requirements(distribution, extra, seen=set()).items()
+            if not (satisfied and canonicalize_name(name) in core)
+        }
         missing = tuple(name for name, satisfied in required.items() if not satisfied)
         statuses.append(ExtraStatus(name=extra, required=tuple(required), missing=missing))
     return statuses
+
+
+def _core_requirements(distribution: str) -> set[str]:
+    """Return the canonical names of the packages a distribution needs without any extra."""
+    core = set()
+    for line in importlib.metadata.requires(distribution) or []:
+        requirement = _parse(line)
+        if requirement is not None and (
+            requirement.marker is None or requirement.marker.evaluate({"extra": ""})
+        ):
+            core.add(canonicalize_name(requirement.name))
+    return core
 
 
 def _extra_requirements(

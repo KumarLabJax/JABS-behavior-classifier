@@ -8,8 +8,8 @@ import h5py
 import pytest
 
 from jabs.classifier import ClassifierFeatureVersionError, MultiClassClassifier
+from jabs.io.pose_estimation import conversion_cache
 from jabs.io.training_data import FORMAT_VERSION
-from jabs.pose_estimation import conversion_cache
 from jabs.scripts import classify
 from jabs.scripts.classify import _require_pose_file_name
 
