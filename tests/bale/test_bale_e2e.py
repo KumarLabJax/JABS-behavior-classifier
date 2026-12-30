@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import TracebackType
 
@@ -84,21 +85,8 @@ def qapp() -> QtWidgets.QApplication:
 
 
 @pytest.fixture(autouse=True)
-def _isolated_env_and_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Redirect QSettings into ``tmp_path`` and clear explorer caches around each test."""
-    qsettings_dir = tmp_path / "qsettings"
-    qsettings_dir.mkdir(parents=True, exist_ok=True)
-    QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
-    QtCore.QSettings.setPath(
-        QtCore.QSettings.Format.IniFormat,
-        QtCore.QSettings.Scope.UserScope,
-        str(qsettings_dir),
-    )
-    QtCore.QSettings.setPath(
-        QtCore.QSettings.Format.IniFormat,
-        QtCore.QSettings.Scope.SystemScope,
-        str(qsettings_dir),
-    )
+def _isolated_env_and_caches(isolated_app_settings: None) -> Iterator[None]:
+    """Isolate the app settings and clear explorer caches around each test."""
     clear_bout_extractor_cache()
     _POSE_LRU_CACHE.clear()
     yield

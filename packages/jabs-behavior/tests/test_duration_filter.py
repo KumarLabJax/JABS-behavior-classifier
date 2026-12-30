@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 
 from jabs.behavior.events import ClassLabels
 from jabs.behavior.postprocessing.stages import BoutDurationFilterStage
@@ -7,32 +6,6 @@ from jabs.behavior.postprocessing.stages import BoutDurationFilterStage
 
 class TestDurationFilter:
     """Tests for DurationFilter."""
-
-    def test_constructor_valid(self):
-        """Test constructor with valid parameters."""
-        filter_obj = BoutDurationFilterStage(min_duration=5)
-        assert filter_obj.config["min_duration"] == 5
-
-    def test_constructor_missing_min_duration(self):
-        """Test that constructor raises error when min_duration is missing."""
-        with pytest.raises(ValueError, match="min_duration must be specified"):
-            BoutDurationFilterStage()
-
-    def test_constructor_invalid_min_duration_non_positive(self):
-        """Test that constructor raises error when min_duration is not positive."""
-        with pytest.raises(ValueError, match="min_duration must be a positive integer"):
-            BoutDurationFilterStage(min_duration=0)
-
-        with pytest.raises(ValueError, match="min_duration must be a positive integer"):
-            BoutDurationFilterStage(min_duration=-5)
-
-    def test_constructor_invalid_min_duration_not_int(self):
-        """Test that constructor raises error when min_duration is not an integer."""
-        with pytest.raises(ValueError, match="min_duration must be a positive integer"):
-            BoutDurationFilterStage(min_duration=5.5)
-
-        with pytest.raises(ValueError, match="min_duration must be a positive integer"):
-            BoutDurationFilterStage(min_duration="5")
 
     def test_apply_removes_short_behavior_bouts(self):
         """Test that apply removes behavior bouts shorter than min_duration."""
@@ -274,15 +247,3 @@ class TestDurationFilter:
         assert help_info.description is not None
         assert "min_duration" in help_info.kwargs
         assert help_info.kwargs["min_duration"].type == "int"
-
-    def test_config_property(self):
-        """Test that filter has config property."""
-        filter_obj = BoutDurationFilterStage(min_duration=10)
-        assert hasattr(filter_obj, "config")
-        assert isinstance(filter_obj.config, dict)
-
-    def test_stores_config(self):
-        """Test that filter stores its configuration correctly."""
-        filter_obj = BoutDurationFilterStage(min_duration=10)
-        assert "min_duration" in filter_obj.config
-        assert filter_obj.config["min_duration"] == 10

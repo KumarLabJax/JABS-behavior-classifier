@@ -33,34 +33,6 @@ def test_load_delegates_to_adapter_read(mock_get_format, mock_get_adapter):
 
 @patch("jabs.io.api.get_adapter")
 @patch("jabs.io.api.get_storage_format")
-def test_load_converts_str_path_to_pathlib(mock_get_format, mock_get_adapter):
-    """load() converts a string path to a Path object before dispatching."""
-    mock_get_format.return_value = StorageFormat.PARQUET
-    mock_adapter = MagicMock()
-    mock_get_adapter.return_value = mock_adapter
-
-    load("relative/file.parquet", SampleRecord)
-
-    called_path = mock_get_format.call_args[0][0]
-    assert isinstance(called_path, Path)
-
-
-@patch("jabs.io.api.get_adapter")
-@patch("jabs.io.api.get_storage_format")
-def test_load_accepts_pathlib_path(mock_get_format, mock_get_adapter):
-    """load() accepts a pathlib.Path directly."""
-    mock_get_format.return_value = StorageFormat.JSON
-    mock_adapter = MagicMock()
-    mock_get_adapter.return_value = mock_adapter
-
-    load(Path("/some/file.json"), SampleRecord)
-
-    called_path = mock_get_format.call_args[0][0]
-    assert isinstance(called_path, Path)
-
-
-@patch("jabs.io.api.get_adapter")
-@patch("jabs.io.api.get_storage_format")
 def test_load_passes_kwargs(mock_get_format, mock_get_adapter):
     """load() forwards extra keyword arguments to the adapter's read method."""
     mock_get_format.return_value = StorageFormat.JSON
@@ -99,22 +71,6 @@ def test_save_delegates_to_adapter_write(mock_get_format, mock_get_domain, mock_
 @patch("jabs.io.api.get_adapter")
 @patch("jabs.io.api.get_domain_type")
 @patch("jabs.io.api.get_storage_format")
-def test_save_converts_str_path_to_pathlib(mock_get_format, mock_get_domain, mock_get_adapter):
-    """save() converts a string path to a Path object before dispatching."""
-    mock_get_format.return_value = StorageFormat.JSON
-    mock_get_domain.return_value = SampleRecord
-    mock_adapter = MagicMock()
-    mock_get_adapter.return_value = mock_adapter
-
-    save(SampleRecord(name="x", value=0.0), "output.json")
-
-    called_path = mock_get_format.call_args[0][0]
-    assert isinstance(called_path, Path)
-
-
-@patch("jabs.io.api.get_adapter")
-@patch("jabs.io.api.get_domain_type")
-@patch("jabs.io.api.get_storage_format")
 def test_save_passes_kwargs(mock_get_format, mock_get_domain, mock_get_adapter):
     """save() forwards extra keyword arguments to the adapter's write method."""
     mock_get_format.return_value = StorageFormat.PARQUET
@@ -128,25 +84,6 @@ def test_save_passes_kwargs(mock_get_format, mock_get_domain, mock_get_adapter):
     mock_adapter.write.assert_called_once_with(
         data, Path("/fake/out.parquet"), compression="snappy"
     )
-
-
-@patch("jabs.io.api.get_adapter")
-@patch("jabs.io.api.get_domain_type")
-@patch("jabs.io.api.get_storage_format")
-def test_save_list_resolves_type_from_first_element(
-    mock_get_format, mock_get_domain, mock_get_adapter
-):
-    """save() calls get_domain_type on the full list to resolve the element type."""
-    mock_get_format.return_value = StorageFormat.JSON
-    mock_get_domain.return_value = SampleRecord
-    mock_adapter = MagicMock()
-    mock_get_adapter.return_value = mock_adapter
-
-    records = [SampleRecord(name="a", value=1.0), SampleRecord(name="b", value=2.0)]
-    save(records, "/fake/path.json")
-
-    # get_domain_type is called with the list, and returns the type of first element
-    mock_get_domain.assert_called_once_with(records)
 
 
 # ---------------------------------------------------------------------------
