@@ -2509,6 +2509,22 @@ class CentralWidget(QtWidgets.QWidget):
         self.update_behavior_settings("symmetric_behavior", self._controls.use_symmetric)
         self._update_classifier_controls()
 
+    def reload_project_settings(self) -> None:
+        """Show the project's settings again, after another program changed them.
+
+        The selected behavior stays selected unless the project no longer has it.
+        """
+        settings = dict(self._project.settings)
+        if self.behavior in settings["behavior"]:
+            settings["selected_behavior"] = self.behavior
+        mode = self._project.settings_manager.classifier_mode
+        # the timeline must match the new settings before update_project_settings emits
+        # behavior_changed
+        if self._loaded_video is not None:
+            self._jabs_timeline.set_classifier_mode(mode, sorted(settings["behavior"]))
+        self._controls.set_classifier_mode(mode, emit=False)
+        self._controls.update_project_settings(settings)
+
     def _update_controls_from_project_settings(self) -> None:
         if self._project is None or self.behavior is None:
             return

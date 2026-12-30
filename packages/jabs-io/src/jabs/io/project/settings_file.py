@@ -15,10 +15,11 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from jabs.core.constants import DEFAULT_WINDOW_SIZE, WINDOW_SIZES_KEY
 from jabs.core.types import ProjectSettings
 from jabs.io._atomic import write_json
 
@@ -26,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 # stands for a key that one version of the file does not have
 _MISSING = object()
+
+# what a session fills in for a key the file lacks, which is not a change to the file
+_ASSUMED: dict[str, Any] = {WINDOW_SIZES_KEY: [DEFAULT_WINDOW_SIZE]}
 
 
 def read_project_file(path: Path) -> dict[str, Any]:
@@ -38,7 +42,8 @@ def read_project_file(path: Path) -> dict[str, Any]:
         The file's content, or an empty dict if the file does not exist.
 
     Raises:
-        json.JSONDecodeError: If the file is not valid JSON.
+        ValueError: If the file is not valid JSON (``json.JSONDecodeError``) or not UTF-8
+            (``UnicodeDecodeError``).
         OSError: If the file exists but cannot be read.
     """
     try:
@@ -58,7 +63,7 @@ def load_project_settings(path: Path) -> ProjectSettings:
         The settings. Values JABS cannot use are listed in its ``problems``.
 
     Raises:
-        json.JSONDecodeError: If the file is not valid JSON.
+        ValueError: As for :func:`read_project_file`.
         OSError: If the file exists but cannot be read.
     """
     return ProjectSettings.from_dict(read_project_file(path))
@@ -68,7 +73,8 @@ def write_project_file(path: Path, data: Mapping[str, Any]) -> None:
     """Replace a project settings file with ``data``.
 
     The write is atomic (see :func:`jabs.io._atomic.write_json`) and uses the layout JABS
-    has always written: two-space indent, keys sorted.
+    has always written: two-space indent, keys sorted. The project's ``jabs`` directory is
+    not created: if it is gone, the project was moved while it was open.
 
     Args:
         path: Path to ``project.json``.
@@ -82,7 +88,11 @@ def write_project_file(path: Path, data: Mapping[str, Any]) -> None:
 
 
 def save_project_file(
-    path: Path, data: Mapping[str, Any], *, base: Mapping[str, Any] | None
+    path: Path,
+    data: Mapping[str, Any],
+    *,
+    base: Mapping[str, Any] | None,
+    check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Save a writer's changes to a project settings file, keeping other writers' changes.
 
@@ -90,7 +100,8 @@ def save_project_file(
     If the file still holds ``base``, ``data`` is written as it is. If another writer
     changed the file since, the changes from ``base`` to ``data`` are merged into the
     file's current content (see :func:`merge_project_data`), so both sets of changes are
-    kept.
+    kept. A file that is missing, damaged or empty has no changes to merge: it is replaced
+    with ``data``.
 
     The file is read and replaced without a lock, so a save by another writer in the few
     milliseconds between the two can still be lost.
@@ -100,27 +111,54 @@ def save_project_file(
         data: The writer's content.
         base: The content the writer last read or wrote, or None to write ``data`` as it
             is whatever the file holds.
+        check: Called just before writing with the content to write and the content of the
+            file it replaces (empty without a ``base``). An exception from it stops the
+            save. It is what can refuse two writers' changes that don't fit together.
 
     Returns:
-        The content written. The writer should use it as its new content and its new
-        ``base``.
+        The content written, as plain JSON values. The writer should use it as its new
+        content and its new ``base``.
 
     Raises:
         OSError: If the file cannot be read or written.
         TypeError: If the content holds a value JSON cannot represent.
     """
-    content = dict(data)
+    # an enum must equal the string that the file holds for it
+    content: dict[str, Any] = json.loads(json.dumps(data))
+    current: dict[str, Any] = {}
     if base is not None:
-        try:
-            current = read_project_file(path)
-        except json.JSONDecodeError as e:
-            logger.warning("Replacing %s, which is not valid JSON: %s", path, e)
-            current = dict(base)
-        if current != base:
-            content = merge_project_data(base, data, current)
+        current = _read_for_merge(path, base)
+        if not _same(current, base):
+            content = merge_project_data(
+                {**_ASSUMED, **base}, {**_ASSUMED, **content}, {**_ASSUMED, **current}
+            )
             logger.info("Merged changes another program saved to %s", path)
+    if check is not None:
+        check(content, current)
     write_project_file(path, content)
     return content
+
+
+def _read_for_merge(path: Path, base: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the file's content, or ``base`` if the file holds no settings to merge.
+
+    No program deletes every setting of a project, so a file without any was lost or
+    damaged. Merging it would delete them from this writer's content too.
+
+    Args:
+        path: Path to ``project.json``.
+        base: The content the writer last read or wrote.
+    """
+    try:
+        current = read_project_file(path)
+    except ValueError as e:
+        logger.warning("Replacing %s, which is not valid JSON: %s", path, e)
+        return dict(base)
+    if current and isinstance(current, dict):
+        return current
+    if base:
+        logger.warning("Replacing %s, which is missing or holds no settings", path)
+    return dict(base)
 
 
 def merge_project_data(
@@ -198,6 +236,8 @@ def _same(a: Any, b: Any) -> bool:
     """
     if a is _MISSING or b is _MISSING:
         return a is b
-    if isinstance(a, Mapping | list):
-        return a == b
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same, a, b))
     return type(a) is type(b) and a == b

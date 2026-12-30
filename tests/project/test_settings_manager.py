@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from jabs.core.enums import ClassifierMode, CrossValidationGroupingStrategy
+from jabs.core.enums import CacheFormat, ClassifierMode, CrossValidationGroupingStrategy
 from jabs.core.types import ProjectSettingsError
 from jabs.project.settings_manager import SettingsManager
 
@@ -501,3 +501,188 @@ def test_settings_snapshot_includes_unsaved_changes(mock_project):
     settings_manager.get_behavior("Walking")["window_size"] = 7
 
     assert settings_manager.settings.behavior_settings("Walking").window_size == 7
+
+
+def _on_disk_json(mock_project) -> str:
+    """Return the project's settings file as text."""
+    return mock_project.project_paths.project_file.read_text(encoding="utf-8")
+
+
+_UNUSABLE = {
+    "behavior": {
+        "Walk": {"window_size": "big", "static_objects": {"lixit": "on", "corners": True}}
+    },
+    "defaults": {"window_size": "big"},
+    "window_sizes": [5, "x"],
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda sm: sm.rename_behavior("Walk", "Run"),
+        lambda sm: sm.save_behavior("Walk", {"static_objects": {"lixit": "on", "corners": False}}),
+        lambda sm: sm.save_behavior("New", {"social": True}),
+        lambda sm: sm.save_project_file({"window_sizes": [5, 10, "x"]}),
+    ],
+    ids=["rename", "other-landmark", "new-behavior-from-defaults", "add-window-size"],
+)
+def test_an_unusable_value_already_stored_does_not_block_changes_around_it(
+    mock_project, change
+) -> None:
+    """Only a value that this save adds is refused."""
+    _write_project_file(mock_project, _UNUSABLE)
+    settings_manager = SettingsManager(mock_project.project_paths)
+
+    change(settings_manager)
+
+    assert _read_project_file(mock_project) == settings_manager.project_settings
+    assert _read_project_file(mock_project) != _UNUSABLE
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda sm: sm.save_behavior("Walking", {"window_size": 0}),
+        lambda sm: sm.save_behavior("Rearing", {"window_size": 0}),
+        lambda sm: sm.set_project_metadata({"project": [["a", {1}]]}),
+        lambda sm: sm.rename_behavior("Walking", 3.5j),
+        lambda sm: sm.set_project_metadata(
+            {"project": {"a": 1}, "videos": {"missing.mp4": {}}}, replace=True
+        ),
+    ],
+    ids=["save", "save-new", "not-json", "rename-not-json", "metadata-unknown-video"],
+)
+def test_a_refused_change_leaves_nothing_behind(mock_project, change) -> None:
+    """After a refused change the session still matches the file, and can save again."""
+    _write_project_file(
+        mock_project,
+        {
+            "behavior": {"Walking": {"window_size": 5}},
+            "metadata": {"lab": "x"},
+            "video_files": {"a.mp4": {"metadata": {"m": 1}}},
+            "window_sizes": [5],
+        },
+    )
+    settings_manager = SettingsManager(mock_project.project_paths)
+    before = _on_disk_json(mock_project)
+
+    with pytest.raises((ProjectSettingsError, TypeError, ValueError, KeyError)):
+        change(settings_manager)
+
+    assert settings_manager.project_settings == json.loads(before)
+    assert _on_disk_json(mock_project) == before
+    settings_manager.save_project_file({"selected_behavior": "Walking"})
+    assert _read_project_file(mock_project)["selected_behavior"] == "Walking"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda sm: sm.save_behavior("Walking", {"window_size": 9}),
+        lambda sm: sm.rename_behavior("Walking", "Run"),
+        lambda sm: sm.remove_behavior("Walking"),
+        lambda sm: sm.set_video_excluded("a.mp4", True),
+        lambda sm: sm.remove_video_from_project_file("a.mp4"),
+        lambda sm: sm.set_project_metadata({"project": {"a": 1}}, replace=True),
+    ],
+    ids=["save", "rename", "remove", "exclude", "remove-video", "metadata"],
+)
+def test_a_change_that_cannot_be_written_is_not_kept_in_memory(
+    mock_project, monkeypatch, change
+) -> None:
+    """A failed write leaves the session matching the file."""
+    _write_project_file(
+        mock_project,
+        {"behavior": {"Walking": {}}, "video_files": {"a.mp4": {}}, "window_sizes": [5]},
+    )
+    settings_manager = SettingsManager(mock_project.project_paths)
+    before = settings_manager.project_settings
+    snapshot = json.dumps(before, sort_keys=True)
+
+    def fail(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("jabs.io.project.settings_file.write_project_file", fail)
+    with pytest.raises(OSError, match="disk full"):
+        change(settings_manager)
+
+    assert json.dumps(settings_manager.project_settings, sort_keys=True) == snapshot
+
+
+def test_save_never_shows_another_thread_an_empty_project(mock_project) -> None:
+    """The settings are replaced in one step, so a reader sees the old or the new ones."""
+    _write_project_file(
+        mock_project,
+        {
+            "settings": {"classifier_mode": "multiclass"},
+            "video_files": {"a.mp4": {"metadata": {"exclude_from_training": True}}},
+        },
+    )
+    settings_manager = SettingsManager(mock_project.project_paths)
+    held = settings_manager._project_info
+    snapshot = json.dumps(held, sort_keys=True)
+
+    settings_manager.save_project_file({"selected_behavior": "Walking"})
+
+    # a thread part way through reading the old settings still has all of them
+    assert json.dumps(held, sort_keys=True) == snapshot
+    assert settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+
+
+def test_changes_that_clash_once_merged_are_refused_and_can_be_retried(mock_project) -> None:
+    """Two sessions' valid changes can combine into settings JABS can't use."""
+    _write_project_file(
+        mock_project,
+        {"settings": {"cv_grouping": "Individual Animal", "cv_grouping_regex": r"cage_(\d+)"}},
+    )
+    gui = SettingsManager(mock_project.project_paths)
+    other = SettingsManager(mock_project.project_paths)
+    other.save_project_file({"settings": {"cv_grouping": "Individual Animal"}})
+    before = _on_disk_json(mock_project)
+    wanted = {"cv_grouping": "Filename Pattern", "cv_grouping_regex": r"cage_(\d+)"}
+
+    with pytest.raises(ProjectSettingsError, match="cv_grouping_regex"):
+        gui.save_project_file({"settings": wanted})
+    assert _on_disk_json(mock_project) == before
+
+    # the same save now counts the pattern as this session's choice
+    gui.save_project_file({"settings": wanted})
+    assert _read_project_file(mock_project)["settings"] == wanted
+
+
+def test_a_default_window_size_does_not_replace_saved_ones(mock_project) -> None:
+    """Opening a project before another program sets its window sizes keeps them."""
+    gui = SettingsManager(mock_project.project_paths)
+    _write_project_file(mock_project, {"window_sizes": [5, 10, 20]})
+
+    gui.save_project_file({"selected_behavior": "Walking"})
+
+    assert _read_project_file(mock_project)["window_sizes"] == [5, 10, 20]
+    assert gui.project_settings["window_sizes"] == [5, 10, 20]
+
+
+def test_a_save_reports_what_another_program_changed(mock_project) -> None:
+    """The session is told which settings changed under it, and only when some did."""
+    _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": 5}}})
+    gui = SettingsManager(mock_project.project_paths)
+    cli = SettingsManager(mock_project.project_paths)
+    reported: list[frozenset[str]] = []
+    gui.on_outside_change = reported.append
+
+    gui.save_behavior("Walking", {"window_size": 9})
+    gui.save_project_file({"settings": {"cache_format": CacheFormat.HDF5}})
+    assert reported == []
+
+    # which behavior another session has selected doesn't matter to this one
+    cli.save_project_file({"selected_behavior": "Walking"})
+    gui.save_behavior("Walking", {"window_size": 10})
+    assert reported == []
+
+    cli.rename_behavior("Walking", "Run")
+    cli.set_video_excluded("a.mp4", True)
+    gui.save_project_file({"selected_behavior": "Walking"})
+    assert reported == [frozenset({"behavior", "video_files"})]
+
+    gui.save_project_file()
+    assert len(reported) == 1

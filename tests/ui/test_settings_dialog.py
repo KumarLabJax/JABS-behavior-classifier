@@ -11,6 +11,7 @@ from jabs.core.constants import (
     POSTPROCESSING_KEY,
 )
 from jabs.core.enums import ClassifierMode, CrossValidationGroupingStrategy
+from jabs.project.settings_manager import SettingsManager
 
 try:
     from PySide6.QtCore import Qt
@@ -27,7 +28,9 @@ try:
         PostprocessingEvaluationSettingsGroup,
     )
     from jabs.ui.settings_dialog.settings_dialog import (
+        MessageDialog,
         PostprocessingSettingsDialog,
+        ProjectSettingsDialog,
         _OverlapCheckThread,
     )
 
@@ -399,3 +402,40 @@ def test_propagate_size_change_without_parent_stops_at_the_group() -> None:
     group._propagate_size_change()
 
     group._find_parent_dialog.assert_not_called()
+
+
+def test_project_dialog_reports_settings_that_clash_with_another_programs(
+    tmp_path, monkeypatch
+) -> None:
+    """The dialog stays open with an explanation, and saving again keeps the user's choice."""
+    project_file = tmp_path / "project.json"
+    project_file.write_text(
+        '{"settings": {"cv_grouping": "Individual Animal", "cv_grouping_regex": "cage_(1)"}}'
+    )
+    paths = SimpleNamespace(project_file=project_file)
+    settings_manager = SettingsManager(paths)
+    project = SimpleNamespace(video_manager=SimpleNamespace(videos=[]))
+    dialog = ProjectSettingsDialog(settings_manager, project)
+    for group in dialog._settings_groups:
+        if isinstance(group, CrossValidationSettingsGroup):
+            _select_filename_pattern(group, "cage_(1)")
+    SettingsManager(paths).save_project_file({"settings": {"cv_grouping": "Individual Animal"}})
+    warning = MagicMock()
+    monkeypatch.setattr(MessageDialog, "warning", warning)
+    changed = MagicMock()
+    dialog.settings_changed.connect(changed)
+
+    dialog._on_save()
+
+    warning.assert_called_once()
+    assert "cv_grouping_regex" in warning.call_args.kwargs["message"]
+    changed.assert_not_called()
+    assert dialog.result() == 0
+
+    dialog._on_save()
+
+    warning.assert_called_once()
+    changed.assert_called_once_with()
+    reopened = SettingsManager(paths)
+    assert reopened.cv_grouping_strategy == CrossValidationGroupingStrategy.FILENAME_PATTERN
+    assert reopened.cv_grouping_regex == "cage_(1)"

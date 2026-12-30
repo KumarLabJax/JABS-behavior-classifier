@@ -12,6 +12,7 @@ from .project_settings import (
     ProjectSettingsError,
     ProjectVideo,
     behavior_settings_problems,
+    new_settings_problems,
 )
 from .results import InferenceRunMetadata, KeypointInferenceResult
 from .video import VideoInfo
@@ -39,4 +40,5 @@ __all__ = [
     "SegmentationWindow",
     "VideoInfo",
     "behavior_settings_problems",
+    "new_settings_problems",
 ]

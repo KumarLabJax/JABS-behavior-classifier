@@ -32,11 +32,7 @@ from jabs.core.enums import (
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import hash_file, is_legacy_pose_file
 from jabs.io.annotations import AnnotationStore, LocalAnnotationStore
-from jabs.io.trained_classifier import (
-    TrainedClassifierFormatError,
-    TrainedClassifierInfo,
-    read_classifier_info,
-)
+from jabs.io.trained_classifier import TrainedClassifierInfo, read_classifier_info
 from jabs.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -1330,7 +1326,9 @@ class Project:
         """Describe the classifier saved for a behavior, without loading its model.
 
         The description includes the classifier type, the settings and ``FEATURE_VERSION``
-        it was trained with, and the JABS version that saved it.
+        it was trained with, and the JABS version that saved it. If a newer pickle from an
+        earlier release is saved beside the classifier, the pickle is loaded, because
+        :meth:`load_classifier` uses the classifier only if the pickle can't be loaded.
 
         Args:
             behavior: Behavior name for binary classifiers. Ignored in multi-class mode,
@@ -1344,13 +1342,26 @@ class Project:
         Raises:
             ValueError: If binary mode is active and no behavior name is provided.
         """
+        # Imported here rather than at module scope because jabs.classifier
+        # imports jabs.project, so a top-level import would be circular.
+        from jabs.classifier import Classifier, MultiClassClassifier
+
+        # newest first, which is the order load_classifier tries them in
         files = self._saved_classifier_files(self._classifier_path(behavior))
-        # the newest file is the one load_classifier tries first
+        if len(files) == 2 and files[0].suffix == LEGACY_CLASSIFIER_SUFFIX:
+            multiclass = self.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+            load = MultiClassClassifier.from_file if multiclass else Classifier.from_file
+            try:
+                load(files[0])
+            except Exception as e:
+                logger.warning("Unable to load classifier %s: %s", files[0], e)
+                files = files[1:]
         if not files or files[0].suffix == LEGACY_CLASSIFIER_SUFFIX:
             return None
         try:
             return read_classifier_info(files[0])
-        except (TrainedClassifierFormatError, OSError) as e:
+        except Exception as e:
+            # reading a damaged file raises other errors too, e.g. KeyError
             logger.warning("Unable to read classifier %s: %s", files[0], e)
             return None
 

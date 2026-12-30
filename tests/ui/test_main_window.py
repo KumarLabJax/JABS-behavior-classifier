@@ -488,3 +488,43 @@ def test_key_press_does_not_forward_modified_digit_keys(monkeypatch, modifier: s
 
     central.keyPressEvent.assert_not_called()
     super_key_press.assert_called_once_with(event)
+
+
+@pytest.mark.parametrize(
+    ("changed", "reloads", "refreshes_videos"),
+    [
+        ({"behavior"}, True, False),
+        ({"settings", "window_sizes"}, True, False),
+        ({"video_files"}, False, True),
+        ({"metadata", "defaults"}, False, False),
+    ],
+    ids=["behaviors", "mode-and-window-sizes", "videos", "not-shown"],
+)
+def test_outside_settings_changes_update_what_shows_them(
+    changed: set[str], reloads: bool, refreshes_videos: bool
+) -> None:
+    """Only the parts of the window that show a changed setting are updated."""
+    stub = SimpleNamespace(
+        _project=MagicMock(),
+        _central_widget=MagicMock(),
+        menu_handlers=MagicMock(),
+        video_list=MagicMock(),
+    )
+
+    MainWindow._show_outside_settings_changes(stub, stub._project, frozenset(changed))
+
+    assert stub._central_widget.reload_project_settings.called is reloads
+    assert stub.menu_handlers.update_mc_layout_actions_enabled_state.called is reloads
+    assert stub.video_list.refresh_excluded.called is refreshes_videos
+    assert stub._central_widget.set_train_button_enabled_state.called is refreshes_videos
+
+
+def test_outside_settings_changes_of_a_closed_project_are_ignored() -> None:
+    """A save that finishes after another project was opened doesn't touch the window."""
+    stub = SimpleNamespace(
+        _project=MagicMock(), _central_widget=MagicMock(), video_list=MagicMock()
+    )
+
+    MainWindow._show_outside_settings_changes(stub, MagicMock(), frozenset({"behavior"}))
+
+    stub._central_widget.reload_project_settings.assert_not_called()

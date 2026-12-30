@@ -55,7 +55,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from multiprocessing import Pool
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import click
 import numpy as np
@@ -65,6 +65,7 @@ from jabs.core.utils import copy_file_atomic, find_video_files
 from jabs.io.annotations import annotation_filename
 from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.internal.pose_file import convert as pose_convert
+from jabs.io.project import read_project_file, save_project_file
 from jabs.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -1337,8 +1338,20 @@ def _apply_live_update(
     replacement_pose_files: dict[str, Path],
     live_annotation_videos: set[str],
     backup_path: Path,
+    base_settings: dict[str, Any],
 ) -> None:
-    """Apply staged pose-update output back to the live project."""
+    """Apply staged pose-update output back to the live project.
+
+    Args:
+        project_dir: Live project directory.
+        label_dest_project: Staged project that holds the output.
+        videos: Videos to update.
+        replacement_pose_files: Replacement pose file of each video.
+        live_annotation_videos: Videos that have annotations in the live project.
+        backup_path: Backup archive of the live project.
+        base_settings: Content of ``project.json`` when it was staged. Changes another
+            program has saved to the live file since then are kept.
+    """
     live_annotations_dir = project_dir / "jabs" / "annotations"
     staged_annotations_dir = label_dest_project.project_paths.annotations_dir
 
@@ -1368,8 +1381,10 @@ def _apply_live_update(
                     live_annotations_dir / Path(video).with_suffix(".json"),
                 )
 
-        copy_file_atomic(
-            label_dest_project.project_paths.project_file, project_dir / "jabs" / "project.json"
+        save_project_file(
+            project_dir / "jabs" / "project.json",
+            read_project_file(label_dest_project.project_paths.project_file),
+            base=base_settings,
         )
 
         for video in videos:
@@ -1651,6 +1666,7 @@ def update_project_pose_in_place(
 
         _seed_stage_project(source_stage, project_dir, copy_annotations=True)
         _seed_stage_project(dest_stage, project_dir, copy_annotations=False)
+        base_settings = read_project_file(dest_stage / "jabs" / "project.json")
 
         label_source_project = Project(
             source_stage,
@@ -1692,6 +1708,7 @@ def update_project_pose_in_place(
             replacement_pose_files,
             live_annotation_videos,
             backup_path,
+            base_settings,
         )
 
     feature_regen_status = _regenerate_features_after_update(

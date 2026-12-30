@@ -43,7 +43,7 @@ def write_json(path: Path, data: Any, *, sort_keys: bool = False) -> None:
     """Write JSON to a sibling temporary file, then rename it over ``path``.
 
     A reader never sees a half-written file, and a failed write leaves the previous one
-    intact. Missing parent directories are created.
+    intact. The parent directory must exist.
 
     The temporary name is **unique per write**, not a fixed ``<name>.tmp``. Two writers in
     the same project directory, such as the GUI and a ``jabs-cli`` command, would
@@ -64,7 +64,6 @@ def write_json(path: Path, data: Any, *, sort_keys: bool = False) -> None:
         OSError: If the file cannot be written.
         TypeError: If ``data`` holds a value JSON cannot represent.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
     # Path.open rather than tempfile.mkstemp: mkstemp forces 0600, which would make the
     # file unreadable to other members of a lab sharing a project directory. A normal
     # create respects the user's umask, as JABS has always done.

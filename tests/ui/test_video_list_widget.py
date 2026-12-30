@@ -84,6 +84,22 @@ def test_set_video_excluded_persists_and_updates_row():
     assert item.data(_EXCLUDED_ROLE) is True
 
 
+def test_refresh_excluded_updates_every_row_and_keeps_the_selection():
+    """Exclusions changed elsewhere are shown without reloading the list."""
+    excluded = {"b.avi"}
+    widget = VideoListDockWidget()
+    widget.set_project(_mock_project(["a.avi", "b.avi"], excluded))
+    excluded.symmetric_difference_update({"a.avi", "b.avi"})
+    selected = MagicMock()
+    widget.selectionChanged.connect(selected)
+
+    widget.refresh_excluded()
+
+    assert _item_for(widget, "a.avi").data(_EXCLUDED_ROLE) is True
+    assert _item_for(widget, "b.avi").data(_EXCLUDED_ROLE) is False
+    selected.assert_not_called()
+
+
 def test_text_pen_color_dims_excluded_rows_in_all_states():
     """Excluded rows use the disabled palette color whether selected or not."""
     palette = QPalette()

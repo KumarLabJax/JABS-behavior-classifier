@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from jabs.core.enums import ClassifierMode
+from jabs.core.enums import CacheFormat, ClassifierMode, CrossValidationGroupingStrategy
 from jabs.io.project import (
     load_project_settings,
     merge_project_data,
@@ -117,7 +117,7 @@ def test_read_project_file_raises_for_invalid_json(tmp_path: Path) -> None:
 
 def test_write_project_file_leaves_no_temporary_file(tmp_path: Path) -> None:
     """The temporary file is renamed over the settings file."""
-    path = tmp_path / "jabs" / "project.json"
+    path = tmp_path / "project.json"
 
     write_project_file(path, _RECENT_FILE)
     write_project_file(path, _OLDER_FILE)
@@ -210,6 +210,8 @@ def test_save_replaces_a_damaged_file(tmp_path: Path, caplog: pytest.LogCaptureF
         ({}, {"a": {"x": 1}}, {"a": {"y": 2}}, {"a": {"y": 2, "x": 1}}),
         ({"a": [1, 2]}, {"a": [1, 2, 3]}, {"a": [1]}, {"a": [1, 2, 3]}),
         ({"a": 1}, {"a": 1}, {"a": True}, {"a": True}),
+        ({"a": {"x": 1}}, {"a": {"x": True}}, {"a": {"x": 1}, "b": 2}, {"a": {"x": True}, "b": 2}),
+        ({"a": [{"x": 0}]}, {"a": [{"x": False}]}, {"a": [{"x": 0}]}, {"a": [{"x": False}]}),
     ],
     ids=[
         "ours-changed",
@@ -222,6 +224,8 @@ def test_save_replaces_a_damaged_file(tmp_path: Path, caplog: pytest.LogCaptureF
         "both-added-the-same-object",
         "lists-replace-whole",
         "true-is-not-1",
+        "true-is-not-1-in-an-object",
+        "false-is-not-0-in-a-list",
     ],
 )
 def test_merge_project_data(
@@ -230,8 +234,8 @@ def test_merge_project_data(
     """Changes on either side are kept, key by key."""
     merged = merge_project_data(base, ours, theirs)
 
-    assert merged == expected
-    assert [type(v) for v in merged.values()] == [type(v) for v in expected.values()]
+    # compared as JSON, where true and 1 differ
+    assert json.dumps(merged, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 def test_merge_conflict_keeps_ours_and_warns(caplog: pytest.LogCaptureFixture) -> None:
@@ -250,3 +254,94 @@ def test_merge_conflict_keeps_ours_and_warns(caplog: pytest.LogCaptureFixture) -
 def test_merge_keeps_a_value_we_changed_that_they_removed() -> None:
     """A change on one side and a removal on the other is a conflict; ours wins."""
     assert merge_project_data({"a": 1}, {"a": 2}, {}) == {"a": 2}
+
+
+@pytest.mark.parametrize(
+    "found",
+    [None, "{}", "[]", "null", '{"behavior": {"S\xe4ugen": {}}}'.encode("cp1252")],
+    ids=["missing", "empty-object", "list", "null", "not-utf-8"],
+)
+def test_save_restores_settings_the_file_lost(
+    tmp_path: Path, found: str | bytes | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A missing or unusable file is not read as another program deleting every setting."""
+    path = tmp_path / "project.json"
+    if found is not None:
+        path.write_bytes(found.encode() if isinstance(found, str) else found)
+    ours = {**_RECENT_FILE, "selected_behavior": None}
+
+    with caplog.at_level(logging.WARNING):
+        written = save_project_file(path, ours, base=_RECENT_FILE)
+
+    assert written == ours
+    assert read_project_file(path) == ours
+    assert "Replacing" in caplog.text
+
+
+def test_save_does_not_recreate_a_project_folder_that_was_moved(tmp_path: Path) -> None:
+    """Saving to a folder that is gone fails, rather than starting a second project there."""
+    path = tmp_path / "jabs" / "project.json"
+    path.parent.mkdir()
+    write_project_file(path, _RECENT_FILE)
+    path.parent.rename(tmp_path / "moved")
+
+    with pytest.raises(FileNotFoundError):
+        save_project_file(path, _OLDER_FILE, base=_RECENT_FILE)
+
+    assert not path.parent.exists()
+
+
+def test_save_treats_an_enum_as_the_string_the_file_holds(tmp_path: Path) -> None:
+    """An enum this session did not change doesn't undo another program's change."""
+    path = tmp_path / "project.json"
+    base = {"settings": {"cache_format": "hdf5", "cv_grouping": "Video"}}
+    write_project_file(path, {"settings": {"cache_format": "parquet", "cv_grouping": "Video"}})
+    ours = {
+        "settings": {
+            "cache_format": CacheFormat.HDF5,
+            "cv_grouping": CrossValidationGroupingStrategy.INDIVIDUAL,
+        }
+    }
+
+    written = save_project_file(path, ours, base=base)
+
+    assert written["settings"] == {
+        "cache_format": "parquet",
+        "cv_grouping": CrossValidationGroupingStrategy.INDIVIDUAL.value,
+    }
+    assert type(written["settings"]["cv_grouping"]) is str
+
+
+@pytest.mark.parametrize("ours", [{"window_sizes": [5]}, {}], ids=["filled-in", "left-out"])
+def test_a_filled_in_window_size_does_not_replace_saved_ones(
+    tmp_path: Path, ours: dict[str, Any]
+) -> None:
+    """The default window size a session assumes is not a change it made."""
+    path = tmp_path / "project.json"
+    write_project_file(path, {"window_sizes": [5, 10, 20]})
+
+    written = save_project_file(path, {**ours, "selected_behavior": "Walk"}, base={})
+
+    assert written == {"selected_behavior": "Walk", "window_sizes": [5, 10, 20]}
+
+
+def test_save_checks_the_merged_content_before_writing(tmp_path: Path) -> None:
+    """The check sees what would be written and what the file holds, and can refuse it."""
+    path = tmp_path / "project.json"
+    write_project_file(path, {"a": 2, "b": 1})
+    seen: list[tuple[Any, Any]] = []
+
+    def check(content: Any, on_disk: Any) -> None:
+        seen.append((dict(content), dict(on_disk)))
+        raise ValueError("refused")
+
+    with pytest.raises(ValueError, match="refused"):
+        save_project_file(
+            path,
+            {"a": 1, "b": 3, "window_sizes": [5]},
+            base={"a": 1, "b": 1},
+            check=check,
+        )
+
+    assert seen == [({"a": 2, "b": 3, "window_sizes": [5]}, {"a": 2, "b": 1})]
+    assert read_project_file(path) == {"a": 2, "b": 1}

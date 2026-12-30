@@ -533,6 +533,24 @@ def test_rename_and_archive_behavior_move_the_classifier(tmp_path: Path, suffix:
     assert not list(project.classifier_dir.iterdir())
 
 
+def test_rename_behavior_with_an_unusable_setting_renames_everything(tmp_path: Path) -> None:
+    """A stored value JABS can't use doesn't stop a rename after the files were changed."""
+    _bare_project(tmp_path)
+    project_file = tmp_path / "jabs" / "project.json"
+    content = json.loads(project_file.read_text())
+    content["behavior"] = {"Walk": {"window_size": "big", "social": "no"}}
+    project_file.write_text(json.dumps(content))
+    project = _make_project_with_mock_vm(tmp_path, {})
+    project.save_classifier(_trained_binary("Walk"), "Walk")
+
+    project.rename_behavior("Walk", "Stroll")
+
+    assert [path.name for path in project.classifier_dir.iterdir()] == ["Stroll.h5"]
+    assert json.loads(project_file.read_text())["behavior"] == {
+        "Stroll": {"window_size": "big", "social": "no"}
+    }
+
+
 def _trained_binary(behavior: str) -> Classifier:
     """Return a binary classifier trained on a few made-up frames."""
     values = np.repeat([0.0, 1.0], 20)
@@ -584,15 +602,16 @@ def test_saved_classifier_info_describes_the_multiclass_classifier(tmp_path: Pat
     assert list(info.behavior_names) == ["Walk", "Run"]
 
 
+@pytest.mark.parametrize("pickle_loads", [True, False], ids=["pickle-loads", "pickle-fails"])
 @pytest.mark.parametrize(
-    ("saved_time", "pickle_time", "described"),
-    [(None, None, False), (None, 100, False), (200, 100, True), (100, 200, False)],
+    ("saved_time", "pickle_time"),
+    [(None, None), (None, 100), (200, 100), (100, 200)],
     ids=["none-saved", "only-pickle", "pickle-is-older", "pickle-is-newer"],
 )
 def test_saved_classifier_info_describes_only_the_file_in_use(
-    tmp_path: Path, saved_time: int | None, pickle_time: int | None, described: bool
+    tmp_path: Path, saved_time: int | None, pickle_time: int | None, pickle_loads: bool
 ) -> None:
-    """A pickle from an earlier release that is in use can't be described without loading it."""
+    """The HDF5 file is described when load_classifier would use it, and no pickle is."""
     project = _bare_project(tmp_path)
     if saved_time is not None:
         project.save_classifier(_trained_binary("Walk"), "Walk")
@@ -600,10 +619,21 @@ def test_saved_classifier_info_describes_only_the_file_in_use(
         os.utime(saved, (saved_time, saved_time))
     if pickle_time is not None:
         pickle = project.classifier_dir / "Walk.pickle"
-        pickle.touch()
+        if pickle_loads:
+            joblib.dump(_trained_binary("Walk"), pickle)
+        else:
+            pickle.write_bytes(b"")
         os.utime(pickle, (pickle_time, pickle_time))
+    used: list[str] = []
+    if saved_time is not None:
+        with patch.object(Classifier, "load", autospec=True, side_effect=Classifier.load) as load:
+            project.load_classifier(Classifier(), "Walk")
+        used = [Path(call.args[1]).name for call in load.call_args_list]
 
-    assert (project.saved_classifier_info("Walk") is not None) is described
+    described = project.saved_classifier_info("Walk") is not None
+
+    # the last file load_classifier tried is the one it uses
+    assert described is (used[-1:] == ["Walk.h5"])
 
 
 def test_saved_classifier_info_reports_a_damaged_file(
@@ -612,6 +642,27 @@ def test_saved_classifier_info_reports_a_damaged_file(
     """A file that isn't a classifier is logged and described as None."""
     project = _bare_project(tmp_path)
     (project.classifier_dir / "Walk.h5").write_text("not a classifier", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        assert project.saved_classifier_info("Walk") is None
+
+    assert "Unable to read classifier" in caplog.text
+
+
+@pytest.mark.parametrize("damage", ["missing-dataset", "unknown-mode", "wrong-type"])
+def test_saved_classifier_info_reports_a_file_with_damaged_contents(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, damage: str
+) -> None:
+    """A classifier file whose contents can't be read is logged and described as None."""
+    project = _bare_project(tmp_path)
+    project.save_classifier(_trained_binary("Walk"), "Walk")
+    with h5py.File(project.classifier_dir / "Walk.h5", "a") as hf:
+        if damage == "unknown-mode":
+            hf.attrs["classifier_mode"] = "bogus"
+        else:
+            del hf["behavior_names"]
+            if damage == "wrong-type":
+                hf["behavior_names"] = [1, 2]
 
     with caplog.at_level(logging.WARNING):
         assert project.saved_classifier_info("Walk") is None

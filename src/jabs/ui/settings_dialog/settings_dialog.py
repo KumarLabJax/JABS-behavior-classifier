@@ -23,6 +23,7 @@ from jabs.core.constants import (
     POSTPROCESSING_KEY,
 )
 from jabs.core.enums import ClassifierMode
+from jabs.core.types import ProjectSettingsError
 from jabs.project import Project
 from jabs.project.settings_manager import SettingsManager
 from jabs.ui.dialogs.message_dialog import MessageDialog
@@ -255,7 +256,20 @@ class BaseSettingsDialog(QDialog):
         # Save to project if there are any settings
         if all_settings:
             settings = {"settings": all_settings}
-            self._settings_manager.save_project_file(settings)
+            try:
+                self._settings_manager.save_project_file(settings)
+            except ProjectSettingsError as e:
+                # another program's change can clash with these settings; saving again
+                # replaces it with them
+                MessageDialog.warning(
+                    self,
+                    message=(
+                        "The settings were not saved, because another program changed the "
+                        f"project and they no longer fit together: {e}. Check them and "
+                        "save again."
+                    ),
+                )
+                return
             self.settings_changed.emit()
 
         self.accept()

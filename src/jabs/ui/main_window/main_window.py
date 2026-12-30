@@ -1,5 +1,6 @@
 import logging
 import traceback
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -7,7 +8,13 @@ import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QEvent, Qt
 
-from jabs.core.constants import ORG_NAME
+from jabs.core.constants import (
+    BEHAVIORS_KEY,
+    ORG_NAME,
+    PROJECT_SETTINGS_KEY,
+    VIDEO_FILES_KEY,
+    WINDOW_SIZES_KEY,
+)
 from jabs.core.utils.process_pool_manager import ProcessPoolManager
 from jabs.pose_estimation import PoseOpenError
 from jabs.version import version_str
@@ -76,6 +83,9 @@ class MainWindow(QtWidgets.QMainWindow):
         **kwargs: Additional keyword arguments for QMainWindow.
     """
 
+    # the project, and the settings another program changed in it (a frozenset of keys)
+    _outside_settings_changed = QtCore.Signal(object, object)
+
     def __init__(
         self,
         app_name: str,
@@ -135,6 +145,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # Connect central widget signals to behavior events
         self._central_widget.controls.behavior_changed.connect(self.behavior_changed_event)
         self._central_widget.controls.new_behavior_label.connect(self.behavior_label_add_event)
+        # queued, because any save can find a change: in the middle of an update of these
+        # same widgets, or in a worker thread
+        self._outside_settings_changed.connect(
+            self._show_outside_settings_changes, Qt.ConnectionType.QueuedConnection
+        )
 
         # Setup dock widgets
         self._setup_dock_widgets()
@@ -423,6 +438,9 @@ class MainWindow(QtWidgets.QMainWindow):
         """Callback function to be called when the project is loaded."""
         self._project = self._project_loader_thread.project
         self._project_loader_thread = None
+        self._project.settings_manager.on_outside_change = partial(
+            self._outside_settings_changed.emit, self._project
+        )
 
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
@@ -742,6 +760,22 @@ class MainWindow(QtWidgets.QMainWindow):
             self._project.settings_manager.classifier_mode
         )
         self.menu_handlers.update_mc_layout_actions_enabled_state()
+
+    def _show_outside_settings_changes(self, project: "Project", changed: frozenset[str]) -> None:
+        """Show settings that another program changed, once a save has picked them up.
+
+        Args:
+            project: Project whose settings changed.
+            changed: Top-level keys of ``project.json`` that changed.
+        """
+        if project is not self._project:
+            return
+        if not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY}):
+            self._central_widget.reload_project_settings()
+            self.menu_handlers.update_mc_layout_actions_enabled_state()
+        if VIDEO_FILES_KEY in changed:
+            self.video_list.refresh_excluded()
+            self._central_widget.set_train_button_enabled_state()
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

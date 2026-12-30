@@ -14,6 +14,7 @@ from jabs.core.types import (
     ProjectSettingsError,
     ProjectVideo,
     behavior_settings_problems,
+    new_settings_problems,
 )
 
 _DEFAULTS: dict[str, Any] = {
@@ -93,12 +94,24 @@ def test_behavior_settings_resolve_static_objects_per_landmark() -> None:
 @pytest.mark.parametrize(
     ("stored", "expected"), [(1, True), (0, False), (True, True)], ids=["1", "0", "bool"]
 )
-def test_behavior_settings_read_legacy_integer_cm_units(
-    stored: int | bool, expected: bool
+@pytest.mark.parametrize("flag", ["cm_units", "social", "segmentation", "window", "fft"])
+def test_behavior_settings_read_flags_stored_as_integers(
+    flag: str, stored: int | bool, expected: bool
 ) -> None:
-    """Older releases stored cm_units as 0 or 1."""
-    assert BehaviorSettings.from_dict({"cm_units": stored}).cm_units is expected
-    assert behavior_settings_problems({"cm_units": stored}) == []
+    """A flag stored as 0 or 1 reads as feature extraction reads it."""
+    assert getattr(BehaviorSettings.from_dict({flag: stored}), flag) is expected
+    assert behavior_settings_problems({flag: stored}) == []
+
+
+def test_behavior_settings_read_landmark_flags_stored_as_integers() -> None:
+    """A landmark stored as 0 is off, as it is for feature extraction."""
+    stored = {"static_objects": {"lixit": 0, "corners": 1}}
+
+    settings = BehaviorSettings.from_dict(stored)
+
+    assert settings.static_objects == {"lixit": False, "corners": True}
+    assert settings.static_objects["lixit"] is False
+    assert behavior_settings_problems(stored) == []
 
 
 def test_behavior_settings_replace_an_unusable_value_with_the_default() -> None:
@@ -151,7 +164,7 @@ def test_behavior_settings_round_trip_through_to_dict() -> None:
         ({"window_size": 0}, "window_size must be a positive integer"),
         ({"window_size": True}, "window_size must be a positive integer"),
         ({"window_size": 5.0}, "window_size must be a positive integer"),
-        ({"window": 1}, "window must be true or false"),
+        ({"window": 2}, "window must be true or false"),
         ({"cm_units": 2}, "cm_units must be true or false"),
         ({"static_objects": {"lixit": "on"}}, "static_objects must map names"),
         ({"postprocessing": {"stage_name": "x"}}, "postprocessing must be a list"),
@@ -357,3 +370,75 @@ def test_project_settings_error_lists_every_problem() -> None:
     assert error.problems == ("one", "two")
     assert str(error) == "one; two"
     assert isinstance(error, ValueError)
+
+
+_BAD_VALUES: dict[str, Any] = {
+    "behavior": {"Walk": {"social": "no", "static_objects": {"lixit": "on", "corners": True}}},
+    "defaults": {"window_size": 0},
+    "window_sizes": [5, "x"],
+}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        _BAD_VALUES,
+        {**_BAD_VALUES, "behavior": {"Run": _BAD_VALUES["behavior"]["Walk"]}},
+        {
+            **_BAD_VALUES,
+            "behavior": {"Walk": {"static_objects": {"lixit": "on", "corners": False}}},
+        },
+        {**_BAD_VALUES, "window_sizes": [5, 10, "x"]},
+        {**_BAD_VALUES, "behavior": {"New": {"window_size": 0}}},
+        {},
+    ],
+    ids=[
+        "unchanged",
+        "renamed-behavior",
+        "other-landmark-toggled",
+        "window-size-added",
+        "behavior-from-defaults",
+        "all-removed",
+    ],
+)
+def test_new_settings_problems_ignores_values_already_stored(content: dict[str, Any]) -> None:
+    """A value the file already held is not new when something around it changes."""
+    assert new_settings_problems(content, _BAD_VALUES) == []
+
+
+@pytest.mark.parametrize(
+    ("content", "problem"),
+    [
+        ({"behavior": {"Walk": {"social": "yes"}}}, "behavior 'Walk': social"),
+        ({"behavior": {"Walk": {"fft": "no"}}}, "behavior 'Walk': fft"),
+        (
+            {"behavior": {"Walk": {"static_objects": {"lixit": "on", "corners": "on"}}}},
+            "behavior 'Walk': static_objects",
+        ),
+        ({"window_sizes": [5, "x", 0]}, "window_sizes"),
+        ({"settings": {"classifier_mode": "bogus"}}, "settings.classifier_mode"),
+    ],
+    ids=["other-value", "other-setting", "other-landmark", "other-window-size", "mode"],
+)
+def test_new_settings_problems_names_added_values(content: dict[str, Any], problem: str) -> None:
+    """Only the values that no earlier version held are described."""
+    problems = new_settings_problems({**_BAD_VALUES, **content}, _BAD_VALUES)
+
+    assert len(problems) == 1
+    assert problems[0].startswith(problem)
+
+
+def test_new_settings_problems_compares_with_every_version_given() -> None:
+    """A value held by any of the earlier versions is not new."""
+    content = {"window_sizes": ["x"], "defaults": {"window_size": 0}}
+
+    assert new_settings_problems(content, {"window_sizes": ["x"]}, _BAD_VALUES) == []
+    assert len(new_settings_problems(content, {"window_sizes": ["x"]})) == 1
+    assert len(new_settings_problems(content)) == 2
+
+
+def test_problem_messages_shorten_long_values() -> None:
+    """A long stored value doesn't fill the message."""
+    problems = behavior_settings_problems({"window_size": list(range(100))})
+
+    assert problems == ["window_size must be a positive integer, not [0, 1, 2, 3, ...]"]

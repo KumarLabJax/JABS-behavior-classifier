@@ -46,10 +46,12 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import click
 
 from jabs.core.utils import copy_file_atomic
+from jabs.io.project import read_project_file, save_project_file
 from jabs.pose_estimation import get_pose_path
 from jabs.project import Project
 from jabs.scripts.initialize_project import DEFAULT_PROCESSES
@@ -336,12 +338,21 @@ def _apply_live_label_update(
     label_dest_project: Project,
     videos: list[str],
     backup_path: Path,
+    base_settings: dict[str, Any],
 ) -> None:
     """Apply staged label-update output back to the live target project.
 
-    Copies staged annotations and ``project.json`` into the live target, then
-    removes the live ``predictions/`` directory. Pose files, the feature/perf
-    cache, classifiers, and features are left untouched.
+    Copies staged annotations into the live target, saves the staged changes to
+    ``project.json``, then removes the live ``predictions/`` directory. Pose files, the
+    feature/perf cache, classifiers, and features are left untouched.
+
+    Args:
+        project_dir: Live target project directory.
+        label_dest_project: Staged project that holds the output.
+        videos: Videos whose labels were updated.
+        backup_path: Backup archive of the live project.
+        base_settings: Content of ``project.json`` when it was staged. Changes another
+            program has saved to the live file since then are kept.
     """
     live_annotations_dir = project_dir / "jabs" / "annotations"
     staged_annotations_dir = label_dest_project.project_paths.annotations_dir
@@ -374,9 +385,10 @@ def _apply_live_label_update(
                     live_annotations_dir / Path(video).with_suffix(".json"),
                 )
 
-        copy_file_atomic(
-            label_dest_project.project_paths.project_file,
+        save_project_file(
             project_dir / "jabs" / "project.json",
+            read_project_file(label_dest_project.project_paths.project_file),
+            base=base_settings,
         )
 
         predictions_dir = project_dir / "jabs" / "predictions"
@@ -453,6 +465,7 @@ def update_project_labels_in_place(
 
         _seed_stage_project(source_stage, source_project_dir, copy_annotations=True)
         _seed_stage_project(dest_stage, project_dir, copy_annotations=False)
+        base_settings = read_project_file(dest_stage / "jabs" / "project.json")
 
         newly_added_behaviors = _merge_source_behaviors_into_staged_project(
             source_project_dir,
@@ -492,6 +505,7 @@ def update_project_labels_in_place(
             label_dest_project,
             labeled_videos,
             backup_path,
+            base_settings,
         )
 
     return total_success, total_skipped, backup_path, newly_added_behaviors
