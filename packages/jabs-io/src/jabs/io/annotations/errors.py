@@ -78,6 +78,10 @@ class PoseConflictError(AnnotationStoreError):
         self.pose = pose
 
 
+class ProjectMigratedError(AnnotationStoreError):
+    """Raised when a format 1 session tries to save after the project was migrated."""
+
+
 class WrongLabelFormatError(AnnotationStoreError):
     """Raised when a store is asked for labels in a format the project does not use."""
 
@@ -87,5 +91,6 @@ __all__ = [
     "AnnotationStoreError",
     "LabelStoreBusy",
     "PoseConflictError",
+    "ProjectMigratedError",
     "WrongLabelFormatError",
 ]

@@ -338,6 +338,7 @@ class LocalAnnotationStore(AnnotationStore):
         path = self.document_path(document.video)
         data = encode_jsonl(document).encode("utf-8")
         token = content_hash(data)
+        path.parent.mkdir(parents=True, exist_ok=True)
         for _attempt in range(_LOST_LOCK_ATTEMPTS):
             lock = LabelFileLock(self.lock_path(document.video), timeout=self._lock_timeout)
             with lock:

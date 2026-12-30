@@ -170,6 +170,8 @@ class MultiClassClassifier(BaseClassifier):
             - ``feature_names``: explicit list of feature column names
             - ``feature_version``: feature version of an exported training file;
               absent for data collected from a project
+            - ``label_provenance``: which labels were used (``LabelProvenance``
+              JSON), recorded with the classifier
 
         Args:
             data: Training data dictionary (see above).
@@ -232,7 +234,11 @@ class MultiClassClassifier(BaseClassifier):
             self._classifier = self._fit_estimator(clf, cleaned, multiclass_labels)
 
         self._feature_version = feature_version
-        self._training = TrainingSummary(seed=random_seed, labeled_frames=labeled_frames)
+        self._training = TrainingSummary(
+            seed=random_seed,
+            labeled_frames=labeled_frames,
+            label_provenance=data.get("label_provenance"),
+        )
         self.reset_persistence_identity()
         logger.info("MultiClassClassifier trained on %d behaviors", len(self._behavior_names))
 
@@ -349,6 +355,7 @@ class MultiClassClassifier(BaseClassifier):
                 "window": loaded["window"],
                 "labels_by_behavior": loaded["labels_by_behavior"],
                 "feature_version": loaded["feature_version"],
+                "label_provenance": loaded.get("label_provenance"),
             },
             random_seed=loaded["training_seed"],
         )

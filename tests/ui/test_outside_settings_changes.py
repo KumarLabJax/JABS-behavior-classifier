@@ -104,6 +104,8 @@ def open_window(
     monkeypatch.setattr(QtCore, "QSettings", _MemorySettings)
     for kind in ("warning", "error", "information", "confirm"):
         monkeypatch.setattr(MessageDialog, kind, MagicMock(return_value=False))
+    # the one-time offer to migrate the labels is not what these tests are about
+    monkeypatch.setattr(MainWindow, "_offer_label_migration", lambda self: None)
     windows: list[MainWindow] = []
     # an exception in a slot doesn't reach the test: Qt only reports it here
     slot_errors: list[BaseException] = []

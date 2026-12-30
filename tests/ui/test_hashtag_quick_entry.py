@@ -11,7 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from jabs.behavior_search.behavior_search_util import collect_project_timeline_annotation_tags
+from jabs.io.labels import LabelDocument
+from jabs.project.project import SavedLabels
 from jabs.project.timeline_annotations import TimelineAnnotations, extract_hashtags
+
+from ._fakes import label_document_from_stub
 
 try:
     from PySide6.QtCore import QEvent, Qt
@@ -185,6 +189,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     pose = MagicMock(num_identities=2)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
+    project.save_annotations.return_value = SavedLabels(None, merged=False, conflicts=[])
 
     stub = SimpleNamespace(
         _loaded_video=Path("vid.mp4"),
@@ -481,13 +486,15 @@ def test_collect_project_tags_skips_corrupt_video_and_a_failed_scan_is_dropped(
 ) -> None:
     """Corrupt JSON on one video does not abort healthy tags; a scan that fails is let go."""
 
-    def _load(video: str) -> dict[str, object] | None:
+    def _load(video: str) -> LabelDocument | None:
         if video == "bad.mp4":
             raise ValueError("corrupt annotation entry")
-        return {"annotations": [{"start": 0, "end": 1, "tag": "HealthyTag"}]}
+        return label_document_from_stub(
+            video, {"annotations": [{"start": 0, "end": 1, "tag": "HealthyTag"}]}
+        )
 
     proj = SimpleNamespace(
-        video_manager=SimpleNamespace(videos=["bad.mp4", "good.mp4"], load_annotations=_load)
+        video_manager=SimpleNamespace(videos=["bad.mp4", "good.mp4"], load_label_document=_load)
     )
     assert collect_project_timeline_annotation_tags(proj) == ["HealthyTag"]
 
@@ -541,6 +548,7 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
+    project.save_annotations.return_value = SavedLabels(None, merged=False, conflicts=[])
     project.save_annotations.side_effect = OSError("disk full")
     report = MagicMock()
     monkeypatch.setattr(central_widget_mod, "report_save_error", report)
@@ -596,6 +604,7 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
+    project.save_annotations.return_value = SavedLabels(None, merged=False, conflicts=[])
     project.save_annotations.side_effect = OSError("disk full")
     report = MagicMock()
     monkeypatch.setattr(central_widget_mod, "report_save_error", report)

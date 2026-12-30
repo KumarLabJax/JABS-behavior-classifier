@@ -228,6 +228,27 @@ class LabelFileLock:
         seen = _signature(self.path)
         return seen is not None and seen[0] == f"token:{self.token}"
 
+    def renew(self) -> bool:
+        """Put a new token in the lock, so waiting writers see that it is still in use.
+
+        A lock held for longer than :data:`STALE_AFTER`, such as a migration's, must be
+        renewed every few seconds.
+
+        Returns:
+            True if the lock was renewed, False if it is no longer this writer's: someone
+            judged it stale and broke it. The caller must then stop without touching it.
+        """
+        if not self._held or not self.owned():
+            return False
+        self.token = uuid.uuid4().hex
+        tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp.write_bytes(self._content())
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return True
+
     def release(self) -> None:
         """Delete the lock if it is still this writer's."""
         if self._held and self.owned():

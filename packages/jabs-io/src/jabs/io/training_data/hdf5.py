@@ -155,6 +155,7 @@ def _write_common_attributes(
     training_seed: int,
     feature_version: int,
     app_version: str,
+    label_provenance: str | None = None,
 ) -> None:
     """Write the attributes every training file carries, binary or multi-class.
 
@@ -170,14 +171,26 @@ def _write_common_attributes(
             stored in the ``feature_version`` attribute and the deprecated
             ``file_version`` one.
         app_version: Version of the application writing the file.
+        label_provenance: Which labels were exported, as ``LabelProvenance`` JSON, or
+            None if unknown.
     """
     out_h5.attrs[FORMAT_VERSION_ATTR] = FORMAT_VERSION
+    if label_provenance is not None:
+        out_h5.attrs["label_provenance"] = label_provenance
     out_h5.attrs[FEATURE_VERSION_ATTR] = feature_version
     out_h5.attrs[LEGACY_FEATURE_VERSION_ATTR] = feature_version
     out_h5.attrs["app_version"] = app_version
     _write_pose_capabilities(out_h5, capabilities)
     out_h5.attrs["classifier_type"] = classifier_type.value
     out_h5.attrs["training_seed"] = training_seed
+
+
+def _read_label_provenance(in_h5: h5py.File) -> str | None:
+    """Return a training file's label provenance JSON, or None for a file without it."""
+    value = in_h5.attrs.get("label_provenance")
+    if value is None:
+        return None
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
 def _write_features(
@@ -285,6 +298,7 @@ def write_training_data(
     training_seed: int,
     feature_version: int,
     app_version: str,
+    label_provenance: str | None = None,
 ) -> None:
     """Write a binary training data file, replacing any file at ``path``.
 
@@ -306,6 +320,7 @@ def write_training_data(
         training_seed: Random seed that makes the training split reproducible.
         feature_version: Feature version the features were computed with.
         app_version: Version of the application writing the file.
+        label_provenance: Which labels were exported (``LabelProvenance`` JSON).
 
     Raises:
         OSError: If the file cannot be created or written.
@@ -313,7 +328,13 @@ def write_training_data(
     logger.debug("Writing binary training data for %s to %s", behavior, path)
     with _delete_on_failure(path) as out_h5:
         _write_common_attributes(
-            out_h5, capabilities, classifier_type, training_seed, feature_version, app_version
+            out_h5,
+            capabilities,
+            classifier_type,
+            training_seed,
+            feature_version,
+            app_version,
+            label_provenance,
         )
         out_h5.attrs["behavior"] = behavior
         write_project_settings(out_h5, settings, "settings")
@@ -341,6 +362,7 @@ def write_multiclass_training_data(
     training_seed: int,
     feature_version: int,
     app_version: str,
+    label_provenance: str | None = None,
 ) -> None:
     """Write a multi-class training data file, replacing any file at ``path``.
 
@@ -365,6 +387,7 @@ def write_multiclass_training_data(
         training_seed: Random seed that makes the training split reproducible.
         feature_version: Feature version the features were computed with.
         app_version: Version of the application writing the file.
+        label_provenance: Which labels were exported (``LabelProvenance`` JSON).
 
     Raises:
         OSError: If the file cannot be created or written.
@@ -373,7 +396,13 @@ def write_multiclass_training_data(
     string_type = h5py.special_dtype(vlen=str)
     with _delete_on_failure(path) as out_h5:
         _write_common_attributes(
-            out_h5, capabilities, classifier_type, training_seed, feature_version, app_version
+            out_h5,
+            capabilities,
+            classifier_type,
+            training_seed,
+            feature_version,
+            app_version,
+            label_provenance,
         )
         out_h5.attrs["classifier_mode"] = ClassifierMode.MULTICLASS.value
 
@@ -700,6 +729,7 @@ def read_training_data(training_file: Path) -> tuple[dict[str, Any], dict[int, d
         features["behavior"] = in_h5.attrs["behavior"]
         features["settings"] = read_project_settings(in_h5["settings"])
         features["training_seed"] = int(in_h5.attrs["training_seed"])
+        features["label_provenance"] = _read_label_provenance(in_h5)
 
         # Handle classifier_type - support both old integer format and new string format
         classifier_type_value = in_h5.attrs["classifier_type"]
@@ -786,6 +816,7 @@ def read_multiclass_training_data(
         features["pose_capabilities"] = _read_pose_capabilities(in_h5)
         features["feature_version"] = _read_feature_version(in_h5)
         features["training_seed"] = int(in_h5.attrs["training_seed"])
+        features["label_provenance"] = _read_label_provenance(in_h5)
         features["classifier_type"] = ClassifierType(in_h5.attrs["classifier_type"])
         features["settings"] = read_project_settings(in_h5["settings"])
 

@@ -1,6 +1,5 @@
 import copy
 import errno
-import getpass
 import gzip
 import json
 import logging
@@ -10,9 +9,10 @@ import shutil
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import as_completed
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 import h5py
 import numpy as np
@@ -22,6 +22,7 @@ import pandas as pd
 import jabs.feature_extraction as fe
 from jabs.core.constants import (
     CACHE_FORMAT_KEY,
+    LABEL_FORMAT_KEY,
     LEGACY_CLASSIFIER_SUFFIX,
     MULTICLASS_CLASSIFIER_FILENAME,
     MULTICLASS_NONE_BEHAVIOR,
@@ -38,7 +39,34 @@ from jabs.core.enums import (
 from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import hash_file, is_legacy_pose_file
-from jabs.io.annotations import AnnotationStore, LocalAnnotationStore, ReadOnlyAnnotationStore
+from jabs.io.annotations import (
+    AnnotationConflict,
+    AnnotationStore,
+    LocalAnnotationStore,
+    PoseConflictError,
+    ProjectMigratedError,
+    ReadOnlyAnnotationStore,
+    edit_labels,
+)
+from jabs.io.labels import (
+    TRAINING_FILTER,
+    AnnotationMergeConflict,
+    Editor,
+    LabelDocument,
+    LabelFilter,
+    LabelProvenance,
+    LabelRun,
+    LabelValue,
+    MergeConflict,
+    count_document,
+    count_v1_document,
+    encode_jsonl,
+    merge3,
+    pop_behavior_v1,
+    rename_behavior_v1,
+    resolve_editor_name,
+    v1_labeler,
+)
 from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -49,7 +77,9 @@ from jabs.io.project import (
     ProjectPaths,
     label_format_status,
     pose_attribute_cache,
+    recover_migration,
     saved_classifier_files,
+    write_format_2_markers,
 )
 from jabs.io.trained_classifier import TrainedClassifierInfo, read_classifier_info
 
@@ -58,6 +88,7 @@ from .feature_cache_status import (
     scan_project_video_feature_cache,
 )
 from .feature_manager import FeatureManager
+from .label_counts_cache import CountsByBehavior, LabelCountsCache
 from .parallel_workers import (
     BinaryFeatureLoadJobSpec,
     MulticlassFeatureLoadJobSpec,
@@ -79,6 +110,62 @@ from .video_labels import VideoLabels
 from .video_manager import VideoManager
 
 logger = logging.getLogger(__name__)
+
+# how many times a format 2 save merges with labels saved meanwhile before giving up
+_SAVE_ATTEMPTS = 5
+
+
+@dataclass(frozen=True)
+class SavedLabels:
+    """What :meth:`Project.save_annotations` saved.
+
+    Attributes:
+        document: The labels as saved, in label format 2; None in format 1.
+        merged: Whether they were merged with labels someone else saved meanwhile.
+        conflicts: The conflicts that merge resolved.
+    """
+
+    document: LabelDocument | None
+    merged: bool
+    conflicts: list[MergeConflict | AnnotationMergeConflict]
+
+
+def _run_state(run: LabelRun | None) -> tuple[LabelValue, Editor] | None:
+    """Return a run's value and editor, or None for frames never labeled."""
+    return None if run is None else (run.value, run.editor)
+
+
+def _losing_sides(
+    merged: LabelDocument, conflicts: Sequence[MergeConflict | AnnotationMergeConflict]
+) -> tuple[bool, bool]:
+    """Return whether this session's side, and the side saved meanwhile, lost any conflict.
+
+    Args:
+        merged: The merged document.
+        conflicts: The genuine conflicts the merge resolved.
+
+    Returns:
+        ``(ours lost, theirs lost)``.
+    """
+    ours_lost = theirs_lost = False
+    for conflict in conflicts:
+        if isinstance(conflict, AnnotationMergeConflict):
+            if conflict.ours is None:
+                ours_lost = True
+            else:
+                theirs_lost = True
+            continue
+        if conflict.other_track is not None:
+            # a clash between behaviors: which side each label came from is not recorded
+            ours_lost = theirs_lost = True
+            continue
+        kept = merged.blame(conflict.track.behavior, conflict.track.identity, conflict.start)
+        if _run_state(kept) == _run_state(conflict.ours):
+            theirs_lost = True
+        else:
+            ours_lost = True
+    return ours_lost, theirs_lost
+
 
 # the longest file name common file systems allow
 _MAX_FILE_NAME_BYTES = 255
@@ -196,9 +283,6 @@ def has_labels(counts: Mapping[int, Mapping[str, tuple[int, int]]]) -> bool:
     return any(sum(identity["unfragmented_frame_counts"]) > 0 for identity in counts.values())
 
 
-_LABEL_SECTIONS = ("labels", "unfragmented_labels")
-
-
 def _safe_name_or_none(behavior: str) -> str | None:
     """Return a behavior's safe name, or None if it can't have files named after it.
 
@@ -210,80 +294,6 @@ def _safe_name_or_none(behavior: str) -> str | None:
         return None
     longest = os.fsencode(f"{safe_name}{LEGACY_CLASSIFIER_SUFFIX}")
     return safe_name if len(longest) <= _MAX_FILE_NAME_BYTES else None
-
-
-def _pop_behavior(document: dict, behavior: str) -> dict[str, dict[str, dict]]:
-    """Remove a behavior's blocks from an annotation document and return them.
-
-    Args:
-        document: A serialized annotation document; edited in place.
-        behavior: The behavior to remove.
-
-    Returns:
-        ``{section: {behavior: {identity: blocks}}}`` for both label sections.
-    """
-    removed: dict[str, dict[str, dict]] = {}
-    for section in _LABEL_SECTIONS:
-        removed_section = removed.setdefault(section, {}).setdefault(behavior, {})
-        for identity, identity_behaviors in document.get(section, {}).items():
-            if behavior in identity_behaviors:
-                removed_section[identity] = identity_behaviors.pop(behavior)
-    return removed
-
-
-def _rename_behavior_in_document(document: dict, old_name: str, new_name: str) -> None:
-    """Rename a behavior in both label sections of an annotation document, in place.
-
-    Mirrors :meth:`VideoLabels.rename_behavior` for a document edited without
-    its pose: identities without ``old_name`` are left as they are.
-
-    Raises:
-        KeyError: If ``new_name`` already has labels for any identity; the
-            document is then unchanged.
-    """
-    sections = [document.get(section, {}) for section in _LABEL_SECTIONS]
-    for section in sections:
-        for identity, identity_behaviors in section.items():
-            if new_name in identity_behaviors:
-                raise KeyError(f"Behavior '{new_name}' already exists for identity '{identity}'")
-    for section in sections:
-        for identity_behaviors in section.values():
-            if old_name in identity_behaviors:
-                identity_behaviors[new_name] = identity_behaviors.pop(old_name)
-
-
-def count_behavior_label_blocks(
-    behavior_labels: Mapping[str, Sequence[Mapping[str, Any]]],
-    behavior: str,
-) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Count positive/negative labeled frames and bouts for one behavior on an identity track.
-
-    Args:
-        behavior_labels: Mapping from behavior name to raw JSON span dicts
-            (``{"start": int, "end": int, "present": bool}``).
-        behavior: Target behavior key (or ``MULTICLASS_NONE_BEHAVIOR``) to summarize.
-
-    Returns:
-        Tuple ``((frames_behavior, frames_not_behavior), (bouts_behavior, bouts_not_behavior))``.
-    """
-    blocks = behavior_labels.get(behavior, []) or []
-    frames_behavior = 0
-    frames_not_behavior = 0
-    bouts_behavior = 0
-    bouts_not_behavior = 0
-    for b in blocks:
-        if not isinstance(b, Mapping):
-            continue
-        span = int(b["end"]) - int(b["start"]) + 1
-        if span <= 0:
-            continue
-        if b.get("present"):
-            bouts_behavior += 1
-            frames_behavior += span
-        else:
-            bouts_not_behavior += 1
-            frames_not_behavior += span
-    return (frames_behavior, frames_not_behavior), (bouts_behavior, bouts_not_behavior)
 
 
 class Project:
@@ -322,13 +332,23 @@ class Project:
             opens from the project's conversion cache when it holds a conversion, and
             is otherwise converted into the per-user cache. Code that writes to the
             project's paths itself is not stopped.
+        editor: Who label edits made through the project are attributed to. By default the
+            current user, resolved as ``jabs.io.labels.resolve_editor_name`` describes. A
+            project is always edited by a person: the GUI ignores ``JABS_AGENT``.
+        new_label_format: The label format for a project that has no ``project.json`` and
+            no format 1 labels yet. The GUI and ``jabs-init`` create projects in format 2.
+
+    A writable open first recovers a label migration that was interrupted (see
+    :mod:`jabs.io.project.migration`), before anything else is written.
 
     Raises:
         ValueError: If ``validate_project_dir`` is True and the directory has no
             ``jabs`` directory, videos or pose files.
         jabs.io.project.UnsupportedLabelFormatError: If the labels are in a format this
-            release cannot read, including after an interrupted migration that moved
-            them into ``jabs/labels/``. Nothing is written.
+            release cannot read, or, on a read-only open, a migration that moved them into
+            ``jabs/labels/`` was interrupted. Nothing is written.
+        jabs.io.project.ProjectBeingMigratedError: If another session is migrating the
+            project's labels.
 
     Properties:
         dir: Project directory path.
@@ -356,8 +376,13 @@ class Project:
         pose_dir: Path | None = None,
         *,
         read_only: bool = False,
+        editor: Editor | None = None,
+        new_label_format: int = 1,
     ):
         self._read_only = read_only
+        self._editor = editor if editor is not None else Editor(resolve_editor_name())
+        self._training_label_filter: LabelFilter = TRAINING_FILTER
+        self._training_skipped: dict[str, str] = {}
         self._paths = ProjectPaths(
             Path(project_path),
             use_cache=use_cache,
@@ -379,23 +404,49 @@ class Project:
         # Used below to choose the cache_format default: Parquet for brand-new projects,
         # HDF5 for existing projects that predate the setting (conservative back-compat).
         is_new_project = not self._paths.project_file.exists()
+        if not read_only and not is_new_project:
+            # before anything reads project.json or creates a directory
+            recover_migration(self._paths)
 
         self._settings_manager = SettingsManager(self._paths, read_only=read_only)
         self._label_format_status = label_format_status(
             self._paths, self._settings_manager.settings
         )
+        if (
+            is_new_project
+            and not read_only
+            and new_label_format == 2
+            and not any(self._paths.annotations_dir.glob("*.json"))
+        ):
+            self._paths.create_directories(validate=False, label_format=2)
+            self._settings_manager.save_project_file({LABEL_FORMAT_KEY: 2})
+            write_format_2_markers(self._paths)
+            self._label_format_status = label_format_status(
+                self._paths, self._settings_manager.settings
+            )
         # checked before anything is written: this release can neither read labels in
         # another format nor finish or discard an interrupted migration
         self._label_format_status.raise_if_unreadable()
         if (problem := self._label_format_status.describe()) is not None:
             logger.warning("%s: %s", self._paths.project_dir, problem)
+        label_format = self._label_format_status.label_format
         if not read_only:
-            self._paths.create_directories(validate=False)
+            self._paths.create_directories(validate=False, label_format=label_format)
         # Every read and write of this project's behavior labels goes through this
         # store, so that where those documents live is decided in one place.
-        self._annotation_store: AnnotationStore = LocalAnnotationStore(self._paths.annotations_dir)
+        self._annotation_store: AnnotationStore = LocalAnnotationStore(
+            self._paths.annotations_dir if label_format == 1 else self._paths.labels_dir,
+            label_format=label_format,
+            exclusive=self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS,
+        )
         if read_only:
             self._annotation_store = ReadOnlyAnnotationStore(self._annotation_store)
+        # each video's identity masks, keyed by its pose file's stat token
+        self._identity_mask_cache: dict[str, tuple[str, dict[int, npt.NDArray[np.bool_]]]] = {}
+        self._label_counts_cache = LabelCountsCache(
+            self._paths.cache_dir / "label_counts.json" if self._paths.cache_dir else None,
+            read_only=read_only,
+        )
         # Retained so the FeatureManager can be rebuilt when the project's video set
         # changes, without re-reading every pose file (see refresh_feature_manager()).
         self._scan_results: dict[str, VideoScanResult] = self._run_video_scan(
@@ -414,6 +465,7 @@ class Project:
             scan_results=self._scan_results,
             annotation_store=self._annotation_store,
             read_only=read_only,
+            editor=self._editor,
         )
         self._feature_manager = FeatureManager(
             self._paths,
@@ -610,8 +662,11 @@ class Project:
 
     @property
     def annotation_dir(self) -> Path:
-        """get the annotation directory"""
-        return self._paths.annotations_dir
+        """The directory holding the project's label files.
+
+        ``jabs/annotations`` in label format 1, and ``jabs/labels`` in format 2.
+        """
+        return self._paths.annotations_dir if self.label_format == 1 else self._paths.labels_dir
 
     @property
     def annotation_store(self) -> AnnotationStore:
@@ -704,9 +759,7 @@ class Project:
             The notice, or None when every video is usable.
         """
         annotated = {
-            video
-            for video in self._unusable_videos
-            if self._annotation_store.load_document(video) is not None
+            video for video in self._unusable_videos if self._annotation_store.has_document(video)
         }
         return unusable_videos_notice(self._unusable_videos, annotated)
 
@@ -1008,8 +1061,8 @@ class Project:
         """Map each annotated video to the identities labeled for any behavior.
 
         Mirrors what the training feature collectors actually read: an identity
-        with no labels for the requested behaviors contributes no training rows,
-        so its features are never extracted.
+        with no labels for the requested behaviors that :attr:`training_label_filter`
+        accepts contributes no training rows, so its features are never extracted.
 
         Args:
             behaviors: Behavior names to consider.
@@ -1018,18 +1071,17 @@ class Project:
             Mapping of video filename to labeled identity indexes. Videos with no
             labels for any of ``behaviors`` are omitted.
         """
+        wanted = set(behaviors)
         labeled: dict[str, set[int]] = {}
         for video in self._video_manager.videos:
-            annotations = self._video_manager.load_annotations(video)
-            if annotations is None:
+            document = self.load_label_document(video)
+            if document is None:
                 continue
-            identities: set[int] = set()
-            # both fragmented and unfragmented blocks are consulted: either one
-            # being present means the identity carries labels for the behavior
-            for key in ("labels", "unfragmented_labels"):
-                for identity, behavior_labels in (annotations.get(key) or {}).items():
-                    if any(behavior_labels.get(behavior) for behavior in behaviors):
-                        identities.add(int(identity))
+            identities = {
+                run.identity
+                for run in document.runs(label_filter=self._training_label_filter)
+                if run.behavior in wanted
+            }
             if identities:
                 labeled[video] = identities
         return labeled
@@ -1102,16 +1154,65 @@ class Project:
         return paths
 
     @property
-    def labeler(self) -> str | None:
-        """return name of labeler
+    def labeler(self) -> str:
+        """The name of the person labeling: :attr:`editor`'s user.
 
-        For now, this is just the username of the user running JABS. Return
-        None if the username cannot be determined.
+        Format 1 files record it as ``labeler`` on every save.
         """
-        try:
-            return getpass.getuser()
-        except Exception:
-            return None
+        return self._editor.user
+
+    @property
+    def editor(self) -> Editor:
+        """Who label edits made through the project are attributed to."""
+        return self._editor
+
+    @editor.setter
+    def editor(self, editor: Editor) -> None:
+        self._editor = editor
+        self._video_manager.editor = editor
+
+    @property
+    def label_format(self) -> int:
+        """The project's label format: 1 (``jabs/annotations``) or 2 (``jabs/labels``)."""
+        return self._annotation_store.label_format
+
+    @property
+    def training_label_filter(self) -> LabelFilter:
+        """Which labels training uses, and the label counts that enable it.
+
+        By default AI labels no person has confirmed are left out.
+        """
+        return self._training_label_filter
+
+    @training_label_filter.setter
+    def training_label_filter(self, label_filter: LabelFilter) -> None:
+        self._training_label_filter = label_filter
+
+    def _sync_label_mode(self) -> None:
+        """Tell the label store whether the project is multi-class now."""
+        self._annotation_store.exclusive = (
+            self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+        )
+
+    def load_label_document(self, video: str) -> LabelDocument | None:
+        """Load a video's labels as a document, in either label format.
+
+        A format 1 document is converted through ``from_v1``, so its labels are legacy.
+
+        Args:
+            video: The video filename.
+
+        Returns:
+            The document, or None if the video has no labels.
+
+        Raises:
+            ValueError: If the video is not in the project.
+            jabs.io.labels.LabelFormatError: If the stored labels are invalid.
+        """
+        video = Path(video).name
+        self._video_manager.check_video_name(video)
+        self._sync_label_mode()
+        return self._annotation_store.load_labels(video)
 
     @property
     def session_tracker(self) -> SessionTracker | None:
@@ -1186,36 +1287,188 @@ class Project:
             read_only_cache=self._read_only,
         )
 
-    def save_annotations(self, annotations: VideoLabels, pose: PoseLike):
-        """save state of a VideoLabels object to the project directory
+    def save_annotations(self, annotations: VideoLabels, pose: PoseLike | None) -> SavedLabels:
+        """Save a video's labels.
+
+        In label format 1 the format 1 document is written as it always has been, with the
+        blocks fragmented by the pose's identity mask.
+
+        In label format 2 the save is a compare-and-swap. If someone else saved the video
+        since its labels were loaded, the two are merged frame by frame against the labels
+        as last loaded or saved: a person's label is kept over an agent's, and otherwise
+        these labels. The other version of anything that genuinely conflicted is written to
+        ``jabs/label-conflicts/`` for review, and ``annotations`` continues from the merged
+        labels.
 
         Args:
-            annotations: VideoLabels object
-            pose: PoseLike, identity mask is used to account for dropped identity when generating intervals
+            annotations: The video's labels.
+            pose: The video's pose. In format 1 its identity mask fragments the saved
+                blocks; in format 2 the labels record its pose hash. None only when the pose
+                cannot be opened, as for a rename in a video whose pose is unusable; a pose
+                whose ``data_hash`` is None keeps the hash the labels have.
 
         Returns:
-            None
+            What was saved, and whether it was merged with someone else's labels.
 
         Raises:
             OSError: If the labels can't be written, or if the project folder is gone.
             ProjectReadOnlyError: If the project was opened read-only.
+            PoseConflictError: If the labels name a pose other than ``pose``, or labels
+                saved meanwhile were made against another pose. Nothing is saved; in the
+                second case these labels are written to ``jabs/label-conflicts/``.
+            LabelStoreBusy: If another program holds the video's lock for too long.
         """
         self._check_writable("save labels")
+        self._check_project_folder()
+        if self.label_format == 1:
+            document = self._annotation_document(annotations, pose)
+            self._save_annotation_documents({annotations.filename: document})
+            self._settings_manager.keep_labeled_behaviors(annotations.labeled_behaviors())
+            return SavedLabels(None, merged=False, conflicts=[])
+        saved = self._save_label_document(annotations.document, pose)
+        if saved.document is not annotations.document:
+            annotations.replace_document(
+                saved.document, pose.identity_index_to_display if pose is not None else None
+            )
+        self._settings_manager.keep_labeled_behaviors(saved.document.behaviors())
+        return saved
+
+    def save_label_document(
+        self, document: LabelDocument, pose: PoseLike | None = None
+    ) -> SavedLabels:
+        """Save a format 2 document, merging it with labels saved since it was loaded.
+
+        For code that changes a document directly, such as a project merge. The rules are
+        those of :meth:`save_annotations`.
+
+        Args:
+            document: The labels. Its ``version`` and ``base`` say what it was loaded
+                from; a new document has neither.
+            pose: The video's pose, whose hash the labels record, or None to keep the hash
+                they have.
+
+        Returns:
+            What was saved.
+
+        Raises:
+            ValueError: In a format 1 project.
+            PoseConflictError: As for :meth:`save_annotations`.
+        """
+        self._check_writable("save labels")
+        self._check_project_folder()
+        if self.label_format == 1:
+            raise ValueError("save_label_document needs a project in label format 2")
+        saved = self._save_label_document(document, pose)
+        self._settings_manager.keep_labeled_behaviors(saved.document.behaviors())
+        return saved
+
+    def _check_project_folder(self) -> None:
+        """Raise if the project folder is gone: saving would create it again elsewhere."""
         if not self._paths.jabs_dir.is_dir():
-            # saving would create it again, in the place that the project was moved from
             raise FileNotFoundError(
                 errno.ENOENT, "The project was moved or deleted", str(self._paths.jabs_dir)
             )
-        document = self._annotation_document(annotations, pose)
-        self._save_annotation_documents({annotations.filename: document})
-        self._settings_manager.keep_labeled_behaviors(
-            {
-                behavior
-                for by_behavior in document["unfragmented_labels"].values()
-                for behavior, bouts in by_behavior.items()
-                if bouts
-            }
+
+    def _save_label_document(self, document: LabelDocument, pose: PoseLike | None) -> SavedLabels:
+        """Save a format 2 document, merging with labels someone else saved meanwhile."""
+        self._sync_label_mode()
+        document.exclusive = self._annotation_store.exclusive
+        pose_hash = None if pose is None else pose.data_hash
+        if pose_hash is not None:
+            self._stamp_pose(document, pose_hash)
+        merged = False
+        conflicts: list[MergeConflict | AnnotationMergeConflict] = []
+        for _attempt in range(_SAVE_ATTEMPTS):
+            try:
+                self._annotation_store.save_labels(document)
+            except AnnotationConflict as conflict:
+                document, found = self._merge_after_conflict(document, conflict, pose)
+                merged = True
+                conflicts.extend(found)
+                continue
+            self._settings_manager.update_version()
+            return SavedLabels(document, merged=merged, conflicts=conflicts)
+        raise AnnotationConflict(
+            document.video, None, self._annotation_store.label_version(document.video)
         )
+
+    def _stamp_pose(self, document: LabelDocument, pose_hash: str) -> None:
+        """Record the pose hash in labels that have none, and refuse labels of another pose.
+
+        Raises:
+            PoseConflictError: If the labels name a different pose.
+        """
+        if document.pose is None:
+            document.pose = pose_hash
+        elif document.pose != pose_hash:
+            raise PoseConflictError(document.video, document.pose, pose_hash)
+
+    def _merge_after_conflict(
+        self, ours: LabelDocument, conflict: AnnotationConflict, pose: PoseLike | None
+    ) -> tuple[LabelDocument, list[MergeConflict | AnnotationMergeConflict]]:
+        """Merge an open document with the labels saved since it was loaded.
+
+        Returns:
+            The merged document, ready to save against the stored version, and the
+            conflicts the merge resolved.
+
+        Raises:
+            PoseConflictError: If the stored labels were made against another pose. The
+                open document is written to ``jabs/label-conflicts/`` first.
+        """
+        theirs = conflict.current
+        if theirs is None:
+            theirs = LabelDocument.new(ours.video, ours.num_frames, exclusive=ours.exclusive)
+        elif theirs.pose is None and pose is not None and pose.data_hash is not None:
+            # a hash JABS would have written must not stop the merge
+            theirs.pose = pose.data_hash
+        result = merge3(ours.base, ours, theirs)
+        if result.pose_conflict is not None:
+            path = self._write_label_conflict(ours)
+            raise PoseConflictError(
+                ours.video,
+                ours.pose,
+                theirs.pose,
+                message=(
+                    f"The labels of {ours.video} were saved meanwhile against a different pose, "
+                    f"so these labels were not saved. They are in {path}."
+                ),
+            )
+        found = [
+            c for c in result.conflicts if isinstance(c, MergeConflict | AnnotationMergeConflict)
+        ]
+        if found:
+            ours_lost, theirs_lost = _losing_sides(result.document, found)
+            kept_aside = []
+            if ours_lost:
+                kept_aside.append(self._write_label_conflict(ours, "this-session"))
+            if theirs_lost and conflict.current is not None:
+                kept_aside.append(self._write_label_conflict(conflict.current, "saved-meanwhile"))
+            logger.warning(
+                "%d label conflict(s) in %s with labels saved meanwhile; kept a person's over an "
+                "agent's and otherwise this session's. The version that lost is in %s",
+                len(found),
+                ours.video,
+                ", ".join(str(path) for path in kept_aside),
+            )
+        merged = result.document
+        merged.version = conflict.version
+        merged.base = None if conflict.current is None else conflict.current.snapshot()
+        return merged, found
+
+    def _write_label_conflict(self, document: LabelDocument, side: str = "this-session") -> Path:
+        """Write a version of a video's labels to ``jabs/label-conflicts/`` for review.
+
+        Args:
+            document: The version to keep for review.
+            side: Which version it is, for the file name.
+        """
+        directory = self._paths.label_conflicts_dir
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        path = directory / f"{Path(document.video).stem}-{stamp}-{side}.jsonl"
+        path.write_text(encode_jsonl(document), encoding="utf-8")
+        return path
 
     def _annotation_document(self, annotations: VideoLabels, pose: PoseLike | None) -> dict:
         """Serialize a video's labels as they are saved, with the project metadata and labeler."""
@@ -1229,7 +1482,17 @@ class Project:
         return document
 
     def _save_annotation_documents(self, documents: Mapping[str, dict]) -> None:
-        """Save serialized annotation documents, keyed by video filename."""
+        """Save serialized format 1 documents, keyed by video filename.
+
+        Raises:
+            ProjectMigratedError: If another session migrated the project to label
+                format 2 while this one had it open. Nothing is saved.
+        """
+        if documents and self._paths.labels_dir.exists():
+            raise ProjectMigratedError(
+                "The project's labels were migrated to label format 2 by another session, so "
+                "this change was not saved. Open the project again to keep labeling."
+            )
         for video, document in documents.items():
             self._annotation_store.save_document(video, document)
         if documents:
@@ -1586,27 +1849,11 @@ class Project:
         conflicting: list[str] = []
         for video in self._video_manager.videos:
             # behavior labels need no pose, so an unusable video is checked too
-            if (document := self._video_manager.load_annotations(video)) is None:
+            if (document := self.load_label_document(video)) is None:
                 continue
-            labels = VideoLabels.load(document)
-            identities = {identity for identity, _, _ in labels.iter_identity_behavior_labels()}
-            video_has_conflict = False
-            for identity in identities:
-                behavior_counts: npt.NDArray[np.intp] | None = None
-                for _, track in labels.iter_behavior_labels(identity):
-                    behavior_mask = (track.get_labels() == TrackLabels.Label.BEHAVIOR).astype(
-                        np.intp
-                    )
-                    if behavior_counts is None:
-                        behavior_counts = behavior_mask
-                    else:
-                        behavior_counts = behavior_counts + behavior_mask
-                        if np.any(behavior_counts > 1):
-                            video_has_conflict = True
-                            break
-                if video_has_conflict:
-                    conflicting.append(video)
-                    break
+            document.exclusive = True
+            if document.validate():
+                conflicting.append(video)
         return sorted(conflicting)
 
     def _other_behaviors_with_file_name(self, behavior: str, safe_name: str) -> list[str]:
@@ -1676,45 +1923,17 @@ class Project:
         """
         self._check_writable("archive a behavior")
         safe_behavior = to_safe_name(behavior)
-
-        archived_labels: dict[str, dict] = {}
-        to_save: dict[str, dict] = {}
-        for video in self._video_manager.videos:
-            if (document := self._video_manager.load_annotations(video)) is None:
-                continue
-            # one pose open at a time: each is closed before the next video's opens
-            pose = self._open_pose_for_annotations(video)
-            try:
-                if pose is None:
-                    annotations = copy.deepcopy(document)
-                else:
-                    annotations = VideoLabels.load(document, pose).as_dict(pose)
-
-                # the behavior is keyed by its name as provided (not to_safe_name())
-                # in the archive. Both label sections are archived: "labels" holds
-                # the blocks masked to frames where the identity has pose data,
-                # "unfragmented_labels" holds them unmasked.
-                archived_labels[video] = {
-                    "num_frames": annotations["num_frames"],
-                    **_pop_behavior(annotations, behavior),
-                }
-                if pose is None:
-                    annotations["labeler"] = self.labeler
-                    to_save[video] = annotations
-                else:
-                    to_save[video] = self._annotation_document(
-                        VideoLabels.load(annotations, pose), pose
-                    )
-            finally:
-                if pose is not None:
-                    pose.close()
-
-        # write the archive before any annotation document loses the behavior
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        with gzip.open(self._paths.archive_dir / f"{safe_behavior}_{ts}.json.gz", "wt") as f:
-            json.dump(archived_labels, f, indent=2)
-
-        self._save_annotation_documents(to_save)
+        archive_path = self._paths.archive_dir / f"{safe_behavior}_{ts}.json.gz"
+        # a rerun in the same second must not overwrite the first archive
+        n = 1
+        while archive_path.exists():
+            n += 1
+            archive_path = self._paths.archive_dir / f"{safe_behavior}_{ts}_{n}.json.gz"
+        if self.label_format == 1:
+            self._archive_labels_v1(behavior, archive_path)
+        else:
+            self._archive_labels_v2(behavior, archive_path)
 
         # different names can share a classifier file and predictions, which are then kept
         # for the behavior that stays
@@ -1809,6 +2028,121 @@ class Project:
                     e,
                 )
 
+    def _renamed_v1_documents(self, old_name: str, new_name: str) -> dict[str, dict]:
+        """Rename a behavior in every format 1 document in memory, and return the documents.
+
+        Raises:
+            KeyError: If a video has labels under both names.
+        """
+        to_save: dict[str, dict] = {}
+        for video in self._video_manager.videos:
+            if (stored := self._annotation_store.load_document(video)) is None:
+                continue
+            # one pose open at a time: each is closed before the next video's opens
+            pose = self._open_pose_for_annotations(video)
+            try:
+                if pose is None:
+                    edited = copy.deepcopy(stored.content)
+                    rename_behavior_v1(edited, old_name, new_name)
+                    edited["labeler"] = self.labeler
+                    to_save[video] = edited
+                else:
+                    labels = VideoLabels.load(stored.content, pose)
+                    labels.rename_behavior(old_name, new_name)
+                    to_save[video] = self._annotation_document(labels, pose)
+            finally:
+                if pose is not None:
+                    pose.close()
+        return to_save
+
+    def _rename_labels_v2(self, old_name: str, new_name: str) -> None:
+        """Rename a behavior in every format 2 document, keeping every frame's editor.
+
+        Every video is checked before any is saved, so a refusal changes nothing.
+
+        Raises:
+            KeyError: If a video has labels under both names.
+        """
+        to_rename: list[str] = []
+        for video in self._video_manager.videos:
+            document = self.load_label_document(video)
+            if document is None or old_name not in document.behaviors(include_cleared=True):
+                continue
+            document.rename_behavior(old_name, new_name)  # raises before anything is saved
+            to_rename.append(video)
+        for video in to_rename:
+            self._edit_label_document(video, lambda d: d.rename_behavior(old_name, new_name))
+        if to_rename:
+            self._settings_manager.update_version()
+
+    def _archive_labels_v1(self, behavior: str, archive_path: Path) -> None:
+        """Move a behavior's labels into an archive, in a format 1 project.
+
+        Every document is edited in memory first, and the archive is written before any
+        document is saved, so a failure part way cannot lose labels.
+        """
+        archived_labels: dict[str, dict] = {}
+        to_save: dict[str, dict] = {}
+        for video in self._video_manager.videos:
+            if (stored := self._annotation_store.load_document(video)) is None:
+                continue
+            # one pose open at a time: each is closed before the next video's opens
+            pose = self._open_pose_for_annotations(video)
+            try:
+                if pose is None:
+                    annotations = copy.deepcopy(stored.content)
+                else:
+                    annotations = VideoLabels.load(stored.content, pose).as_dict(pose)
+                # the behavior is keyed by its name as provided (not to_safe_name()) in
+                # the archive. Both label sections are archived: the blocks masked to
+                # frames where the identity has pose data, and the blocks unmasked.
+                archived_labels[video] = pop_behavior_v1(annotations, behavior)
+                if pose is None:
+                    annotations["labeler"] = self.labeler
+                    to_save[video] = annotations
+                else:
+                    to_save[video] = self._annotation_document(
+                        VideoLabels.load(annotations, pose), pose
+                    )
+            finally:
+                if pose is not None:
+                    pose.close()
+
+        # write the archive before any annotation document loses the behavior
+        with gzip.open(archive_path, "wt") as f:
+            json.dump(archived_labels, f, indent=2)
+        self._save_annotation_documents(to_save)
+
+    def _archive_labels_v2(self, behavior: str, archive_path: Path) -> None:
+        """Move a behavior's labels into an archive, in a format 2 project.
+
+        The archive holds each video's removed tracks in the Hub document form, so it
+        keeps who labeled every frame. It is written before any video's labels change.
+        Each video is then changed and saved on its own, applying the removal again if
+        someone saved the video meanwhile, so an archive that stopped part way can be run
+        again: the second archive holds the videos that still had the behavior.
+        """
+        archived: dict[str, dict] = {}
+        for video in self._video_manager.videos:
+            document = self.load_label_document(video)
+            if document is None or behavior not in document.behaviors(include_cleared=True):
+                continue
+            archived[video] = document.delete_behavior(behavior).to_dict()
+        with gzip.open(archive_path, "wt") as f:
+            json.dump({"label_format": 2, "videos": archived}, f, indent=2)
+        for video in archived:
+            self._edit_label_document(video, lambda d: d.delete_behavior(behavior))
+        if archived:
+            self._settings_manager.update_version()
+
+    def _edit_label_document(self, video: str, edit: Callable[[LabelDocument], object]) -> None:
+        """Change a format 2 video's labels, applying the change again after a conflict.
+
+        For mechanical transforms such as a rename, which keep every frame's editor.
+        """
+        self._sync_label_mode()
+        edit_labels(self._annotation_store, video, edit)
+
     def _open_pose_for_annotations(self, video: str) -> PoseLike | None:
         """Open a video's pose to edit its annotations, or return None when it cannot be opened.
 
@@ -1827,20 +2161,52 @@ class Project:
             )
             return None
 
-    def counts(self, behavior: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+    def counts(
+        self, behavior: str, label_filter: LabelFilter | None = None
+    ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
         """get the labeled frame counts and bout counts for each video in the project
 
         Args:
             behavior: behavior to get label counts for
+            label_filter: Only count labels whose editor the filter accepts; None counts
+                every label.
 
         Returns:
             dict keyed by video name, where each value is the per-identity count
             mapping returned by :meth:`load_counts` for that video.
         """
         counts = {}
-        for video in self._video_manager.videos:
-            counts[video] = self.load_counts(video, behavior)
+        with self._label_counts_cache:
+            for video in self._video_manager.videos:
+                counts[video] = self.load_counts(video, behavior, label_filter)
         return counts
+
+    def label_provenance(
+        self, behaviors: Collection[str], label_filter: LabelFilter | None = None
+    ) -> LabelProvenance:
+        """Count the labels training would see, by where they came from.
+
+        Counts the labels of the usable videos not excluded from training: frames and
+        bouts labeled by people, confirmed from AI proposals, unconfirmed AI labels and
+        legacy labels, in all and as the filter lets them through.
+
+        Args:
+            behaviors: The behaviors (or classes) trained.
+            label_filter: The filter training uses; by default
+                :attr:`training_label_filter`.
+        """
+        record = LabelProvenance(
+            self._training_label_filter if label_filter is None else label_filter
+        )
+        for video in self._video_manager.videos:
+            if not self.is_usable(video) or self._settings_manager.is_video_excluded(video):
+                continue
+            document = self.load_label_document(video)
+            if document is not None:
+                record.add(document, behaviors)
+        for line in record.describe():
+            logger.info("%s", line)
+        return record
 
     def _build_feature_load_job_base(self, video: str, behavior_settings: dict) -> dict:
         """Construct the per-video fields shared by every feature-load job spec.
@@ -1858,6 +2224,8 @@ class Project:
             "cache_dir": self._paths.cache_dir,
             "behavior_settings": behavior_settings,
             "cache_format": self.cache_format.value,
+            "label_filter": self._training_label_filter.to_dict(),
+            "exclusive": self._settings_manager.classifier_mode == ClassifierMode.MULTICLASS,
         }
 
     def _collect_features_parallel(
@@ -1885,6 +2253,7 @@ class Project:
         """
         executor = self._process_pool
         results_by_video: dict[str, dict] = {}
+        self._training_skipped = {}
 
         if executor is not None:
             future_to_video = {executor.submit(worker_fn, job): job["video"] for job in jobs}
@@ -1900,6 +2269,7 @@ class Project:
                 except Exception as e:
                     raise RuntimeError(f"Feature collection failed for video: {video_name}") from e
                 if res is not None:
+                    self._note_skipped(video_name, res)
                     results_by_video[video_name] = res
                 if progress_callable:
                     progress_callable()
@@ -1917,11 +2287,28 @@ class Project:
                         f"Feature collection failed for video: {job['video']}"
                     ) from e
                 if res is not None:
+                    self._note_skipped(job["video"], res)
                     results_by_video[job["video"]] = res
                 if progress_callable:
                     progress_callable()
 
         return results_by_video
+
+    def _note_skipped(self, video: str, result: dict) -> None:
+        """Record and log a video whose labels a feature-collection job could not use."""
+        reason = result.get("skipped")
+        if reason:
+            self._training_skipped[video] = reason
+            logger.warning("Not training on the labels of %s: %s", video, reason)
+
+    @property
+    def training_skipped(self) -> dict[str, str]:
+        """Videos whose labels the last feature collection left out, with the reason.
+
+        Labels are left out when they were made against a different pose than the
+        video's pose file.
+        """
+        return dict(self._training_skipped)
 
     @staticmethod
     def _assign_cv_group_ids(
@@ -2089,6 +2476,8 @@ class Project:
                     - 'groups':    np.ndarray of group ids aligned to rows in the feature matrices
                     - 'excluded_rows': np.ndarray of bool, True for the rows whose video
                       is marked excluded from training
+                    - 'label_provenance': which labels were used, by source, as
+                      ``LabelProvenance`` JSON (see :meth:`label_provenance`)
 
                 The values in the first dict are suitable for `Classifier.leave_one_group_out()`.
                 'excluded_rows' has to be passed along to it (and to
@@ -2105,6 +2494,7 @@ class Project:
         """
         self._check_writable("compute and cache features")
         behavior_settings = self._settings_manager.get_behavior(behavior)
+        label_provenance = self.label_provenance([behavior] if behavior else []).to_json()
         videos = list(self._video_manager.videos)
         if grouping_strategy is None:
             grouping_strategy = self.settings_manager.cv_grouping_strategy
@@ -2118,6 +2508,7 @@ class Project:
                 "labels": np.array([], dtype=np.int8),
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
+                "label_provenance": label_provenance,
             }, {}
 
         usable_videos = self._usable(videos)
@@ -2163,6 +2554,7 @@ class Project:
                 "labels": np.array([], dtype=np.int8),
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
+                "label_provenance": label_provenance,
             }, {}
 
         key_to_gid, group_mapping = self._assign_cv_group_ids(
@@ -2194,6 +2586,7 @@ class Project:
             "labels": labels_arr,
             "groups": groups,
             "excluded_rows": excluded_rows,
+            "label_provenance": label_provenance,
         }, group_mapping
 
     def get_multiclass_labeled_features(
@@ -2236,6 +2629,9 @@ class Project:
         """
         self._check_writable("compute and cache features")
         behavior_names = list(self.settings_manager.behavior_names)
+        label_provenance = self.label_provenance(
+            [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
+        ).to_json()
         if behavior_settings is None:
             behavior_settings = self.get_project_defaults()
         videos = list(self._video_manager.videos)
@@ -2251,6 +2647,7 @@ class Project:
                 "labels_by_behavior": {},
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
+                "label_provenance": label_provenance,
             }, {}
 
         usable_videos = self._usable(videos)
@@ -2319,6 +2716,7 @@ class Project:
                 "labels_by_behavior": {},
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
+                "label_provenance": label_provenance,
             }, {}
 
         key_to_gid, group_mapping = self._assign_cv_group_ids(
@@ -2361,6 +2759,7 @@ class Project:
             "labels_by_behavior": labels_by_behavior_arr,
             "groups": groups,
             "excluded_rows": excluded_rows,
+            "label_provenance": label_provenance,
         }, group_mapping
 
     def clear_cache(self):
@@ -2387,77 +2786,88 @@ class Project:
                 except OSError:
                     pass
 
-    def load_counts(self, video: str, behavior: str) -> dict[int, dict[str, tuple[int, int]]]:
-        """load labeled frame and bout counts from json file
+    def load_counts(
+        self, video: str, behavior: str, label_filter: LabelFilter | None = None
+    ) -> dict[int, dict[str, tuple[int, int]]]:
+        """Return one video's labeled frame and bout counts for a behavior, per identity.
 
         Args:
-            video: name of the video to load counts for
-            behavior: behavior to get label counts for
+            video: The video.
+            behavior: The behavior to count.
+            label_filter: Only count labels whose editor the filter accepts, such as
+                :attr:`training_label_filter` for the counts that enable training. None
+                counts every label.
 
         Returns:
-            dict of labeled frame and bout counts for each identity for
-            the specified behavior.
-            {
-                identity: {
-                    "fragmented_frame_counts": (
-                        fragmented behavior frame count,
-                        fragmented not behavior frame count
-                    ),
-                    "fragmented_bout_counts": (
-                        fragmented behavior bout count,
-                        fragmented not behavior bout count
-                    ),
-                    "unfragmented_frame_counts": (
-                        unfragmented behavior frame count,
-                        unfragmented not behavior frame count
-                    )
-                    "unfragmented_bout_counts": (
-                        unfragmented behavior bout count,
-                        unfragmented not behavior bout count
-                    )
-                }
-            }
-
-        Note: "unfragmented" counts labels where identity drops out. "fragmented" does not,
-            so if an identity drops out during a bout, the bout will be split in the fragmented counts but will
-            be counted as a single bout in the unfragmented counts.
-
-        Todo:
-            - with the addition of unfragmented counts, we should switch to a dict with descriptive key names instead of a tuple
+            For each identity with labels for the behavior, a dict with
+            ``fragmented_frame_counts``, ``fragmented_bout_counts``,
+            ``unfragmented_frame_counts`` and ``unfragmented_bout_counts``, each a
+            (behavior, not behavior) pair. "Unfragmented" counts the labels as made;
+            "fragmented" leaves out frames where the identity is missing from the pose,
+            so a bout the identity drops out of is split. A format 2 video whose pose is
+            unusable has fragmented counts of zero, since its identity mask is unknown.
         """
-        counts = {}
+        video = Path(video).name
+        if self.label_format == 1:
+            stored = self._annotation_store.load_document(video)
+            if stored is None:
+                return {}
+            if label_filter is not None and not label_filter.accepts(v1_labeler(stored.content)):
+                return {}
+            counts = count_v1_document(stored.content, behavior)
+        else:
+            counts = self._label_counts_v2(video, label_filter).get(behavior, {})
+        return {identity: c.as_dict() for identity, c in counts.items()}
 
-        document = self._annotation_store.load_document(Path(video).name)
-        if document is not None:
-            data = document.content
-            unfragmented_labels = data.get("unfragmented_labels", {})
-            labels = data.get("labels", {})
-
-            for identity in set(unfragmented_labels.keys()).union(labels.keys()):
-                # an identity may be present in one of the two label sections but not
-                # the other, so default to an empty behavior mapping (which counts as
-                # zero frames and zero bouts) rather than assuming it is present
-                fragmented_counts = count_behavior_label_blocks(labels.get(identity, {}), behavior)
-
-                if "unfragmented_labels" in data:
-                    unfragmented_counts = count_behavior_label_blocks(
-                        unfragmented_labels.get(identity, {}), behavior
-                    )
-                else:
-                    # if the file doesn't have unfragmented labels, use the fragmented counts -- they're the same
-                    # unless the user creates some new labels over frames without identity
-                    unfragmented_counts = fragmented_counts
-
-                # identity is stored as a string in the JSON file because it's used as a key. Turn it back
-                # into an int as used internally by JABS
-                counts[int(identity)] = {
-                    "fragmented_frame_counts": fragmented_counts[0],
-                    "fragmented_bout_counts": fragmented_counts[1],
-                    "unfragmented_frame_counts": unfragmented_counts[0],
-                    "unfragmented_bout_counts": unfragmented_counts[1],
-                }
-
+    def _label_counts_v2(self, video: str, label_filter: LabelFilter | None) -> CountsByBehavior:
+        """Return a format 2 video's counts for every behavior, from the cache when current."""
+        document = self.load_label_document(video)
+        if document is None:
+            return {}
+        pose_path = (
+            self._video_manager.get_cached_pose_path(video) if self.is_usable(video) else None
+        )
+        token = None
+        if pose_path is not None:
+            try:
+                token = pose_attribute_cache.pose_token(pose_path)
+            except OSError:
+                token = None
+        if token is not None:
+            cached = self._label_counts_cache.get(video, document.version, token, label_filter)
+            if cached is not None:
+                return cached
+        masks = None if token is None else self._identity_masks(video, token)
+        counts = {
+            behavior: count_document(
+                document, behavior, identity_masks=masks, label_filter=label_filter
+            )
+            for behavior in document.behaviors()
+        }
+        if token is not None and masks is not None:
+            self._label_counts_cache.put(video, document.version, token, label_filter, counts)
         return counts
+
+    def _identity_masks(self, video: str, token: str) -> dict[int, npt.NDArray[np.bool_]] | None:
+        """Return every identity's mask for a video's pose, kept in memory per pose token.
+
+        Counting labels after every edit would otherwise open the pose file each time.
+
+        Returns:
+            The masks, or None if the pose cannot be opened.
+        """
+        cached = self._identity_mask_cache.get(video)
+        if cached is not None and cached[0] == token:
+            return cached[1]
+        pose = self._open_pose_for_annotations(video)
+        if pose is None:
+            return None
+        try:
+            masks = {i: pose.identity_mask(i).astype(bool) for i in range(pose.num_identities)}
+        finally:
+            pose.close()
+        self._identity_mask_cache[video] = (token, masks)
+        return masks
 
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior throughout the project.
@@ -2528,24 +2938,13 @@ class Project:
         # so a refusal for any video changes nothing. A video without a usable
         # pose has its saved document renamed directly.
         to_save: dict[str, dict] = {}
-        for video in self._video_manager.videos:
-            if (document := self._video_manager.load_annotations(video)) is None:
-                continue
-            # one pose open at a time: each is closed before the next video's opens
-            pose = self._open_pose_for_annotations(video)
-            try:
-                if pose is None:
-                    edited = copy.deepcopy(document)
-                    _rename_behavior_in_document(edited, old_name, new_name)
-                    edited["labeler"] = self.labeler
-                    to_save[video] = edited
-                else:
-                    labels = VideoLabels.load(document, pose)
-                    labels.rename_behavior(old_name, new_name)
-                    to_save[video] = self._annotation_document(labels, pose)
-            finally:
-                if pose is not None:
-                    pose.close()
+        if self.label_format == 1:
+            to_save = self._renamed_v1_documents(old_name, new_name)
+        else:
+            # a format 2 save can fail on a busy lock or a conflict, so the labels are
+            # saved before the classifiers and predictions change; a rename that stopped
+            # part way can be run again
+            self._rename_labels_v2(old_name, new_name)
 
         # Imported here rather than at module scope because jabs.classifier
         # imports jabs.project, so a top-level import would be circular.

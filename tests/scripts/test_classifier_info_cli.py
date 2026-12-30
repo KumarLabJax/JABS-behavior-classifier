@@ -65,6 +65,7 @@ def test_prints_the_description_as_json(saved_classifier: Path) -> None:
         "videos": None,
         "identities": None,
         "training_file_hash": None,
+        "label_provenance": None,
     }
 
 

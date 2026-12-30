@@ -675,7 +675,7 @@ def collect_multiclass_counts_by_behavior(
                 for ident, cdict in id_map.items()
                 if isinstance(cdict, dict)
             }
-            for v, id_map in project.counts(b).items()
+            for v, id_map in project.counts(b, project.training_label_filter).items()
             if not sm.is_video_excluded(v) and isinstance(id_map, dict)
         }
         for b in all_behaviors
@@ -803,7 +803,7 @@ def count_dual_class_cv_groups(
     track_counts: dict[tuple[str, int], tuple[int, int]] = {}
 
     if not is_multiclass:
-        raw_counts = project.counts(behavior)
+        raw_counts = project.counts(behavior, project.training_label_filter)
         for video, id_map in raw_counts.items():
             if sm.is_video_excluded(video):
                 continue

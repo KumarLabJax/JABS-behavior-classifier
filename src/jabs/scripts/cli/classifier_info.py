@@ -48,6 +48,9 @@ def describe_classifier(info: TrainedClassifierInfo) -> dict[str, Any]:
             "videos": training.n_videos,
             "identities": training.n_identities,
             "training_file_hash": training.training_file_hash,
+            "label_provenance": None
+            if training.label_provenance is None
+            else json.loads(training.label_provenance),
         },
         "app_version": info.app_version,
         "library_versions": info.library_versions,

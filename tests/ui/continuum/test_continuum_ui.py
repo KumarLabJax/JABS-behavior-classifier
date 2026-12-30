@@ -1947,9 +1947,13 @@ def test_relabel_controller_caches_multiclass_cv_counts() -> None:
             return False
 
     class _CountingProj:
+        training_label_filter = None
+
         settings_manager = _CountingSm()
 
-        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+        def counts(
+            self, _beh: str, _label_filter: object = None
+        ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
             calls["counts"] += 1
             return {"v1.mp4": {0: {"fragmented_frame_counts": (20, 0)}}}
 
@@ -2048,9 +2052,13 @@ def test_relabel_controller_binary_cv_counts_cache_refresh_and_invalidation() ->
             return state["excluded"]
 
     class _BinProj:
+        training_label_filter = None
+
         settings_manager = _BinSm()
 
-        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+        def counts(
+            self, _beh: str, _label_filter: object = None
+        ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
             calls["counts"] += 1
             return {
                 "v1.mp4": {0: {"fragmented_frame_counts": (10, 5)}},
@@ -2201,10 +2209,14 @@ def test_relabel_controller_invalidates_on_exclusion_and_behavior_change() -> No
             return vid in cast(set[str], state["excluded"])
 
     class _Proj:
+        training_label_filter = None
+
         settings_manager = _Sm()
         video_manager = SimpleNamespace(videos=["v1.mp4", "v2.mp4"])
 
-        def counts(self, beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+        def counts(
+            self, beh: str, _label_filter: object = None
+        ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
             """Return synthetic fragmented counts per behavior."""
             calls["counts"] += 1
             if beh == "Run":

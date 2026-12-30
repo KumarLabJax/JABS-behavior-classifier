@@ -1,6 +1,7 @@
 import html
 import logging
 import traceback
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,8 @@ from jabs.core.enums import (
     PredictionType,
 )
 from jabs.core.pose_protocol import PoseLike
+from jabs.io.annotations import PoseConflictError
+from jabs.io.labels import EditResult, LabelDocument, LabelFormatError
 from jabs.io.pose_estimation import PoseOpenError
 from jabs.project import Project, TimelineAnnotations, TrackLabels, VideoLabels
 from jabs.project.timeline_annotations import prune_removed_description_hashtags
@@ -61,6 +64,8 @@ logger = logging.getLogger(__name__)
 
 _CLICK_THRESHOLD = 20
 _DEBOUNCE_SEARCH_DELAY_MS = 100
+# how often the open video's label file is checked for changes another program saved
+_LABEL_POLL_MS = 3000
 
 # Why a label marker cannot be exported, shown as the tooltip on the disabled checkbox
 # in the export options dialog. The two prediction cases need different things from the
@@ -193,6 +198,16 @@ class CentralWidget(QtWidgets.QWidget):
         self._debounce_search_hit_timer.setSingleShot(True)
         self._debounce_search_hit_timer.setInterval(_DEBOUNCE_SEARCH_DELAY_MS)
         self._debounce_search_hit_timer.timeout.connect(self._on_search_hit_changed)
+
+        # checks the open video's label file for changes another program saved, such as
+        # an agent's proposals; polled because file notifications miss other machines'
+        # writes on a network file system, and stop when a file is replaced
+        self._label_poll_timer = QtCore.QTimer(self)
+        self._label_poll_timer.setInterval(_LABEL_POLL_MS)
+        self._label_poll_timer.timeout.connect(self._poll_label_file)
+        self._label_poll_timer.start()
+        # videos whose labels changed to another pose's while open, until opened again
+        self._poll_refused_videos: set[str] = set()
 
         # timeline widgets
         self._jabs_timeline = BehaviorTimelineWidget(self)
@@ -627,13 +642,16 @@ class CentralWidget(QtWidgets.QWidget):
             self._loaded_video = path
 
             # open poses and any labels that might exist for this video
+            self._poll_refused_videos.discard(path.name)
             self._pose_est = self._project.load_pose_est(path)
             self._labels = self._project.video_manager.load_video_labels(path, self._pose_est)
             self._labels_unsaved = False
 
             # if no saved labels exist, initialize a new VideoLabels object
             if self._labels is None:
-                self._labels = VideoLabels(path.name, self._pose_est.num_frames)
+                self._labels = VideoLabels(
+                    path.name, self._pose_est.num_frames, editor=self._project.editor
+                )
 
             self._player_widget.load_video(path, self._pose_est, self._labels)
 
@@ -698,7 +716,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._project.session_tracker.video_opened(path)
             self._last_edited_range = None
 
-        except (OSError, PoseOpenError) as e:
+        except (OSError, PoseOpenError, PoseConflictError, LabelFormatError) as e:
             # error loading
             failed_pose = self._pose_est
             self._labels = None
@@ -941,7 +959,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._load_cached_classifier()
 
         # get label/bout counts for the current project
-        self._counts = self._project.counts(self.behavior)
+        self._counts = self._project.counts(self.behavior, self._project.training_label_filter)
         self._update_label_counts()
 
         # Load saved predictions. Dispatching by mode rather than skipping the load in
@@ -1186,8 +1204,20 @@ class CentralWidget(QtWidgets.QWidget):
             OSError: If they can't be written.
         """
         self._labels_unsaved = True
-        self._project.save_annotations(self._labels, self._pose_est)
+        saved = self._project.save_annotations(self._labels, self._pose_est)
         self._labels_unsaved = False
+        if saved.merged:
+            self._show_merged_labels(len(saved.conflicts))
+
+    def _show_merged_labels(self, conflicts: int) -> None:
+        """Show labels another program saved, after a save merged them with these."""
+        self._set_label_track()
+        self._jabs_timeline.set_timeline_annotations(self._labels.timeline_annotations)
+        self._update_label_counts()
+        message = "Merged labels saved by another program"
+        if conflicts:
+            message += f" ({conflicts} conflict(s); see jabs/label-conflicts)"
+        self.status_message.emit(message, 5000)
 
     @property
     def video_with_unsaved_labels(self) -> str | None:
@@ -1368,7 +1398,9 @@ class CentralWidget(QtWidgets.QWidget):
             if self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
                 behavior_names = [MULTICLASS_NONE_BEHAVIOR, *self._controls.behaviors]
                 counts_by_behavior = {
-                    name: self._included_counts(self._project.counts(name))
+                    name: self._included_counts(
+                        self._project.counts(name, self._project.training_label_filter)
+                    )
                     for name in behavior_names
                 }
                 total_steps += MultiClassClassifier.count_label_threshold(
@@ -1379,7 +1411,9 @@ class CentralWidget(QtWidgets.QWidget):
                 )
             else:
                 project_counts = self._included_counts(
-                    self._project.counts(self._controls.current_behavior)
+                    self._project.counts(
+                        self._controls.current_behavior, self._project.training_label_filter
+                    )
                 )
                 total_steps += self._classifier.count_label_threshold(
                     project_counts,
@@ -2357,7 +2391,10 @@ class CentralWidget(QtWidgets.QWidget):
         if self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
             behavior_names = [MULTICLASS_NONE_BEHAVIOR, *self._controls.behaviors]
             counts_by_behavior = {
-                name: self._included_counts(self._project.counts(name)) for name in behavior_names
+                name: self._included_counts(
+                    self._project.counts(name, self._project.training_label_filter)
+                )
+                for name in behavior_names
             }
             threshold_met = MultiClassClassifier.label_threshold_met(
                 counts_by_behavior=counts_by_behavior,
@@ -2394,7 +2431,7 @@ class CentralWidget(QtWidgets.QWidget):
 
         # update counts for the current video
         self._counts[self._loaded_video.name] = self._project.load_counts(
-            self._loaded_video.name, self.behavior
+            self._loaded_video.name, self.behavior, self._project.training_label_filter
         )
 
         # In multi-class mode the negative class shown in the label summary is
@@ -2403,9 +2440,13 @@ class CentralWidget(QtWidgets.QWidget):
         # refresh those counts in parallel with the behavior counts.
         if multiclass:
             if self._none_counts is None:
-                self._none_counts = self._project.counts(MULTICLASS_NONE_BEHAVIOR)
+                self._none_counts = self._project.counts(
+                    MULTICLASS_NONE_BEHAVIOR, self._project.training_label_filter
+                )
             self._none_counts[self._loaded_video.name] = self._project.load_counts(
-                self._loaded_video.name, MULTICLASS_NONE_BEHAVIOR
+                self._loaded_video.name,
+                MULTICLASS_NONE_BEHAVIOR,
+                self._project.training_label_filter,
             )
 
         current_identity = self._controls.current_identity_index
@@ -3482,7 +3523,11 @@ class CentralWidget(QtWidgets.QWidget):
                 self._labels = (
                     reloaded
                     if reloaded is not None
-                    else VideoLabels(self._loaded_video.name, self._pose_est.num_frames)
+                    else VideoLabels(
+                        self._loaded_video.name,
+                        self._pose_est.num_frames,
+                        editor=self._project.editor,
+                    )
                 )
             self._labels_unsaved = False
             self._start_selection(False)
@@ -3498,16 +3543,99 @@ class CentralWidget(QtWidgets.QWidget):
             self._player_widget.update()
         else:
             if self._counts is not None:
-                self._counts[target_name] = self._project.load_counts(target_name, self.behavior)
+                self._counts[target_name] = self._project.load_counts(
+                    target_name, self.behavior, self._project.training_label_filter
+                )
             if multiclass and self._none_counts is not None:
                 self._none_counts[target_name] = self._project.load_counts(
-                    target_name, MULTICLASS_NONE_BEHAVIOR
+                    target_name, MULTICLASS_NONE_BEHAVIOR, self._project.training_label_filter
                 )
             if self._loaded_video is not None:
                 self._update_label_counts()
 
         self.set_train_button_enabled_state()
         self.external_labels_synced.emit(target_name)
+
+    def refresh_label_counts(self) -> None:
+        """Count the project's labels again, such as after the training label filter changed."""
+        if self._project is None:
+            return
+        self._counts = self._project.counts(self.behavior, self._project.training_label_filter)
+        if self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
+            self._none_counts = self._project.counts(
+                MULTICLASS_NONE_BEHAVIOR, self._project.training_label_filter
+            )
+        if self._loaded_video is not None:
+            self._update_label_counts()
+        self.set_train_button_enabled_state()
+
+    def change_open_labels(
+        self, change: Callable[[LabelDocument], EditResult]
+    ) -> EditResult | None:
+        """Change the open video's labels as a whole, save them, and show them.
+
+        For actions such as accepting AI proposals, which change many tracks at once.
+
+        Args:
+            change: Changes the document and returns what it did.
+
+        Returns:
+            What the change did, or None if no video is open or the labels were not saved.
+        """
+        if self._labels is None or self._project is None:
+            return None
+        result = change(self._labels.document)
+        if not save_or_report(self, self._save_labels):
+            return None
+        self._show_changed_labels()
+        self.labels_modified.emit()
+        return result
+
+    def _show_changed_labels(self) -> None:
+        """Show the open video's labels again after they changed as a whole."""
+        self._set_label_track()
+        self._player_widget.set_timeline_annotations(self._labels.timeline_annotations)
+        self._jabs_timeline.set_timeline_annotations(self._labels.timeline_annotations)
+        self._update_label_counts()
+        self.set_train_button_enabled_state()
+        self._player_widget.update()
+
+    def _poll_label_file(self) -> None:
+        """Load the open video's labels again if another program saved them."""
+        project, labels, video = self._project, self._labels, self._loaded_video
+        if (
+            project is None
+            or labels is None
+            or video is None
+            or self._pose_est is None
+            or self._loading_video
+            or self._labels_unsaved
+            or project.label_format != 2
+            or video.name in self._poll_refused_videos
+        ):
+            return
+        try:
+            if project.annotation_store.label_version(video.name) == labels.version:
+                return
+            document = project.load_label_document(video.name)
+        except (OSError, LabelFormatError):
+            logger.warning("Unable to check the labels of %s", video.name, exc_info=True)
+            return
+        if document is None:
+            return
+        if document.pose is not None and document.pose != self._pose_est.data_hash:
+            # update-pose may have remapped the labels: never show them on the old pose
+            self._poll_refused_videos.add(video.name)
+            MessageDialog.warning(
+                self,
+                "Labels Changed",
+                message=f"The labels of {video.name} were saved for a different pose file. "
+                "Open the video again to use them.",
+            )
+            return
+        labels.replace_document(document, self._pose_est.identity_index_to_display)
+        self._show_changed_labels()
+        self.status_message.emit(f"Loaded labels another program saved for {video.name}", 5000)
 
     def load_custom_search_queue(
         self, hits: list[SearchHit], description: str = "BALE Review Queue"

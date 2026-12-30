@@ -1,0 +1,210 @@
+"""The Labels menu: who labels are attributed to, and AI proposals (ADR 0004).
+
+- *Labeler Name…* sets the name labels made in JABS are attributed to. It is saved in a
+  user file that ``jabs-cli`` reads too, so the GUI and the CLI agree.
+- *Include Unconfirmed AI Labels in Training* chooses whether training, and the label
+  counts that enable it, use AI labels no person has confirmed. It is off by default.
+- *Accept AI Proposals in This Video* confirms every AI label in the open video: each
+  becomes the labeler's label and keeps the agent's name.
+- *Remove AI Proposals in This Video…* removes every unconfirmed AI label in it.
+- *Migrate Labels to Format 2…* migrates a format 1 project.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+from PySide6 import QtGui, QtWidgets
+from PySide6.QtCore import Qt
+
+from jabs.io.labels import (
+    TRAINING_FILTER,
+    AgentPolicy,
+    EditOp,
+    Editor,
+    EditResult,
+    LabelDocument,
+    LabelEdit,
+    LabelFilter,
+    read_labeler_name,
+    resolve_editor_name,
+    write_labeler_name,
+)
+from jabs.io.project import MigrationError, migrate_project
+
+from ..dialogs import MessageDialog
+
+if TYPE_CHECKING:
+    from .main_window import MainWindow
+
+logger = logging.getLogger(__name__)
+
+
+class LabelsMenu:
+    """Builds the Labels menu and carries out its actions.
+
+    Args:
+        window: The main window.
+    """
+
+    def __init__(self, window: MainWindow) -> None:
+        self._window = window
+        menu = window.menuBar().addMenu("Labels")
+        self.labeler_name = self._action(menu, "Labeler Name\u2026", self._set_labeler_name)
+        self.labeler_name.setEnabled(True)
+        menu.addSeparator()
+        self.include_ai = self._action(
+            menu, "Include Unconfirmed AI Labels in Training", self._toggle_ai_labels
+        )
+        self.include_ai.setCheckable(True)
+        menu.addSeparator()
+        self.accept = self._action(menu, "Accept AI Proposals in This Video", self._accept)
+        self.remove = self._action(menu, "Remove AI Proposals in This Video\u2026", self._remove)
+        menu.addSeparator()
+        self.migrate = self._action(menu, "Migrate Labels to Format 2\u2026", self._migrate)
+        self.menu = menu
+        menu.aboutToShow.connect(self.update_enabled)
+
+    def _action(
+        self, menu: QtWidgets.QMenu, text: str, slot: Callable[..., None]
+    ) -> QtGui.QAction:
+        """Add a disabled action."""
+        action = QtGui.QAction(text, self._window)
+        action.setEnabled(False)
+        action.triggered.connect(slot)
+        menu.addAction(action)
+        return action
+
+    def update_enabled(self) -> None:
+        """Enable the actions that apply to the open project and video."""
+        project = self._window._project
+        format_2 = project is not None and not project.read_only and project.label_format == 2
+        video_open = format_2 and self._window._central_widget.labels is not None
+        self.include_ai.setEnabled(format_2)
+        if project is not None:
+            self.include_ai.setChecked(project.training_label_filter.accepts_everything)
+        self.accept.setEnabled(video_open)
+        self.remove.setEnabled(video_open)
+        self.migrate.setEnabled(
+            project is not None and not project.read_only and project.label_format == 1
+        )
+
+    def _set_labeler_name(self) -> None:
+        """Ask for the labeler name, save it, and use it from now on."""
+        current = read_labeler_name() or resolve_editor_name()
+        name, ok = QtWidgets.QInputDialog.getText(
+            self._window,
+            "Labeler Name",
+            "Name your labels are attributed to (leave empty to use your user name):",
+            text=current,
+        )
+        if not ok:
+            return
+        name = name.strip()
+        try:
+            write_labeler_name(name or None)
+            editor = Editor(name or resolve_editor_name())
+        except (ValueError, OSError) as e:
+            MessageDialog.error(self._window, "Labeler Name", message="Not saved.", details=str(e))
+            return
+        project = self._window._project
+        if project is not None:
+            project.editor = editor
+            labels = self._window._central_widget.labels
+            if labels is not None:
+                labels.editor = editor
+            self._window._show_labeler()
+
+    def _toggle_ai_labels(self, checked: bool) -> None:
+        """Include or leave out unconfirmed AI labels in training and its label counts."""
+        project = self._window._project
+        if project is None:
+            return
+        project.training_label_filter = LabelFilter() if checked else TRAINING_FILTER
+        self._window._central_widget.refresh_label_counts()
+
+    def _change_open_video(
+        self, change: Callable[[LabelDocument], EditResult], description: str
+    ) -> None:
+        """Change the open video's labels, save them, and show the result."""
+        central = self._window._central_widget
+        result = central.change_open_labels(change)
+        if result is None:
+            return
+        self._window.display_status_message(
+            f"{description}: {result.frames_changed} frame(s) changed", 5000
+        )
+
+    def _accept(self) -> None:
+        """Confirm every AI label in the open video as the labeler's."""
+        editor = self._window._project.editor
+
+        def change(document: LabelDocument) -> EditResult:
+            edits = [
+                LabelEdit(EditOp.CONFIRM, run.behavior, run.identity, run.start, run.end)
+                for run in document.runs()
+                if run.editor.is_agent
+            ]
+            return document.apply(edits, editor) if edits else EditResult()
+
+        self._change_open_video(change, "Accepted AI proposals")
+
+    def _remove(self) -> None:
+        """Remove every unconfirmed AI label in the open video, after asking."""
+        if not MessageDialog.confirm(
+            self._window,
+            title="Remove AI Proposals",
+            message="Remove every AI label in this video that no person has confirmed?",
+            details="The frames are marked as cleared by you. Labels people made, including "
+            "AI proposals someone confirmed, are kept.",
+        ):
+            return
+        editor = self._window._project.editor
+        selection = LabelFilter(agents=AgentPolicy.ONLY)
+        self._change_open_video(
+            lambda document: document.remove_where(selection, editor), "Removed AI proposals"
+        )
+
+    def _migrate(self) -> None:
+        """Migrate the open project to label format 2, after asking, and open it again."""
+        project = self._window._project
+        if project is None or project.label_format != 1:
+            return
+        if not MessageDialog.confirm(
+            self._window,
+            title="Migrate Labels",
+            message="Migrate this project's labels to label format 2, which records who made "
+            "each label?",
+            details="Earlier versions of JABS will no longer open the project. The format 1 "
+            "files are moved into jabs/archive, not deleted.",
+            accept_text="Migrate",
+            reject_text="Cancel",
+        ):
+            return
+        self.migrate_and_reopen()
+
+    def migrate_and_reopen(self) -> None:
+        """Migrate the open project to label format 2, report it, and open it again."""
+        project = self._window._project
+        if project is None:
+            return
+        QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = migrate_project(project.project_paths)
+        except (MigrationError, OSError) as e:
+            logger.error("Unable to migrate labels", exc_info=True)
+            MessageDialog.error(
+                self._window, "Migration Failed", message="Not migrated.", details=str(e)
+            )
+            return
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        MessageDialog.information(
+            self._window,
+            "Labels Migrated",
+            message=f"Migrated the labels of {len(result.reports)} video(s) to label format 2.",
+            details="\n".join(result.messages()) or None,
+        )
+        self._window.open_project(str(project.project_paths.project_dir))

@@ -15,6 +15,7 @@ import click
 from rich.console import Console
 
 from jabs.classifier import Classifier, MlflowLoggingError, mlflow_available, parse_kv_tags
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode, ClassifierType, CrossValidationGroupingStrategy
 from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.io.internal.pose.convert_to_nwb import require_nwb_support
@@ -37,6 +38,8 @@ from .draw_path import draw_path_command
 from .evaluate import evaluate_command
 from .export_classifier import export_classifier_command
 from .export_video import export_video_command
+from .label_filter_options import label_filter_from_options, label_filter_options
+from .labels import labels_group
 from .link_nwb_video import link_nwb_video_command
 from .merge_behavior_tables import merge_behavior_tables_command
 from .merge_projects import merge_projects_command
@@ -100,6 +103,7 @@ cli.add_command(export_classifier_command)
 cli.add_command(convert_from_sleap_command)
 cli.add_command(convert_parquet_command)
 cli.add_command(merge_behavior_tables_command)
+cli.add_command(labels_group)
 cli.add_command(merge_projects_command)
 cli.add_command(update_pose_command)
 cli.add_command(update_labels_command)
@@ -143,6 +147,7 @@ cli.add_command(link_nwb_video_command)
         "or <project_dir>/multiclass_training_<YYYYMMDD_HHMMSS>.h5 (multi-class)."
     ),
 )
+@label_filter_options
 @click.pass_context
 def export_training(
     ctx: click.Context,
@@ -150,16 +155,25 @@ def export_training(
     behavior: str | None,
     classifier: str,
     outfile: Path | None,
+    only_editors: tuple[str, ...],
+    exclude_editors: tuple[str, ...],
+    agents: str,
+    exclude_legacy: bool,
 ):
     """Export training data for a JABS project directory.
 
     For binary-mode projects, --behavior is required. For multi-class projects, all
     behaviors are exported together and --behavior is not used.
 
-    Videos marked "Exclude from Training" are left out of the export.
+    Videos marked "Exclude from Training" are left out of the export. By default AI labels
+    no person has confirmed are left out too; the label options change which labels are
+    exported, and the file records the selection and the counts by source.
     """
     classifier_type = ClassifierType[classifier.upper()]
     jabs_project = Project(directory, enable_session_tracker=False)
+    jabs_project.training_label_filter = label_filter_from_options(
+        only_editors, exclude_editors, agents, exclude_legacy
+    )
     classifier_mode = jabs_project.settings_manager.classifier_mode
 
     if classifier_mode == ClassifierMode.MULTICLASS:
@@ -210,6 +224,15 @@ def export_training(
     # unusable videos (including any refused while collecting features) are left
     # out of the export; say so once
     jabs_project.warn_unusable_videos()
+    exported = (
+        [MULTICLASS_NONE_BEHAVIOR, *jabs_project.settings_manager.behavior_names]
+        if classifier_mode == ClassifierMode.MULTICLASS
+        else [behavior]
+    )
+    for line in jabs_project.label_provenance(exported).describe():
+        click.echo(line)
+    for video, reason in sorted(jabs_project.training_skipped.items()):
+        click.echo(f"Warning: not using the labels of {video}: {reason}")
     click.echo(f"Exported training data to {outfile}")
 
 
@@ -483,9 +506,10 @@ def prune(ctx: click.Context, directory: Path, behavior: str | None):
     "--mlflow-no-annotations",
     "mlflow_no_annotations",
     is_flag=True,
-    help="With --mlflow, skip uploading the zipped jabs/annotations directory. "
-    "No-op without --mlflow.",
+    help="With --mlflow, skip uploading the zipped label files (jabs/annotations or "
+    "jabs/labels). No-op without --mlflow.",
 )
+@label_filter_options
 @n_jobs_option
 @click.pass_context
 def cross_validation(
@@ -503,9 +527,17 @@ def cross_validation(
     mlflow_tags: tuple[str, ...],
     mlflow_no_report: bool,
     mlflow_no_annotations: bool,
+    only_editors: tuple[str, ...],
+    exclude_editors: tuple[str, ...],
+    agents: str,
+    exclude_legacy: bool,
     n_jobs: int | None,
 ):
-    """Run leave-one-group-out cross-validation for a JABS project."""
+    """Run leave-one-group-out cross-validation for a JABS project.
+
+    By default AI labels no person has confirmed are left out; the label options change
+    which labels are used, and the counts by source are printed.
+    """
     if report_file is not None and report_file.suffix.lower() not in {".md", ".json"}:
         raise click.ClickException(
             "Report file must have a .md (Markdown) or .json (JSON) extension."
@@ -569,6 +601,9 @@ def cross_validation(
             mlflow_log_report=not mlflow_no_report,
             mlflow_log_annotations=not mlflow_no_annotations,
             n_jobs=resolve_n_jobs(n_jobs),
+            label_filter=label_filter_from_options(
+                only_editors, exclude_editors, agents, exclude_legacy
+            ),
         )
     except MlflowLoggingError:
         # Cross-validation and the report succeeded; only the optional MLflow

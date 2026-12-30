@@ -8,11 +8,13 @@ import numbers
 import re
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from intervaltree import Interval, IntervalTree
+
+from jabs.io.labels import TimelineAnnotation
 
 logger = logging.getLogger(__name__)
 
@@ -273,45 +275,36 @@ class SearchableTimelineAnnotation:
 
 
 def iter_searchable_annotations(
-    doc: Mapping[str, Any] | None,
+    annotations: Iterable[TimelineAnnotation],
 ) -> Iterator[SearchableTimelineAnnotation]:
-    """Yield validated timeline annotations and their extracted tags from a JSON document.
+    """Yield validated timeline annotations and their extracted tags.
 
     Shared by :func:`~jabs.behavior_search.search_behaviors` and the search
     dialog's background tag collector so every tag offered in the UI matches the
     exact set of annotations returned by a search.
 
     Args:
-        doc: Parsed per-video annotation JSON mapping, or ``None``.
+        annotations: A video's timeline annotations, as
+            :meth:`jabs.io.labels.LabelDocument.annotations` returns them.
 
     Yields:
-        Validated :class:`SearchableTimelineAnnotation` records in document order.
+        A :class:`SearchableTimelineAnnotation` for each annotation with a valid tag, in
+        the order given.
     """
-    if not isinstance(doc, Mapping):
-        return
-    raw_list = doc.get("annotations")
-    if not isinstance(raw_list, list):
-        return
-
-    for entry in raw_list:
-        if not isinstance(entry, Mapping):
-            continue
-        start = entry.get("start")
-        end = entry.get("end")
-        raw_tag = entry.get("tag")
-        if not _frame_range_valid(start, end):
-            continue
-        if not isinstance(raw_tag, str) or not is_valid_tag(raw_tag):
+    for annotation in annotations:
+        raw_tag = annotation.tag
+        if not is_valid_tag(raw_tag):
             continue
 
-        raw_explicit_hashtags = entry.get("hashtags")
+        raw_explicit_hashtags = (
+            annotation.extras.get("hashtags") if annotation.extras is not None else None
+        )
         explicit_hashtags = (
             _normalize_hashtag_sequence(raw_explicit_hashtags)
             if isinstance(raw_explicit_hashtags, list)
             else ()
         )
-        raw_desc = entry.get("description")
-        desc_hashtags = extract_hashtags(raw_desc if isinstance(raw_desc, str) else None)
+        desc_hashtags = extract_hashtags(annotation.description)
 
         display_list: list[str] = []
         norm_list: list[str] = []
@@ -323,20 +316,10 @@ def iter_searchable_annotations(
                 display_list.append(candidate)
                 norm_list.append(norm)
 
-        raw_identity = entry.get("identity")
-        identity: str | None
-        if raw_identity is None:
-            identity = None
-        else:
-            try:
-                identity = str(parse_nonneg_identity(raw_identity))
-            except (TypeError, ValueError):
-                identity = None
-
         yield SearchableTimelineAnnotation(
-            start=int(start),
-            end=int(end),
-            identity=identity,
+            start=annotation.start,
+            end=annotation.end,
+            identity=None if annotation.identity is None else str(annotation.identity),
             display_tags=tuple(display_list),
             normalized_tags=tuple(norm_list),
         )

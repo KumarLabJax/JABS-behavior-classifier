@@ -155,7 +155,8 @@ def archive_annotations(annotations_dir: Path, output_path: Path) -> Path | None
     would publish files from outside the project. Skipped symlinks are logged.
 
     Args:
-        annotations_dir: The project's ``jabs/annotations`` directory.
+        annotations_dir: The directory of the project's label files: ``jabs/annotations``,
+            or ``jabs/labels`` in label format 2.
         output_path: Destination path for the ``.zip`` file.
 
     Returns:
@@ -403,7 +404,8 @@ def log_cross_validation_to_mlflow(
         report_file: Path to the saved training report to upload as an artifact.
             Ignored if None or missing on disk, or if ``log_report_artifact`` is
             False.
-        annotations_dir: The project's ``jabs/annotations`` directory, zipped and
+        annotations_dir: The directory of the project's label files (``jabs/annotations``
+            or, in label format 2, ``jabs/labels``), zipped and
             uploaded as ``annotations.zip``. Ignored if None, if the directory is
             missing or empty, or if ``log_annotations_artifact`` is False.
         env_file: Optional ``.env`` file with ``MLFLOW_*`` connection settings.

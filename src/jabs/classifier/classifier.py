@@ -93,6 +93,7 @@ class Classifier(BaseClassifier):
                 "training_data": training_features,
                 "training_labels": loaded_training_data["labels"],
                 "feature_version": loaded_training_data["feature_version"],
+                "label_provenance": loaded_training_data.get("label_provenance"),
             },
             random_seed=loaded_training_data["training_seed"],
         )
@@ -226,7 +227,9 @@ class Classifier(BaseClassifier):
         Args:
             data: dict returned from train_test_split(). Data loaded from an
                 exported training file also carries its ``feature_version``: the
-                ``FEATURE_VERSION`` it was exported with.
+                ``FEATURE_VERSION`` it was exported with. An optional
+                ``label_provenance`` (``LabelProvenance`` JSON) is recorded with the
+                classifier.
             random_seed: optional random seed for reproducibility.
 
         Raises:
@@ -261,7 +264,11 @@ class Classifier(BaseClassifier):
             self._classifier = self._fit_estimator(classifier, cleaned_features, labels)
 
         self._feature_version = feature_version
-        self._training = TrainingSummary(seed=random_seed, labeled_frames=labeled_frames)
+        self._training = TrainingSummary(
+            seed=random_seed,
+            labeled_frames=labeled_frames,
+            label_provenance=data.get("label_provenance"),
+        )
         self.reset_persistence_identity()
 
     def predict(

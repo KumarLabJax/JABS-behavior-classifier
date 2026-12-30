@@ -222,10 +222,10 @@ def _set_label_format(project_dir: Path, value: int) -> None:
 
 
 def test_read_only_open_refuses_labels_it_cannot_read(project_dir: Path) -> None:
-    """A project in label format 2 is refused rather than opened as unlabeled."""
-    _set_label_format(project_dir, 2)
+    """A project in a label format newer than this release is refused, not opened as unlabeled."""
+    _set_label_format(project_dir, 3)
 
-    with pytest.raises(UnsupportedLabelFormatError, match="format 2"):
+    with pytest.raises(UnsupportedLabelFormatError, match="format 3"):
         Project(project_dir, read_only=True)
 
 
@@ -275,26 +275,44 @@ def test_read_only_open_uses_the_projects_pose_conversion(
     assert not (user_cache / "converted").exists()
 
 
-def test_writable_open_warns_of_an_interrupted_migration(
+def test_writable_open_discards_an_interrupted_migrations_staging(
     project_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A writable open, which this release cannot recover from, warns of the migration."""
+    """A writable open recovers a migration that stopped while staging: it is discarded."""
     (project_dir / "jabs" / "labels.staging").mkdir()
 
     with caplog.at_level(logging.WARNING):
-        Project(project_dir, enable_session_tracker=False)
+        project = Project(project_dir, enable_session_tracker=False)
 
-    assert "labels.staging" in caplog.text
+    assert not (project_dir / "jabs" / "labels.staging").exists()
+    assert project.label_format == 1
+    assert "staged labels" in caplog.text
 
 
-@pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])
-@pytest.mark.parametrize("state", ["format-2", "labels-in-place"])
+def test_writable_open_finishes_a_migration_with_its_labels_in_place(project_dir: Path) -> None:
+    """A writable open finishes a migration that stopped after moving the new labels in."""
+    (project_dir / "jabs" / "labels").mkdir()
+
+    project = Project(project_dir, enable_session_tracker=False)
+
+    assert project.label_format == 2
+    assert (project_dir / "jabs" / "annotations").is_file()
+
+
+@pytest.mark.parametrize(
+    ("state", "read_only"),
+    [("format-3", True), ("format-3", False), ("labels-in-place", True)],
+    ids=["format-3-read-only", "format-3-writable", "labels-in-place-read-only"],
+)
 def test_any_open_refuses_labels_it_cannot_read_and_writes_nothing(
     project_dir: Path, read_only: bool, state: str
 ) -> None:
-    """Neither kind of open goes on with the format 1 labels, and neither writes anything."""
-    if state == "format-2":
-        _set_label_format(project_dir, 2)
+    """An open that can't read the labels does not go on with the format 1 labels, and writes nothing.
+
+    A read-only open never recovers an interrupted migration, so it refuses one too.
+    """
+    if state == "format-3":
+        _set_label_format(project_dir, 3)
     else:
         (project_dir / "jabs" / "labels").mkdir()
     shutil.rmtree(project_dir / "jabs" / "session")

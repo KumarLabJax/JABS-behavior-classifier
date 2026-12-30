@@ -22,6 +22,7 @@ from jabs.bale.outlier_and_confusion import compute_confusion_and_outliers
 from jabs.bale.prediction_extractor import collect_predicted_bout_records
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.io.labels import LabelDocument, LabelValue
 from jabs.project.track_labels import TrackLabels
 
 from .filters import extract_bout_comments
@@ -82,7 +83,7 @@ def _lookup_identity_array(
 
 
 def _find_overlapping_manual_label(
-    doc: dict[str, object] | None,
+    doc: LabelDocument | None,
     *,
     identity: int,
     start_frame: int,
@@ -90,39 +91,26 @@ def _find_overlapping_manual_label(
     is_multiclass: bool,
 ) -> tuple[str, str, bool, int, int] | None:
     """Return ``(behavior, class_name, is_positive, start_frame, end_frame)`` on overlap."""
-    if not isinstance(doc, dict):
-        return None
-    labels_root = doc.get("unfragmented_labels") or doc.get("labels") or {}
-    if not isinstance(labels_root, dict):
-        return None
-    beh_map = labels_root.get(str(identity))
-    if not isinstance(beh_map, dict):
+    if doc is None:
         return None
     best: tuple[int, tuple[str, str, bool, int, int]] | None = None
-    for beh_name, blocks in beh_map.items():
-        if not isinstance(beh_name, str) or not isinstance(blocks, list):
-            continue
-        for blk in blocks:
-            if not isinstance(blk, dict):
-                continue
-            try:
-                b_start = int(blk["start"])
-                b_end = int(blk["end"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if b_start <= end_frame and b_end >= start_frame:
-                if is_multiclass:
-                    if not blk.get("present", False):
-                        continue
-                    is_pos = beh_name != MULTICLASS_NONE_BEHAVIOR
-                    cls_name = beh_name if is_pos else MULTICLASS_NONE_BEHAVIOR
-                else:
-                    is_pos = bool(blk.get("present", True))
-                    cls_name = beh_name if is_pos else f"Not-{beh_name}"
-                overlap = min(b_end, end_frame) - max(b_start, start_frame) + 1
-                candidate = (beh_name, cls_name, is_pos, b_start, b_end)
-                if best is None or overlap > best[0]:
-                    best = (overlap, candidate)
+    for bout in doc.bouts(identity=identity):
+        b_start, b_end = bout.start, bout.end
+        if b_start <= end_frame and b_end >= start_frame:
+            beh_name = bout.behavior
+            is_present = bout.value is LabelValue.BEHAVIOR
+            if is_multiclass:
+                if not is_present:
+                    continue
+                is_pos = beh_name != MULTICLASS_NONE_BEHAVIOR
+                cls_name = beh_name if is_pos else MULTICLASS_NONE_BEHAVIOR
+            else:
+                is_pos = is_present
+                cls_name = beh_name if is_pos else f"Not-{beh_name}"
+            overlap = min(b_end, end_frame) - max(b_start, start_frame) + 1
+            candidate = (beh_name, cls_name, is_pos, b_start, b_end)
+            if best is None or overlap > best[0]:
+                best = (overlap, candidate)
     return best[1] if best is not None else None
 
 

@@ -41,6 +41,7 @@ def _stub_widget(excluded: set[str], unusable: frozenset[str] = frozenset()) -> 
     """Minimal stand-in exposing what _included_counts reads from self."""
     return SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             settings_manager=SimpleNamespace(is_video_excluded=lambda v: v in excluded),
             is_trainable=lambda v: v not in excluded and v not in unusable,
         )
@@ -95,12 +96,13 @@ def _train_button_stub(all_kfold: bool, kfold_value: int) -> SimpleNamespace:
     """Stand-in for a binary project whose videos all fall in one filename-pattern group."""
     return SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             settings_manager=SimpleNamespace(
                 classifier_mode=ClassifierMode.BINARY,
                 cv_grouping_strategy=CrossValidationGroupingStrategy.FILENAME_PATTERN,
                 cv_grouping_regex=r"cage_(\d+)",
                 is_video_excluded=lambda video: False,
-            )
+            ),
         ),
         _counts={
             "cage_1_day1.avi": {0: {"fragmented_frame_counts": (30, 30)}},
@@ -261,7 +263,8 @@ def _completion_stub(targets, loaded_video_name):
         request_video_selection=SimpleNamespace(emit=MagicMock()),
         _set_prediction_vis=MagicMock(),
         _project=SimpleNamespace(
-            settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY)
+            training_label_filter=None,
+            settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY),
         ),
         _predictions={"original": 1},
         _probabilities={},
@@ -338,6 +341,7 @@ def _feature_check_stub(
         _classifier=classifier,
         _controls=SimpleNamespace(current_behavior=current_behavior, behaviors=list(behaviors)),
         _project=SimpleNamespace(
+            training_label_filter=None,
             settings_manager=SimpleNamespace(
                 classifier_mode=mode,
                 get_behavior=lambda _behavior: behavior_settings or {"window_size": window_size},
@@ -700,6 +704,7 @@ def _behavior_change_stub(mode, prediction_manager) -> SimpleNamespace:
     """Stand-in exposing what _on_behavior_changed() reads from self."""
     return SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             session_tracker=SimpleNamespace(behavior_selected=MagicMock()),
             settings_manager=SimpleNamespace(classifier_mode=mode, save_project_file=MagicMock()),
             prediction_manager=prediction_manager,
@@ -967,6 +972,7 @@ def _stale_classifier_stub() -> SimpleNamespace:
     )
     stub = SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             load_classifier=MagicMock(side_effect=error),
             settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY),
         ),

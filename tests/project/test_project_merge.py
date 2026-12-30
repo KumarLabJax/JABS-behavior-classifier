@@ -57,6 +57,7 @@ def mock_projects_with_labels(tmp_path):
     """Fixture to create two mock projects with video labels for testing merging."""
     dest = MagicMock()
     src = MagicMock()
+    dest.label_format = src.label_format = 1
 
     dest.project_paths.project_dir = tmp_path / "dest"
     src.project_paths.project_dir = tmp_path / "src"
@@ -178,6 +179,7 @@ def test_merge_projects_copies_unique_video_and_pose_to_split_dirs(tmp_path):
     """Unique source videos should be copied into the destination's configured video and pose dirs."""
     dest = MagicMock()
     src = MagicMock()
+    dest.label_format = src.label_format = 1
 
     dest.project_paths.project_dir = tmp_path / "dest"
     dest.project_paths.video_dir = dest.project_paths.project_dir / "videos"
@@ -219,6 +221,7 @@ def test_merge_projects_unique_labeled_video_falls_back_to_direct_pose_path(tmp_
     """Unique labeled videos should recover from stale destination inventory via direct pose path."""
     dest = MagicMock()
     src = MagicMock()
+    dest.label_format = src.label_format = 1
 
     dest.project_paths.project_dir = tmp_path / "dest"
     dest.project_paths.video_dir = dest.project_paths.project_dir / "videos"

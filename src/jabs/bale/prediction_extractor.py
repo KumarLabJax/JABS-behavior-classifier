@@ -21,6 +21,7 @@ import numpy as np
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils import contiguous_true_runs
+from jabs.io.labels import LabelDocument, LabelValue
 from jabs.project.track_labels import TrackLabels
 
 from .bout_extractor import resolve_behavior_settings, resolve_project_video_name
@@ -71,48 +72,32 @@ def _load_annotated_frame_masks(
 
     spans_by_track: dict[tuple[str, int], list[tuple[int, int]]] = {}
 
-    def _collect_from_label_dict(video_name: str, label_dict: Any) -> None:
-        if not isinstance(label_dict, dict):
-            return
-        for id_str, beh_map in label_dict.items():
-            try:
-                identity = int(id_str)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(beh_map, dict):
-                continue
+    def _collect_from_document(video_name: str, document: LabelDocument) -> None:
+        """Record the spans of a document's bouts that count as already annotated."""
+        for identity in document.identities():
             intervals: list[tuple[int, int]] = []
             if eff_is_multiclass:
-                for beh_key, beh_blocks in beh_map.items():
-                    if not isinstance(beh_blocks, list):
-                        continue
-                    for blk in beh_blocks:
-                        if not isinstance(blk, dict):
-                            continue
-                        if blk.get("present", False) or (
-                            eff_behavior is not None and beh_key == eff_behavior
-                        ):
-                            intervals.append((int(blk["start"]), int(blk["end"])))
-            elif eff_behavior and eff_behavior in beh_map:
-                beh_blocks = beh_map.get(eff_behavior)
-                if isinstance(beh_blocks, list):
-                    for blk in beh_blocks:
-                        if isinstance(blk, dict):
-                            intervals.append((int(blk["start"]), int(blk["end"])))
+                for bout in document.bouts(identity=identity):
+                    if bout.value is LabelValue.BEHAVIOR or (
+                        eff_behavior is not None and bout.behavior == eff_behavior
+                    ):
+                        intervals.append((bout.start, bout.end))
+            elif eff_behavior:
+                intervals.extend(
+                    (bout.start, bout.end) for bout in document.bouts(eff_behavior, identity)
+                )
             if intervals:
                 spans_by_track.setdefault((video_name, identity), []).extend(intervals)
 
     store = project.annotation_store
     seen_json_videos: set[str] = set()
     for doc_name in store.document_filenames():
-        loaded = store.load_document(doc_name)
-        doc = loaded.content if loaded is not None else None
-        if not doc:
+        document = store.load_labels(doc_name)
+        if document is None:
             continue
-        video_name = resolve_project_video_name(project, doc_name, doc)
+        video_name = resolve_project_video_name(project, doc_name, document)
         seen_json_videos.add(video_name)
-        _collect_from_label_dict(video_name, doc.get("unfragmented_labels"))
-        _collect_from_label_dict(video_name, doc.get("labels"))
+        _collect_from_document(video_name, document)
 
     try:
         vm = getattr(project, "video_manager", None)
@@ -130,16 +115,11 @@ def _load_annotated_frame_masks(
                     vl = load_vl(v_name)
                 except Exception:
                     continue
-                if vl is None or not hasattr(vl, "iter_identity_behavior_labels"):
+                live_document = getattr(vl, "document", None)
+                if not isinstance(live_document, LabelDocument):
                     continue
                 try:
-                    live_dict: dict[str, dict[str, list[dict[str, Any]]]] = {}
-                    for id_str, beh_key, tl in vl.iter_identity_behavior_labels():
-                        blocks = tl.get_blocks()
-                        if blocks:
-                            live_dict.setdefault(str(id_str), {})[str(beh_key)] = blocks
-                    if live_dict:
-                        _collect_from_label_dict(v_name, live_dict)
+                    _collect_from_document(v_name, live_document)
                 except Exception:
                     continue
     except Exception:

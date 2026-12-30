@@ -45,6 +45,7 @@ class ProjectLoaderThread(QThread):
                 self._project_path,
                 process_pool=self._process_pool,
                 enable_session_tracker=self._tracking_enabled,
+                new_label_format=2,
             )
         except Exception as e:
             # if there was an exception, we'll emit the Exception as a signal so that

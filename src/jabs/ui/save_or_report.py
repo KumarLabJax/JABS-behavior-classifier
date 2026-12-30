@@ -5,6 +5,8 @@ from collections.abc import Callable
 
 from PySide6.QtWidgets import QWidget
 
+from jabs.io.annotations import AnnotationStoreError, LabelStoreBusy, PoseConflictError
+
 from .dialogs import MessageDialog
 
 logger = logging.getLogger(__name__)
@@ -45,4 +47,27 @@ def save_or_report(parent: QWidget, save: Callable[[], None]) -> bool:
     except OSError as e:
         report_save_error(parent, e)
         return False
+    except AnnotationStoreError as e:
+        report_label_store_error(parent, e)
+        return False
     return True
+
+
+def report_label_store_error(parent: QWidget, error: AnnotationStoreError) -> None:
+    """Show that labels were not saved because of another program or another pose.
+
+    Args:
+        parent: Widget to show the dialog over.
+        error: The error the save raised.
+    """
+    logger.warning("Labels not saved: %s", error)
+    if isinstance(error, LabelStoreBusy):
+        message = (
+            "Labels not saved: another program is saving this video's labels. Your change "
+            "is kept, and is saved with your next change."
+        )
+    elif isinstance(error, PoseConflictError):
+        message = "Labels not saved: they were made against a different pose file."
+    else:
+        message = "Labels not saved."
+    MessageDialog.error(parent, title="Labels Not Saved", message=message, details=str(error))

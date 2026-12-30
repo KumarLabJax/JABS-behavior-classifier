@@ -23,6 +23,7 @@ from jabs.core.enums import (
     CrossValidationGroupingStrategy,
     ProjectDistanceUnit,
 )
+from jabs.io.labels import Editor, LabelDocument, TimelineAnnotation
 
 # ---------------------------------------------------------------------------
 # Classifier fakes
@@ -173,6 +174,8 @@ class FakeTrainingProject:
         self.binary_calls = 0
         self.multiclass_calls = 0
         self.save_classifier = MagicMock()
+        # every label counts toward training
+        self.training_label_filter = None
 
     def is_trainable(self, video: str) -> bool:
         """Every video of the fake project is usable and included in training."""
@@ -212,7 +215,7 @@ class FakeTrainingProject:
         return self._multiclass_features, {}
 
     @staticmethod
-    def counts(_behavior: str) -> dict:
+    def counts(_behavior: str, _label_filter: object = None) -> dict:
         """Return a single-video, single-identity bout-count entry."""
         return {"video.avi": {0: {"unfragmented_bout_counts": (1, 0)}}}
 
@@ -297,3 +300,36 @@ def make_fake_identity_features() -> type:
             }
 
     return FakeIdentityFeatures
+
+
+def label_document_from_stub(
+    video: str, data: dict | None, num_frames: int = 1000
+) -> LabelDocument | None:
+    """Return a label document holding the timeline annotations of a stub dict, or None.
+
+    Stub projects in the UI tests describe a video's annotations as
+    ``{"annotations": [{"start": ..., "end": ..., "tag": ..., ...}]}``; this gives them
+    the color and id a saved annotation always has.
+
+    Args:
+        video: The video the labels belong to.
+        data: The stub dict, or None for a video without labels.
+        num_frames: The number of frames in the video.
+    """
+    if data is None:
+        return None
+    document = LabelDocument.new(video, num_frames)
+    for i, entry in enumerate(data.get("annotations", [])):
+        document.upsert_annotation(
+            TimelineAnnotation(
+                id=f"annotation-{i}",
+                start=entry["start"],
+                end=entry["end"],
+                tag=entry["tag"],
+                color=entry.get("color", "#FF0000"),
+                identity=entry.get("identity"),
+                description=entry.get("description"),
+            ),
+            Editor("tester"),
+        )
+    return document

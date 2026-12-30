@@ -24,6 +24,7 @@ from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
 from jabs.core.enums import ClassifierMode
 from jabs.io.annotations import LocalAnnotationStore
 from jabs.project import VideoLabels
+from jabs.project.project import SavedLabels
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
@@ -3415,7 +3416,7 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
     cw_stub = SimpleNamespace(
         _project=SimpleNamespace(
             settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY),
-            save_annotations=MagicMock(),
+            save_annotations=MagicMock(return_value=SavedLabels(None, merged=False, conflicts=[])),
         ),
         _loaded_video=SimpleNamespace(name="cage_00.mp4"),
         _pose_est=SimpleNamespace(identity_index_to_display=lambda i: str(i)),
@@ -4500,7 +4501,9 @@ def test_pr608_round4_mc_single_video_edit_undo_stale_notice_and_queued_video_sc
     }
     mc_proj.video_manager.videos = mc_videos
     mc_proj.video_manager.load_video_labels.side_effect = lambda v, _pose=None: labels_by_vid[v]
-    mc_proj.counts.side_effect = lambda beh: {vid: _counts_for(vid, beh) for vid in mc_videos}
+    mc_proj.counts.side_effect = lambda beh, _label_filter=None: {
+        vid: _counts_for(vid, beh) for vid in mc_videos
+    }
     mc_proj.load_counts.side_effect = _counts_for
     mc_proj.save_annotations.side_effect = lambda vl, _pose=None: labels_by_vid.__setitem__(
         vl.filename, vl

@@ -100,6 +100,7 @@ from .evaluate_sweep import (
     expand_sweep,
     format_point_label,
 )
+from .label_filter_options import label_filter_from_options, label_filter_options
 from .postprocessing import load_config_file
 
 logger = logging.getLogger(__name__)
@@ -754,7 +755,10 @@ def run_evaluation(
                         progress_callback()
                     continue
 
-                truth = video_labels.get_track_labels(str(identity), behavior).get_labels()
+                # unconfirmed AI labels and others the filter rejects are not scored
+                truth = video_labels.get_track_labels(str(identity), behavior).get_labels(
+                    label_filter=project.training_label_filter
+                )
                 truth, predicted_aligned, dropped = _align(truth, predicted)
                 if dropped:
                     logger.warning(
@@ -962,6 +966,7 @@ def run_evaluation(
     show_default=True,
     help="Also print a per-video breakdown to the console.",
 )
+@label_filter_options
 @n_jobs_option
 @click.pass_context
 def evaluate_command(
@@ -981,9 +986,17 @@ def evaluate_command(
     csv_out: Path | None,
     report_out: Path | None,
     per_video: bool,
+    only_editors: tuple[str, ...],
+    exclude_editors: tuple[str, ...],
+    agents: str,
+    exclude_legacy: bool,
     n_jobs: int | None,
 ) -> None:
-    """Evaluate a trained classifier against a densely labeled JABS project."""
+    """Evaluate a trained classifier against a densely labeled JABS project.
+
+    Frames are scored against the labels the label options select: by default, AI labels
+    no person has confirmed are not scored.
+    """
     if fps is not None:
         logger.warning("--fps is deprecated and ignored; each pose file's frame rate is used")
     console = Console()
@@ -1057,6 +1070,10 @@ def evaluate_command(
     # opened once here, and handed to run_evaluation: constructing a Project
     # creates directories, so it must not happen before validation or twice
     project = open_project(project_dir)
+    project.training_label_filter = label_filter_from_options(
+        only_editors, exclude_editors, agents, exclude_legacy
+    )
+    console.print(f"Labels:     {project.training_label_filter.describe()}")
     total = sum(
         project.video_manager.get_video_identity_count(v) for v in project.video_manager.videos
     )

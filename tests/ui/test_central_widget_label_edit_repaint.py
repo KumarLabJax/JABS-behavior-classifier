@@ -6,6 +6,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from jabs.project.project import SavedLabels
+
 try:
     from PySide6.QtWidgets import QApplication
 
@@ -33,7 +35,9 @@ def qapp():
 def _widget() -> SimpleNamespace:
     """Stand-in exposing what _label_button_common() touches."""
     widget = SimpleNamespace(
-        _project=SimpleNamespace(save_annotations=MagicMock()),
+        _project=SimpleNamespace(
+            save_annotations=MagicMock(return_value=SavedLabels(None, merged=False, conflicts=[]))
+        ),
         _labels=object(),
         _pose_est=object(),
         _controls=SimpleNamespace(disable_label_buttons=MagicMock()),

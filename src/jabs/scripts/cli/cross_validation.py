@@ -1,3 +1,4 @@
+import json
 import time
 from collections.abc import Callable
 from datetime import datetime
@@ -33,6 +34,7 @@ from jabs.core.enums import (
     CrossValidationGroupingStrategy,
     ProjectDistanceUnit,
 )
+from jabs.io.labels import LabelFilter, LabelProvenance
 from jabs.project import Project
 from jabs.scripts.n_jobs_option import ALL_CORES
 
@@ -95,6 +97,7 @@ def _train_final_multiclass(
             "labels_by_behavior": labels_by_behavior,
             "settings": settings,
             "feature_names": feature_names,
+            "label_provenance": features.get("label_provenance"),
         },
         random_seed=FINAL_TRAIN_SEED,
     )
@@ -138,6 +141,23 @@ def _multiclass_class_counts(
                 bouts += identity_counts["unfragmented_bout_counts"][0]
         bout_counts[class_name] = bouts
     return frame_counts, bout_counts
+
+
+def print_label_provenance(
+    console: Console, provenance_json: str | None, skipped: dict[str, str]
+) -> None:
+    """Print which labels training used, by source, and the videos whose labels it left out.
+
+    Args:
+        console: Where to print.
+        provenance_json: ``LabelProvenance`` JSON from the collected features, or None.
+        skipped: Videos whose labels were left out, with the reason.
+    """
+    if provenance_json is not None:
+        for line in LabelProvenance.from_dict(json.loads(provenance_json)).describe():
+            console.print(line)
+    for video, reason in sorted(skipped.items()):
+        console.print(f"[yellow]Warning:[/yellow] not using the labels of {video}: {reason}")
 
 
 def _print_consistency_warnings(console: Console, cv_results: list[CrossValidationResult]) -> None:
@@ -235,6 +255,7 @@ def run_cross_validation(
     mlflow_log_report: bool = True,
     mlflow_log_annotations: bool = True,
     n_jobs: int = ALL_CORES,
+    label_filter: LabelFilter | None = None,
 ) -> None:
     """Run cross-validation for a JABS project from the command line.
 
@@ -280,6 +301,8 @@ def run_cross_validation(
           the run was computed from. Only used when ``mlflow_enabled`` is True.
         n_jobs (int): Number of CPU threads to train and predict with; -1 uses all
           available cores.
+        label_filter (LabelFilter | None): Which labels to train and score on; by default
+          the project's training filter, which leaves out unconfirmed AI labels.
 
     Raises:
         MlflowLoggingError: If MLflow logging is requested but fails. The
@@ -299,6 +322,8 @@ def run_cross_validation(
 
     # load the project
     project = Project(project_dir, enable_session_tracker=False)
+    if label_filter is not None:
+        project.training_label_filter = label_filter
 
     console = Console()
     is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
@@ -391,6 +416,7 @@ def run_cross_validation(
     # unusable videos (including any refused while collecting features) are
     # left out of training; say so once
     project.warn_unusable_videos()
+    print_label_provenance(console, features.get("label_provenance"), project.training_skipped)
 
     with progress:
         if k == 0:
@@ -501,6 +527,7 @@ def run_cross_validation(
                         "training_data": full_dataset,
                         "training_labels": training_labels,
                         "feature_names": feature_names,
+                        "label_provenance": features.get("label_provenance"),
                     },
                     random_seed=FINAL_TRAIN_SEED,
                 )

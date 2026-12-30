@@ -16,7 +16,7 @@ import jabs.feature_extraction as fe
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CacheFormat
 from jabs.core.utils import hash_file
-from jabs.io.annotations import read_document
+from jabs.io.labels import LabelDocument, LabelFilter, read_labels
 from jabs.io.pose_estimation import PoseOpenError, open_pose_file
 from jabs.io.pose_estimation.conversion_cache import (
     ensure_converted,
@@ -28,7 +28,6 @@ from jabs.video_reader import VideoReader
 from jabs.video_reader.utilities import get_fps_and_nframes
 
 from .track_labels import TrackLabels
-from .video_labels import VideoLabels
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +61,10 @@ class _BaseFeatureLoadJobSpec(TypedDict):
     cache_dir: Path | None
     behavior_settings: dict[str, object]
     cache_format: str
+    # the LabelFilter training uses, as LabelFilter.to_dict() gives it
+    label_filter: dict[str, object]
+    # whether the project is multi-class
+    exclusive: bool
 
 
 class BinaryFeatureLoadJobSpec(_BaseFeatureLoadJobSpec):
@@ -83,6 +86,8 @@ class BinaryFeatureResult(TypedDict):
     window: list[pd.DataFrame]
     labels: list[np.ndarray]
     group_keys: list[tuple[str, int]]
+    # why the video's labels were not used, or None
+    skipped: str | None
 
 
 class MulticlassFeatureResult(TypedDict):
@@ -92,6 +97,8 @@ class MulticlassFeatureResult(TypedDict):
     window: list[pd.DataFrame]
     labels_by_behavior: list[dict[str, np.ndarray]]
     group_keys: list[tuple[str, int]]
+    # why the video's labels were not used, or None
+    skipped: str | None
 
 
 class VideoScanJobSpec(TypedDict):
@@ -241,17 +248,27 @@ def convert_pose(job: PoseConversionJobSpec) -> PoseConversionOutcome:
     return job["video"], None, source_hash
 
 
-def _load_video_labels(annotations_path: Path, pose_est: "PoseLike") -> VideoLabels | None:
-    """Load VideoLabels from a JSON file if present; else None.
+def _load_label_document(annotations_path: Path, exclusive: bool) -> LabelDocument | None:
+    """Load a video's labels from a label file in either format; else None.
 
     Workers are handed a path rather than the project's annotation store, so
     that this runs in a child process with no access to whatever backs that
     store. The job builder hydrates the document before dispatch.
     """
-    document = read_document(annotations_path)
-    if document is None:
+    try:
+        return read_labels(annotations_path, exclusive=exclusive)
+    except FileNotFoundError:
         return None
-    return VideoLabels.load(document, pose_est)
+
+
+def _pose_mismatch(document: LabelDocument, pose_est: "PoseLike") -> str | None:
+    """Return why labels can't be used with a pose, or None if they can."""
+    if document.pose is not None and document.pose != pose_est.data_hash:
+        return (
+            "its labels were made against a different pose file; put that pose file back or "
+            "remap the labels with jabs-cli update-pose"
+        )
+    return None
 
 
 def _warn_on_frame_count_mismatch(
@@ -281,13 +298,19 @@ def _warn_on_frame_count_mismatch(
 
 def _open_pose_and_labels(
     job: _BaseFeatureLoadJobSpec,
-) -> "tuple[PoseLike, VideoLabels | None]":
-    """Open pose + label resources for a job."""
+) -> "tuple[PoseLike, LabelDocument | None, LabelFilter, str | None]":
+    """Open the pose and labels for a job.
+
+    Returns:
+        The pose, the labels (None if the video has none), the label filter, and why
+        the labels can't be used (None if they can).
+    """
     pose_est = open_pose_file(job["pose_path"], job["cache_dir"])
     _, video_frame_count = get_fps_and_nframes(str(job["video_path"]))
     _warn_on_frame_count_mismatch(job["video"], video_frame_count, pose_est.num_frames)
-    labels_obj = _load_video_labels(job["annotations_path"], pose_est)
-    return pose_est, labels_obj
+    document = _load_label_document(job["annotations_path"], job["exclusive"])
+    skipped = None if document is None else _pose_mismatch(document, pose_est)
+    return pose_est, document, LabelFilter.from_dict(job["label_filter"]), skipped
 
 
 def _extract_identity_features(
@@ -357,9 +380,9 @@ def collect_binary_labeled_features(job: BinaryFeatureLoadJobSpec) -> BinaryFeat
         Collected per-frame/window features, label arrays, and per-identity
         group keys for the video.
     """
-    pose_est, labels_obj = _open_pose_and_labels(job)
-    if labels_obj is None:
-        return {"per_frame": [], "window": [], "labels": [], "group_keys": []}
+    pose_est, document, label_filter, skipped = _open_pose_and_labels(job)
+    if document is None or skipped is not None:
+        return {"per_frame": [], "window": [], "labels": [], "group_keys": [], "skipped": skipped}
 
     video = job["video"]
     behavior_name = job["behavior_name"]
@@ -373,9 +396,12 @@ def collect_binary_labeled_features(job: BinaryFeatureLoadJobSpec) -> BinaryFeat
     group_keys: list[tuple[str, int]] = []
 
     for identity in pose_est.identities:
-        labels = labels_obj.get_track_labels(
-            str(identity), behavior_name
-        ).labels_masked_to_identity(pose_est.identity_mask(identity))
+        labels = document.labels(
+            behavior_name,
+            identity,
+            label_filter=label_filter,
+            mask=pose_est.identity_mask(identity).astype(bool),
+        )
 
         if (labels != TrackLabels.Label.NONE).sum() == 0:
             continue
@@ -393,6 +419,7 @@ def collect_binary_labeled_features(job: BinaryFeatureLoadJobSpec) -> BinaryFeat
         "window": window_list,
         "labels": labels_list,
         "group_keys": group_keys,
+        "skipped": None,
     }
 
 
@@ -417,9 +444,15 @@ def collect_multiclass_labeled_features(
         Collected per-frame/window features, per-behavior label arrays, and
         per-identity group keys for the video.
     """
-    pose_est, labels_obj = _open_pose_and_labels(job)
-    if labels_obj is None:
-        return {"per_frame": [], "window": [], "labels_by_behavior": [], "group_keys": []}
+    pose_est, document, label_filter, skipped = _open_pose_and_labels(job)
+    if document is None or skipped is not None:
+        return {
+            "per_frame": [],
+            "window": [],
+            "labels_by_behavior": [],
+            "group_keys": [],
+            "skipped": skipped,
+        }
 
     behavior_names = job["behavior_names"]
     if not behavior_names:
@@ -442,9 +475,9 @@ def collect_multiclass_labeled_features(
         labels_by_behavior: dict[str, np.ndarray] = {}
         include_mask = np.zeros(identity_mask.shape, dtype=bool)
         for behavior_key in behavior_tracks:
-            behavior_labels = labels_obj.get_track_labels(
-                str(identity), behavior_key
-            ).labels_masked_to_identity(identity_mask)
+            behavior_labels = document.labels(
+                behavior_key, identity, label_filter=label_filter, mask=identity_mask
+            )
             labels_by_behavior[behavior_key] = behavior_labels
             include_mask |= behavior_labels == TrackLabels.Label.BEHAVIOR
 
@@ -470,4 +503,5 @@ def collect_multiclass_labeled_features(
         "window": window_list,
         "labels_by_behavior": labels_by_behavior_list,
         "group_keys": group_keys,
+        "skipped": None,
     }

@@ -1,0 +1,999 @@
+"""Tests for a Project whose labels are in label format 2 (ADR 0004).
+
+Each test builds a small real project: copies of a 120-frame, three-identity v8 pose file
+beside tiny videos. Labels are made through the same objects the GUI uses
+(``VideoLabels`` and ``Project.save_annotations``), and other writers (another session, an
+agent working through the CLI) are simulated with a second ``Project`` or with
+``edit_labels`` on a ``LocalAnnotationStore`` over the same ``jabs/labels`` directory.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import shutil
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import pytest
+
+import jabs.project.project as project_module
+from jabs.core.pose_protocol import PoseLike
+from jabs.io.annotations import (
+    LocalAnnotationStore,
+    PoseConflictError,
+    ProjectMigratedError,
+    edit_labels,
+)
+from jabs.io.labels import (
+    AGENT_ENV_VAR,
+    EDITOR_ENV_VAR,
+    Editor,
+    LabelDocument,
+    LabelFilter,
+    LabelSource,
+    LabelValue,
+    MergeConflict,
+    encode_jsonl,
+    from_v1,
+    read_labels,
+)
+from jabs.io.labels.preferences import PREFERENCE_DIR_ENV_VAR
+from jabs.io.project import (
+    ProjectPaths,
+    UnsupportedLabelFormatError,
+    migrate_project,
+)
+from jabs.project import Project
+from jabs.project.video_labels import VideoLabels
+
+POSE_SOURCE = (
+    Path(__file__).parents[2]
+    / "packages"
+    / "jabs-io"
+    / "tests"
+    / "data"
+    / "legacy-pose"
+    / "v8-with-centers.h5"
+)
+FRAMES = 120
+BEHAVIOR = "groom"
+AGENT = "claude-code/claude-opus-5-5"
+ALICE = Editor("alice")
+BOB = Editor("bob")
+ALICE_VIA_AGENT = Editor("alice", agent=AGENT)
+BOB_VIA_AGENT = Editor("bob", agent=AGENT)
+OTHER_POSE = "points-blake2b:" + "0" * 64
+
+RunTuple = tuple[str, int, int, int, LabelValue, Editor]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_editor_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's labeler name, JABS_EDITOR and JABS_AGENT out of every test."""
+    monkeypatch.setenv(PREFERENCE_DIR_ENV_VAR, str(tmp_path / "config"))
+    monkeypatch.delenv(EDITOR_ENV_VAR, raising=False)
+    monkeypatch.delenv(AGENT_ENV_VAR, raising=False)
+
+
+def _write_video(path: Path, frames: int = FRAMES) -> None:
+    """Write a tiny MJPG video with ``frames`` frames."""
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 30, (32, 32))
+    try:
+        for _ in range(frames):
+            writer.write(np.zeros((32, 32, 3), dtype=np.uint8))
+    finally:
+        writer.release()
+
+
+@pytest.fixture
+def project_dir(tmp_path: Path) -> Path:
+    """A directory with videos a.avi and b.avi and a legacy pose file for each; no jabs/ yet."""
+    directory = tmp_path / "project"
+    directory.mkdir()
+    for stem in ("a", "b"):
+        _write_video(directory / f"{stem}.avi")
+        shutil.copyfile(POSE_SOURCE, directory / f"{stem}_pose_est_v8.h5")
+    return directory
+
+
+def _open(project_dir: Path, editor: Editor = ALICE, **kwargs: Any) -> Project:
+    """Open a project without session tracking, attributing edits to ``editor``."""
+    return Project(project_dir, enable_session_tracker=False, editor=editor, **kwargs)
+
+
+@pytest.fixture
+def project(project_dir: Path) -> Project:
+    """A new format 2 project, opened by alice, with the behavior ``groom``."""
+    result = _open(project_dir, new_label_format=2)
+    result.settings_manager.save_behavior(BEHAVIOR, {})
+    assert result.label_format == 2
+    return result
+
+
+def _pose(project: Project, video: str = "a.avi") -> PoseLike:
+    """Open a video's pose through the project."""
+    return project.load_pose_est(project.video_manager.video_path(video))
+
+
+def _labels(project: Project, video: str = "a.avi") -> tuple[VideoLabels, PoseLike]:
+    """Load a video's labels, or start empty ones attributed to the project's editor."""
+    pose = _pose(project, video)
+    labels = project.video_manager.load_video_labels(video, pose)
+    if labels is None:
+        labels = VideoLabels(video, pose.num_frames, editor=project.editor)
+    return labels, pose
+
+
+def _label_file(project_dir: Path, video: str = "a.avi") -> Path:
+    """Return the path of a video's format 2 label file."""
+    return project_dir / "jabs" / "labels" / f"{Path(video).stem}.jsonl"
+
+
+def _runs(project_dir: Path, video: str = "a.avi", **kwargs: Any) -> list[RunTuple]:
+    """Read a video's label file and return its runs as plain tuples."""
+    document = read_labels(_label_file(project_dir, video))
+    return [
+        (r.behavior, r.identity, r.start, r.end, r.value, r.editor)
+        for r in document.runs(**kwargs)
+    ]
+
+
+def _store(project_dir: Path) -> LocalAnnotationStore:
+    """Open the project's format 2 label store the way another program would."""
+    return LocalAnnotationStore(project_dir / "jabs" / "labels", label_format=2)
+
+
+def _other_writer_sets(
+    project_dir: Path,
+    editor: Editor,
+    identity: int,
+    start: int,
+    end: int,
+    value: LabelValue,
+    video: str = "a.avi",
+) -> None:
+    """Label frames as another program would, straight through the store."""
+    edit_labels(
+        _store(project_dir),
+        video,
+        lambda d: d.set_label(BEHAVIOR, identity, start, end, value, editor),
+    )
+
+
+def _save_baseline(project: Project, video: str = "a.avi") -> None:
+    """Save one label on identity 2, so the video has a label file every session loads."""
+    labels, pose = _labels(project, video)
+    labels.get_track_labels("2", BEHAVIOR).label_behavior(100, 110)
+    project.save_annotations(labels, pose)
+
+
+def _v1_document(
+    video: str, labeler: str | None, blocks: list[tuple[int, int, int, bool]]
+) -> dict:
+    """Return a format 1 document with ``(identity, start, end, present)`` blocks of groom."""
+    by_identity: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for identity, start, end, present in blocks:
+        by_identity.setdefault(str(identity), {}).setdefault(BEHAVIOR, []).append(
+            {"start": start, "end": end, "present": present}
+        )
+    document: dict[str, Any] = {
+        "version": 1,
+        "file": video,
+        "num_frames": FRAMES,
+        "labels": by_identity,
+        "unfragmented_labels": by_identity,
+    }
+    if labeler is not None:
+        document["labeler"] = labeler
+    return document
+
+
+def _write_migrated_file(project_dir: Path, video: str, labeler: str) -> None:
+    """Write a format 2 label file as migration leaves it: legacy runs and no pose hash."""
+    document, _ = from_v1(_v1_document(video, labeler, [(0, 10, 20, True), (1, 30, 39, False)]))
+    _label_file(project_dir, video).write_text(encode_jsonl(document), encoding="utf-8")
+
+
+# ---- creating a format 2 project --------------------------------------------------------
+
+
+def test_new_project_in_format_2_has_markers(project_dir: Path) -> None:
+    """A fresh directory opened with new_label_format=2 becomes a format 2 project."""
+    project = _open(project_dir, new_label_format=2)
+
+    jabs_dir = project_dir / "jabs"
+    assert project.label_format == 2
+    assert (jabs_dir / "annotations").is_file()
+    assert "jabs/labels" in (jabs_dir / "annotations").read_text(encoding="utf-8")
+    assert (jabs_dir / "labels").is_dir()
+    assert (jabs_dir / "labels" / ".gitattributes").read_text(encoding="utf-8") == (
+        "*.jsonl text eol=lf merge=jabs-labels\n"
+    )
+    settings = json.loads((jabs_dir / "project.json").read_text(encoding="utf-8"))
+    assert settings["label_format"] == 2
+    assert project.annotation_dir == jabs_dir / "labels"
+
+
+def test_new_project_opens_again_in_format_2(project_dir: Path) -> None:
+    """A format 2 project opened again stays format 2 and keeps the marker file."""
+    _open(project_dir, new_label_format=2)
+
+    again = _open(project_dir)
+
+    assert again.label_format == 2
+    assert (project_dir / "jabs" / "annotations").is_file()
+
+
+def test_new_label_format_ignored_with_format_1_labels(project_dir: Path) -> None:
+    """A directory that already holds format 1 label files stays in format 1."""
+    annotations = project_dir / "jabs" / "annotations"
+    annotations.mkdir(parents=True)
+    (annotations / "a.json").write_text(
+        json.dumps(_v1_document("a.avi", "carol", [(0, 10, 20, True)])), encoding="utf-8"
+    )
+
+    project = _open(project_dir, new_label_format=2)
+
+    assert project.label_format == 1
+    assert annotations.is_dir()
+    assert not (project_dir / "jabs" / "labels").exists()
+
+
+def test_new_label_format_ignored_for_existing_project(project_dir: Path) -> None:
+    """An existing format 1 project is not converted by passing new_label_format=2."""
+    _open(project_dir)
+
+    project = _open(project_dir, new_label_format=2)
+
+    assert project.label_format == 1
+    assert (project_dir / "jabs" / "annotations").is_dir()
+
+
+# ---- saving and loading with editors ------------------------------------------------------
+
+
+def test_round_trip_keeps_each_editor(project: Project, project_dir: Path) -> None:
+    """Two sessions labeling different frames each leave runs that name them."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    saved = project.save_annotations(labels, pose)
+    assert not saved.merged
+
+    bob_project = _open(project_dir, editor=BOB)
+    bob_labels, bob_pose = _labels(bob_project)
+    assert bob_labels.editor == BOB
+    bob_labels.get_track_labels("1", BEHAVIOR).label_not_behavior(30, 40)
+    bob_project.save_annotations(bob_labels, bob_pose)
+
+    assert _runs(project_dir) == [
+        (BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE),
+        (BEHAVIOR, 1, 30, 40, LabelValue.NOT_BEHAVIOR, BOB),
+    ]
+    reloaded, _ = _labels(project)
+    values = reloaded.get_track_labels("1", BEHAVIOR).get_labels()
+    assert (values[30:41] == LabelValue.NOT_BEHAVIOR).all()
+    assert reloaded.document.blame(BEHAVIOR, 0, 15).editor == ALICE
+    assert reloaded.document.blame(BEHAVIOR, 1, 35).editor == BOB
+
+
+def test_relabeling_by_another_person_restamps(project: Project, project_dir: Path) -> None:
+    """A person's write re-stamps frames as theirs even when the value does not change."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    project.save_annotations(labels, pose)
+
+    bob_project = _open(project_dir, editor=BOB)
+    bob_labels, bob_pose = _labels(bob_project)
+    bob_labels.get_track_labels("0", BEHAVIOR).label_behavior(15, 20)
+    bob_project.save_annotations(bob_labels, bob_pose)
+
+    assert _runs(project_dir) == [
+        (BEHAVIOR, 0, 10, 14, LabelValue.BEHAVIOR, ALICE),
+        (BEHAVIOR, 0, 15, 20, LabelValue.BEHAVIOR, BOB),
+    ]
+
+
+def test_clearing_leaves_a_marker_naming_who_cleared(project: Project, project_dir: Path) -> None:
+    """Clearing a label records who removed it, and the frames read as unlabeled."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    project.save_annotations(labels, pose)
+
+    bob_project = _open(project_dir, editor=BOB)
+    bob_labels, bob_pose = _labels(bob_project)
+    bob_labels.get_track_labels("0", BEHAVIOR).clear_labels(15, 20)
+    bob_project.save_annotations(bob_labels, bob_pose)
+
+    assert _runs(project_dir, include_cleared=True) == [
+        (BEHAVIOR, 0, 10, 14, LabelValue.BEHAVIOR, ALICE),
+        (BEHAVIOR, 0, 15, 20, LabelValue.NONE, BOB),
+    ]
+    assert project.load_counts("a.avi", BEHAVIOR)[0]["unfragmented_frame_counts"] == (5, 0)
+
+
+# ---- saving after someone else saved ------------------------------------------------------
+
+
+def test_save_merges_with_labels_saved_meanwhile(project: Project, project_dir: Path) -> None:
+    """A save that finds another session's save merges both sessions' edits."""
+    _save_baseline(project)
+    alice_labels, alice_pose = _labels(project)
+    bob_project = _open(project_dir, editor=BOB)
+    bob_labels, bob_pose = _labels(bob_project)
+
+    alice_labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    assert not project.save_annotations(alice_labels, alice_pose).merged
+    bob_labels.get_track_labels("1", BEHAVIOR).label_behavior(30, 40)
+    saved = bob_project.save_annotations(bob_labels, bob_pose)
+
+    assert saved.merged
+    assert saved.conflicts == []
+    assert _runs(project_dir) == [
+        (BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE),
+        (BEHAVIOR, 1, 30, 40, LabelValue.BEHAVIOR, BOB),
+        (BEHAVIOR, 2, 100, 110, LabelValue.BEHAVIOR, ALICE),
+    ]
+    # bob's labels continue from the merged document, so they show alice's edit and the
+    # next save is not a conflict
+    assert bob_labels.document is saved.document
+    assert (bob_labels.get_track_labels("0", BEHAVIOR).get_labels()[10:21] == 1).all()
+    bob_labels.get_track_labels("1", BEHAVIOR).label_behavior(50, 55)
+    assert not bob_project.save_annotations(bob_labels, bob_pose).merged
+    assert not (project_dir / "jabs" / "label-conflicts").exists()
+
+
+def test_save_merge_without_base_document(project: Project, project_dir: Path) -> None:
+    """Two sessions that each start a video's first labels merge them on the second save."""
+    alice_labels, alice_pose = _labels(project)
+    bob_project = _open(project_dir, editor=BOB)
+    bob_labels, bob_pose = _labels(bob_project)
+
+    alice_labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    project.save_annotations(alice_labels, alice_pose)
+    bob_labels.get_track_labels("1", BEHAVIOR).label_behavior(30, 40)
+    saved = bob_project.save_annotations(bob_labels, bob_pose)
+
+    assert saved.merged
+    assert {(r[1], r[5]) for r in _runs(project_dir)} == {(0, ALICE), (1, BOB)}
+
+
+def test_person_label_wins_over_agent_saved_meanwhile(project: Project, project_dir: Path) -> None:
+    """A person's conflicting edit is kept over an agent's saved meanwhile, which is kept aside."""
+    _save_baseline(project)
+    labels, pose = _labels(project)
+    _other_writer_sets(project_dir, BOB_VIA_AGENT, 0, 10, 20, LabelValue.BEHAVIOR)
+
+    labels.get_track_labels("0", BEHAVIOR).label_not_behavior(10, 20)
+    saved = project.save_annotations(labels, pose)
+
+    assert saved.merged
+    assert saved.conflicts
+    assert all(isinstance(c, MergeConflict) for c in saved.conflicts)
+    assert {(c.track.behavior, c.track.identity) for c in saved.conflicts} == {(BEHAVIOR, 0)}
+    assert (BEHAVIOR, 0, 10, 20, LabelValue.NOT_BEHAVIOR, ALICE) in _runs(project_dir)
+    conflict_files = list((project_dir / "jabs" / "label-conflicts").glob("a-*.jsonl"))
+    assert len(conflict_files) == 1
+    kept_aside = read_labels(conflict_files[0])
+    assert kept_aside.blame(BEHAVIOR, 0, 15).editor == BOB_VIA_AGENT
+    assert kept_aside.labels(BEHAVIOR, 0)[15] == LabelValue.BEHAVIOR
+
+
+def test_stored_person_label_wins_over_our_agent_edit(project: Project, project_dir: Path) -> None:
+    """A person's label saved meanwhile is kept over the open document's agent edit."""
+    _save_baseline(project)
+    labels, pose = _labels(project)
+    labels.editor = ALICE_VIA_AGENT
+    _other_writer_sets(project_dir, BOB, 0, 10, 20, LabelValue.BEHAVIOR)
+
+    labels.get_track_labels("0", BEHAVIOR).label_not_behavior(10, 20)
+    saved = project.save_annotations(labels, pose)
+
+    assert saved.merged
+    assert saved.conflicts
+    assert (BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, BOB) in _runs(project_dir)
+    assert (labels.get_track_labels("0", BEHAVIOR).get_labels()[10:21] == 1).all()
+
+
+def test_losing_agent_edit_is_kept_aside(project: Project, project_dir: Path) -> None:
+    """An open document's agent edit that loses a conflict is written to label-conflicts."""
+    _save_baseline(project)
+    labels, pose = _labels(project)
+    labels.editor = ALICE_VIA_AGENT
+    _other_writer_sets(project_dir, BOB, 0, 10, 20, LabelValue.BEHAVIOR)
+
+    labels.get_track_labels("0", BEHAVIOR).label_not_behavior(10, 20)
+    project.save_annotations(labels, pose)
+
+    conflict_files = list((project_dir / "jabs" / "label-conflicts").glob("a-*.jsonl"))
+    kept = [read_labels(path) for path in conflict_files]
+    assert any(
+        document.labels(BEHAVIOR, 0)[15] == LabelValue.NOT_BEHAVIOR
+        and document.blame(BEHAVIOR, 0, 15).editor == ALICE_VIA_AGENT
+        for document in kept
+    )
+
+
+def test_save_refuses_when_labels_saved_meanwhile_name_another_pose(
+    project: Project, project_dir: Path
+) -> None:
+    """Labels remapped to another pose meanwhile are not overwritten; ours are kept aside."""
+    _save_baseline(project)
+    labels, pose = _labels(project)
+    stored = _store(project_dir).load_labels("a.avi")
+    assert stored is not None
+    stored.pose = OTHER_POSE
+    _store(project_dir).save_labels(stored, unconditional=True)
+    before = _label_file(project_dir).read_bytes()
+
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    with pytest.raises(PoseConflictError):
+        project.save_annotations(labels, pose)
+
+    assert _label_file(project_dir).read_bytes() == before
+    conflict_files = list((project_dir / "jabs" / "label-conflicts").glob("a-*.jsonl"))
+    assert len(conflict_files) == 1
+    assert read_labels(conflict_files[0]).labels(BEHAVIOR, 0)[15] == LabelValue.BEHAVIOR
+
+
+# ---- pose hash ----------------------------------------------------------------------------
+
+
+def test_first_save_records_the_pose_hash(project: Project, project_dir: Path) -> None:
+    """Labels without a pose hash are accepted, and the next save records the pose's."""
+    _write_migrated_file(project_dir, "a.avi", "carol")
+    assert read_labels(_label_file(project_dir)).pose is None
+
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(50, 55)
+    project.save_annotations(labels, pose)
+
+    assert read_labels(_label_file(project_dir)).pose == pose.data_hash
+    header = json.loads(_label_file(project_dir).read_text(encoding="utf-8").splitlines()[0])
+    assert header["pose"] == pose.data_hash
+    assert header["migrated_from"] == {"version": 1, "labeler": "carol"}
+
+
+def test_new_labels_record_the_pose_hash(project: Project, project_dir: Path) -> None:
+    """A video's first save names the pose its labels were made against."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+
+    project.save_annotations(labels, pose)
+
+    assert read_labels(_label_file(project_dir)).pose == pose.data_hash
+
+
+def test_load_refuses_labels_of_another_pose(project: Project, project_dir: Path) -> None:
+    """Labels that name a different pose hash are not loaded."""
+    document = LabelDocument("a.avi", FRAMES, pose=OTHER_POSE)
+    document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE)
+    _label_file(project_dir).write_text(encode_jsonl(document), encoding="utf-8")
+
+    with pytest.raises(PoseConflictError):
+        project.video_manager.load_video_labels("a.avi", _pose(project))
+    with pytest.raises(PoseConflictError):
+        project.video_manager.load_video_labels("a.avi")
+
+
+def test_save_refuses_labels_of_another_pose(project: Project, project_dir: Path) -> None:
+    """Saving labels that name another pose than the loaded one raises and writes nothing."""
+    labels, pose = _labels(project)
+    labels.document.pose = OTHER_POSE
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+
+    with pytest.raises(PoseConflictError):
+        project.save_annotations(labels, pose)
+
+    assert not _label_file(project_dir).exists()
+
+
+# ---- label counts -------------------------------------------------------------------------
+
+
+def _label_people_and_agent(project: Project, video: str = "a.avi") -> None:
+    """Label a video: alice 10-19 behavior and 20-29 not, her agent 40-44 behavior."""
+    labels, pose = _labels(project, video)
+    track = labels.get_track_labels("0", BEHAVIOR)
+    track.label_behavior(10, 19)
+    track.label_not_behavior(20, 29)
+    labels.editor = ALICE_VIA_AGENT
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(40, 44)
+    project.save_annotations(labels, pose)
+
+
+def test_load_counts_with_and_without_training_filter(project: Project) -> None:
+    """The training filter leaves unconfirmed AI labels out of the counts."""
+    _label_people_and_agent(project)
+
+    every_label = project.load_counts("a.avi", BEHAVIOR)
+    training = project.load_counts("a.avi", BEHAVIOR, project.training_label_filter)
+
+    assert every_label == {
+        0: {
+            "fragmented_frame_counts": (15, 10),
+            "fragmented_bout_counts": (2, 1),
+            "unfragmented_frame_counts": (15, 10),
+            "unfragmented_bout_counts": (2, 1),
+        }
+    }
+    assert training[0]["unfragmented_frame_counts"] == (10, 10)
+    assert training[0]["unfragmented_bout_counts"] == (1, 1)
+    assert training[0]["fragmented_frame_counts"] == (10, 10)
+    assert project.load_counts("b.avi", BEHAVIOR) == {}
+
+
+def test_counts_cover_every_video(project: Project) -> None:
+    """counts() returns each video's per-identity counts under the filter given."""
+    _label_people_and_agent(project, "a.avi")
+
+    counts = project.counts(BEHAVIOR, project.training_label_filter)
+
+    assert set(counts) == {"a.avi", "b.avi"}
+    assert counts["a.avi"][0]["unfragmented_frame_counts"] == (10, 10)
+    assert counts["b.avi"] == {}
+
+
+def test_agent_only_identity_is_not_a_training_identity(project: Project) -> None:
+    """An identity labeled only by an agent contributes nothing to training by default."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    labels.editor = ALICE_VIA_AGENT
+    labels.get_track_labels("1", BEHAVIOR).label_behavior(10, 20)
+    project.save_annotations(labels, pose)
+
+    assert project.labeled_identities([BEHAVIOR]) == {"a.avi": {0}}
+    project.training_label_filter = LabelFilter()
+    assert project.labeled_identities([BEHAVIOR]) == {"a.avi": {0, 1}}
+
+
+def _count_pose_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Wrap Project._open_pose_for_annotations to record each video whose pose it opens."""
+    opened: list[str] = []
+    original: Callable[[Project, str], PoseLike | None] = Project._open_pose_for_annotations
+
+    def counting(self: Project, video: str) -> PoseLike | None:
+        opened.append(video)
+        return original(self, video)
+
+    monkeypatch.setattr(Project, "_open_pose_for_annotations", counting)
+    return opened
+
+
+def test_label_counts_cache_is_written_and_reused(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Counts are cached in jabs/cache by label version, so only changed labels are counted again."""
+    _label_people_and_agent(project)
+    opened = _count_pose_opens(monkeypatch)
+
+    first = project.load_counts("a.avi", BEHAVIOR)
+    assert opened == ["a.avi"]
+    cache_file = project_dir / "jabs" / "cache" / "label_counts.json"
+    assert "a.avi" in json.loads(cache_file.read_text(encoding="utf-8"))["videos"]
+
+    assert project.load_counts("a.avi", BEHAVIOR) == first
+    reopened = _open(project_dir)
+    opened.clear()
+    assert reopened.load_counts("a.avi", BEHAVIOR) == first
+    assert opened == []
+
+    # another filter is another cache entry
+    reopened.load_counts("a.avi", BEHAVIOR, reopened.training_label_filter)
+    assert opened == ["a.avi"]
+    reopened.load_counts("a.avi", BEHAVIOR, reopened.training_label_filter)
+    assert opened == ["a.avi"]
+
+    # changed labels are counted again
+    labels, pose = _labels(reopened)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(60, 69)
+    reopened.save_annotations(labels, pose)
+    changed = reopened.load_counts("a.avi", BEHAVIOR)
+    assert changed[0]["unfragmented_frame_counts"] == (25, 10)
+    entry = json.loads(cache_file.read_text(encoding="utf-8"))["videos"]["a.avi"]
+    assert entry["labels"] == reopened.load_label_document("a.avi").version
+
+
+# ---- provenance ---------------------------------------------------------------------------
+
+
+def test_label_provenance_counts_each_source(project: Project, project_dir: Path) -> None:
+    """label_provenance counts people's, confirmed, AI and legacy labels, and what is used."""
+    pose = _pose(project)
+    document = LabelDocument.new("a.avi", FRAMES)
+    document.set_label(BEHAVIOR, 0, 0, 9, LabelValue.BEHAVIOR, ALICE)
+    document.set_label(BEHAVIOR, 0, 20, 24, LabelValue.BEHAVIOR, ALICE_VIA_AGENT)
+    document.set_label(BEHAVIOR, 0, 40, 46, LabelValue.NOT_BEHAVIOR, ALICE_VIA_AGENT)
+    document.confirm(BEHAVIOR, 0, 40, 46, ALICE)
+    project.save_label_document(document, pose)
+    _write_migrated_file(project_dir, "b.avi", "carol")
+
+    record = project.label_provenance([BEHAVIOR])
+
+    assert record.label_filter == project.training_label_filter
+    assert record.frames == {
+        LabelSource.PERSON: 10,
+        LabelSource.CONFIRMED: 7,
+        LabelSource.AI: 5,
+        LabelSource.LEGACY: 21,
+    }
+    assert record.used_frames == {
+        LabelSource.PERSON: 10,
+        LabelSource.CONFIRMED: 7,
+        LabelSource.AI: 0,
+        LabelSource.LEGACY: 21,
+    }
+    assert record.bouts[LabelSource.AI] == 1
+    assert record.used_bouts[LabelSource.AI] == 0
+    assert record.left_out_frames == 5
+    assert project.label_provenance(["rear"]).frames == dict.fromkeys(LabelSource, 0)
+    everything = project.label_provenance([BEHAVIOR], LabelFilter())
+    assert everything.used_frames[LabelSource.AI] == 5
+
+
+def test_label_provenance_leaves_out_excluded_videos(project: Project) -> None:
+    """Videos excluded from training are not counted."""
+    _label_people_and_agent(project, "a.avi")
+    project.settings_manager.set_video_excluded("a.avi", True)
+
+    record = project.label_provenance([BEHAVIOR])
+
+    assert sum(record.frames.values()) == 0
+
+
+def test_labeled_features_leave_out_unconfirmed_ai_labels(project: Project) -> None:
+    """Training features leave out AI labels by default and include them on request."""
+    _label_people_and_agent(project)
+
+    features, _ = project.get_labeled_features(BEHAVIOR)
+    assert features["labels"].tolist() == [1] * 10 + [0] * 10
+    provenance = json.loads(features["label_provenance"])
+    assert provenance["label_filter"] == {"agents": "exclude"}
+    assert provenance["frames"]["ai"] == 5
+    assert provenance["used_frames"]["ai"] == 0
+
+    project.training_label_filter = LabelFilter()
+    features, _ = project.get_labeled_features(BEHAVIOR)
+    assert features["labels"].tolist() == [1] * 10 + [0] * 10 + [1] * 5
+    assert json.loads(features["label_provenance"])["used_frames"]["ai"] == 5
+
+
+def test_labeled_features_skip_labels_of_another_pose(project: Project, project_dir: Path) -> None:
+    """A video whose labels name another pose is left out of training, with the reason."""
+    document = LabelDocument("a.avi", FRAMES, pose=OTHER_POSE)
+    document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, ALICE)
+    _label_file(project_dir).write_text(encode_jsonl(document), encoding="utf-8")
+
+    features, _ = project.get_labeled_features(BEHAVIOR)
+
+    assert len(features["labels"]) == 0
+    assert "a.avi" in project.training_skipped
+
+
+# ---- rename and archive -------------------------------------------------------------------
+
+
+def _label_two_videos(project: Project) -> None:
+    """Label a.avi and b.avi with alice's, her agent's and a cleared run of groom."""
+    for video in ("a.avi", "b.avi"):
+        labels, pose = _labels(project, video)
+        track = labels.get_track_labels("0", BEHAVIOR)
+        track.label_behavior(10, 19)
+        track.label_behavior(50, 59)
+        track.clear_labels(55, 59)
+        labels.get_track_labels("1", "rear").label_behavior(0, 5)
+        labels.editor = ALICE_VIA_AGENT
+        labels.get_track_labels("0", BEHAVIOR).label_behavior(30, 34)
+        project.save_annotations(labels, pose)
+
+
+def _expected_groom_runs(behavior: str) -> list[RunTuple]:
+    """Return the groom runs _label_two_videos makes, under another behavior name."""
+    return [
+        (behavior, 0, 10, 19, LabelValue.BEHAVIOR, ALICE),
+        (behavior, 0, 30, 34, LabelValue.BEHAVIOR, ALICE_VIA_AGENT),
+        (behavior, 0, 50, 54, LabelValue.BEHAVIOR, ALICE),
+        (behavior, 0, 55, 59, LabelValue.NONE, ALICE),
+    ]
+
+
+def test_rename_behavior_keeps_editors(project: Project, project_dir: Path) -> None:
+    """Renaming a behavior moves its runs, cleared markers included, keeping every editor."""
+    _label_two_videos(project)
+    project.settings_manager.save_behavior("rear", {})
+    bob_project = _open(project_dir, editor=BOB)
+
+    bob_project.rename_behavior(BEHAVIOR, "grooming")
+
+    for video in ("a.avi", "b.avi"):
+        runs = _runs(project_dir, video, include_cleared=True)
+        assert [r for r in runs if r[0] == "grooming"] == _expected_groom_runs("grooming")
+        assert not [r for r in runs if r[0] == BEHAVIOR]
+        assert (
+            "rear",
+            1,
+            0,
+            5,
+            LabelValue.BEHAVIOR,
+            ALICE,
+        ) in runs
+    assert "grooming" in bob_project.settings_manager.behavior_names
+    assert BEHAVIOR not in bob_project.settings_manager.behavior_names
+
+
+def test_rename_behavior_runs_again_after_stopping(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rename that stopped after the first video finishes when run again."""
+    _label_two_videos(project)
+    calls: list[str] = []
+
+    def fail_second(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args[1])
+        if len(calls) == 2:
+            raise OSError("disk went away")
+        return edit_labels(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_module, "edit_labels", fail_second)
+        with pytest.raises(OSError, match="disk went away"):
+            project.rename_behavior(BEHAVIOR, "grooming")
+
+    assert read_labels(_label_file(project_dir, "a.avi")).behaviors() == ["grooming", "rear"]
+    assert read_labels(_label_file(project_dir, "b.avi")).behaviors() == [BEHAVIOR, "rear"]
+    assert BEHAVIOR in project.settings_manager.behavior_names
+
+    project.rename_behavior(BEHAVIOR, "grooming")
+
+    for video in ("a.avi", "b.avi"):
+        runs = _runs(project_dir, video, include_cleared=True)
+        assert [r for r in runs if r[0] == "grooming"] == _expected_groom_runs("grooming")
+        assert not [r for r in runs if r[0] == BEHAVIOR]
+    assert "grooming" in project.settings_manager.behavior_names
+    assert BEHAVIOR not in project.settings_manager.behavior_names
+
+
+def test_rename_behavior_refuses_labels_under_both_names(
+    project: Project, project_dir: Path
+) -> None:
+    """A video with labels under both names refuses the rename before any video changes."""
+    _label_two_videos(project)
+    labels, pose = _labels(project, "b.avi")
+    labels.get_track_labels("2", "grooming").label_behavior(0, 3)
+    project.save_annotations(labels, pose)
+    before = {v: _label_file(project_dir, v).read_bytes() for v in ("a.avi", "b.avi")}
+
+    with pytest.raises(KeyError):
+        project.rename_behavior(BEHAVIOR, "grooming")
+
+    assert {v: _label_file(project_dir, v).read_bytes() for v in ("a.avi", "b.avi")} == before
+
+
+def _archives(project_dir: Path) -> list[dict[str, Any]]:
+    """Read every archive of the groom behavior, oldest name first."""
+    result = []
+    for path in sorted((project_dir / "jabs" / "archive").glob(f"{BEHAVIOR}_*.json.gz")):
+        with gzip.open(path, "rt") as f:
+            result.append(json.load(f))
+    return result
+
+
+def _archived_runs(archived: dict[str, Any]) -> list[tuple[int, int, int, str, str | None]]:
+    """Return an archived Hub-form document's runs as (identity, start, end, editor, agent)."""
+    return [
+        (r["identity"], r["start"], r["end"], r["editor"], r.get("agent"))
+        for r in archived["runs"]
+    ]
+
+
+def test_archive_behavior_keeps_editors(project: Project, project_dir: Path) -> None:
+    """Archiving writes each video's removed tracks in Hub form, with their editors."""
+    _label_two_videos(project)
+
+    project.archive_behavior(BEHAVIOR)
+
+    [archive] = _archives(project_dir)
+    assert archive["label_format"] == 2
+    assert set(archive["videos"]) == {"a.avi", "b.avi"}
+    for video in ("a.avi", "b.avi"):
+        archived = archive["videos"][video]
+        assert archived["jabs_labels"] == 2
+        assert archived["video"] == video
+        assert archived["num_frames"] == FRAMES
+        assert {r["behavior"] for r in archived["runs"]} == {BEHAVIOR}
+        assert _archived_runs(archived) == [
+            (0, 10, 19, "alice", None),
+            (0, 30, 34, "alice", AGENT),
+            (0, 50, 54, "alice", None),
+            (0, 55, 59, "alice", None),
+        ]
+        assert [r.get("cleared", False) for r in archived["runs"]] == [False] * 3 + [True]
+        assert LabelDocument.from_dict(archived).blame(BEHAVIOR, 0, 31).editor == ALICE_VIA_AGENT
+        document = read_labels(_label_file(project_dir, video))
+        assert document.behaviors(include_cleared=True) == ["rear"]
+        assert document.blame("rear", 1, 0).editor == ALICE
+    assert BEHAVIOR not in project.settings_manager.behavior_names
+
+
+class _AnHourLater(datetime):
+    """A datetime whose now() is an hour ahead, so a second archive gets another name."""
+
+    @classmethod
+    def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+        """Return the time an hour from now."""
+        return datetime.now(tz) + timedelta(hours=1)
+
+
+def test_archive_behavior_runs_again_after_stopping(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archive that stopped after the first video finishes when run again; nothing is lost."""
+    _label_two_videos(project)
+    calls: list[str] = []
+
+    def fail_second(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args[1])
+        if len(calls) == 2:
+            raise OSError("disk went away")
+        return edit_labels(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_module, "edit_labels", fail_second)
+        with pytest.raises(OSError, match="disk went away"):
+            project.archive_behavior(BEHAVIOR)
+
+    assert read_labels(_label_file(project_dir, "a.avi")).behaviors() == ["rear"]
+    assert BEHAVIOR in read_labels(_label_file(project_dir, "b.avi")).behaviors()
+    assert BEHAVIOR in project.settings_manager.behavior_names
+
+    monkeypatch.setattr(project_module, "datetime", _AnHourLater)
+    project.archive_behavior(BEHAVIOR)
+
+    first, second = _archives(project_dir)
+    assert set(first["videos"]) == {"a.avi", "b.avi"}
+    assert set(second["videos"]) == {"b.avi"}
+    assert _archived_runs(second["videos"]["b.avi"]) == _archived_runs(first["videos"]["b.avi"])
+    for video in ("a.avi", "b.avi"):
+        assert read_labels(_label_file(project_dir, video)).behaviors(include_cleared=True) == [
+            "rear"
+        ]
+    assert BEHAVIOR not in project.settings_manager.behavior_names
+
+
+# ---- a format 1 session after migration -----------------------------------------------------
+
+
+def test_format_1_session_refuses_to_save_after_migration(project_dir: Path) -> None:
+    """A session that opened the project in format 1 does not save once it was migrated."""
+    project = _open(project_dir)
+    assert project.label_format == 1
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    project.save_annotations(labels, pose)
+
+    migrate_project(ProjectPaths(project_dir), lock_timeout=1.0)
+    labels_dir = project_dir / "jabs" / "labels"
+    before = {p.name: p.read_bytes() for p in labels_dir.iterdir()}
+    marker = (project_dir / "jabs" / "annotations").read_bytes()
+
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(30, 40)
+    with pytest.raises(ProjectMigratedError):
+        project.save_annotations(labels, pose)
+
+    assert {p.name: p.read_bytes() for p in labels_dir.iterdir()} == before
+    assert (project_dir / "jabs" / "annotations").read_bytes() == marker
+    migrated = read_labels(labels_dir / "a.jsonl")
+    assert migrated.labels(BEHAVIOR, 0)[30] == LabelValue.NONE
+    assert migrated.blame(BEHAVIOR, 0, 15).editor == Editor("alice", legacy=True)
+
+
+def test_format_1_session_refuses_to_save_once_labels_dir_exists(project_dir: Path) -> None:
+    """A format 1 save is refused as soon as jabs/labels exists, mid-migration too."""
+    project = _open(project_dir)
+    labels, pose = _labels(project)
+    (project_dir / "jabs" / "labels").mkdir()
+
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    with pytest.raises(ProjectMigratedError):
+        project.save_annotations(labels, pose)
+
+    assert not (project_dir / "jabs" / "annotations" / "a.json").exists()
+
+
+# ---- an interrupted migration ---------------------------------------------------------------
+
+
+def _format_1_project_with_labels(project_dir: Path) -> None:
+    """Make a format 1 project whose a.avi alice labeled."""
+    project = _open(project_dir)
+    project.settings_manager.save_behavior(BEHAVIOR, {})
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 20)
+    project.save_annotations(labels, pose)
+
+
+def _interrupt_after_labels_moved_in(project_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a migration that stops right after step 2, as a crash would leave it."""
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr("jabs.io.project.migration._finish", crash)
+        with pytest.raises(KeyboardInterrupt):
+            migrate_project(ProjectPaths(project_dir), lock_timeout=1.0)
+    jabs_dir = project_dir / "jabs"
+    assert (jabs_dir / "labels" / "a.jsonl").is_file()
+    assert (jabs_dir / "annotations" / "a.json").is_file()
+    assert "label_format" not in json.loads((jabs_dir / "project.json").read_text())
+
+
+def _tree(directory: Path) -> dict[str, bytes | None]:
+    """Return every path under a directory, with the bytes of each file."""
+    return {
+        str(p.relative_to(directory)): (p.read_bytes() if p.is_file() else None)
+        for p in sorted(directory.rglob("*"))
+    }
+
+
+def test_read_only_open_does_not_recover_a_migration(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only open refuses labels left mid-migration and changes nothing."""
+    _format_1_project_with_labels(project_dir)
+    _interrupt_after_labels_moved_in(project_dir, monkeypatch)
+    before = _tree(project_dir / "jabs")
+
+    with pytest.raises(UnsupportedLabelFormatError, match="interrupted"):
+        _open(project_dir, read_only=True)
+
+    assert _tree(project_dir / "jabs") == before
+
+
+def test_writable_open_recovers_a_migration(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writable open finishes a migration that stopped after the labels moved in."""
+    _format_1_project_with_labels(project_dir)
+    _interrupt_after_labels_moved_in(project_dir, monkeypatch)
+
+    project = _open(project_dir)
+
+    jabs_dir = project_dir / "jabs"
+    assert project.label_format == 2
+    assert (jabs_dir / "annotations").is_file()
+    assert json.loads((jabs_dir / "project.json").read_text())["label_format"] == 2
+    assert not (jabs_dir / "migration-v1.json").exists()
+    archives = list((jabs_dir / "archive").glob("annotations-v1-*"))
+    assert len(archives) == 1
+    assert (archives[0] / "a.json").is_file()
+    labels, _ = _labels(project)
+    assert labels.document.blame(BEHAVIOR, 0, 15).editor == Editor("alice", legacy=True)
+    assert labels.document.migrated_from == {"version": 1, "labeler": "alice"}
+
+
+def test_writable_open_discards_a_staged_migration(project_dir: Path) -> None:
+    """A writable open discards labels only staged by an interrupted migration."""
+    _format_1_project_with_labels(project_dir)
+    jabs_dir = project_dir / "jabs"
+    staging = jabs_dir / "labels.staging"
+    staging.mkdir()
+    (staging / "a.jsonl").write_text("partial", encoding="utf-8")
+    (jabs_dir / "migration-v1.json").write_text('{"files": {}, "archives": []}')
+
+    read_only = _open(project_dir, read_only=True)
+    assert read_only.label_format == 1
+    assert staging.is_dir()
+
+    project = _open(project_dir)
+
+    assert project.label_format == 1
+    assert not staging.exists()
+    assert not (jabs_dir / "migration-v1.json").exists()
+    assert (jabs_dir / "annotations" / "a.json").is_file()
+    labels, _ = _labels(project)
+    assert labels.get_track_labels("0", BEHAVIOR).get_labels()[15] == LabelValue.BEHAVIOR

@@ -168,13 +168,22 @@ class TestVideoLabels(unittest.TestCase):
         self.assertEqual(behaviors, {"Walk"})
 
     def test_rename_behavior_raises_if_new_name_exists(self):
-        """renaming onto an existing behavior name should raise"""
+        """renaming onto a behavior name that already has labels should raise"""
         labels = VideoLabels("filename.avi", 100)
-        labels.get_track_labels("0", "Walk")
-        labels.get_track_labels("0", "Walking")
+        labels.get_track_labels("0", "Walk").label_behavior(0, 5)
+        labels.get_track_labels("0", "Walking").label_behavior(10, 15)
 
         with self.assertRaises(KeyError):
             labels.rename_behavior("Walk", "Walking")
+
+    def test_rename_behavior_with_only_new_name_counts_as_renamed(self):
+        """labels only under the new name are left alone, so a rename can be run again"""
+        labels = VideoLabels("filename.avi", 100)
+        labels.get_track_labels("0", "Walking").label_behavior(10, 15)
+
+        labels.rename_behavior("Walk", "Walking")
+
+        self.assertEqual(labels.get_track_labels("0", "Walking").get_frame_label(12), 1)
 
 
 def _annotation_label_dict() -> dict:

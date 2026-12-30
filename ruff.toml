@@ -32,6 +32,10 @@ convention = "google"
 
 [lint.per-file-ignores]
 "__init__.py" = ["F401"]  # Unused imports in __init__ files
+"src/jabs/scripts/cli/labels/__init__.py" = [
+    "F401",
+    "D301",  # Click uses \b in docstrings to control help formatting
+]
 "packages/jabs-io/tests/external/test_sleap.py" = [
     # pytest.importorskip() for the optional `sleap` extra has to run before the
     # imports it guards

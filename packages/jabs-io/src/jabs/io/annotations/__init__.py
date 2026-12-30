@@ -22,6 +22,7 @@ from .errors import (
     AnnotationStoreError,
     LabelStoreBusy,
     PoseConflictError,
+    ProjectMigratedError,
     WrongLabelFormatError,
 )
 from .local import LocalAnnotationStore, read_document, write_document
@@ -44,6 +45,7 @@ __all__ = [
     "LabelStoreBusy",
     "LocalAnnotationStore",
     "PoseConflictError",
+    "ProjectMigratedError",
     "ReadOnlyAnnotationStore",
     "WrongLabelFormatError",
     "annotation_filename",

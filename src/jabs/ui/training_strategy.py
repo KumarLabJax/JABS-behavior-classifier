@@ -207,6 +207,7 @@ class BinaryTrainingStrategy(TrainingStrategy):
             "training_data": training_data,
             "training_labels": training_labels,
             "feature_names": feature_names,
+            "label_provenance": features.get("label_provenance"),
         }
 
     def prepare_final_training(self) -> None:
@@ -335,6 +336,7 @@ class MultiClassTrainingStrategy(TrainingStrategy):
             "labels_by_behavior": labels_by_behavior,
             "settings": self._settings,
             "feature_names": feature_names,
+            "label_provenance": features.get("label_provenance"),
         }
 
     def prepare_final_training(self) -> None:
@@ -390,7 +392,9 @@ class MultiClassTrainingStrategy(TrainingStrategy):
         class_bout_counts: dict[str, int] = {}
         for class_name in class_names:
             bouts = 0
-            for video, video_counts in self._project.counts(class_name).items():
+            for video, video_counts in self._project.counts(
+                class_name, self._project.training_label_filter
+            ).items():
                 if not self._project.is_trainable(video):
                     continue
                 for identity_counts in video_counts.values():

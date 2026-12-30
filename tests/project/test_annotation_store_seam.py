@@ -18,8 +18,10 @@ from jabs.io.annotations import (
     AnnotationDocumentContent,
     AnnotationStore,
     LocalAnnotationStore,
+    WrongLabelFormatError,
     annotation_filename,
 )
+from jabs.io.labels import ABSENT, LabelDocument, content_hash, from_v1
 from jabs.project import Project
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
@@ -44,6 +46,29 @@ class RecordingStore(AnnotationStore):
         self.saved: list[str] = []
         self.hydrated: list[str] = []
         self.deleted: list[str] = []
+
+    @property
+    def label_format(self) -> int:
+        """This store holds format 1 documents."""
+        return 1
+
+    def load_labels(self, video_name: str) -> LabelDocument | None:
+        """Record the read and return the in-memory document converted from format 1."""
+        self.loaded.append(video_name)
+        content = self.documents.get(annotation_filename(video_name))
+        if content is None:
+            return None
+        document, _report = from_v1(content, exclusive=self.exclusive)
+        return document
+
+    def save_labels(self, document: LabelDocument, *, unconditional: bool = False) -> str:
+        """Refuse: this store holds format 1 documents."""
+        raise WrongLabelFormatError("format 1 store")
+
+    def label_version(self, video_name: str) -> str:
+        """Return a hash of the in-memory document, or ABSENT."""
+        content = self.documents.get(annotation_filename(video_name))
+        return ABSENT if content is None else content_hash(repr(content))
 
     def document_path(self, video_name: str) -> Path:
         """Report where this video's document would be cached."""

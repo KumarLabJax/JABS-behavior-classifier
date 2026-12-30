@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from jabs.project import TimelineAnnotations
+from jabs.project.project import SavedLabels
 
 try:
     from PySide6.QtWidgets import QApplication, QDialog
@@ -38,7 +39,9 @@ def qapp() -> QApplication:
 
 def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespace:
     """Create a minimal CentralWidget stub backed by a real TimelineAnnotations tree."""
-    project = SimpleNamespace(save_annotations=MagicMock())
+    project = SimpleNamespace(
+        save_annotations=MagicMock(return_value=SavedLabels(None, merged=False, conflicts=[]))
+    )
     labels = SimpleNamespace(timeline_annotations=annotations)
     pose_est = SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}")
     stub = SimpleNamespace(

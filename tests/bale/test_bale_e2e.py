@@ -5,7 +5,7 @@ in this module creates real on-disk JABS projects with:
   - real ``.mp4`` videos (written with OpenCV ``VideoWriter``),
   - real multi-animal ``*_pose_est_v3.h5`` HDF5 pose files + static lixit,
   - real Parquet per-frame and windowed feature caches (``IdentityFeatures``),
-  - real ``jabs/annotations/*.json`` label files,
+  - real label files, read back through the project's label store,
   - real trained Multi-Class (``Turn_Left``, ``Turn_Right``, ``None``) and Binary
     (``Grooming``) classifiers + real ``jabs/predictions/*.h5`` files, and
   - a real two-window Qt session (``MainWindow`` + ``CentralWidget`` +
@@ -20,7 +20,6 @@ user ``QSettings``.
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 from collections.abc import Iterator
@@ -46,6 +45,8 @@ from jabs.classifier.inference import predict_identity
 from jabs.core.constants import FINAL_TRAIN_SEED, MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CacheFormat, ClassifierMode, ClassifierType
 from jabs.feature_extraction import DEFAULT_WINDOW_SIZE, IdentityFeatures
+from jabs.io.labels import to_v1
+from jabs.io.project import ProjectPaths, open_label_store
 from jabs.project import Project, VideoLabels
 
 try:
@@ -92,6 +93,13 @@ def _isolated_env_and_caches(isolated_app_settings: None) -> Iterator[None]:
     yield
     clear_bout_extractor_cache()
     _POSE_LRU_CACHE.clear()
+
+
+def _saved_labels_v1(proj_dir: Path, video: str) -> dict:
+    """Return a video's saved labels in the format 1 shape, read through the project's store."""
+    document = open_label_store(ProjectPaths(proj_dir)).load_labels(Path(video).name)
+    assert document is not None
+    return to_v1(document)
 
 
 def _wait_until(
@@ -797,8 +805,7 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         dlg._on_primary_action_1_clicked()
         qapp.processEvents()
 
-        anno_p0 = proj_dir / "jabs" / "annotations" / f"{Path(VIDEOS_MULTICLASS[0]).stem}.json"
-        doc0 = json.loads(anno_p0.read_text(encoding="utf-8"))
+        doc0 = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[0])
         assert doc0["num_frames"] == 180
         assert doc0["labels"] == doc0["unfragmented_labels"]
         assert {"start": 30, "end": 52, "present": True} in doc0["unfragmented_labels"]["1"][
@@ -816,7 +823,7 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         # Undo restores Turn_Left on disk and in CentralWidget
         dlg._on_undo_clicked()
         qapp.processEvents()
-        doc0_restored = json.loads(anno_p0.read_text(encoding="utf-8"))
+        doc0_restored = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[0])
         assert {"start": 30, "end": 52, "present": True} in doc0_restored["unfragmented_labels"][
             "1"
         ]["Turn_Left"]
@@ -829,15 +836,14 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         _select_bout_in_dialog(dlg, b_chim)
         QTest.qWait(60)
         qapp.processEvents()
-        anno_p1 = proj_dir / "jabs" / "annotations" / f"{Path(VIDEOS_MULTICLASS[1]).stem}.json"
         if dlg.trim_btn.isEnabled():
             dlg._on_trim_clicked()
-            doc1_trim = json.loads(anno_p1.read_text(encoding="utf-8"))
+            doc1_trim = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[1])
             assert doc1_trim["unfragmented_labels"]["0"]["Turn_Left"] != [
                 {"start": 30, "end": 56, "present": True}
             ]
             dlg._on_undo_clicked()
-            doc1_untrim = json.loads(anno_p1.read_text(encoding="utf-8"))
+            doc1_untrim = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[1])
             assert doc1_untrim["unfragmented_labels"]["0"]["Turn_Left"] == [
                 {"start": 30, "end": 56, "present": True}
             ]
@@ -846,20 +852,20 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         if idx_tl_target >= 0:
             dlg.target_pos_combo.setCurrentIndex(idx_tl_target)
         dlg._on_split_clicked()
-        doc1_split = json.loads(anno_p1.read_text(encoding="utf-8"))
+        doc1_split = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[1])
         assert len(doc1_split["unfragmented_labels"]["0"]["Turn_Left"]) == 2
         dlg._on_undo_clicked()
-        doc1_unsplit = json.loads(anno_p1.read_text(encoding="utf-8"))
+        doc1_unsplit = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[1])
         assert doc1_unsplit["unfragmented_labels"]["0"]["Turn_Left"] == [
             {"start": 30, "end": 56, "present": True}
         ]
 
         # Delete + Undo
         dlg._on_delete_clicked()
-        doc1_del = json.loads(anno_p1.read_text(encoding="utf-8"))
+        doc1_del = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[1])
         assert "Turn_Left" not in doc1_del["unfragmented_labels"]["0"]
         dlg._on_undo_clicked()
-        doc1_undel = json.loads(anno_p1.read_text(encoding="utf-8"))
+        doc1_undel = _saved_labels_v1(proj_dir, VIDEOS_MULTICLASS[1])
         assert doc1_undel["unfragmented_labels"]["0"]["Turn_Left"] == [
             {"start": 30, "end": 56, "present": True}
         ]
@@ -958,14 +964,13 @@ def test_two_window_gui_end_to_end_multiclass_sync_triage_and_isolation(
         b_pred_0 = int(dlg.table.item(0, 0).data(Qt.ItemDataRole.UserRole))
         rec_p0 = pred_recs[b_pred_0]
         dlg._on_primary_action_1_clicked()
-        anno_pred_p = proj_dir / "jabs" / "annotations" / f"{Path(rec_p0.video).stem}.json"
-        doc_promoted = json.loads(anno_pred_p.read_text(encoding="utf-8"))
+        doc_promoted = _saved_labels_v1(proj_dir, rec_p0.video)
         assert any(
             blk["start"] == rec_p0.start_frame and blk["end"] == rec_p0.end_frame
             for blk in doc_promoted["unfragmented_labels"][str(rec_p0.identity)]["Turn_Left"]
         )
         dlg._on_undo_clicked()
-        doc_reverted = json.loads(anno_pred_p.read_text(encoding="utf-8"))
+        doc_reverted = _saved_labels_v1(proj_dir, rec_p0.video)
         assert not any(
             blk["start"] == rec_p0.start_frame and blk["end"] == rec_p0.end_frame
             for blk in doc_reverted["unfragmented_labels"][str(rec_p0.identity)].get(
@@ -1107,8 +1112,7 @@ def test_binary_project_dual_class_auto_pairing_e2e(
         staticmethod(lambda *_a, **kw: info_calls.append(str(kw.get("message", "")))),
     )
 
-    anno_path = proj_dir / "jabs" / "annotations" / f"{Path(VIDEOS_BINARY[0]).stem}.json"
-    orig_json_bytes = anno_path.read_text(encoding="utf-8")
+    orig_labels = _saved_labels_v1(proj_dir, VIDEOS_BINARY[0])
 
     dlg = BaleDialog(project, central_widget=None)
     try:
@@ -1170,7 +1174,7 @@ def test_binary_project_dual_class_auto_pairing_e2e(
         cv_after_pair, _, _, _ = count_dual_class_cv_groups(project, "Grooming")
         assert cv_after_pair == 4  # auto-pairing rescued a Not-Grooming bout on (cage_2155, 0)!
 
-        doc_paired = json.loads(anno_path.read_text(encoding="utf-8"))
+        doc_paired = _saved_labels_v1(proj_dir, VIDEOS_BINARY[0])
         neg_blocks = [
             b for b in doc_paired["unfragmented_labels"]["0"]["Grooming"] if not b["present"]
         ]
@@ -1211,13 +1215,13 @@ def test_binary_project_dual_class_auto_pairing_e2e(
         cv_min, jabs_ok, _adr_ok, _ = count_dual_class_cv_groups(project, "Grooming")
         assert cv_min == 1 and jabs_ok is False
 
-        # Two Undos restore those 2 flips back to 3, and restoring anno_path proves clean roundtrip
+        # Two Undos restore those 2 flips back to 3
         dlg._on_undo_clicked()
         dlg._on_undo_clicked()
         qapp.processEvents()
         cv_undone, _, _, _ = count_dual_class_cv_groups(project, "Grooming")
         assert cv_undone == 3
-        assert len(json.loads(orig_json_bytes)["unfragmented_labels"]["0"]["Grooming"]) == 2
+        assert len(orig_labels["unfragmented_labels"]["0"]["Grooming"]) == 2
     finally:
         dlg.close()
         dlg.deleteLater()

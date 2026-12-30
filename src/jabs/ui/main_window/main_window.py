@@ -1,5 +1,7 @@
+import hashlib
 import html
 import logging
+import os
 import traceback
 from functools import partial
 from pathlib import Path
@@ -11,6 +13,8 @@ from PySide6.QtCore import QEvent, Qt
 
 from jabs.core.constants import ORG_NAME
 from jabs.core.utils.process_pool_manager import ProcessPoolManager
+from jabs.io.annotations import PoseConflictError
+from jabs.io.labels import AGENT_ENV_VAR, LabelFormatError
 from jabs.io.pose_estimation import PoseOpenError
 from jabs.version import version_str
 
@@ -28,6 +32,7 @@ from ..project_loader_thread import ProjectLoaderThread
 from ..save_or_report import save_or_report
 from .central_widget import CentralWidget
 from .constants import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RECENT_PROJECTS_MAX
+from .labels_menu import LabelsMenu
 from .menu_builder import MenuBuilder
 from .menu_handlers import MenuHandlers
 from .video_list_widget import VideoListDockWidget
@@ -115,6 +120,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._central_widget.search_hit_loaded.connect(self._search_hit_loaded)
         self.setCentralWidget(self._central_widget)
         self.setStatusBar(QtWidgets.QStatusBar(self))
+        # who the labels made in this window are attributed to
+        self._labeler_label = QtWidgets.QLabel(self)
+        self.statusBar().addPermanentWidget(self._labeler_label)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setUnifiedTitleAndToolBarOnMac(True)
 
@@ -149,6 +157,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Build all menus using MenuBuilder
         self._menu_refs = MenuBuilder(self, app_name, app_name_long).build_menus()
+        self._labels_menu = LabelsMenu(self)
 
         # Update recent projects menu
         self._update_recent_projects()
@@ -448,6 +457,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 message=f"Unable to open the pose file for {filename}.",
                 details=e.reason,
             )
+        except (PoseConflictError, LabelFormatError) as e:
+            logger.error("Unable to use the labels of %s", filename, exc_info=True)
+            self._menu_refs.export_frame.setEnabled(False)
+            self._menu_refs.export_overlay_video.setEnabled(False)
+            MessageDialog.error(
+                self,
+                title="Unable to Use Labels",
+                message=f"The labels of {filename} can't be used, so the video was not opened.",
+                details=str(e),
+            )
         except OSError as e:
             self._menu_refs.export_frame.setEnabled(False)
             self._menu_refs.export_overlay_video.setEnabled(False)
@@ -506,6 +525,59 @@ class MainWindow(QtWidgets.QMainWindow):
             MessageDialog.warning(
                 self, "Unusable Videos", message=notice.message, details=notice.details
             )
+        self._show_labeler()
+        self._offer_label_migration()
+
+    def _show_labeler(self) -> None:
+        """Show who labels are attributed to, and warn if an agent launched JABS."""
+        if self._project is None:
+            self._labeler_label.clear()
+            return
+        if self._project.label_format == 1:
+            self._labeler_label.setText(
+                f"Labeling as {self._project.editor.user} (not recorded: label format 1)"
+            )
+        else:
+            self._labeler_label.setText(f"Labeling as {self._project.editor.user}")
+        if os.environ.get(AGENT_ENV_VAR):
+            MessageDialog.warning(
+                self,
+                "Agent Environment",
+                message=(
+                    f"{AGENT_ENV_VAR} is set, but labels made in this window are a person's: "
+                    f"they are attributed to {self._project.editor.user}, not to an agent."
+                ),
+            )
+
+    def _offer_label_migration(self) -> None:
+        """Offer once per project to migrate label format 1 to format 2, then open it again."""
+        project = self._project
+        if project is None or project.read_only or project.label_format != 1:
+            return
+        project_dir = project.project_paths.project_dir.resolve()
+        key = "label_migration_offered/" + hashlib.sha256(str(project_dir).encode()).hexdigest()
+        if self._settings.value(key, False, type=bool):
+            return
+        self._settings.setValue(key, True)
+        if not MessageDialog.confirm(
+            self,
+            title="Record Who Made Each Label?",
+            message=(
+                "This project keeps its labels in label format 1, which cannot record who made "
+                "each label or tell a person's labels from an AI assistant's. Migrate it to "
+                "label format 2?"
+            ),
+            details=(
+                "The migration is one way: earlier versions of JABS will no longer open the "
+                "project. The format 1 files are moved into jabs/archive, not deleted. Existing "
+                "labels are marked as legacy, since who made them is unknown. You can also "
+                "migrate later with `jabs-cli labels migrate`."
+            ),
+            accept_text="Migrate",
+            reject_text="Not Now",
+        ):
+            return
+        self._labels_menu.migrate_and_reopen()
 
     def update_feature_availability_menus(self) -> None:
         """Enable the feature menu items the project's videos can support.

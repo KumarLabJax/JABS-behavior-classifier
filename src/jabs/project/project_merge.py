@@ -1,13 +1,15 @@
-import enum
 import logging
 import shutil
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jabs.core.enums import MergeStrategy
 from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
+from jabs.io.annotations import PoseConflictError
 from jabs.io.internal.pose_file import PoseFileError
+from jabs.io.labels import invalid_v1_identities, v1_external_identities
 from jabs.io.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
 
 if TYPE_CHECKING:
@@ -17,14 +19,6 @@ if TYPE_CHECKING:
     from .video_labels import VideoLabels
 
 logger = logging.getLogger(__name__)
-
-
-class MergeStrategy(enum.IntEnum):
-    """Enum for merge strategies when merging projects."""
-
-    BEHAVIOR_WINS = enum.auto()
-    NOT_BEHAVIOR_WINS = enum.auto()
-    DESTINATION_WINS = enum.auto()
 
 
 def _report_progress(message: str) -> None:
@@ -95,6 +89,17 @@ def _identities_not_in_pose(labels: "VideoLabels", pose: "PoseLike") -> set[str]
     }
 
 
+def _invalid_identities(project: "Project", video: str) -> set[str]:
+    """Return a format 1 video's label identities that are not identity indexes.
+
+    Reading the labels drops them, so a merge that saved the video would lose them.
+    """
+    if project.label_format != 1:
+        return set()
+    stored = project.annotation_store.load_document(video)
+    return set() if stored is None else set(invalid_v1_identities(stored.content))
+
+
 def _merge_annotations_with_pose(
     destination: "Project",
     source: "Project",
@@ -120,7 +125,11 @@ def _merge_annotations_with_pose(
         :func:`_merge_annotations_without_pose` reports them. The per-video progress
         lines go to stdout through :func:`_report_progress`, which documents why.
     """
-    source_labels = source.video_manager.load_video_labels(video)
+    try:
+        source_labels = source.video_manager.load_video_labels(video)
+    except PoseConflictError as e:
+        logger.warning("Skipping annotation merge for video %s: %s", video, e)
+        return
 
     # if there are no labels for this video in the source project, skip it
     if source_labels is None:
@@ -144,7 +153,11 @@ def _merge_annotations_with_pose(
         destination_labels = None
     else:
         destination_pose = destination.load_pose_est(destination.video_manager.video_path(video))
-        destination_labels = destination.video_manager.load_video_labels(video)
+        try:
+            destination_labels = destination.video_manager.load_video_labels(video)
+        except PoseConflictError as e:
+            logger.warning("Skipping annotation merge for video %s: %s", video, e)
+            return
 
     try:
         same_pose = _is_same_pose(source_pose, destination_pose)
@@ -162,8 +175,10 @@ def _merge_annotations_with_pose(
 
     # labels are saved with each identity's mask, so one the pose lacks would end the merge
     unknown = _identities_not_in_pose(source_labels, destination_pose)
+    unknown |= _invalid_identities(source, video)
     if destination_labels is not None:
         unknown |= _identities_not_in_pose(destination_labels, destination_pose)
+        unknown |= _invalid_identities(destination, video)
     if unknown:
         logger.warning(
             "The labels of video %s name identities that its pose file does not have (%s). "
@@ -245,8 +260,19 @@ def _merge_annotations_without_pose(
     # imported here: video_labels imports track_labels, which imports this module
     from .video_labels import VideoLabels
 
-    source_document = source.video_manager.load_annotations(video)
+    source_document = source.load_label_document(video)
     if source_document is None:
+        return
+    unknown = _invalid_identities(source, video)
+    if not copied:
+        unknown |= _invalid_identities(destination, video)
+    if unknown:
+        logger.warning(
+            "The labels of video %s name identities that are not identity indexes (%s). "
+            "Skipping annotation merge.",
+            video,
+            ", ".join(sorted(unknown)),
+        )
         return
 
     source_pose_path = source.video_manager.get_cached_pose_path(video)
@@ -268,12 +294,14 @@ def _merge_annotations_without_pose(
         logger.warning("Pose hash mismatch for video %s. Skipping annotation merge.", video)
         return
 
-    destination_document = None if copied else destination.video_manager.load_annotations(video)
-    labels = VideoLabels.load(source_document)
+    destination_document = None if copied else destination.load_label_document(video)
+    labels = VideoLabels.from_document(source_document, editor=destination.editor)
     if destination_document is None:
         _report_progress(f"Adding annotations for video {video} to destination project...")
     else:
-        destination_labels = VideoLabels.load(destination_document)
+        destination_labels = VideoLabels.from_document(
+            destination_document, editor=destination.editor
+        )
         # labels over different frames cannot be merged; timeline annotations alone can
         if (
             any(labels.iter_identity_behavior_labels())
@@ -293,14 +321,25 @@ def _merge_annotations_without_pose(
         destination_labels.merge(labels, strategy)
         labels = destination_labels
 
+    if destination.label_format != 1:
+        merged = labels.document
+        if destination_document is not None:
+            merged.version = destination_document.version
+            merged.base = destination_document.base
+        destination.save_label_document(merged, None)
+        return
     document = labels.as_dict(
         None,
         project_metadata=destination.settings_manager.project_metadata,
         video_metadata=destination.settings_manager.video_metadata(video),
     )
-    for existing in (destination_document, source_document):
-        if existing is not None and "external_identities" in existing:
-            document["external_identities"] = existing["external_identities"]
+    for project, copy_only in ((destination, copied), (source, False)):
+        if copy_only or project.label_format != 1:
+            continue
+        stored = project.annotation_store.load_document(video)
+        external = None if stored is None else v1_external_identities(stored.content)
+        if external is not None:
+            document["external_identities"] = external
             break
     document["labeler"] = destination.labeler
     destination.annotation_store.save_document(video, document)
@@ -325,7 +364,18 @@ def merge_projects(destination: "Project", source: "Project", strategy: MergeStr
 
     Returns:
         None
+
+    Raises:
+        ValueError: If the source keeps its labels in format 2 and the destination in
+            format 1, which cannot record who made each label: AI labels would become the
+            labels of whoever ran the merge. Migrate the destination first.
     """
+    if source.label_format > destination.label_format:
+        raise ValueError(
+            "The source project's labels record who made them (label format "
+            f"{source.label_format}), but the destination's (format {destination.label_format}) "
+            "cannot. Migrate the destination project with `jabs-cli labels migrate` first."
+        )
     behaviors_unique_to_destination, behaviors_unique_to_source = unique_behaviors(
         destination, source
     )

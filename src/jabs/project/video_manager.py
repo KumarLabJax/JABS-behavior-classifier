@@ -5,7 +5,8 @@ from typing import TYPE_CHECKING
 from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import find_video_files
-from jabs.io.annotations import AnnotationStore
+from jabs.io.annotations import AnnotationStore, PoseConflictError
+from jabs.io.labels import Editor, LabelDocument
 from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -54,6 +55,11 @@ class VideoManager:
         read_only: Whether the project was opened read-only. A read-only manager
             never writes a pose conversion into the project's cache, and refuses to
             remove a video.
+        editor: Who edits to the labels this manager loads are attributed to. By default
+            the current user.
+
+    Attributes:
+        editor: Who edits to loaded labels are attributed to.
     """
 
     def __init__(
@@ -65,7 +71,9 @@ class VideoManager:
         scan_results: "dict[str, VideoScanResult]",
         annotation_store: AnnotationStore,
         read_only: bool = False,
+        editor: Editor | None = None,
     ):
+        self.editor = editor
         self._paths = paths
         self._read_only = read_only
         self._settings_manager = settings_manager
@@ -163,42 +171,81 @@ class VideoManager:
         return self._total_project_identities
 
     def load_video_labels(
-        self, video_name: Path | str, pose: PoseLike = None
+        self, video_name: Path | str, pose: PoseLike | None = None
     ) -> VideoLabels | None:
-        """load labels for a video
+        """Load a video's labels, in either label format.
+
+        Labels that record a pose hash are used only with that pose: if the hash differs
+        from ``pose``'s, the pose file is opened again, since ``update-pose`` may have
+        replaced both, and if it still differs the labels are refused.
 
         Args:
-            video_name: filename of the video: string or pathlib.Path
-            pose: optional PoseLike object to use for identity mapping, if None we will open the
-                pose file; if it cannot be opened the labels are loaded without it
+            video_name: Filename of the video: string or pathlib.Path.
+            pose: The video's pose, used to check the labels' pose hash and to show
+                annotation identities by display name. If None the pose file is opened;
+                if it cannot be, the labels are loaded without it.
 
         Returns:
-            initialized VideoLabels object if annotations exist, otherwise None
+            The labels, attributed to :attr:`editor` as they are edited, or None if the
+            video has none.
+
+        Raises:
+            PoseConflictError: If the labels were made against a different pose.
+            jabs.io.labels.LabelFormatError: If the stored labels are invalid.
         """
         video_filename = Path(video_name).name
         self.check_video_name(video_filename)
-
-        # if annotations already exist for this video file in the project open them
-        document = self._annotation_store.load_document(video_filename)
+        document = self._annotation_store.load_labels(video_filename)
         if document is None:
             return None
 
-        # VideoLabels.load can use pose to convert identity index to the display identity
         if pose is None:
-            try:
-                pose = open_pose_file(
-                    self.get_cached_pose_path(video_filename),
-                    self._paths.cache_dir,
-                    read_only_cache=self._read_only,
-                )
-            except PoseOpenError as e:
-                # the pose only maps identities to display names; the labels do not need it
-                logger.warning(
-                    "Loading the labels of %s without its pose file, which cannot be opened: %s",
+            pose = self._open_pose_or_none(video_filename)
+        if pose is not None and document.pose is not None and document.pose != pose.data_hash:
+            # update-pose may have replaced the pose file since this one was opened
+            fresh = self._open_pose_or_none(video_filename)
+            if fresh is None or document.pose != fresh.data_hash:
+                raise PoseConflictError(
                     video_filename,
-                    e.reason,
+                    document.pose,
+                    pose.data_hash,
+                    message=(
+                        f"The labels of {video_filename} were made against a different pose "
+                        "file than the one in the project. Put back the pose file the labels "
+                        "were made with, or remap them with jabs-cli update-pose."
+                    ),
                 )
-        return VideoLabels.load(document.content, pose)
+            pose = fresh
+        return VideoLabels.from_document(document, pose, editor=self.editor)
+
+    def load_label_document(self, video_name: Path | str) -> LabelDocument | None:
+        """Load a video's labels as a document, in either label format, without its pose.
+
+        Args:
+            video_name: Filename of the video.
+
+        Returns:
+            The document, or None if the video has no labels.
+        """
+        video_filename = Path(video_name).name
+        self.check_video_name(video_filename)
+        return self._annotation_store.load_labels(video_filename)
+
+    def _open_pose_or_none(self, video_filename: str) -> PoseLike | None:
+        """Open a video's pose, or return None (with a warning) if it cannot be opened."""
+        try:
+            return open_pose_file(
+                self.get_cached_pose_path(video_filename),
+                self._paths.cache_dir,
+                read_only_cache=self._read_only,
+            )
+        except PoseOpenError as e:
+            logger.warning(
+                "Loading the labels of %s without its pose file, which cannot be opened: %s",
+                video_filename,
+                e.reason,
+            )
+            return None
 
     def check_video_name(self, video_filename: str):
         """check that a video name matches one in the project
@@ -342,18 +389,3 @@ class VideoManager:
         self.check_video_name(video_filename)
 
         return self._annotation_store.document_path(video_filename)
-
-    def load_annotations(self, video_file: str) -> dict | None:
-        """Load the serialized annotation document for a video file.
-
-        Args:
-            video_file: Name of the video file
-
-        Returns:
-            Annotations dictionary if it exists, otherwise None
-        """
-        video_filename = Path(video_file).name
-        self.check_video_name(video_filename)
-
-        document = self._annotation_store.load_document(video_filename)
-        return document.content if document is not None else None

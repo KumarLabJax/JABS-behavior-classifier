@@ -16,7 +16,9 @@ import jabs.scripts.cli.update_pose as update_pose
 from jabs.core.enums import PoseCapability
 from jabs.core.types import SegmentationWindow
 from jabs.core.utils import hash_file
+from jabs.io.annotations import LocalAnnotationStore
 from jabs.io.internal.pose_file import PoseFileError
+from jabs.io.labels import from_v1
 from jabs.io.pose_estimation import conversion_cache
 from jabs.io.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import TimelineAnnotations, VideoLabels
@@ -109,6 +111,11 @@ def _make_metadata_project(pose_paths: dict[str, Path]) -> SimpleNamespace:
     )
 
 
+def _v1_labels(video: str, num_frames: int = 10, **content: object) -> str:
+    """Return a minimal valid format 1 label document for ``video``, as JSON."""
+    return json.dumps({"file": video, "num_frames": num_frames, "labels": {}, **content})
+
+
 def test_project_videos_lists_sorted_video_files(tmp_path: Path) -> None:
     """Only video files are listed, by name, without their directory."""
     for name in ("b.mp4", "a.avi", "a_pose_est_v6.h5", "notes.txt"):
@@ -142,7 +149,7 @@ def test_preflight_selects_only_latest_replacement_pose(tmp_path, monkeypatch):
     (project_dir / "jabs" / "project.json").write_text("{}")
     (project_dir / "video1.avi").touch()
     (project_dir / "video1_pose_est_v8.h5").touch()
-    (annotations_dir / "video1.json").write_text("{}")
+    (annotations_dir / "video1.json").write_text(_v1_labels("video1.avi"))
 
     (new_pose_dir / "video1_pose_est_v8.h5").touch()
     (new_pose_dir / "video1_pose_est_v7.h5").touch()
@@ -195,7 +202,7 @@ def test_preflight_rejects_nonwritable_live_annotation_targets(
     (project_dir / "jabs" / "project.json").write_text("{}")
     (project_dir / "video1.avi").touch()
     (project_dir / "video1_pose_est_v8.h5").touch()
-    (annotations_dir / "video1.json").write_text("{}")
+    (annotations_dir / "video1.json").write_text(_v1_labels("video1.avi"))
 
     (new_pose_dir / "video1_pose_est_v8.h5").touch()
 
@@ -1197,88 +1204,108 @@ def test_remap_labels_for_video_failure_tag_fits_within_max_tag_len():
     )
 
 
-def test_orphan_identities_in_annotation_detects_label_track_keys(tmp_path):
-    """Identity keys in labels/unfragmented_labels above num_identities are reported."""
-    annotation_path = tmp_path / "video1.json"
-    annotation_path.write_text(
-        json.dumps(
-            {
-                "file": "video1.avi",
-                "num_frames": 10,
-                "unfragmented_labels": {
-                    "0": {"Grooming": []},
-                    "2": {"Grooming": []},
-                    "3": {"Grooming": []},
-                },
-                "labels": {},
-            }
-        )
+def test_orphan_identities_detects_label_track_identities():
+    """Label track identities at or above num_identities are reported."""
+    block = [{"start": 1, "end": 2, "present": True}]
+    document, _ = from_v1(
+        {
+            "file": "video1.avi",
+            "num_frames": 10,
+            "unfragmented_labels": {
+                "0": {"Grooming": block},
+                "2": {"Grooming": block},
+                "3": {"Grooming": block},
+            },
+            "labels": {},
+        }
     )
 
-    assert update_pose._orphan_identities_in_annotation(annotation_path, 2) == [2, 3]
+    assert update_pose._orphan_identities(document, 2) == [2, 3]
 
 
-def test_orphan_identities_in_annotation_detects_timeline_annotation_identity(tmp_path):
+def test_orphan_identities_ignores_identities_without_labels():
+    """An identity entry with no blocks has no labels to remap, so it is not an orphan."""
+    document, _ = from_v1(
+        {
+            "file": "video1.avi",
+            "num_frames": 10,
+            "unfragmented_labels": {"0": {"Grooming": []}, "2": {"Grooming": []}},
+            "labels": {},
+        }
+    )
+
+    assert update_pose._orphan_identities(document, 2) == []
+
+
+def test_orphan_identities_detects_timeline_annotation_identity():
     """Identity-scoped timeline annotation entries are also checked."""
-    annotation_path = tmp_path / "video1.json"
-    annotation_path.write_text(
-        json.dumps(
-            {
-                "file": "video1.avi",
-                "num_frames": 10,
-                "labels": {},
-                "annotations": [
-                    {"start": 1, "end": 2, "tag": "note", "color": "#fff"},
-                    {"start": 3, "end": 4, "tag": "n", "color": "#fff", "identity": 0},
-                    {"start": 5, "end": 6, "tag": "n", "color": "#fff", "identity": 5},
-                ],
-            }
-        )
+    document, _ = from_v1(
+        {
+            "file": "video1.avi",
+            "num_frames": 10,
+            "labels": {},
+            "annotations": [
+                {"start": 1, "end": 2, "tag": "note", "color": "#fff"},
+                {"start": 3, "end": 4, "tag": "n", "color": "#fff", "identity": 0},
+                {"start": 5, "end": 6, "tag": "n", "color": "#fff", "identity": 5},
+            ],
+        }
     )
 
-    assert update_pose._orphan_identities_in_annotation(annotation_path, 2) == [5]
+    assert update_pose._orphan_identities(document, 2) == [5]
 
 
-def test_orphan_identities_in_annotation_ignores_bool_and_negative_identities(
-    tmp_path: Path,
-) -> None:
+def test_orphan_identities_ignores_bool_and_negative_identities() -> None:
     """Boolean and negative identity values in annotations are ignored by orphan scan."""
-    annotation_path = tmp_path / "video1.json"
-    annotation_path.write_text(
-        json.dumps(
-            {
-                "labels": {},
-                "annotations": [
-                    {"start": 0, "end": 1, "tag": "n", "color": "#fff", "identity": True},
-                    {"start": 2, "end": 3, "tag": "n", "color": "#fff", "identity": -2},
-                    {"start": 4, "end": 5, "tag": "n", "color": "#fff", "identity": 3},
-                ],
-            }
-        )
+    document, _ = from_v1(
+        {
+            "file": "video1.avi",
+            "num_frames": 10,
+            "labels": {},
+            "annotations": [
+                {"start": 0, "end": 1, "tag": "n", "color": "#fff", "identity": True},
+                {"start": 2, "end": 3, "tag": "n", "color": "#fff", "identity": -2},
+                {"start": 4, "end": 5, "tag": "n", "color": "#fff", "identity": 3},
+            ],
+        }
     )
-    assert update_pose._orphan_identities_in_annotation(annotation_path, 1) == [3]
+    assert update_pose._orphan_identities(document, 1) == [3]
 
 
-def test_orphan_identities_in_annotation_handles_clean_files(tmp_path):
-    """A consistent annotation file yields an empty list."""
-    annotation_path = tmp_path / "video1.json"
-    annotation_path.write_text(
-        json.dumps(
-            {
-                "file": "video1.avi",
-                "num_frames": 10,
-                "unfragmented_labels": {"0": {"Grooming": []}, "1": {"Grooming": []}},
-                "labels": {},
-            }
-        )
+def test_orphan_identities_handles_clean_labels():
+    """Consistent labels yield an empty list."""
+    block = [{"start": 1, "end": 2, "present": False}]
+    document, _ = from_v1(
+        {
+            "file": "video1.avi",
+            "num_frames": 10,
+            "unfragmented_labels": {"0": {"Grooming": block}, "1": {"Grooming": block}},
+            "labels": {},
+        }
     )
 
-    assert update_pose._orphan_identities_in_annotation(annotation_path, 2) == []
+    assert update_pose._orphan_identities(document, 2) == []
 
 
-def test_orphan_identities_in_annotation_missing_file_returns_empty(tmp_path):
-    """A missing annotation file is treated as nothing to check rather than an error."""
-    assert update_pose._orphan_identities_in_annotation(tmp_path / "nope.json", 2) == []
+def test_preflight_reports_unreadable_live_labels(tmp_path, monkeypatch):
+    """Labels that cannot be read stop the update at preflight, naming the video."""
+    project_dir = tmp_path / "project"
+    new_pose_dir = tmp_path / "new_pose"
+    annotations_dir = project_dir / "jabs" / "annotations"
+    annotations_dir.mkdir(parents=True)
+    new_pose_dir.mkdir()
+    (project_dir / "jabs" / "project.json").write_text("{}")
+    (project_dir / "video1.avi").touch()
+    (project_dir / "video1_pose_est_v8.h5").touch()
+    (new_pose_dir / "video1_pose_est_v8.h5").touch()
+    (annotations_dir / "video1.json").write_text("{}")  # no file or num_frames
+    monkeypatch.setattr(update_pose, "scan_pose_metadata", _fake_scan(frames=10, identities=2))
+    monkeypatch.setattr(
+        update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 10)
+    )
+
+    with pytest.raises(ValueError, match=r"video1\.avi live labels cannot be read"):
+        update_pose._preflight_update_inputs(project_dir, new_pose_dir)
 
 
 def test_handle_orphan_identities_raises_by_default_listing_every_offender():
@@ -1352,13 +1379,12 @@ def test_preflight_update_inputs_raises_on_orphan_source_identities(tmp_path, mo
     (project_dir / "video1_pose_est_v8.h5").touch()
     (new_pose_dir / "video1_pose_est_v8.h5").touch()
     (annotations_dir / "video1.json").write_text(
-        json.dumps(
-            {
-                "file": "video1.avi",
-                "num_frames": 10,
-                "unfragmented_labels": {"0": {"Grooming": []}, "2": {"Grooming": []}},
-                "labels": {},
-            }
+        _v1_labels(
+            "video1.avi",
+            unfragmented_labels={
+                "0": {"Grooming": [{"start": 1, "end": 2, "present": True}]},
+                "2": {"Grooming": [{"start": 3, "end": 4, "present": True}]},
+            },
         )
     )
 
@@ -1386,13 +1412,12 @@ def test_preflight_update_inputs_tolerates_orphans_and_warns(tmp_path, monkeypat
     (project_dir / "video1_pose_est_v8.h5").touch()
     (new_pose_dir / "video1_pose_est_v8.h5").touch()
     (annotations_dir / "video1.json").write_text(
-        json.dumps(
-            {
-                "file": "video1.avi",
-                "num_frames": 10,
-                "unfragmented_labels": {"0": {"Grooming": []}, "2": {"Grooming": []}},
-                "labels": {},
-            }
+        _v1_labels(
+            "video1.avi",
+            unfragmented_labels={
+                "0": {"Grooming": [{"start": 1, "end": 2, "present": True}]},
+                "2": {"Grooming": [{"start": 3, "end": 4, "present": True}]},
+            },
         )
     )
 
@@ -1477,7 +1502,7 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
     live_cache_dir.mkdir(parents=True)
 
     live_annotation = live_annotations_dir / "video1.json"
-    live_annotation.write_text("live-annotation")
+    live_annotation.write_text('{"live": 1}')
     live_project_file = project_dir / "jabs" / "project.json"
     live_project_file.write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
     (project_dir / "video1_pose_est_v8.h5").write_text("old-v8")
@@ -1489,7 +1514,7 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
     staged_annotation = staged_annotations_dir / "video1.json"
-    staged_annotation.write_text("staged-annotation")
+    staged_annotation.write_text('{"staged": 1}')
     staged_project_file = stage_root / "jabs" / "project.json"
     staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
@@ -1499,10 +1524,8 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
     replacement_pose.write_text("new-v7")
 
     label_dest_project = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=staged_annotations_dir,
-            project_file=staged_project_file,
-        )
+        annotation_store=LocalAnnotationStore(staged_annotations_dir),
+        project_paths=SimpleNamespace(project_file=staged_project_file),
     )
 
     update_pose._apply_live_update(
@@ -1515,7 +1538,7 @@ def test_apply_live_update_replaces_pose_set_and_clears_derived_files(tmp_path):
         {"behavior": {"Walk": {}}},
     )
 
-    assert live_annotation.read_text() == "staged-annotation"
+    assert json.loads(live_annotation.read_text()) == {"staged": 1}
     assert json.loads(live_project_file.read_text()) == {
         "behavior": {"Walk": {}, "Rear": {}},
         "staged": 1,
@@ -1543,7 +1566,8 @@ def test_restore_cleanup_paths_includes_created_pose_and_annotation(tmp_path):
         project_dir,
         ["video1.avi"],
         {"video1.avi": replacement_pose},
-        staged_annotations_dir,
+        LocalAnnotationStore(staged_annotations_dir),
+        LocalAnnotationStore(project_dir / "jabs" / "annotations"),
     )
 
     assert cleanup_paths == [
@@ -1569,7 +1593,7 @@ def test_apply_live_update_failure_prints_cleanup_and_restore_instructions(
     stage_root = tmp_path / "stage"
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
-    (staged_annotations_dir / "video1.json").write_text("staged-annotation")
+    (staged_annotations_dir / "video1.json").write_text('{"staged": 1}')
     staged_project_file = stage_root / "jabs" / "project.json"
     staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
@@ -1579,10 +1603,8 @@ def test_apply_live_update_failure_prints_cleanup_and_restore_instructions(
     replacement_pose.write_text("new-v7")
 
     label_dest_project = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=staged_annotations_dir,
-            project_file=staged_project_file,
-        )
+        annotation_store=LocalAnnotationStore(staged_annotations_dir),
+        project_paths=SimpleNamespace(project_file=staged_project_file),
     )
 
     def fail_rmtree(_path):
@@ -2100,7 +2122,7 @@ def test_preflight_skips_the_live_pose_of_an_unlabeled_video(tmp_path, monkeypat
         (project_dir / f"{video}.avi").touch()
         shutil.copyfile(live, project_dir / f"{video}_pose_est_v8.h5")
         shutil.copyfile(_V8_POSE, new_pose_dir / f"{video}_pose_est_v8.h5")
-    (annotations_dir / "b.json").write_text("{}")
+    (annotations_dir / "b.json").write_text(_v1_labels("b.avi", 120))
     monkeypatch.setattr(
         update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
     )
@@ -2117,7 +2139,7 @@ def test_preflight_skips_the_live_pose_of_an_unlabeled_video(tmp_path, monkeypat
 def test_remap_labels_for_video_does_not_open_the_pose_of_an_unlabeled_video(capsys):
     """With no labels to remap, neither pose file is opened."""
     source = MagicMock()
-    source.video_manager.load_annotations.return_value = None
+    source.annotation_store.has_document.return_value = False
     source.load_pose_est.side_effect = AssertionError("source pose opened")
     destination = MagicMock()
     destination.load_pose_est.side_effect = AssertionError("destination pose opened")
@@ -2140,7 +2162,9 @@ def test_preflight_reads_the_pose_files_without_converting(tmp_path, monkeypatch
     (project_dir / "video1.avi").touch()
     shutil.copyfile(_V8_POSE, project_dir / "video1_pose_est_v8.h5")
     shutil.copyfile(_V8_POSE, new_pose_dir / "video1_pose_est_v8.h5")
-    (project_dir / "jabs" / "annotations" / "video1.json").write_text("{}")
+    (project_dir / "jabs" / "annotations" / "video1.json").write_text(
+        _v1_labels("video1.avi", 120)
+    )
     monkeypatch.setattr(
         update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
     )
