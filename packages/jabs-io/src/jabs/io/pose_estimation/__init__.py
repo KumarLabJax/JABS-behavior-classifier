@@ -18,7 +18,11 @@ from .pose import Pose
 
 
 def open_pose_file(
-    path: Path, cache_dir: Path | None = None, *, temporary_conversion: bool = False
+    path: Path,
+    cache_dir: Path | None = None,
+    *,
+    temporary_conversion: bool = False,
+    read_only_cache: bool = False,
 ) -> Pose:
     """Open a pose file as :class:`Pose`.
 
@@ -34,6 +38,9 @@ def open_pose_file(
         temporary_conversion: without ``cache_dir``, convert a legacy file into
             a temporary directory removed when the pose is closed, not into the
             per-user cache (for batch commands)
+        read_only_cache: never write to ``cache_dir``: use the conversion it
+            holds, or convert as if ``cache_dir`` were None (for a project opened
+            read-only)
 
     Returns:
         The opened pose; the caller closes it.
@@ -42,7 +49,12 @@ def open_pose_file(
         PoseOpenError: if the name is not a pose file name, or the file cannot
             be read, converted or opened
     """
-    return open_unified(path, cache_dir, temporary_conversion=temporary_conversion)
+    return open_unified(
+        path,
+        cache_dir,
+        temporary_conversion=temporary_conversion,
+        read_only_cache=read_only_cache,
+    )
 
 
 def pose_data_hash(path: Path, cache_dir: Path | None = None) -> str:

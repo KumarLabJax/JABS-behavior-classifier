@@ -323,10 +323,15 @@ logic into independent, headless-capable packages in the `packages/` directory.
 - **`feature_extraction/`**: The heart of JABS - extracts behavioral features from pose estimation data. Features are modular and extensible.
 
 - **`project/`**: Manages JABS projects, including:
-  - `Project`: Main project class
-  - `ProjectPaths`: Directory structure management
+  - `Project`: Main project class. `Project(path, read_only=True)` opens a project without
+    writing to its folder, and every method that would save raises `ProjectReadOnlyError`.
   - `VideoManager`, `FeatureManager`, `PredictionManager`: Resource management
   - `TimelineAnnotations`, `TrackLabels`, `VideoLabels`: Annotation data structures
+
+  What needs only the project's files is in `jabs.io.project` (jabs-io): `ProjectPaths`
+  (where each kind of file lives), the `project.json` codec, the pose attribute cache, label
+  format detection, and `ProjectReader`, which lists and reads a project's files without
+  writing anything or opening a pose file.
 
 - **`ui/`**: PySide6-based GUI components.
 

@@ -7,7 +7,12 @@ from pathlib import Path
 
 from jabs.core.enums import CacheFormat
 
-from .inspection import IdentityCacheInfo, inspect_identity_cache
+from .inspection import (
+    IdentityCacheInfo,
+    identity_cache_dirs,
+    inspect_identity_cache,
+    inspect_video_cache,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -15,7 +20,9 @@ __all__ = [
     "IdentityCacheInfo",
     "clear_cache",
     "detect_cache_format",
+    "identity_cache_dirs",
     "inspect_identity_cache",
+    "inspect_video_cache",
     "per_frame_files",
 ]
 

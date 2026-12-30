@@ -188,8 +188,7 @@ class PredictionManager:
         postprocessed_predictions = {}
         class_names = None
 
-        file_base = Path(video).with_suffix("").name + ".h5"
-        path = self._project.project_paths.prediction_dir / file_base
+        path = self._project.project_paths.prediction_file(video)
 
         nident = (
             self._project.settings_manager.project_settings.get("video_files", {})

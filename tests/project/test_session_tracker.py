@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.project.session_tracker import ActivityTypes, SessionTracker
 
 
@@ -259,3 +260,21 @@ def test_activity_fields_may_not_override_envelope_keys(tracker: SessionTracker,
     """Fields that would overwrite the shared envelope are rejected, not merged."""
     with pytest.raises(ValueError, match=key):
         tracker._append_activity(ActivityTypes.SESSION_PAUSED, {key: "x"})
+
+
+def test_read_only_tracker_must_start_disabled(tmp_path: Path) -> None:
+    """A project opened read-only cannot be given a tracker that writes."""
+    with pytest.raises(ValueError, match="read-only"):
+        SessionTracker(_make_project(tmp_path), tracking_enabled=True, read_only=True)
+
+
+def test_read_only_tracker_cannot_be_enabled(tmp_path: Path) -> None:
+    """Enabling tracking for a read-only project raises and writes no session file."""
+    tracker = SessionTracker(_make_project(tmp_path), tracking_enabled=False, read_only=True)
+    tracker.start_session()
+
+    with pytest.raises(ProjectReadOnlyError):
+        tracker.enabled = True
+
+    assert not tracker.enabled
+    assert list(tmp_path.iterdir()) == []

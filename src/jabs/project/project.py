@@ -20,7 +20,12 @@ import numpy.typing as npt
 import pandas as pd
 
 import jabs.feature_extraction as fe
-from jabs.core.constants import CACHE_FORMAT_KEY, MULTICLASS_NONE_BEHAVIOR
+from jabs.core.constants import (
+    CACHE_FORMAT_KEY,
+    LEGACY_CLASSIFIER_SUFFIX,
+    MULTICLASS_CLASSIFIER_FILENAME,
+    MULTICLASS_NONE_BEHAVIOR,
+)
 from jabs.core.enums import (
     CacheFormat,
     ClassifierMode,
@@ -30,17 +35,24 @@ from jabs.core.enums import (
     compile_grouping_regex,
     filename_group_key,
 )
+from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import hash_file, is_legacy_pose_file
-from jabs.io.annotations import AnnotationStore, LocalAnnotationStore
+from jabs.io.annotations import AnnotationStore, LocalAnnotationStore, ReadOnlyAnnotationStore
 from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
     open_pose_file,
 )
+from jabs.io.project import (
+    LabelFormatStatus,
+    ProjectPaths,
+    label_format_status,
+    pose_attribute_cache,
+    saved_classifier_files,
+)
 from jabs.io.trained_classifier import TrainedClassifierInfo, read_classifier_info
 
-from . import pose_attribute_cache
 from .feature_cache_status import (
     VideoFeatureCacheStatus,
     scan_project_video_feature_cache,
@@ -58,7 +70,6 @@ from .parallel_workers import (
     scan_video_metadata,
 )
 from .prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
-from .project_paths import ProjectPaths
 from .project_utils import to_safe_name
 from .session_tracker import SessionTracker
 from .settings_manager import SettingsManager
@@ -69,10 +80,6 @@ from .video_manager import VideoManager
 
 logger = logging.getLogger(__name__)
 
-MULTICLASS_CLASSIFIER_FILENAME = "_multiclass.h5"
-
-# Suffix of the classifiers earlier releases saved. JABS reads them but no longer writes them.
-LEGACY_CLASSIFIER_SUFFIX = ".pickle"
 # the longest file name common file systems allow
 _MAX_FILE_NAME_BYTES = 255
 
@@ -87,53 +94,6 @@ _CONVERTED_NAME = r"\.[0-9a-f]{40}-[^/\\]+\.h5"
 if TYPE_CHECKING:
     from jabs.classifier import Classifier, ClassifierProtocol, MultiClassClassifier
     from jabs.core.utils.process_pool_manager import ProcessPoolManager
-
-
-def _is_int(value: object) -> bool:
-    """Return True for a genuine int (JSON bools are ints in Python; reject them)."""
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_str_list(value: object) -> bool:
-    """Return True for a list whose every element is a string."""
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
-
-
-_CAPABILITY_VALUES = frozenset(c.value for c in PoseCapability)
-
-# Pose-derived fields cached per video, mapped to a predicate validating the
-# cached value's type (matching the corresponding VideoScanResult field). An
-# entry is trusted only when it carries a matching token and pose filename plus
-# every field present with the expected type; a parseable-but-malformed entry
-# (e.g. a hand-edited or corrupted cache) is treated as a miss and rescanned.
-_POSE_CACHE_FIELD_VALIDATORS: dict[str, Callable[[object], bool]] = {
-    "hdf5_frame_count": _is_int,
-    "identity_count": _is_int,
-    "static_objects": _is_str_list,
-    "lixit_keypoints": _is_int,
-    "has_cm_per_pixel": lambda value: isinstance(value, bool),
-    "capabilities": lambda value: (
-        _is_str_list(value) and all(item in _CAPABILITY_VALUES for item in value)
-    ),
-}
-
-
-def _pose_cache_entry_matches(entry: object, token: str, pose_file: str) -> bool:
-    """Return True when a cache entry is usable for a video's current pose file.
-
-    Validates field types as well as presence so a parseable-but-malformed entry
-    is treated as a miss (triggering a rescan) rather than reconstructed into
-    wrong metadata or a reconstruction-time error.
-    """
-    return (
-        isinstance(entry, dict)
-        and entry.get("token") == token
-        and entry.get("pose_file") == pose_file
-        and all(
-            field in entry and validator(entry[field])
-            for field, validator in _POSE_CACHE_FIELD_VALIDATORS.items()
-        )
-    )
 
 
 def _scan_result_from_pose_cache(video: str, entry: dict) -> VideoScanResult:
@@ -355,6 +315,20 @@ class Project:
         validate_project_dir: Whether to validate the project directory structure on creation.
         video_dir: Optional directory containing video files. Defaults to `project_path`.
         pose_dir: Optional directory containing pose files. Defaults to `project_path`.
+        read_only: Open the project without writing to the project folder. Opening it
+            creates no directory, saves no settings, starts no session and does not
+            update the pose attribute cache, and every method that would save raises
+            :class:`~jabs.core.exceptions.ProjectReadOnlyError`. A legacy pose file
+            opens from the project's conversion cache when it holds a conversion, and
+            is otherwise converted into the per-user cache. Code that writes to the
+            project's paths itself is not stopped.
+
+    Raises:
+        ValueError: If ``validate_project_dir`` is True and the directory has no
+            ``jabs`` directory, videos or pose files.
+        jabs.io.project.UnsupportedLabelFormatError: If the labels are in a format this
+            release cannot read, including after an interrupted migration that moved
+            them into ``jabs/labels/``. Nothing is written.
 
     Properties:
         dir: Project directory path.
@@ -380,14 +354,18 @@ class Project:
         validate_project_dir=True,
         video_dir: Path | None = None,
         pose_dir: Path | None = None,
+        *,
+        read_only: bool = False,
     ):
+        self._read_only = read_only
         self._paths = ProjectPaths(
             Path(project_path),
             use_cache=use_cache,
             video_dir=Path(video_dir) if video_dir is not None else None,
             pose_dir=Path(pose_dir) if pose_dir is not None else None,
         )
-        self._paths.create_directories(validate=validate_project_dir)
+        if validate_project_dir:
+            self._paths.validate()
         self._total_project_identities = 0
         self._enabled_extended_features = {}
 
@@ -402,10 +380,22 @@ class Project:
         # HDF5 for existing projects that predate the setting (conservative back-compat).
         is_new_project = not self._paths.project_file.exists()
 
-        self._settings_manager = SettingsManager(self._paths)
+        self._settings_manager = SettingsManager(self._paths, read_only=read_only)
+        self._label_format_status = label_format_status(
+            self._paths, self._settings_manager.settings
+        )
+        # checked before anything is written: this release can neither read labels in
+        # another format nor finish or discard an interrupted migration
+        self._label_format_status.raise_if_unreadable()
+        if (problem := self._label_format_status.describe()) is not None:
+            logger.warning("%s: %s", self._paths.project_dir, problem)
+        if not read_only:
+            self._paths.create_directories(validate=False)
         # Every read and write of this project's behavior labels goes through this
         # store, so that where those documents live is decided in one place.
         self._annotation_store: AnnotationStore = LocalAnnotationStore(self._paths.annotations_dir)
+        if read_only:
+            self._annotation_store = ReadOnlyAnnotationStore(self._annotation_store)
         # Retained so the FeatureManager can be rebuilt when the project's video set
         # changes, without re-reading every pose file (see refresh_feature_manager()).
         self._scan_results: dict[str, VideoScanResult] = self._run_video_scan(
@@ -423,6 +413,7 @@ class Project:
             enable_video_check,
             scan_results=self._scan_results,
             annotation_store=self._annotation_store,
+            read_only=read_only,
         )
         self._feature_manager = FeatureManager(
             self._paths,
@@ -431,18 +422,21 @@ class Project:
             scan_results=self._scan_results,
         )
         self._prediction_manager = PredictionManager(self)
-        self._session_tracker = SessionTracker(self, tracking_enabled=enable_session_tracker)
+        self._session_tracker = SessionTracker(
+            self, tracking_enabled=enable_session_tracker and not read_only, read_only=read_only
+        )
 
-        # write out the defaults to the project file
-        self._save_project_defaults()
+        if not read_only:
+            # write out the defaults to the project file
+            self._save_project_defaults()
 
-        # Persist cache_format. New projects default to Parquet; existing projects that
-        # predate this setting default to HDF5 to preserve backward compatibility.
-        existing_settings = dict(self._settings_manager.project_settings.get("settings", {}))
-        if CACHE_FORMAT_KEY not in existing_settings:
-            default_format = CacheFormat.PARQUET if is_new_project else CacheFormat.HDF5
-            existing_settings[CACHE_FORMAT_KEY] = default_format.value
-            self._settings_manager.save_project_file({"settings": existing_settings})
+            # Persist cache_format. New projects default to Parquet; existing projects that
+            # predate this setting default to HDF5 to preserve backward compatibility.
+            existing_settings = dict(self._settings_manager.project_settings.get("settings", {}))
+            if CACHE_FORMAT_KEY not in existing_settings:
+                default_format = CacheFormat.PARQUET if is_new_project else CacheFormat.HDF5
+                existing_settings[CACHE_FORMAT_KEY] = default_format.value
+                self._settings_manager.save_project_file({"settings": existing_settings})
 
         # Shared application-level process pool for feature extraction
         self._process_pool = process_pool
@@ -576,7 +570,7 @@ class Project:
             token = pose_attribute_cache.pose_token(job["pose_path"])
             tokens[video] = token
             entry = cached.get(video)
-            if _pose_cache_entry_matches(entry, token, job["pose_path"].name):
+            if pose_attribute_cache.entry_matches(entry, token, job["pose_path"].name):
                 results[video] = _scan_result_from_pose_cache(video, entry)
             else:
                 to_scan.append(job)
@@ -599,7 +593,7 @@ class Project:
             for job in jobs
             if results[job["video"]]["error"] is None
         }
-        if to_scan or set(updated) != set(cached):
+        if not self._read_only and (to_scan or set(updated) != set(cached)):
             pose_attribute_cache.save(cache_path, updated)
 
         return results
@@ -760,7 +754,11 @@ class Project:
 
         Args:
             progress: Called with ``(completed, total)`` after each legacy video.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("convert legacy pose files into the project")
         # A legacy file's hash keys its conversion. It is recorded in the pose
         # attribute cache beside the file's stat token, so an unchanged file
         # whose conversion exists is not read in full again on every open.
@@ -849,10 +847,10 @@ class Project:
         """Get the feature cache format for this project.
 
         Returns:
-            The configured ``CacheFormat``. The setting is always written to
-            ``project.json`` on first open, so this property should never read an
-            absent value in practice. Falls back to ``CacheFormat.HDF5`` for
-            unrecognized values.
+            The configured ``CacheFormat``. The setting is written to
+            ``project.json`` on first open, so only a project opened read-only
+            before it was ever opened for writing reads an absent value. Falls
+            back to ``CacheFormat.HDF5`` for absent and unrecognized values.
         """
         raw = self._settings_manager.project_settings.get("settings", {}).get(
             CACHE_FORMAT_KEY, CacheFormat.HDF5.value
@@ -871,7 +869,11 @@ class Project:
         Removes HDF5 and Parquet cache files from each per-identity directory
         under the features directory. The directories themselves are preserved.
         The new format will be written on the next cache miss.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("clear the feature cache")
         from jabs.io.feature_cache import clear_cache
 
         feature_dir = self._paths.feature_dir
@@ -1089,7 +1091,7 @@ class Project:
                         paths.append(p)
 
         # Predictions file: predictions/<base>.h5
-        prediction = self._paths.prediction_dir / f"{base}.h5"
+        prediction = self._paths.prediction_file(video_name)
         if prediction.exists():
             paths.append(prediction)
 
@@ -1115,6 +1117,28 @@ class Project:
     def session_tracker(self) -> SessionTracker | None:
         """get the session tracker for this project"""
         return self._session_tracker
+
+    @property
+    def read_only(self) -> bool:
+        """Whether the project was opened read-only."""
+        return self._read_only
+
+    @property
+    def label_format_status(self) -> LabelFormatStatus:
+        """The project's label format, and any label migration left unfinished, at open."""
+        return self._label_format_status
+
+    def _check_writable(self, action: str) -> None:
+        """Raise if the project was opened read-only.
+
+        Args:
+            action: What the caller was about to do, completing "Cannot ...".
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
+        if self._read_only:
+            raise ProjectReadOnlyError(f"Cannot {action}: the project was opened read-only.")
 
     @staticmethod
     def is_valid_project_directory(directory: Path) -> bool:
@@ -1159,6 +1183,7 @@ class Project:
         return open_pose_file(
             self._video_manager.get_cached_pose_path(video_filename),
             self._paths.cache_dir,
+            read_only_cache=self._read_only,
         )
 
     def save_annotations(self, annotations: VideoLabels, pose: PoseLike):
@@ -1173,7 +1198,9 @@ class Project:
 
         Raises:
             OSError: If the labels can't be written, or if the project folder is gone.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("save labels")
         if not self._paths.jabs_dir.is_dir():
             # saving would create it again, in the place that the project was moved from
             raise FileNotFoundError(
@@ -1251,7 +1278,11 @@ class Project:
         Only removals are supported: the current videos must be a subset of the
         ones scanned when the project was opened. Videos added to the directory
         after that are picked up by reopening the project.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("save the project's default settings")
         self._feature_manager = FeatureManager(
             self._paths,
             self._video_manager.videos,
@@ -1316,27 +1347,7 @@ class Project:
         Raises:
             ValueError: If binary mode is active and no behavior name is provided.
         """
-        if self.settings_manager.classifier_mode == ClassifierMode.MULTICLASS:
-            return self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
-
-        if behavior is None:
-            raise ValueError("behavior is required when saving or loading binary classifiers")
-
-        return self._paths.classifier_dir / f"{to_safe_name(behavior)}.h5"
-
-    @staticmethod
-    def _saved_classifier_files(path: Path) -> list[Path]:
-        """Return the files that hold the classifier saved to ``path``, newest first.
-
-        Args:
-            path: Path the classifier is saved to. An older pickle of it can be there too.
-        """
-        candidates = [path, path.with_suffix(LEGACY_CLASSIFIER_SUFFIX)]
-        return sorted(
-            (candidate for candidate in candidates if candidate.exists()),
-            key=lambda file: file.stat().st_mtime,
-            reverse=True,
-        )
+        return self._paths.classifier_file(behavior, self.settings_manager.classifier_mode)
 
     def saved_classifier_info(self, behavior: str | None = None) -> TrainedClassifierInfo | None:
         """Describe the classifier saved for a behavior, without loading its model.
@@ -1363,7 +1374,7 @@ class Project:
         from jabs.classifier import Classifier, MultiClassClassifier
 
         # newest first, which is the order load_classifier tries them in
-        files = self._saved_classifier_files(self._classifier_path(behavior))
+        files = saved_classifier_files(self._classifier_path(behavior))
         if len(files) == 2 and files[0].suffix == LEGACY_CLASSIFIER_SUFFIX:
             multiclass = self.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
             load = MultiClassClassifier.from_file if multiclass else Classifier.from_file
@@ -1404,7 +1415,7 @@ class Project:
             Exception: Whatever ``load`` raised for the newer file, if neither loads.
         """
         errors: list[Exception] = []
-        for file in Project._saved_classifier_files(path):
+        for file in saved_classifier_files(path):
             try:
                 return file, load(file), errors[0] if errors else None
             except Exception as e:
@@ -1429,7 +1440,9 @@ class Project:
 
         Raises:
             ValueError: If binary mode is active and no behavior name is provided.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("save a classifier")
         classifier_path = self._classifier_path(behavior)
         classifier.save(classifier_path)
         classifier_path.with_suffix(LEGACY_CLASSIFIER_SUFFIX).unlink(missing_ok=True)
@@ -1492,10 +1505,12 @@ class Project:
                 post-processing has been applied. If provided, these will be saved alongside the
                 raw predictions.
             class_names: Optional ordered class names for multiclass predictions.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
-        # set up an output filename based on the video names
-        file_base = Path(video_name).with_suffix("").name + ".h5"
-        output_path = self._paths.prediction_dir / file_base
+        self._check_writable("save predictions")
+        output_path = self._paths.prediction_file(video_name)
 
         # allocate numpy arrays to write to h5 file
         prediction_labels = np.full(
@@ -1655,7 +1670,11 @@ class Project:
 
         Args:
             behavior: behavior name
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("archive a behavior")
         safe_behavior = to_safe_name(behavior)
 
         archived_labels: dict[str, dict] = {}
@@ -1717,7 +1736,7 @@ class Project:
         # in multi-class mode "None" is the background class and not a behavior
         has_multiclass_class = behavior != MULTICLASS_NONE_BEHAVIOR
         for video in self._video_manager.videos:
-            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            pred_file = self._paths.prediction_file(video)
             if not pred_file.exists():
                 continue
             try:
@@ -1758,9 +1777,7 @@ class Project:
         # imports jabs.project, so a top-level import would be circular.
         from jabs.classifier import MultiClassClassifier
 
-        files = self._saved_classifier_files(
-            self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
-        )
+        files = saved_classifier_files(self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME)
         newest_moved = False
         for path in files:
             try:
@@ -2082,7 +2099,11 @@ class Project:
                 The second dict maps group ids to their source (the exact shape
                 depends on the grouping strategy; see ``_assign_cv_group_ids``):
                     { <group id>: {'video': <video filename>, 'identity': <identity>}, ... }
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("compute and cache features")
         behavior_settings = self._settings_manager.get_behavior(behavior)
         videos = list(self._video_manager.videos)
         if grouping_strategy is None:
@@ -2209,7 +2230,11 @@ class Project:
                 - ``groups``: np.ndarray of group ids
                 - ``excluded_rows``: np.ndarray of bool, True for the rows whose video
                   is marked excluded from training
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("compute and cache features")
         behavior_names = list(self.settings_manager.behavior_names)
         if behavior_settings is None:
             behavior_settings = self.get_project_defaults()
@@ -2345,7 +2370,11 @@ class Project:
         are not derived pose data, and reconverting them on the next load can take
         about a minute per hour of video. A converter revision change replaces them
         on its own.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("clear the pose cache")
         if self._paths.cache_dir is not None:
             for f in self._paths.cache_dir.glob("*"):
                 if f.name == _CONVERTED_DIR:
@@ -2456,7 +2485,9 @@ class Project:
                 is from an older feature version.
             KeyError: If any video already has labels named ``new_name``.
             OSError: If a file can't be read or written.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("rename a behavior")
         if new_name in self._settings_manager.behavior_names:
             raise ValueError(f"Behavior {new_name} already exists in project")
 
@@ -2621,7 +2652,7 @@ class Project:
         """
         videos = []
         for video in self._video_manager.videos:
-            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            pred_file = self._paths.prediction_file(video)
             if not pred_file.exists():
                 continue
             with h5py.File(pred_file, "r") as hf:
@@ -2657,7 +2688,7 @@ class Project:
         """
         from jabs.classifier import ClassifierFeatureVersionError
 
-        files = self._saved_classifier_files(path)
+        files = saved_classifier_files(path)
         try:
             loaded = self._load_saved_classifier(path, load)
             error = None if loaded is None else loaded[2]
@@ -2740,7 +2771,7 @@ class Project:
 
         for video in self._video_manager.videos:
             # Rename predictions dataset inside the per-video HDF5 file.
-            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            pred_file = self._paths.prediction_file(video)
             if not pred_file.exists():
                 continue
             with h5py.File(pred_file, "r+") as hf:
@@ -2854,7 +2885,7 @@ class Project:
             if new_name in classifier.behavior_names:
                 raise ValueError(
                     f"The saved multi-class classifier "
-                    f"{self._saved_classifier_files(save_path)[0]} already has a class named "
+                    f"{saved_classifier_files(save_path)[0]} already has a class named "
                     f"{new_name!r}, probably from a behavior that was archived. Move or delete "
                     "the file, or train it again in multi-class mode, before renaming."
                 )
@@ -2884,7 +2915,7 @@ class Project:
         # update the class_names dataset inside each video's prediction group
         safe_multiclass_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
         for video in self._video_manager.videos:
-            pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
+            pred_file = self._paths.prediction_file(video)
             if not pred_file.exists():
                 continue
             with h5py.File(pred_file, "r+") as hf:

@@ -837,3 +837,65 @@ def test_full_user_cache_and_no_temporary_space_is_pose_open_error(
 
     with pytest.raises(PoseOpenError, match="temporary"):
         open_unified(legacy_v4)
+
+
+def test_read_only_cache_opens_the_cached_conversion(
+    legacy_v4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, convert_spy: mock.Mock
+) -> None:
+    """A read-only cache's conversion is opened as it is: nothing converts or changes."""
+    user_cache = tmp_path / "user-cache"
+    monkeypatch.setattr(conversion_cache, "user_cache_dir", lambda appname: str(user_cache))
+    cache = tmp_path / "cache"
+    with open_unified(legacy_v4, cache) as pose:
+        expected_frames = pose.num_frames
+    cached = converted_path(legacy_v4, hash_file(legacy_v4), cache)
+    before = cached.read_bytes(), cached.stat().st_mtime_ns
+
+    with open_unified(legacy_v4, cache, read_only_cache=True) as pose:
+        assert pose.num_frames == expected_frames
+
+    assert convert_spy.call_count == 1
+    assert (cached.read_bytes(), cached.stat().st_mtime_ns) == before
+    assert not user_cache.exists()
+
+
+def test_read_only_cache_converts_a_missing_conversion_into_the_user_cache(
+    legacy_v4: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a conversion in the read-only cache, the per-user cache gets one."""
+    user_cache = tmp_path / "user-cache"
+    monkeypatch.setattr(conversion_cache, "user_cache_dir", lambda appname: str(user_cache))
+    cache = tmp_path / "cache"
+
+    with open_unified(legacy_v4, cache, read_only_cache=True) as pose:
+        assert pose.num_frames > 0
+
+    assert not cache.exists()
+    assert len(list((user_cache / "converted").glob("vid.*.h5"))) == 1
+
+
+def test_read_only_cache_leaves_a_damaged_conversion_in_place(
+    legacy_v4: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A damaged conversion in a read-only cache is kept, and the file converted elsewhere."""
+    user_cache = tmp_path / "user-cache"
+    monkeypatch.setattr(conversion_cache, "user_cache_dir", lambda appname: str(user_cache))
+    cache = tmp_path / "cache"
+    with open_unified(legacy_v4, cache) as pose:
+        expected_frames = pose.num_frames
+    cached = converted_path(legacy_v4, hash_file(legacy_v4), cache)
+    damaged = cached.read_bytes()[: cached.stat().st_size // 2]
+    cached.write_bytes(damaged)
+
+    with (
+        caplog.at_level(logging.WARNING, logger=conversion_cache.__name__),
+        open_unified(legacy_v4, cache, read_only_cache=True) as pose,
+    ):
+        assert pose.num_frames == expected_frames
+
+    assert cached.read_bytes() == damaged
+    assert len(list((user_cache / "converted").glob("vid.*.h5"))) == 1
+    assert any(cached.name in record.message for record in caplog.records)

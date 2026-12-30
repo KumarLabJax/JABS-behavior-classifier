@@ -24,6 +24,7 @@ from jabs.core.constants import (
 )
 from jabs.core.enums.classifier_mode import ClassifierMode
 from jabs.core.enums.cv_grouping import CrossValidationGroupingStrategy
+from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.types import (
     BehaviorSettings,
     ProjectSettings,
@@ -35,7 +36,7 @@ from jabs.io.project import read_project_file, save_project_file
 from jabs.version import version_str
 
 if typing.TYPE_CHECKING:
-    from .project_paths import ProjectPaths
+    from jabs.io.project import ProjectPaths
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,23 @@ def _one_at_a_time(
     return locked
 
 
+def _changes_settings(
+    method: Callable[Concatenate["SettingsManager", _P], _R],
+) -> Callable[Concatenate["SettingsManager", _P], _R]:
+    """Raise before a read-only manager's settings change, then change them one at a time."""
+    locked = _one_at_a_time(method)
+
+    @functools.wraps(method)
+    def checked(self: "SettingsManager", *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        if self._read_only:
+            raise ProjectReadOnlyError(
+                f"Cannot change {self._paths.project_file}: the project was opened read-only."
+            )
+        return locked(self, *args, **kwargs)
+
+    return checked
+
+
 class SettingsManager:
     """Class to manage project properties/settings.
 
@@ -86,18 +104,24 @@ class SettingsManager:
     The session keeps using its own settings, so that they don't change while it is in
     the middle of something. Open the project again to use another program's changes.
 
+    A read-only manager reads the file the same way, and every method that would change
+    the settings raises :class:`~jabs.core.exceptions.ProjectReadOnlyError` before it
+    changes anything.
+
     Attributes:
         on_outside_change: Called when a save finds that the file has changes from another
             program, in the thread that saved.
     """
 
-    def __init__(self, project_paths: "ProjectPaths"):
+    def __init__(self, project_paths: "ProjectPaths", *, read_only: bool = False):
         """Initialize the ProjectProperties.
 
         Args:
             project_paths: ProjectPaths object to manage file paths.
+            read_only: Whether the project was opened read-only.
         """
         self._paths = project_paths
+        self._read_only = read_only
         self._lock = threading.RLock()
         # the settings as last read or saved, without other programs' changes, which
         # save_project_file merges this session's changes against
@@ -170,7 +194,7 @@ class SettingsManager:
         ):
             self.on_outside_change()
 
-    @_one_at_a_time
+    @_changes_settings
     def keep_labeled_behaviors(self, labeled: Iterable[str]) -> None:
         """List a behavior again if another program renamed or removed it.
 
@@ -180,6 +204,9 @@ class SettingsManager:
         Args:
             labeled: Names that labels were saved for. Any that aren't one of this
                 session's behaviors are ignored.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
         try:
             state = self._read_file_state()
@@ -231,7 +258,7 @@ class SettingsManager:
         self._use(content)
         self._found(written)
 
-    @_one_at_a_time
+    @_changes_settings
     def save_project_file(self, data: dict | None = None):
         """Save project properties & settings to the project file.
 
@@ -245,6 +272,7 @@ class SettingsManager:
         Raises:
             ProjectSettingsError: If the save would store a value JABS cannot use, on its
                 own or together with another program's changes. Nothing is written.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
         self._save({**self._project_info, **(data or {})})
 
@@ -372,7 +400,7 @@ class SettingsManager:
         entry = self._project_info.get(VIDEO_FILES_KEY, {}).get(video, {})
         return ProjectVideo.from_dict(entry).excluded_from_training
 
-    @_one_at_a_time
+    @_changes_settings
     def set_video_excluded(self, video: str, excluded: bool) -> None:
         """Mark a video as excluded from (or included in) classifier training.
 
@@ -383,6 +411,9 @@ class SettingsManager:
         Args:
             video: Name of the video file.
             excluded: True to exclude the video from training, False to include it.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
         content = copy.deepcopy(self._project_info)
         video_files = content.setdefault(VIDEO_FILES_KEY, {})
@@ -391,7 +422,7 @@ class SettingsManager:
         metadata[EXCLUDE_FROM_TRAINING_KEY] = excluded
         self._save(content)
 
-    @_one_at_a_time
+    @_changes_settings
     def remove_video_from_project_file(self, video_name: str, sync=True) -> None:
         """Remove a video entry from the project if it exists.
 
@@ -401,6 +432,9 @@ class SettingsManager:
         Args:
             video_name: Name of the video file to remove.
             sync: If True, save the project file after removal to sync the on-disk copy. Defaults to True.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
         """
         content = copy.deepcopy(self._project_info)
         content.get(VIDEO_FILES_KEY, {}).pop(video_name, None)
@@ -410,7 +444,7 @@ class SettingsManager:
         else:
             self._project_info = content
 
-    @_one_at_a_time
+    @_changes_settings
     def set_project_metadata(self, metadata: dict, replace: bool = False) -> None:
         """Set or merge project and per-video metadata.
 
@@ -432,6 +466,7 @@ class SettingsManager:
 
         Raises:
             KeyError: If metadata for a video is provided for a video not present in the project.
+            ProjectReadOnlyError: If the project was opened read-only.
 
         Note:
             See src/jabs/schema/metadata.py for metadata schema.
@@ -465,7 +500,7 @@ class SettingsManager:
 
         self._save(content)
 
-    @_one_at_a_time
+    @_changes_settings
     def save_behavior(self, behavior: str, data: dict) -> None:
         """Save a behavior to project file.
 
@@ -483,6 +518,7 @@ class SettingsManager:
         Raises:
             ProjectSettingsError: If ``data`` holds a value JABS cannot use. Nothing is
                 saved and the behavior's settings are left as they were.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
         content = copy.deepcopy(self._project_info)
         behaviors = content.setdefault(BEHAVIORS_KEY, {})
@@ -534,23 +570,34 @@ class SettingsManager:
             defaults=self._project_info.get(DEFAULT_BEHAVIOR_SETTINGS_KEY),
         ).evaluate_postprocessing_in_cv
 
-    @_one_at_a_time
+    @_changes_settings
     def remove_behavior(self, behavior: str) -> None:
-        """remove behavior from project settings"""
+        """Remove a behavior from the project settings.
+
+        Args:
+            behavior: Name of the behavior. A name the project does not have is ignored.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
         content = copy.deepcopy(self._project_info)
         behaviors = content.get(BEHAVIORS_KEY, {})
         if behavior in behaviors:
             del behaviors[behavior]
             self._save(content)
 
-    @_one_at_a_time
+    @_changes_settings
     def update_version(self):
-        """Update the version number in the metadata if it differs from the current version."""
+        """Update the version number in the metadata if it differs from the current version.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
         current_version = self._project_info.get(PROJECT_VERSION_KEY)
         if current_version != version_str():
             self.save_project_file({PROJECT_VERSION_KEY: version_str()})
 
-    @_one_at_a_time
+    @_changes_settings
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior in the project settings.
 
@@ -561,6 +608,7 @@ class SettingsManager:
         Raises:
             KeyError: If the old behavior name does not exist or
                 the new behavior name already exists.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
         if old_name not in self._project_info.get(BEHAVIORS_KEY, {}):
             raise KeyError(f"Behavior '{old_name}' not found in project.")

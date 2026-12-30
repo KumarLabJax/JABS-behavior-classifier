@@ -7,6 +7,7 @@ import pytest
 
 import jabs.project.settings_manager as settings_manager_module
 from jabs.core.enums import CacheFormat, ClassifierMode, CrossValidationGroupingStrategy
+from jabs.core.exceptions import ProjectReadOnlyError
 from jabs.core.types import ProjectSettingsError
 from jabs.project.settings_manager import SettingsManager
 
@@ -806,3 +807,69 @@ def test_a_session_keeps_its_own_settings_and_reports_outside_changes(mock_proje
     saved = _read_project_file(mock_project)
     assert saved["behavior"].keys() == {"Run", "Added"}
     assert saved["video_files"] == {"a.mp4": {"metadata": {"exclude_from_training": True}}}
+
+
+# --- read-only ---------------------------------------------------------------
+
+
+@pytest.fixture
+def read_only_manager(mock_project) -> SettingsManager:
+    """A read-only manager over a project file with one behavior and one video."""
+    mock_project.project_paths.project_file.write_text(
+        json.dumps(
+            {
+                "behavior": {"grooming": {"window_size": 5}},
+                "video_files": {"a.avi": {"identities": 1}},
+                "version": "0.0.1",
+            }
+        )
+    )
+    return SettingsManager(mock_project.project_paths, read_only=True)
+
+
+def test_read_only_manager_reads_the_file(read_only_manager):
+    """A read-only manager reads the settings as a writable one does."""
+    assert read_only_manager.behavior_names == ["grooming"]
+    assert read_only_manager.get_behavior("grooming")["window_size"] == 5
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda m: m.save_project_file(),
+        lambda m: m.save_project_file({"selected_behavior": "grooming"}),
+        lambda m: m.save_behavior("rearing", {}),
+        lambda m: m.remove_behavior("grooming"),
+        lambda m: m.remove_behavior("missing"),
+        lambda m: m.rename_behavior("grooming", "preening"),
+        lambda m: m.set_video_excluded("a.avi", True),
+        lambda m: m.remove_video_from_project_file("a.avi", sync=False),
+        lambda m: m.set_project_metadata({"project": {"lab": "x"}}),
+        lambda m: m.update_version(),
+        lambda m: m.keep_labeled_behaviors({"grooming"}),
+    ],
+    ids=[
+        "save",
+        "save-data",
+        "save-behavior",
+        "remove-behavior",
+        "remove-missing-behavior",
+        "rename-behavior",
+        "exclude-video",
+        "remove-video-no-sync",
+        "set-metadata",
+        "update-version",
+        "keep-labeled-behaviors",
+    ],
+)
+def test_read_only_manager_refuses_every_change(mock_project, read_only_manager, change):
+    """Each change raises before touching the file or the settings held in memory."""
+    project_file = mock_project.project_paths.project_file
+    before = project_file.read_bytes(), project_file.stat().st_mtime_ns
+    settings_before = read_only_manager.project_settings
+
+    with pytest.raises(ProjectReadOnlyError, match="read-only"):
+        change(read_only_manager)
+
+    assert (project_file.read_bytes(), project_file.stat().st_mtime_ns) == before
+    assert read_only_manager.project_settings == settings_before

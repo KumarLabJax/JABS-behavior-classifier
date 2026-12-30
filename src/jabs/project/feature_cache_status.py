@@ -17,14 +17,14 @@ recomputed when the features are actually loaded.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from jabs.core.enums import CacheFormat
 from jabs.core.utils import pose_file_stem
-from jabs.io.feature_cache import IdentityCacheInfo, inspect_identity_cache
+from jabs.io.feature_cache import IdentityCacheInfo, inspect_video_cache
 
 if TYPE_CHECKING:
     from .project import Project
@@ -253,42 +253,6 @@ class VideoFeatureCacheStatus:
         return sum(info.size_bytes for info in self.identity_caches)
 
 
-def _iter_identity_dirs(video_cache_dir: Path) -> Iterator[Path]:
-    """Yield the per-identity cache directories for one video.
-
-    Handles both on-disk layouts: the flat ``features/<video>/<identity>`` used
-    by the GUI, and ``features/<video>/<pose hash>/<identity>`` written when the
-    CLI tools are run with ``--use-pose-hash``.
-
-    Args:
-        video_cache_dir: The ``features/<video stem>`` directory to walk.
-
-    Yields:
-        Directories whose name is an identity index, in name order.
-    """
-    try:
-        children = sorted(video_cache_dir.iterdir())
-    except OSError:
-        logger.debug("Could not list feature cache directory %s", video_cache_dir, exc_info=True)
-        return
-
-    for child in children:
-        if not child.is_dir():
-            continue
-        if child.name.isdigit():
-            yield child
-            continue
-        # a pose-hash subdirectory: its own children are the identity directories
-        try:
-            grandchildren = sorted(child.iterdir())
-        except OSError:
-            logger.debug("Could not list feature cache directory %s", child, exc_info=True)
-            continue
-        for grandchild in grandchildren:
-            if grandchild.is_dir() and grandchild.name.isdigit():
-                yield grandchild
-
-
 def scan_video_feature_cache(
     feature_dir: Path,
     video: str,
@@ -309,17 +273,10 @@ def scan_video_feature_cache(
         error.
     """
     cache_dir = feature_dir / pose_file_stem(video)
-    caches: list[IdentityCacheInfo] = []
-    if cache_dir.is_dir():
-        for identity_dir in _iter_identity_dirs(cache_dir):
-            info = inspect_identity_cache(identity_dir)
-            if info is not None:
-                caches.append(info)
-
     return VideoFeatureCacheStatus(
         video=video,
         cache_dir=cache_dir,
-        identity_caches=tuple(sorted(caches, key=lambda info: (info.identity, info.directory))),
+        identity_caches=inspect_video_cache(cache_dir),
         current_feature_version=current_feature_version,
         expected_identity_count=expected_identity_count,
     )

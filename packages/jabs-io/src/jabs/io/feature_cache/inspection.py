@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import numbers
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,6 +101,62 @@ def inspect_identity_cache(identity_dir: Path) -> IdentityCacheInfo | None:
     if (identity_dir / _HDF5_FILENAME).exists():
         return _inspect_hdf5_cache(identity_dir)
     return None
+
+
+def identity_cache_dirs(video_cache_dir: Path) -> Iterator[Path]:
+    """Yield the per-identity cache directories for one video.
+
+    Handles both on-disk layouts: the flat ``features/<video>/<identity>`` used
+    by the GUI, and ``features/<video>/<pose hash>/<identity>`` written when the
+    CLI tools are run with ``--use-pose-hash``.
+
+    Args:
+        video_cache_dir: The ``features/<video stem>`` directory to walk.
+
+    Yields:
+        Directories whose name is an identity index, in name order.
+    """
+    try:
+        children = sorted(video_cache_dir.iterdir())
+    except OSError:
+        logger.debug("Could not list feature cache directory %s", video_cache_dir, exc_info=True)
+        return
+
+    for child in children:
+        if not child.is_dir():
+            continue
+        if child.name.isdigit():
+            yield child
+            continue
+        # a pose-hash subdirectory: its own children are the identity directories
+        try:
+            grandchildren = sorted(child.iterdir())
+        except OSError:
+            logger.debug("Could not list feature cache directory %s", child, exc_info=True)
+            continue
+        for grandchild in grandchildren:
+            if grandchild.is_dir() and grandchild.name.isdigit():
+                yield grandchild
+
+
+def inspect_video_cache(video_cache_dir: Path) -> tuple[IdentityCacheInfo, ...]:
+    """Inspect every per-identity cache of one video.
+
+    Args:
+        video_cache_dir: The ``features/<video stem>`` directory. It need not exist.
+
+    Returns:
+        One :class:`IdentityCacheInfo` per readable cache, sorted by identity and then
+        directory. Empty if the directory does not exist.
+    """
+    if not video_cache_dir.is_dir():
+        return ()
+    caches = [
+        info
+        for identity_dir in identity_cache_dirs(video_cache_dir)
+        if (info := inspect_identity_cache(identity_dir)) is not None
+    ]
+    return tuple(sorted(caches, key=lambda info: (info.identity, info.directory)))
 
 
 def _directory_size(directory: Path) -> int:
