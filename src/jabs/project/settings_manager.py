@@ -183,9 +183,11 @@ class SettingsManager:
         """
         try:
             state = self._read_file_state()
+            if state is None:
+                return
             if state != self._file_state:
-                self._file_state = state
                 on_disk = read_project_file(self._paths.project_file)
+                self._file_state = state
                 # a damaged file can hold something else, which the next save replaces
                 self._found(on_disk if isinstance(on_disk, dict) else {})
             behaviors = self._project_info[BEHAVIORS_KEY]

@@ -703,10 +703,35 @@ def test_saving_labels_does_not_fail_when_the_settings_cannot_be_read(
     gui = SettingsManager(mock_project.project_paths)
     path = mock_project.project_paths.project_file
     path.unlink()
+    gui.on_outside_change = MagicMock()
     if found is not None:
         path.write_text(found)
 
     gui.keep_labeled_behaviors(["Walking"])
+
+    if found is None:
+        # the next save of the settings restores it, or fails if the folder is gone
+        gui.on_outside_change.assert_not_called()
+        assert not path.exists()
+
+
+def test_a_failed_check_is_made_again_at_the_next_label_save(mock_project, monkeypatch) -> None:
+    """A change that couldn't be read once isn't taken as seen."""
+    _write_project_file(mock_project, {"behavior": {"Walking": {}}})
+    gui = SettingsManager(mock_project.project_paths)
+    gui.on_outside_change = MagicMock()
+    SettingsManager(mock_project.project_paths).rename_behavior("Walking", "Run")
+    read = settings_manager_module.read_project_file
+    failing = MagicMock(side_effect=PermissionError("in use"))
+    monkeypatch.setattr(settings_manager_module, "read_project_file", failing)
+
+    gui.keep_labeled_behaviors(["Walking"])
+    failing.assert_called_once()
+    monkeypatch.setattr(settings_manager_module, "read_project_file", read)
+    gui.keep_labeled_behaviors(["Walking"])
+
+    gui.on_outside_change.assert_called()
+    assert _read_project_file(mock_project)["behavior"].keys() == {"Walking", "Run"}
 
 
 def test_changes_that_clash_once_merged_are_refused(mock_project) -> None:

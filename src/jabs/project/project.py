@@ -1,4 +1,5 @@
 import copy
+import errno
 import getpass
 import gzip
 import json
@@ -1169,7 +1170,15 @@ class Project:
 
         Returns:
             None
+
+        Raises:
+            OSError: If the labels can't be written, or if the project folder is gone.
         """
+        if not self._paths.jabs_dir.is_dir():
+            # saving would create it again, in the place that the project was moved from
+            raise FileNotFoundError(
+                errno.ENOENT, "The project was moved or deleted", str(self._paths.jabs_dir)
+            )
         document = self._annotation_document(annotations, pose)
         self._save_annotation_documents({annotations.filename: document})
         self._settings_manager.keep_labeled_behaviors(

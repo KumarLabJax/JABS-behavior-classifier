@@ -8,7 +8,7 @@ from jabs.behavior_search import SearchHit
 from jabs.project import VideoFeatureCacheStatus
 from jabs.ui.dialogs.message_dialog import MessageDialog
 from jabs.ui.dialogs.video_info_dialog import VideoInfoDialog
-from jabs.ui.save_settings import save_settings
+from jabs.ui.save_or_report import save_or_report
 
 logger = logging.getLogger(__name__)
 
@@ -323,7 +323,7 @@ class VideoListDockWidget(QtWidgets.QDockWidget):
         if self._project is None:
             return
         settings_manager = self._project.settings_manager
-        if not save_settings(
+        if not save_or_report(
             self, lambda: settings_manager.set_video_excluded(video_name, excluded)
         ):
             return

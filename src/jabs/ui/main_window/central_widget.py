@@ -52,7 +52,7 @@ from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
 from ..main_control_widget import MainControlWidget
 from ..player_widget import PlayerWidget
-from ..save_settings import save_settings
+from ..save_or_report import report_save_error, save_or_report
 from ..search_bar_widget import SearchBarWidget
 from ..training_thread import TrainingThread
 from . import central_widget_mode
@@ -1183,7 +1183,7 @@ class CentralWidget(QtWidgets.QWidget):
         update while it is switched off. Callers that change something else the frame
         does show, such as a timeline annotation, repaint it themselves.
         """
-        self._project.save_annotations(self._labels, self._pose_est)
+        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
         self._controls.disable_label_buttons()
         self._jabs_timeline.clear_selection()
         self._update_label_counts()
@@ -2495,7 +2495,7 @@ class CentralWidget(QtWidgets.QWidget):
     def _save_window_sizes(self, window_sizes: list[int]) -> None:
         """save the window sizes to the project settings"""
         settings_manager = self._project.settings_manager
-        if not save_settings(
+        if not save_or_report(
             self, lambda: settings_manager.save_project_file({"window_sizes": window_sizes})
         ):
             # list the sizes the project still has
@@ -2507,7 +2507,7 @@ class CentralWidget(QtWidgets.QWidget):
         if self.behavior == "":
             return
 
-        saved = save_settings(
+        saved = save_or_report(
             self,
             lambda: self._project.settings_manager.save_behavior(self.behavior, {key: val}),
         )
@@ -2549,7 +2549,7 @@ class CentralWidget(QtWidgets.QWidget):
         stored = settings_manager.get_behavior(self.behavior)
         if any(stored.get(key) != value for key, value in shown.items()):
             # training uses the stored values, so store the ones that are shown
-            save_settings(self, lambda: settings_manager.save_behavior(self.behavior, shown))
+            save_or_report(self, lambda: settings_manager.save_behavior(self.behavior, shown))
         self._window_size = settings.window_size
         self._controls.set_window_size(settings.window_size)
         self._controls.use_balance_labels = settings.balance_labels
@@ -3031,7 +3031,9 @@ class CentralWidget(QtWidgets.QWidget):
             self._labels.add_annotation(annotation)
             try:
                 self._project.save_annotations(self._labels, self._pose_est)
-            except Exception:
+            except Exception as e:
+                if isinstance(e, OSError):
+                    report_save_error(self, e)
                 if annotation.id is not None:
                     self._labels.timeline_annotations.remove_annotation_by_id(annotation.id)
                 else:
@@ -3150,7 +3152,9 @@ class CentralWidget(QtWidgets.QWidget):
         # make sure the changes are saved before updating session caches or UI
         try:
             self._project.save_annotations(self._labels, self._pose_est)
-        except Exception:
+        except Exception as e:
+            if isinstance(e, OSError):
+                report_save_error(self, e)
             if preserved_id is not None:
                 self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
             else:
@@ -3211,7 +3215,7 @@ class CentralWidget(QtWidgets.QWidget):
             )
 
         # make sure the changes are saved
-        self._project.save_annotations(self._labels, self._pose_est)
+        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
 
         # refresh timeline and video player to show updated annotation
         self._jabs_timeline.set_timeline_annotations(
@@ -3221,7 +3225,7 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_and_refresh_annotations(self) -> None:
         """Persist annotation changes and update UI widgets."""
-        self._project.save_annotations(self._labels, self._pose_est)
+        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
         self._jabs_timeline.set_timeline_annotations(
             self._labels.timeline_annotations if self._labels is not None else None
         )

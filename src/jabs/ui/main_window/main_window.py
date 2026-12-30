@@ -24,7 +24,7 @@ from ..dialogs.progress_dialog import create_progress_dialog
 from ..feature_cache_scan_thread import FeatureCacheScanThread
 from ..player_widget import PlayerWidget
 from ..project_loader_thread import ProjectLoaderThread
-from ..save_settings import save_settings
+from ..save_or_report import save_or_report
 from .central_widget import CentralWidget
 from .constants import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RECENT_PROJECTS_MAX
 from .menu_builder import MenuBuilder
@@ -350,7 +350,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if behavior in settings_manager.behavior_names:
                 continue
             # save new behavior with default settings
-            if not save_settings(self, partial(settings_manager.save_behavior, behavior, {})):
+            if not save_or_report(self, partial(settings_manager.save_behavior, behavior, {})):
                 self._central_widget.controls.discard_new_behavior(behavior)
 
     def display_status_message(self, message: str, duration: int = 3000) -> None:

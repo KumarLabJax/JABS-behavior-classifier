@@ -29,7 +29,7 @@ from jabs.core.types import ProjectSettingsError
 from jabs.project import Project
 from jabs.project.settings_manager import SettingsManager
 from jabs.ui.dialogs.message_dialog import MessageDialog
-from jabs.ui.save_settings import save_settings
+from jabs.ui.save_or_report import save_or_report
 
 from .cache_format_settings_group import CacheFormatSettingsGroup
 from .classifier_mode_settings_group import ClassifierModeSettingsGroup
@@ -283,7 +283,7 @@ class BaseSettingsDialog(QDialog):
             }
             settings = {"settings": {**self._stored_settings(), **edited}}
             try:
-                if not save_settings(
+                if not save_or_report(
                     self, lambda: self._settings_manager.save_project_file(settings)
                 ):
                     return
@@ -571,7 +571,7 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         }
 
         # save the postprocessing settings for the current behavior
-        if behavior_settings and not save_settings(
+        if behavior_settings and not save_or_report(
             self,
             lambda: self._settings_manager.save_behavior(self._behavior, behavior_settings),
         ):

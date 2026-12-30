@@ -38,7 +38,7 @@ from ..dialogs import (
 from ..dialogs.progress_dialog import create_progress_dialog
 from ..export_training_thread import ExportTrainingDataThread
 from ..player_widget import PlayerWidget
-from ..save_settings import save_settings
+from ..save_or_report import save_or_report
 from ..settings_dialog import (
     JabsSettingsDialog,
     PostprocessingSettingsDialog,
@@ -1062,7 +1062,7 @@ class MenuHandlers:
         """
         behavior = self.window._central_widget.behavior
         settings_manager = self.window._project.settings_manager
-        if not save_settings(
+        if not save_or_report(
             self.window,
             lambda: settings_manager.save_behavior(behavior, {setting: value}),
         ):

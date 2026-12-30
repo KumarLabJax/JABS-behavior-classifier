@@ -407,3 +407,33 @@ def test_labels_saved_under_a_renamed_behavior_stay_visible(
     assert set(reopened.settings_manager.behavior_names) == {"Rear", "Walk", "Zed"}
     document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
     assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+
+
+def test_labels_are_not_saved_where_the_project_was_moved_from(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The user is told, rather than going on in a new folder at the old place."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    project_dir.rename(project_dir.with_name("moved"))
+
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 10, 20
+    central._label_behavior()
+    for _ in range(5):
+        QApplication.processEvents()
+
+    MessageDialog.error.assert_called_once()
+    MessageDialog.information.assert_not_called()
+    assert not project_dir.exists()
+    # the label is kept in the window, and saved with the next one once the folder is back
+    project_dir.with_name("moved").rename(project_dir)
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
+    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+    MessageDialog.error.assert_called_once()
