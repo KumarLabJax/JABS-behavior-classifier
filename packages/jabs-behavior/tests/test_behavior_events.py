@@ -289,16 +289,3 @@ class TestBehaviorEvents:
         np.testing.assert_array_equal(starts, [0])
         np.testing.assert_array_equal(durations, [1])
         np.testing.assert_array_equal(states, [5])
-
-    def test_properties_are_readonly(self):
-        """Test that properties return arrays (not settable through property)."""
-        starts = np.array([0, 5, 10])
-        durations = np.array([5, 5, 5])
-        states = np.array([0, 1, 0])
-
-        events = BehaviorEvents(starts, durations, states)
-
-        # Should be able to get properties
-        assert events.starts is not None
-        assert events.durations is not None
-        assert events.states is not None

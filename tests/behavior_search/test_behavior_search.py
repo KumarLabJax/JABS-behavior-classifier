@@ -1,10 +1,15 @@
+import json
 import threading
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
 from jabs.behavior_search.behavior_search_util import (
+    BehaviorSearchQuery,
     CustomBoutListSearchQuery,
     LabelBehaviorSearchQuery,
     PredictionBehaviorSearchQuery,
@@ -15,7 +20,12 @@ from jabs.behavior_search.behavior_search_util import (
     collect_project_timeline_annotation_tags,
     parse_search_tag_input,
     search_behaviors,
+    search_behaviors_page,
 )
+from jabs.core.enums import ClassifierMode
+from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
+from jabs.io import save
+from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
 
 
 def _make_project(
@@ -24,6 +34,8 @@ def _make_project(
     predictions=None,
     probabilities=None,
     project_settings=None,
+    classifier_mode: ClassifierMode = ClassifierMode.BINARY,
+    multiclass_predictions: dict[str, tuple] | None = None,
 ):
     """Helper to build a dummy project with video_manager and prediction_manager"""
     # VideoManager mock
@@ -42,10 +54,15 @@ def _make_project(
         return preds, probs, None
 
     prediction_manager.load_predictions.side_effect = load_predictions
+    prediction_manager.load_multiclass_predictions.side_effect = lambda video: (
+        multiclass_predictions or {}
+    ).get(video, ({}, {}, {}, None))
 
     # SettingsManager mock
     settings_manager = MagicMock()
     settings_manager.project_settings = project_settings or {}
+    settings_manager.classifier_mode = classifier_mode
+    settings_manager.behavior_names = list(settings_manager.project_settings.get("behavior", {}))
 
     # Project mock
     project = MagicMock()
@@ -837,3 +854,600 @@ def test_timeline_annotation_search_matches_explicit_hashtags_list() -> None:
 
     hits = search_behaviors(project, TimelineAnnotationSearchQuery(tag="s7_cross_study_extreme"))
     assert [(h.file, h.start_frame, h.end_frame) for h in hits] == [("video1", 5, 15)]
+
+
+# --- video and identity filters ---
+
+
+def _hit_keys(hits: list[SearchHit] | tuple[SearchHit, ...]) -> list[tuple]:
+    """Return the video, identity, behavior and frames of each hit."""
+    return [(h.file, h.identity, h.behavior, h.start_frame, h.end_frame) for h in hits]
+
+
+def _label_block(start: int, end: int, *, present: bool = True) -> dict:
+    """Return one labeled bout in the annotation file format."""
+    return {"start": start, "end": end, "present": present}
+
+
+@pytest.fixture
+def two_video_project() -> MagicMock:
+    """Two videos with two identities each, holding labels, predictions and annotations."""
+    videos = ["a.mp4", "b.mp4"]
+    preds = {0: np.array([1, 1, 0, 0]), 1: np.array([0, 1, 1, 1])}
+    probs = {0: np.array([0.9, 0.8, 0.7, 0.6]), 1: np.array([0.9, 0.6, 0.7, 0.8])}
+    return _make_project(
+        videos=videos,
+        annotations={
+            video: {
+                "labels": {
+                    "0": {"foo": [_label_block(0, 5)]},
+                    "1": {"foo": [_label_block(10, 15)]},
+                },
+                "annotations": [
+                    {"start": 1, "end": 2, "tag": "note", "color": "#ff0000", "identity": 0},
+                    {"start": 3, "end": 4, "tag": "note", "color": "#ff0000", "identity": 1},
+                    {"start": 5, "end": 6, "tag": "note", "color": "#ff0000", "identity": None},
+                ],
+            }
+            for video in videos
+        },
+        predictions={(video, "foo"): preds for video in videos},
+        probabilities={(video, "foo"): probs for video in videos},
+        project_settings={"behavior": {"foo": {}}},
+    )
+
+
+_LABEL_QUERY = LabelBehaviorSearchQuery(behavior_label="foo", positive=True)
+_PREDICTION_QUERY = PredictionBehaviorSearchQuery(
+    search_kind=PredictionSearchKind.POSITIVE_PREDICTION, behavior_label="foo"
+)
+_ANNOTATION_QUERY = TimelineAnnotationSearchQuery(tag="note")
+_CUSTOM_QUERY = CustomBoutListSearchQuery(
+    hits=(
+        SearchHit("b.mp4", "1", "foo", 50, 60),
+        SearchHit("a.mp4", "0", "foo", 70, 80),
+        SearchHit("b.mp4", "0", "foo", 10, 20),
+    )
+)
+
+_FILTERED_QUERIES = pytest.mark.parametrize(
+    "query",
+    [_LABEL_QUERY, _PREDICTION_QUERY, _ANNOTATION_QUERY, _CUSTOM_QUERY],
+    ids=["label", "prediction", "annotation", "custom"],
+)
+
+
+@_FILTERED_QUERIES
+def test_video_filter_keeps_only_the_hits_in_those_videos(
+    two_video_project: MagicMock, query: BehaviorSearchQuery
+) -> None:
+    """A video filter gives the unfiltered hits minus those in other videos."""
+    all_hits = search_behaviors(two_video_project, query)
+    hits = search_behaviors(two_video_project, query, videos=["b.mp4"])
+
+    assert hits == [hit for hit in all_hits if hit.file == "b.mp4"]
+    assert 0 < len(hits) < len(all_hits)
+
+
+@_FILTERED_QUERIES
+@pytest.mark.parametrize("identity", [1, "1"], ids=["int", "str"])
+def test_identity_filter_keeps_only_the_hits_of_those_identities(
+    two_video_project: MagicMock, query: BehaviorSearchQuery, identity: int | str
+) -> None:
+    """An identity filter gives the unfiltered hits minus those of other identities.
+
+    An annotation that isn't tied to an identity is left out too.
+    """
+    all_hits = search_behaviors(two_video_project, query)
+    hits = search_behaviors(two_video_project, query, identities=[identity])
+
+    assert hits == [hit for hit in all_hits if hit.identity == "1"]
+    assert 0 < len(hits) < len(all_hits)
+
+
+@_FILTERED_QUERIES
+def test_video_and_identity_filters_combine(
+    two_video_project: MagicMock, query: BehaviorSearchQuery
+) -> None:
+    """Both filters have to match, and an empty filter matches nothing."""
+    hits = search_behaviors(two_video_project, query, videos={"b.mp4"}, identities={0})
+
+    assert {(hit.file, hit.identity) for hit in hits} == {("b.mp4", "0")}
+    assert search_behaviors(two_video_project, query, videos=[]) == []
+    assert search_behaviors(two_video_project, query, identities=[]) == []
+
+
+def test_video_filter_does_not_read_the_other_videos(two_video_project: MagicMock) -> None:
+    """Limiting a search to one video saves reading the rest of the project."""
+    for query in (_LABEL_QUERY, _ANNOTATION_QUERY, _PREDICTION_QUERY):
+        search_behaviors(two_video_project, query, videos=["b.mp4"])
+
+    annotation_reads = two_video_project.video_manager.load_annotations.call_args_list
+    assert [call.args for call in annotation_reads] == [("b.mp4",), ("b.mp4",)]
+    prediction_reads = two_video_project.prediction_manager.load_predictions.call_args_list
+    assert [call.args for call in prediction_reads] == [("b.mp4", "foo")]
+
+
+def test_unknown_video_in_filter_raises(two_video_project: MagicMock) -> None:
+    """A misspelled video name is reported instead of looking like a search with no hits."""
+    with pytest.raises(ValueError, match=r"Not in the project: c\.mp4, d\.mp4"):
+        search_behaviors(two_video_project, _LABEL_QUERY, videos=["d.mp4", "a.mp4", "c.mp4"])
+
+
+@pytest.mark.parametrize("filters", [{"videos": "a.mp4"}, {"identities": "10"}])
+def test_bare_string_filter_raises(two_video_project: MagicMock, filters: dict[str, str]) -> None:
+    """A single string isn't taken as a collection of its characters."""
+    with pytest.raises(TypeError, match="must be a collection"):
+        search_behaviors(two_video_project, _LABEL_QUERY, **filters)
+
+
+# --- paging ---
+
+
+@pytest.mark.parametrize(
+    ("limit", "offset", "expected"),
+    [
+        (None, 0, slice(None)),
+        (2, 0, slice(0, 2)),
+        (2, 1, slice(1, 3)),
+        (3, 2, slice(2, 4)),
+        (None, 3, slice(3, 4)),
+        (0, 0, slice(0, 0)),
+        (2, 10, slice(0, 0)),
+    ],
+    ids=["all", "first", "middle", "last-partial", "offset-only", "count-only", "past-the-end"],
+)
+def test_search_page_returns_a_slice_and_the_total(
+    two_video_project: MagicMock, limit: int | None, offset: int, expected: slice
+) -> None:
+    """A page holds the requested part of the full, ordered hit list, and its total."""
+    all_hits = search_behaviors(two_video_project, _LABEL_QUERY)
+    assert len(all_hits) == 4
+
+    page = search_behaviors_page(two_video_project, _LABEL_QUERY, limit=limit, offset=offset)
+
+    assert list(page.hits) == all_hits[expected]
+    assert page.returned_hits == len(all_hits[expected])
+    assert page.total_hits == 4
+    assert page.offset == offset
+
+
+def test_search_page_counts_only_the_filtered_hits(two_video_project: MagicMock) -> None:
+    """The total of a filtered page is the number of hits that pass the filters."""
+    page = search_behaviors_page(
+        two_video_project, _LABEL_QUERY, videos=["b.mp4"], identities=[0, 1], limit=1
+    )
+
+    assert _hit_keys(page.hits) == [("b.mp4", "0", "foo", 0, 5)]
+    assert page.total_hits == 2
+
+
+@pytest.mark.parametrize(
+    ("limits", "message"),
+    [({"limit": -1}, "limit must not be negative"), ({"offset": -1}, "offset must not be")],
+    ids=["limit", "offset"],
+)
+def test_search_page_rejects_negative_limits(
+    two_video_project: MagicMock, limits: dict[str, int], message: str
+) -> None:
+    """A negative limit or offset would otherwise slice from the end of the list."""
+    with pytest.raises(ValueError, match=message):
+        search_behaviors_page(two_video_project, _LABEL_QUERY, **limits)
+
+
+def test_search_page_serializes_to_json(two_video_project: MagicMock) -> None:
+    """A page holds plain Python values, so an API can return it as JSON."""
+    page = search_behaviors_page(two_video_project, _PREDICTION_QUERY, limit=1)
+
+    document = json.loads(json.dumps(asdict(page)))
+
+    assert document["total_hits"] == 4
+    assert document["hits"][0]["file"] == "a.mp4"
+    assert document["hits"][0]["mean_probability"] == pytest.approx(0.85)
+
+
+# --- probability statistics ---
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        # frames 0-1, then frame 5, which is the last one
+        (PredictionSearchKind.POSITIVE_PREDICTION, [(0.8, 0.7, 0.9), (0.6, 0.6, 0.6)]),
+        # frames 2-3: saved as the probability of "not behavior", reported as the behavior's
+        (PredictionSearchKind.NEGATIVE_PREDICTION, [(0.15, 0.1, 0.2)]),
+    ],
+    ids=["positive", "negative"],
+)
+def test_prediction_hits_report_behavior_probability(
+    kind: PredictionSearchKind, expected: list[tuple[float, float, float]]
+) -> None:
+    """Each hit has the mean, minimum and maximum probability of the behavior in its frames."""
+    project = _make_project(
+        videos=["video1"],
+        predictions={("video1", "foo"): {0: np.array([1, 1, 0, 0, -1, 1])}},
+        probabilities={("video1", "foo"): {0: np.array([0.9, 0.7, 0.8, 0.9, 0.0, 0.6])}},
+    )
+
+    hits = search_behaviors(
+        project, PredictionBehaviorSearchQuery(search_kind=kind, behavior_label="foo")
+    )
+
+    stats = [(h.mean_probability, h.min_probability, h.max_probability) for h in hits]
+    assert stats == [pytest.approx(values) for values in expected]
+
+
+def test_probability_statistics_cover_the_hits_left_by_the_length_limits() -> None:
+    """Dropping short bouts doesn't shift the statistics of the ones that are kept."""
+    project = _make_project(
+        videos=["video1"],
+        predictions={("video1", "foo"): {0: np.array([1, 0, 1, 1, 0, 1, 0, 1, 1])}},
+        probabilities={
+            ("video1", "foo"): {0: np.array([0.99, 0.9, 0.6, 0.8, 0.9, 0.99, 0.9, 0.7, 0.9])}
+        },
+    )
+
+    hits = search_behaviors(
+        project,
+        PredictionBehaviorSearchQuery(
+            search_kind=PredictionSearchKind.POSITIVE_PREDICTION,
+            behavior_label="foo",
+            min_contiguous_frames=2,
+        ),
+    )
+
+    assert [(h.start_frame, h.mean_probability) for h in hits] == [
+        (2, pytest.approx(0.7)),
+        (7, pytest.approx(0.8)),
+    ]
+
+
+def test_only_prediction_hits_have_probabilities(two_video_project: MagicMock) -> None:
+    """Labels and annotations have no probability."""
+    for query in (_LABEL_QUERY, _ANNOTATION_QUERY):
+        hits = search_behaviors(two_video_project, query)
+        assert {h.mean_probability for h in hits} == {None}
+        assert {h.min_probability for h in hits} == {None}
+        assert {h.max_probability for h in hits} == {None}
+
+
+def test_mean_probability_is_never_outside_the_range() -> None:
+    """Rounding doesn't put the mean of equal probabilities above or below all of them."""
+    project = _make_project(
+        videos=["video1"],
+        predictions={("video1", "foo"): {i: np.ones(i + 1, dtype=np.int8) for i in range(50)}},
+        probabilities={("video1", "foo"): {i: np.full(i + 1, 0.95) for i in range(50)}},
+    )
+
+    hits = search_behaviors(project, _PREDICTION_QUERY)
+
+    assert len(hits) == 50
+    assert all(h.min_probability <= h.mean_probability <= h.max_probability for h in hits)
+
+
+# --- multi-class projects ---
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            LabelBehaviorSearchQuery(behavior_label="Walk", positive=True),
+            [("Walk", 0, 9)],
+        ),
+        (
+            LabelBehaviorSearchQuery(behavior_label="Walk", negative=True),
+            [("None", 20, 29)],
+        ),
+        (
+            LabelBehaviorSearchQuery(behavior_label="Walk", positive=True, negative=True),
+            [("Walk", 0, 9), ("None", 20, 29)],
+        ),
+        (
+            LabelBehaviorSearchQuery(positive=True),
+            [("Walk", 0, 9), ("Run", 10, 19)],
+        ),
+        (
+            LabelBehaviorSearchQuery(negative=True),
+            [("None", 20, 29)],
+        ),
+        (
+            LabelBehaviorSearchQuery(positive=True, negative=True),
+            [("Walk", 0, 9), ("Run", 10, 19), ("None", 20, 29)],
+        ),
+        (
+            LabelBehaviorSearchQuery(behavior_label="None", positive=True),
+            [("None", 20, 29)],
+        ),
+        (
+            LabelBehaviorSearchQuery(behavior_label="None", negative=True),
+            [],
+        ),
+        (
+            LabelBehaviorSearchQuery(behavior_label="Wlak", positive=True, negative=True),
+            [],
+        ),
+    ],
+    ids=[
+        "positive",
+        "negative",
+        "both",
+        "all-positive",
+        "all-negative",
+        "all-both",
+        "none-positive",
+        "none-negative",
+        "unknown-behavior",
+    ],
+)
+def test_multiclass_label_search(
+    query: LabelBehaviorSearchQuery, expected: list[tuple[str, int, int]]
+) -> None:
+    """Negative labels are the "None" labels, not what binary mode left on a behavior."""
+    project = _make_project(
+        videos=["video1"],
+        annotations={
+            "video1": {
+                "labels": {
+                    "0": {
+                        "Walk": [_label_block(0, 9), _label_block(40, 49, present=False)],
+                        "Run": [_label_block(10, 19)],
+                        "None": [_label_block(20, 29)],
+                    }
+                }
+            }
+        },
+        project_settings={"behavior": {"Run": {}, "Walk": {}}},
+        classifier_mode=ClassifierMode.MULTICLASS,
+    )
+
+    assert _hit_keys(search_behaviors(project, query)) == [
+        ("video1", "0", behavior, start, end) for behavior, start, end in expected
+    ]
+
+
+def test_binary_label_search_treats_none_like_any_other_behavior() -> None:
+    """The "None" labels only stand for negative labels in multi-class mode."""
+    project = _make_project(
+        videos=["video1"],
+        annotations={"video1": {"labels": {"0": {"None": [_label_block(0, 9)]}}}},
+    )
+
+    assert len(search_behaviors(project, LabelBehaviorSearchQuery(positive=True))) == 1
+    assert search_behaviors(project, LabelBehaviorSearchQuery(negative=True)) == []
+
+
+# class indices for frames 0-6: Walk, Walk, None, Run, Run, no prediction, Walk
+_MULTICLASS_PREDICTIONS = np.array([1, 1, 0, 2, 2, -1, 1], dtype=np.int8)
+_MULTICLASS_PROBABILITIES = np.array(
+    [
+        [0.05, 0.90, 0.05],
+        [0.10, 0.80, 0.10],
+        [0.75, 0.15, 0.10],
+        [0.05, 0.25, 0.70],
+        [0.02, 0.03, 0.95],
+        [0.00, 0.00, 0.00],
+        [0.30, 0.40, 0.30],
+    ],
+    dtype=np.float32,
+)
+
+
+def _multiclass_prediction_project(**kwargs: Any) -> MagicMock:
+    """Return a multi-class project with predictions for one video and identity."""
+    return _make_project(
+        videos=["video1"],
+        project_settings={"behavior": {"Run": {}, "Walk": {}}},
+        classifier_mode=ClassifierMode.MULTICLASS,
+        multiclass_predictions={
+            "video1": (
+                {0: _MULTICLASS_PREDICTIONS},
+                {0: _MULTICLASS_PROBABILITIES},
+                {},
+                ["None", "Walk", "Run"],
+            )
+        },
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk"),
+            [("Walk", 0, 1, (0.85, 0.8, 0.9)), ("Walk", 6, 6, (0.4, 0.4, 0.4))],
+        ),
+        (
+            PredictionBehaviorSearchQuery(PredictionSearchKind.NEGATIVE_PREDICTION, "Walk"),
+            [("Walk", 2, 4, (0.43 / 3, 0.03, 0.25))],
+        ),
+        (
+            PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION),
+            [
+                ("Walk", 0, 1, (0.85, 0.8, 0.9)),
+                ("Run", 3, 4, (0.825, 0.7, 0.95)),
+                ("Walk", 6, 6, (0.4, 0.4, 0.4)),
+            ],
+        ),
+        (
+            PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "None"),
+            [("None", 2, 2, (0.75, 0.75, 0.75))],
+        ),
+        (
+            # the probability is the class's own, whichever class was predicted
+            PredictionBehaviorSearchQuery(
+                PredictionSearchKind.PROBABILITY_RANGE,
+                "Walk",
+                prob_greater_value=0.2,
+                prob_less_value=0.5,
+            ),
+            [("Walk", 3, 3, (0.25, 0.25, 0.25)), ("Walk", 6, 6, (0.4, 0.4, 0.4))],
+        ),
+        (
+            # frame 5 has a probability of 0, but no prediction
+            PredictionBehaviorSearchQuery(
+                PredictionSearchKind.PROBABILITY_RANGE, "Walk", prob_less_value=0.1
+            ),
+            [("Walk", 4, 4, (0.03, 0.03, 0.03))],
+        ),
+        (
+            PredictionBehaviorSearchQuery(
+                PredictionSearchKind.POSITIVE_PREDICTION, "Walk", min_contiguous_frames=2
+            ),
+            [("Walk", 0, 1, (0.85, 0.8, 0.9))],
+        ),
+        (
+            PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Rear"),
+            [],
+        ),
+    ],
+    ids=[
+        "positive",
+        "negative",
+        "all-behaviors",
+        "none-class",
+        "probability-range",
+        "no-prediction-frame",
+        "min-frames",
+        "not-a-class",
+    ],
+)
+def test_multiclass_prediction_search(
+    query: PredictionBehaviorSearchQuery,
+    expected: list[tuple[str, int, int, tuple[float, float, float]]],
+) -> None:
+    """Each behavior is searched against all the other classes, with its own probability."""
+    hits = search_behaviors(_multiclass_prediction_project(), query)
+
+    assert _hit_keys(hits) == [("video1", "0", b, start, end) for b, start, end, _ in expected]
+    assert [(h.mean_probability, h.min_probability, h.max_probability) for h in hits] == [
+        pytest.approx(stats) for *_, stats in expected
+    ]
+
+
+def test_multiclass_prediction_search_applies_the_identity_filter() -> None:
+    """The identity filter works on multi-class predictions too."""
+    project = _multiclass_prediction_project()
+    query = PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk")
+
+    assert len(search_behaviors(project, query, identities=[0])) == 2
+    assert search_behaviors(project, query, identities=[1]) == []
+
+
+def test_multiclass_prediction_search_ignores_binary_predictions() -> None:
+    """Predictions a binary classifier left in the project aren't searched."""
+    project = _multiclass_prediction_project(
+        predictions={("video1", "Walk"): {0: np.ones(7, dtype=np.int8)}},
+        probabilities={("video1", "Walk"): {0: np.ones(7)}},
+    )
+
+    hits = search_behaviors(
+        project, PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk")
+    )
+
+    assert [(h.start_frame, h.end_frame) for h in hits] == [(0, 1), (6, 6)]
+
+
+@pytest.mark.parametrize("value", [0.7, 0.9, 0.4])
+def test_multiclass_probability_range_includes_its_limits(value: float) -> None:
+    """A probability saved as exactly the limit is in the range, though it is a float32."""
+    project = _make_project(
+        videos=["video1"],
+        project_settings={"behavior": {"Walk": {}}},
+        classifier_mode=ClassifierMode.MULTICLASS,
+        multiclass_predictions={
+            "video1": (
+                {0: np.array([1], dtype=np.int8)},
+                {0: np.array([[1 - value, value]], dtype=np.float32)},
+                {},
+                ["None", "Walk"],
+            )
+        },
+    )
+
+    for limits in ({"prob_greater_value": value}, {"prob_less_value": value}):
+        query = PredictionBehaviorSearchQuery(
+            PredictionSearchKind.PROBABILITY_RANGE, "Walk", **limits
+        )
+        assert len(search_behaviors(project, query)) == 1
+
+
+@pytest.mark.parametrize(
+    "behaviors", [["Rear", "Run", "Walk"], ["Walk"]], ids=["behavior-added", "behavior-removed"]
+)
+def test_multiclass_predictions_for_other_behaviors_are_skipped(
+    behaviors: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Predictions the timeline won't show, because the behaviors changed, give no hits."""
+    project = _multiclass_prediction_project()
+    project.settings_manager.behavior_names = behaviors
+
+    hits = search_behaviors(
+        project, PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk")
+    )
+
+    assert hits == []
+    assert "video1: its multi-class predictions were made for other behaviors" in caplog.text
+
+
+def _multiclass_file_project(
+    tmp_path: Path, class_names: dict[str, list[str] | None]
+) -> MagicMock:
+    """Return a multi-class project that reads its predictions from real prediction files.
+
+    Args:
+        tmp_path: Directory for the prediction files.
+        class_names: Class names to save for each video's predictions, or None to save
+            them as binary predictions.
+    """
+    for video, names in class_names.items():
+        save(
+            BehaviorPrediction(
+                behavior=MULTICLASS_PREDICTION_KEY,
+                predicted_class=_MULTICLASS_PREDICTIONS[np.newaxis],
+                probabilities=(
+                    _MULTICLASS_PROBABILITIES[np.newaxis]
+                    if names is not None
+                    else _MULTICLASS_PROBABILITIES[np.newaxis, :, 1]
+                ),
+                classifier=ClassifierMetadata("c.h5", "hash", "1.0", "2026-12-29"),
+                pose_file="pose.h5",
+                pose_hash="hash",
+                class_names=names,
+            ),
+            (tmp_path / video).with_suffix(".h5"),
+        )
+    project = _make_project(
+        videos=list(class_names),
+        project_settings={
+            "behavior": {"Run": {}, "Walk": {}},
+            "video_files": {video: {"identities": 1} for video in class_names},
+        },
+        classifier_mode=ClassifierMode.MULTICLASS,
+    )
+    project.project_paths.prediction_dir = tmp_path
+    project.prediction_manager = PredictionManager(project)
+    return project
+
+
+def test_multiclass_prediction_search_reads_saved_predictions(tmp_path: Path) -> None:
+    """The search uses the class order saved in each file, and skips one it can't use."""
+    project = _multiclass_file_project(
+        tmp_path,
+        {
+            "a.mp4": ["None", "Walk", "Run"],
+            "b.mp4": ["None", "Run", "Walk"],
+            "binary.mp4": None,
+        },
+    )
+
+    hits = search_behaviors(
+        project, PredictionBehaviorSearchQuery(PredictionSearchKind.POSITIVE_PREDICTION, "Walk")
+    )
+
+    assert _hit_keys(hits) == [
+        ("a.mp4", "0", "Walk", 0, 1),
+        ("a.mp4", "0", "Walk", 6, 6),
+        ("b.mp4", "0", "Walk", 3, 4),
+    ]

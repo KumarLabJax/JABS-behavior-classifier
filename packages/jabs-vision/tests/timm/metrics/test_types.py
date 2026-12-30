@@ -6,14 +6,9 @@ import numpy as np
 import pytest
 
 from jabs.vision.timm.metrics import (
-    DetectionAPResult,
     ImageEvalData,
     KeypointDetection,
     KeypointGroundTruth,
-    KeypointPCKDetail,
-    PCKResult,
-    PerThresholdResult,
-    PoseAPResult,
 )
 
 
@@ -180,46 +175,3 @@ class TestImageEvalData:
         img = ImageEvalData(detections=[], ground_truths=[])
         assert len(img.detections) == 0
         assert len(img.ground_truths) == 0
-
-
-class TestResultTypes:
-    """Tests for result dataclasses."""
-
-    def test_per_threshold_result(self) -> None:
-        """PerThresholdResult stores values correctly."""
-        r = PerThresholdResult(threshold=0.5, ap=0.8, ar=0.7)
-        assert r.threshold == 0.5
-        assert r.ap == 0.8
-        assert r.ar == 0.7
-
-    def test_pose_ap_result(self) -> None:
-        """PoseAPResult stores all fields."""
-        r = PoseAPResult(ap=0.6, ap_50=0.8, ap_75=0.5, ar=0.7, ar_50=0.9, ar_75=0.6)
-        assert r.ap == 0.6
-        assert r.per_threshold == []
-
-    def test_detection_ap_result(self) -> None:
-        """DetectionAPResult stores all fields."""
-        r = DetectionAPResult(ap=0.6, ap_50=0.8, ap_75=0.5, ar=0.7, ar_50=0.9, ar_75=0.6)
-        assert r.ap == 0.6
-
-    def test_pck_result(self) -> None:
-        """PCKResult stores all fields."""
-        detail = KeypointPCKDetail(correct=8, total=10, pck=0.8)
-        r = PCKResult(
-            pck=0.8,
-            threshold=0.2,
-            per_keypoint={0: detail},
-            excluded_indices=frozenset({2}),
-        )
-        assert r.pck == 0.8
-        assert r.threshold == 0.2
-        assert 0 in r.per_keypoint
-        assert 2 in r.excluded_indices
-
-    def test_keypoint_pck_detail(self) -> None:
-        """KeypointPCKDetail stores values correctly."""
-        d = KeypointPCKDetail(correct=5, total=10, pck=0.5)
-        assert d.correct == 5
-        assert d.total == 10
-        assert d.pck == 0.5

@@ -156,7 +156,7 @@ def test_create(tmp_path: Path) -> None:
 def test_project_can_be_sent_to_a_worker_process(tmp_path: Path) -> None:
     """update-pose and update-labels pickle projects; the copy can read and save settings."""
     project = _bare_project(tmp_path)
-    project.settings_manager.on_outside_change = lambda _changed: None
+    project.settings_manager.on_outside_change = lambda: None
     project.settings_manager.save_behavior("Walk", {"window_size": 9})
 
     copied = pickle.loads(pickle.dumps(project))

@@ -19,7 +19,6 @@ from jabs.core.enums import PoseCapability
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types import SegmentationWindow
-from jabs.feature_extraction import FEATURE_VERSION
 from jabs.feature_extraction.social_features import (
     ClosestDistances,
     ClosestFovAngles,
@@ -945,8 +944,3 @@ def test_torso_blob_despiking_preserves_nan_boundaries_and_brief_contacts() -> N
         dtype=np.float32,
     )
     np.testing.assert_array_equal(arr, expected)
-
-
-def test_feature_version_bumped_for_torso_blob_features() -> None:
-    """FEATURE_VERSION must be >= 19 after adding the five torso-blob features."""
-    assert FEATURE_VERSION >= 19

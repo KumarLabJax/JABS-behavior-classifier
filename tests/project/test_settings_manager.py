@@ -710,30 +710,65 @@ def test_changing_a_behavior_does_not_bring_it_back(mock_project, already_merged
     assert gui.behavior_names == ["Run"]
 
 
-def test_a_save_reports_what_another_program_changed(mock_project) -> None:
-    """The session is told which settings changed under it, and only when some did."""
+def test_a_session_uses_outside_changes_only_when_it_accepts_them(mock_project) -> None:
+    """With a listener, the settings don't change in the middle of what the session is doing."""
     _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": 5}}})
     gui = SettingsManager(mock_project.project_paths)
     cli = SettingsManager(mock_project.project_paths)
-    reported: list[frozenset[str]] = []
-    gui.on_outside_change = reported.append
+    reported = MagicMock()
+    gui.on_outside_change = reported
 
     gui.save_behavior("Walking", {"window_size": 9})
     gui.save_project_file({"settings": {"cache_format": CacheFormat.HDF5}})
-    assert reported == []
-
     # which behavior another session has selected doesn't matter to this one
     cli.save_project_file({"selected_behavior": "Walking"})
     gui.save_behavior("Walking", {"window_size": 10})
-    assert reported == []
+    reported.assert_not_called()
+    assert gui.accept_outside_changes() == frozenset()
 
     cli.rename_behavior("Walking", "Run")
-    cli.set_video_excluded("a.mp4", True)
     gui.save_project_file({"selected_behavior": "Walking"})
-    assert reported == [frozenset({"behavior", "video_files"})]
+    reported.assert_called_once_with()
+    cli.set_video_excluded("a.mp4", True)
+    # still this session's own settings, and changes to them are still merged
+    assert gui.behavior_names == ["Walking"]
+    gui.save_behavior("Added", {"window_size": 7})
+    gui.save_behavior("Walking", {"window_size": 11})
+    assert gui.get_behavior("Walking")["window_size"] == 11
+    assert not gui.is_video_excluded("a.mp4")
 
+    saved = _read_project_file(mock_project)
+    assert saved["behavior"] == {"Run": {"window_size": 9}, "Added": {"window_size": 7}}
+    assert saved["video_files"] == {"a.mp4": {"metadata": {"exclude_from_training": True}}}
+
+    assert gui.accept_outside_changes() == {"behavior", "video_files"}
+    assert gui.project_settings == saved
+    assert gui.accept_outside_changes() == frozenset()
+    reported.reset_mock()
     gui.save_project_file()
-    assert len(reported) == 1
+    reported.assert_not_called()
+    assert _read_project_file(mock_project) == saved
+
+
+def test_a_refused_save_offers_the_other_programs_changes(mock_project) -> None:
+    """With a listener, accepting them after a clash lets the same values be saved again."""
+    start = {"cv_grouping": "Individual Animal", "cv_grouping_regex": "cage_(1)"}
+    _write_project_file(mock_project, {"settings": start})
+    gui = SettingsManager(mock_project.project_paths)
+    gui.on_outside_change = MagicMock()
+    SettingsManager(mock_project.project_paths).save_project_file(
+        {"settings": {"cv_grouping": "Individual Animal"}}
+    )
+    wanted = {**start, "cv_grouping": "Filename Pattern"}
+
+    with pytest.raises(ProjectSettingsError):
+        gui.save_project_file({"settings": wanted})
+
+    gui.on_outside_change.assert_called_once_with()
+    assert gui.project_settings["settings"] == start
+    assert gui.accept_outside_changes() == {"settings"}
+    gui.save_project_file({"settings": wanted})
+    assert _read_project_file(mock_project)["settings"] == wanted
 
 
 # --- read-only ---------------------------------------------------------------

@@ -57,6 +57,28 @@ def open_pose_file(
     )
 
 
+def pose_data_hash(path: Path, cache_dir: Path | None = None) -> str:
+    """Return a pose file's :attr:`Pose.data_hash`.
+
+    It is the same for pose files that differ only in when they were created, because it
+    covers the pose and not the file. With a pose already open, use its ``data_hash``.
+
+    Args:
+        path: path of pose file, unified or legacy
+        cache_dir: optional project cache directory, where the conversion of a legacy
+            file is looked up and kept; without one, it is converted temporarily
+
+    Returns:
+        ``"points-blake2b:"`` and 64 hex digits
+
+    Raises:
+        PoseOpenError: if the name is not a pose file name, or the file cannot
+            be read, converted or opened
+    """
+    with open_pose_file(path, cache_dir, temporary_conversion=True) as pose:
+        return pose.data_hash
+
+
 def get_pose_path(video_path: Path, pose_dir: Path | None = None) -> Path:
     """take a path to a video file and return the path to its pose file
 

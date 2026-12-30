@@ -652,8 +652,9 @@ class MainControlWidget(QtWidgets.QWidget):
         remaining = len(self._behaviors) - (1 if idx != -1 else 0)
         if remaining > 0:
             if idx != -1:
-                self.behavior_selection.removeItem(idx)
+                # first, because removing the item can emit behavior_changed
                 self._behaviors.remove(behavior)
+                self.behavior_selection.removeItem(idx)
             return
 
         # No behaviors are left, so open the first-behavior prompt. Keep the selection

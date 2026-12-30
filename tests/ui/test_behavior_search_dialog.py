@@ -17,6 +17,7 @@ from jabs.behavior_search import (
 
 if TYPE_CHECKING:
     from jabs.project import Project
+from jabs.core.enums import ClassifierMode
 
 try:
     from PySide6 import QtWidgets
@@ -56,7 +57,9 @@ def _make_stub_project(annotations_by_video: dict[str, dict[str, object] | None]
         load_annotations=lambda video: annotations_by_video.get(video),
     )
     settings: dict[str, object] = {"behavior": {"Grooming": {}}}
-    settings_manager = SimpleNamespace(project_settings=settings)
+    settings_manager = SimpleNamespace(
+        project_settings=settings, classifier_mode=ClassifierMode.BINARY
+    )
     return cast(
         "Project",
         SimpleNamespace(

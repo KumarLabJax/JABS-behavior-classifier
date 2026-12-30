@@ -16,6 +16,7 @@ from shapely.geometry import Point
 import jabs.feature_extraction
 from jabs.behavior_search import (
     CustomBoutListSearchQuery,
+    LabelBehaviorSearchQuery,
     SearchHit,
     TimelineAnnotationSearchQuery,
 )
@@ -228,6 +229,9 @@ class CentralWidget(QtWidgets.QWidget):
 
         #  classifier
         self._classifier = Classifier(n_jobs=-1)
+        # whether the selected type is one the user chose to train next, rather than the type
+        # of the loaded classifier
+        self._classifier_type_chosen = False
         self._training_thread: TrainingThread | None = None
         self._classify_thread: ClassifyThread | None = None
         # videos targeted by the in-flight classification run (None == all videos),
@@ -855,13 +859,28 @@ class CentralWidget(QtWidgets.QWidget):
 
     def remove_behavior(self, behavior: str) -> None:
         """remove a behavior from the list of behaviors"""
-        names = self._project.settings_manager.behavior_names
-        if set(names) <= set(self._controls.behaviors):
-            self._controls.remove_behavior(behavior)
-        else:
-            # The save that removed it picked up behaviors another program added. Without
-            # them, the controls could ask for a first behavior the project doesn't need.
-            self.reload_project_settings()
+        self._controls.remove_behavior(behavior)
+        if self._timeline_behaviors_changed():
+            self.update_classifier_mode_display()
+
+    def reload_labels(self) -> None:
+        """Read the open video's labels again, after its label file was changed.
+
+        Saving the labels in memory would undo that change.
+        """
+        if self._loaded_video is not None:
+            self.sync_external_video_labels(self._loaded_video.name)
+
+    def _timeline_behaviors_changed(self) -> bool:
+        """Return whether a behavior was added or archived since the timeline was laid out.
+
+        Only a multi-class timeline has rows for each behavior.
+        """
+        return (
+            self._loaded_video is not None
+            and self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+            and self._jabs_timeline.behavior_names != self._controls.behaviors
+        )
 
     @property
     def controls(self) -> MainControlWidget:
@@ -958,6 +977,9 @@ class CentralWidget(QtWidgets.QWidget):
                 self._loaded_video.name,
                 self.behavior,
             )
+
+        if self._timeline_behaviors_changed():
+            self._rebuild_timeline()
 
         # display labels and predictions for new behavior
         self._set_label_track()
@@ -1537,6 +1559,7 @@ class CentralWidget(QtWidgets.QWidget):
         Args:
             elapsed_ms (int): time taken to train in milliseconds
         """
+        self._classifier_type_chosen = False
         self._cleanup_training_thread()
         self._cleanup_progress_dialog()
         self.status_message.emit(
@@ -2248,13 +2271,24 @@ class CentralWidget(QtWidgets.QWidget):
         self._update_label_button_color()
 
     def _rebuild_timeline(self) -> None:
-        """Lay out the timeline for the current mode and behaviors, keeping the active animal."""
+        """Lay out the timeline for the current mode and behaviors.
+
+        That replaces its tracks, so set again what they show about the open video apart
+        from its labels and predictions, which the caller sets.
+        """
         self._jabs_timeline.set_classifier_mode(
             self._project.settings_manager.classifier_mode,
             self._controls.behaviors,
         )
-        # rebuilding it makes the first animal active
-        self._jabs_timeline.active_identity_index = self._controls.current_identity_index
+        if self._controls.current_identity_index != -1:
+            # it is -1 when the video has no animals
+            self._jabs_timeline.active_identity_index = self._controls.current_identity_index
+        self._jabs_timeline.set_current_frame(self._player_widget.current_frame)
+        self._update_timeline_search_results()
+
+    def refresh_search_after_mode_change(self) -> None:
+        """Run the current search again if the classifier mode changed what it matches."""
+        self._search_bar_widget.refresh_after_mode_change()
 
     def _included_counts(self, counts: dict | None) -> dict:
         """Return a counts dict restricted to the videos training uses.
@@ -2446,6 +2480,7 @@ class CentralWidget(QtWidgets.QWidget):
             # changing classifier type, disable until retrained
             self._set_classify_enabled(False)
             self._classifier.set_classifier(self._controls.classifier_type)
+            self._classifier_type_chosen = True
 
     def _on_pixmap_clicked(self, event: dict[str, int]) -> None:
         """handle event where user clicked on the video
@@ -2520,11 +2555,8 @@ class CentralWidget(QtWidgets.QWidget):
         )
         if not saved:
             # show the value the project still has, without saving that one too
-            self._controls.blockSignals(True)
-            try:
+            with QtCore.QSignalBlocker(self._controls):
                 self._update_controls_from_project_settings()
-            finally:
-                self._controls.blockSignals(False)
 
     def _on_use_balance_labels_changed(self) -> None:
         if self.behavior == "":
@@ -2548,12 +2580,12 @@ class CentralWidget(QtWidgets.QWidget):
         """Show the project's settings again, after another program changed them.
 
         The selected behavior stays selected unless the project no longer has it, and so
-        does the classifier type chosen for it. If the behaviors or the mode changed, the
+        does a classifier type the user chose to train it with next. If the behaviors or the mode changed, the
         open video's labels are read again too, because a program that renames a behavior
         renames its labels: saving the ones in memory would bring the old name back.
         """
         behavior = self.behavior
-        classifier_type = self._controls.classifier_type
+        chosen_type = self._controls.classifier_type if self._classifier_type_chosen else None
         shown = (self._controls.behaviors, self._controls.classifier_mode)
 
         settings = dict(self._project.settings)
@@ -2570,11 +2602,11 @@ class CentralWidget(QtWidgets.QWidget):
             self._rebuild_timeline()
         self._controls.set_classifier_mode(mode)
         if reload_labels:
-            self.sync_external_video_labels(self._loaded_video.name)
+            self.reload_labels()
 
-        if self.behavior == behavior:
+        if chosen_type is not None and self.behavior == behavior and shown[1] == mode:
             # behavior_changed selected the type of the saved classifier
-            self._controls.set_classifier_selection(classifier_type)
+            self._controls.set_classifier_selection(chosen_type)
 
     def _update_controls_from_project_settings(self) -> None:
         if self._project is None or self.behavior is None:
@@ -2583,8 +2615,11 @@ class CentralWidget(QtWidgets.QWidget):
         behavior_metadata = self._project.settings_manager.get_behavior(self.behavior)
         self._window_size = behavior_metadata["window_size"]
         self._controls.set_window_size(behavior_metadata["window_size"])
-        self._controls.use_balance_labels = behavior_metadata["balance_labels"]
-        self._controls.use_symmetric = behavior_metadata["symmetric_behavior"]
+        # The controls save a check box that changes, which would undo a change another
+        # program made since these settings were read.
+        with QtCore.QSignalBlocker(self._controls):
+            self._controls.use_balance_labels = behavior_metadata["balance_labels"]
+            self._controls.use_symmetric = behavior_metadata["symmetric_behavior"]
 
     def _load_cached_classifier(self) -> None:
         self._ensure_classifier_for_mode()
@@ -2611,6 +2646,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._warn_unloadable_classifier()
 
         if classifier_loaded:
+            self._classifier_type_chosen = False
             self._update_classifier_controls()
         else:
             # don't keep the previous behavior's model, which matching settings would
@@ -2795,8 +2831,15 @@ class CentralWidget(QtWidgets.QWidget):
                 self._controls.set_identity_index(selected_id)
 
             # update the behavior in the controls to match the search hit
-            if search_hit.behavior is not None:
-                self._controls.set_behavior(search_hit.behavior)
+            behavior = search_hit.behavior
+            if behavior == MULTICLASS_NONE_BEHAVIOR:
+                # a negative label in a multi-class project: "None" can't be selected, so
+                # select the behavior that was searched for
+                query = self._search_bar_widget.behavior_search_query
+                if isinstance(query, LabelBehaviorSearchQuery) and query.behavior_label:
+                    behavior = query.behavior_label
+            if behavior is not None:
+                self._controls.set_behavior(behavior)
 
             self.search_hit_loaded.emit(search_hit)
 

@@ -315,6 +315,8 @@ def test_postprocessing_dialog_saves_stages_and_flag_separately() -> None:
     dialog = PostprocessingSettingsDialog(settings_manager, behavior="Walk")
 
     dialog._evaluation_group.set_values({EVALUATE_POSTPROCESSING_IN_CV_KEY: True})
+    stage = dialog._stage_groups[0].get_values()
+    dialog._stage_groups[0].set_values({stage["stage_name"]: {**stage, "enabled": True}})
     dialog._on_save()
 
     assert len(settings_manager.saved) == 1
@@ -479,7 +481,8 @@ def test_project_dialog_shows_settings_that_clash_with_another_programs(
 
     warning.assert_called_once()
     assert "cv_grouping_regex" in warning.call_args.kwargs["message"]
-    changed.assert_not_called()
+    # the other program's changes are used now, which the main window has to show
+    changed.assert_called_once_with()
     assert cv_group.get_values() == {
         CV_GROUPING_KEY: CrossValidationGroupingStrategy.FILENAME_PATTERN,
         CV_GROUPING_REGEX_KEY: "",
@@ -492,12 +495,39 @@ def test_project_dialog_shows_settings_that_clash_with_another_programs(
     dialog._on_save()
 
     warning.assert_called_once()
-    changed.assert_called_once_with()
+    assert changed.call_count == 2
     assert json.loads(paths.project_file.read_text())["settings"] == {
         **theirs,
         "cv_grouping": "Filename Pattern",
         "cv_grouping_regex": "pen_(2)",
     }
+
+
+@pytest.mark.parametrize("edit", ["flag", "stage", "nothing"])
+def test_postprocessing_dialog_saves_only_what_the_user_changed(tmp_path, edit: str) -> None:
+    """Stages another program configured while the dialog was open are kept."""
+    paths = SimpleNamespace(project_file=tmp_path / "project.json")
+    SettingsManager(paths).save_behavior("Walk", {"window_size": 5})
+    dialog = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+    theirs = [{"stage_name": "GapInterpolationStage", "enabled": True, "parameters": {}}]
+    SettingsManager(paths).save_behavior("Walk", {POSTPROCESSING_KEY: theirs})
+    if edit == "flag":
+        dialog._evaluation_group.set_values({EVALUATE_POSTPROCESSING_IN_CV_KEY: True})
+    elif edit == "stage":
+        name = dialog._stage_groups[-1].get_values()["stage_name"]
+        dialog._stage_groups[-1].set_values(
+            {name: {**dialog._stage_groups[-1].get_values(), "enabled": True}}
+        )
+
+    dialog._on_save()
+
+    stored = json.loads(paths.project_file.read_text())["behavior"]["Walk"]
+    assert stored.get(EVALUATE_POSTPROCESSING_IN_CV_KEY, False) is (edit == "flag")
+    if edit == "stage":
+        # the stages are one ordered list, so the user's version replaces the other
+        assert [stage["enabled"] for stage in stored[POSTPROCESSING_KEY]][-1] is True
+    else:
+        assert stored[POSTPROCESSING_KEY] == theirs
 
 
 def test_dialogs_report_a_project_that_cannot_be_written(tmp_path, monkeypatch) -> None:
@@ -507,6 +537,7 @@ def test_dialogs_report_a_project_that_cannot_be_written(tmp_path, monkeypatch) 
     dialog, paths = _project_dialog(folder, {"cv_grouping": "Video"})
     SettingsManager(paths).save_behavior("Walk", {})
     postprocessing = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+    postprocessing._evaluation_group.set_values({EVALUATE_POSTPROCESSING_IN_CV_KEY: True})
     folder.rename(tmp_path / "moved")
     error = MagicMock()
     monkeypatch.setattr(MessageDialog, "error", error)

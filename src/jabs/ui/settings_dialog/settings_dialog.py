@@ -286,8 +286,10 @@ class BaseSettingsDialog(QDialog):
                 ):
                     return
             except ProjectSettingsError as e:
-                # another program's change doesn't fit with these: show both, so that the
-                # user can correct them
+                # Another program's change doesn't fit with these. Show both, so that the
+                # user can correct them. The main window loads that change when told that
+                # the settings changed.
+                self.settings_changed.emit()
                 self._load_settings()
                 for group in self._settings_groups:
                     group.set_values({**self._stored_settings(), **edited})
@@ -522,22 +524,33 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         # to it based on stage_name
         for group in self._settings_groups:
             group.set_values(all_settings)
+        self._loaded_values = self._behavior_values()
 
-    def _on_save(self) -> None:
-        """Save postprocessing settings"""
-        if not self._validate_all_groups():
-            return
-
+    def _behavior_values(self) -> dict:
+        """Return the settings the dialog shows, as a behavior stores them."""
         # Order matters, since it determines the order stages are applied.
         # To preserve order they are saved as a list of dicts, each dict representing a stage with its
         # config so that order will be maintained even though the project.json file is sorted by key.
         ordered_stages = [group.get_values() for group in self._stage_groups]
+        return {POSTPROCESSING_KEY: ordered_stages, **self._evaluation_group.get_values()}
 
-        behavior_settings: dict = {POSTPROCESSING_KEY: ordered_stages}
-        behavior_settings.update(self._evaluation_group.get_values())
+    def _on_save(self) -> None:
+        """Save the postprocessing settings the user changed.
+
+        Only those are saved, so that this doesn't undo a change another program made to
+        the others while the dialog was open.
+        """
+        if not self._validate_all_groups():
+            return
+
+        behavior_settings = {
+            key: value
+            for key, value in self._behavior_values().items()
+            if value != self._loaded_values[key]
+        }
 
         # save the postprocessing settings for the current behavior
-        if not save_settings(
+        if behavior_settings and not save_settings(
             self,
             lambda: self._settings_manager.save_behavior(
                 self._behavior, behavior_settings, create=False

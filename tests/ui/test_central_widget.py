@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 from shapely.geometry import box
 
+from jabs.behavior_search import LabelBehaviorSearchQuery
 from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CrossValidationGroupingStrategy, ProjectDistanceUnit
@@ -713,6 +714,7 @@ def _behavior_change_stub(mode, prediction_manager) -> SimpleNamespace:
         _multiclass_class_names=None,
         _counts={},
         _update_controls_from_project_settings=MagicMock(),
+        _timeline_behaviors_changed=MagicMock(return_value=False),
         _load_cached_classifier=MagicMock(),
         _update_label_counts=MagicMock(),
         _set_label_track=MagicMock(),
@@ -911,6 +913,56 @@ def test_search_hit_stops_playback_before_seeking(monkeypatch: pytest.MonkeyPatc
     calls = [c[0] for c in stub._player_widget.method_calls]
     assert calls.index("stop") < calls.index("seek_to_frame")
     stub._player_widget.seek_to_frame.assert_called_once_with(5)
+
+
+@pytest.mark.parametrize(
+    ("searched_behavior", "hit_behavior", "selected"),
+    [("Walk", "None", "Walk"), (None, "None", "None"), (None, "Run", "Run")],
+    ids=["none-hit", "none-hit-any-behavior", "behavior-hit"],
+)
+def test_search_hit_selects_the_behavior(
+    searched_behavior: str | None, hit_behavior: str, selected: str
+) -> None:
+    """A "None" hit selects the behavior searched for; the controls ignore "None" itself."""
+    project = MagicMock()
+    project.is_usable.return_value = True
+    stub = _search_stub(project, "a.avi")
+    stub._loaded_video = project.video_manager.video_path.return_value
+    stub._pose_est = SimpleNamespace(num_identities=1)
+    stub._controls = MagicMock()
+    stub._search_bar_widget.current_search_hit.behavior = hit_behavior
+    stub._search_bar_widget.behavior_search_query = LabelBehaviorSearchQuery(
+        searched_behavior, negative=True
+    )
+
+    CentralWidget._on_search_hit_changed(stub)
+
+    stub._controls.set_behavior.assert_called_once_with(selected)
+
+
+def test_mode_display_update_restores_the_search_highlights() -> None:
+    """The timeline rows are rebuilt without highlights, so they are set again afterwards."""
+    calls = MagicMock()
+    stub = SimpleNamespace(
+        _project=MagicMock(),
+        _loaded_video=Path("a.avi"),
+        _controls=MagicMock(),
+        _player_widget=MagicMock(),
+        _jabs_timeline=calls.timeline,
+        _set_label_track=MagicMock(),
+        _update_label_button_color=MagicMock(),
+        _update_timeline_search_results=calls.update_highlights,
+    )
+
+    stub._rebuild_timeline = lambda: CentralWidget._rebuild_timeline(stub)
+
+    CentralWidget.update_classifier_mode_display(stub)
+
+    assert [c[0] for c in calls.method_calls] == [
+        "timeline.set_classifier_mode",
+        "timeline.set_current_frame",
+        "update_highlights",
+    ]
 
 
 def _stale_classifier_stub() -> SimpleNamespace:
