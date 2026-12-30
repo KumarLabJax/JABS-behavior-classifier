@@ -285,3 +285,22 @@ def test_writable_open_warns_of_an_interrupted_migration(
         Project(project_dir, enable_session_tracker=False)
 
     assert "labels.staging" in caplog.text
+
+
+@pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])
+@pytest.mark.parametrize("state", ["format-2", "labels-in-place"])
+def test_any_open_refuses_labels_it_cannot_read_and_writes_nothing(
+    project_dir: Path, read_only: bool, state: str
+) -> None:
+    """Neither kind of open goes on with the format 1 labels, and neither writes anything."""
+    if state == "format-2":
+        _set_label_format(project_dir, 2)
+    else:
+        (project_dir / "jabs" / "labels").mkdir()
+    shutil.rmtree(project_dir / "jabs" / "session")
+    before = _snapshot(project_dir)
+
+    with pytest.raises(UnsupportedLabelFormatError):
+        Project(project_dir, enable_session_tracker=True, read_only=read_only)
+
+    assert _snapshot(project_dir) == before

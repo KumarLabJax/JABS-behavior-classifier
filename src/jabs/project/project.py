@@ -321,14 +321,14 @@ class Project:
             :class:`~jabs.core.exceptions.ProjectReadOnlyError`. A legacy pose file
             opens from the project's conversion cache when it holds a conversion, and
             is otherwise converted into the per-user cache. Code that writes to the
-            project's paths itself is not stopped. The project's labels must be in a
-            format this release reads.
+            project's paths itself is not stopped.
 
     Raises:
         ValueError: If ``validate_project_dir`` is True and the directory has no
             ``jabs`` directory, videos or pose files.
-        jabs.io.project.UnsupportedLabelFormatError: If ``read_only`` is True and the
-            labels are in a format this release cannot read.
+        jabs.io.project.UnsupportedLabelFormatError: If the labels are in a format this
+            release cannot read, including after an interrupted migration that moved
+            them into ``jabs/labels/``. Nothing is written.
 
     Properties:
         dir: Project directory path.
@@ -364,11 +364,8 @@ class Project:
             video_dir=Path(video_dir) if video_dir is not None else None,
             pose_dir=Path(pose_dir) if pose_dir is not None else None,
         )
-        if read_only:
-            if validate_project_dir:
-                self._paths.validate()
-        else:
-            self._paths.create_directories(validate=validate_project_dir)
+        if validate_project_dir:
+            self._paths.validate()
         self._total_project_identities = 0
         self._enabled_extended_features = {}
 
@@ -387,11 +384,13 @@ class Project:
         self._label_format_status = label_format_status(
             self._paths, self._settings_manager.settings
         )
-        if read_only:
-            # a read-only open never finishes or discards an interrupted migration
-            self._label_format_status.raise_if_unreadable()
+        # checked before anything is written: this release can neither read labels in
+        # another format nor finish or discard an interrupted migration
+        self._label_format_status.raise_if_unreadable()
         if (problem := self._label_format_status.describe()) is not None:
             logger.warning("%s: %s", self._paths.project_dir, problem)
+        if not read_only:
+            self._paths.create_directories(validate=False)
         # Every read and write of this project's behavior labels goes through this
         # store, so that where those documents live is decided in one place.
         self._annotation_store: AnnotationStore = LocalAnnotationStore(self._paths.annotations_dir)
