@@ -331,18 +331,6 @@ class VideoListDockWidget(QtWidgets.QDockWidget):
         # repaint the row to reflect the new dimmed/italic styling
         self._file_list.viewport().update()
 
-    def refresh_excluded(self) -> None:
-        """Show which videos are excluded now, after another program changed it."""
-        if self._project is None:
-            return
-        for i in range(self._file_list.count()):
-            item = self._file_list.item(i)
-            video_name = item.data(QtCore.Qt.ItemDataRole.UserRole)
-            item.setData(
-                _EXCLUDED_ROLE, self._project.settings_manager.is_video_excluded(video_name)
-            )
-        self._file_list.viewport().update()
-
     def _show_video_info(self, video_name: str) -> None:
         """Open the VideoInfoDialog for the given video.
 

@@ -8,13 +8,7 @@ import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QEvent, Qt
 
-from jabs.core.constants import (
-    BEHAVIORS_KEY,
-    ORG_NAME,
-    PROJECT_SETTINGS_KEY,
-    VIDEO_FILES_KEY,
-    WINDOW_SIZES_KEY,
-)
+from jabs.core.constants import ORG_NAME
 from jabs.core.utils.process_pool_manager import ProcessPoolManager
 from jabs.io.pose_estimation import PoseOpenError
 from jabs.version import version_str
@@ -41,9 +35,6 @@ if TYPE_CHECKING:
     from jabs.project import Project, VideoFeatureCacheStatus
 
 logger = logging.getLogger(__name__)
-
-# how often to check whether a dialog that delays showing changed settings has closed
-_MODAL_RETRY_MS = 250
 
 # How long to wait at shutdown for a running feature cache scan to stop on its own,
 # so the thread is not destroyed mid-run. The scan is short; this is only a safety
@@ -149,10 +140,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # Connect central widget signals to behavior events
         self._central_widget.controls.behavior_changed.connect(self.behavior_changed_event)
         self._central_widget.controls.new_behavior_label.connect(self.behavior_label_add_event)
-        # queued, because any save can find a change: in the middle of an update of these
-        # same widgets, or in a worker thread
+        # queued, because the save can be part of an update of the window, or in another thread
         self._outside_settings_changed.connect(
-            self._show_outside_settings_changes, Qt.ConnectionType.QueuedConnection
+            self._report_outside_settings_change, Qt.ConnectionType.QueuedConnection
         )
 
         # Setup dock widgets
@@ -755,8 +745,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         Called when settings are changed, in case any UI updates are needed.
         """
-        # the save can have found another program's changes too
-        self.load_outside_settings_changes()
         # changing the settings can affect training thresholds, so the train button state needs to be updated
         self._central_widget.set_train_button_enabled_state()
         # Rebuild the timeline layout before updating the controls mode.
@@ -773,50 +761,24 @@ class MainWindow(QtWidgets.QMainWindow):
         # to show the new mode even then
         self._central_widget.refresh_search_after_mode_change()
 
-    def _show_outside_settings_changes(self, project: "Project") -> None:
-        """Use and show settings that another program changed, once no dialog is open.
+    def _report_outside_settings_change(self, project: "Project") -> None:
+        """Tell the user once that another program changed the open project's settings.
 
         Args:
             project: Project whose settings changed.
         """
-        if project is not self._project:
+        if project is not self._project or project.settings_manager.on_outside_change is None:
             return
-        if QtWidgets.QApplication.activeModalWidget() is not None:
-            # A dialog is showing these settings, or was opened part way through an update
-            # of the widgets, or training is using them. Wait until it closes.
-            QtCore.QTimer.singleShot(
-                _MODAL_RETRY_MS,
-                self,
-                partial(self._show_outside_settings_changes, project),
-            )
-            return
-        self.load_outside_settings_changes()
-
-    def load_outside_settings_changes(self) -> bool:
-        """Use and show settings that another program changed, if a save has found any.
-
-        Returns:
-            True if the list of behaviors was filled again from the project.
-        """
-        changed = self._project.settings_manager.accept_outside_changes()
-        if not changed:
-            return False
-        reload = not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY})
-        message = "Loaded project settings changed by another program"
-        if reload:
-            behavior = self._central_widget.behavior
-            self._central_widget.reload_project_settings()
-            self.menu_handlers.update_mc_layout_actions_enabled_state()
-            if self._central_widget.behavior != behavior:
-                message = f"Another program renamed or removed the behavior {behavior}"
-        if VIDEO_FILES_KEY in changed:
-            self.video_list.refresh_excluded()
-            self._central_widget.set_train_button_enabled_state()
-        self.display_status_message(message, 5000)
-        if PROJECT_SETTINGS_KEY in changed:
-            # last, as in on_project_settings_changed
-            self._central_widget.refresh_search_after_mode_change()
-        return reload
+        project.settings_manager.on_outside_change = None
+        MessageDialog.information(
+            self,
+            title="Project Changed",
+            message=(
+                "Another program changed this project's settings. Its changes and yours are "
+                "both saved, but this window doesn't show its changes. Open the project "
+                "again to see them, before you label or train any more."
+            ),
+        )
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

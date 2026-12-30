@@ -288,7 +288,7 @@ class _FakePostprocessingSettingsManager:
     def get_behavior(self, _behavior: str) -> dict:
         return dict(self._behavior_settings)
 
-    def save_behavior(self, behavior: str, data: dict, *, create: bool = True) -> None:
+    def save_behavior(self, behavior: str, data: dict) -> None:
         self.saved.append((behavior, data))
 
 
@@ -450,28 +450,17 @@ def test_project_dialog_replaces_an_unusable_value_with_the_default_it_shows(tmp
     assert saved["cv_grouping"] == CrossValidationGroupingStrategy.INDIVIDUAL.value
 
 
-def test_project_dialog_shows_settings_that_clash_with_another_programs(
+def test_project_dialog_reports_settings_that_clash_with_another_programs(
     tmp_path, monkeypatch
 ) -> None:
-    """After a refused save the dialog shows both programs' changes, and undoes neither."""
+    """A save that doesn't fit with another program's change is explained, not lost silently."""
     dialog, paths = _project_dialog(
-        tmp_path,
-        {
-            "cache_format": "hdf5",
-            "classifier_mode": "binary",
-            "cv_grouping": "Individual Animal",
-            "cv_grouping_regex": "cage_(1)",
-        },
+        tmp_path, {"cv_grouping": "Individual Animal", "cv_grouping_regex": "cage_(1)"}
     )
-    cv_group = _group(dialog, CrossValidationSettingsGroup)
     # the pattern is already there, so the user changes only the grouping
-    _select_filename_pattern(cv_group, "cage_(1)")
-    theirs = {
-        "cache_format": "parquet",
-        "classifier_mode": "multiclass",
-        "cv_grouping": "Individual Animal",
-    }
-    SettingsManager(paths).save_project_file({"settings": theirs})
+    _select_filename_pattern(_group(dialog, CrossValidationSettingsGroup), "cage_(1)")
+    SettingsManager(paths).save_project_file({"settings": {"cv_grouping": "Individual Animal"}})
+    before = paths.project_file.read_text()
     warning = MagicMock()
     monkeypatch.setattr(MessageDialog, "warning", warning)
     changed = MagicMock()
@@ -481,26 +470,10 @@ def test_project_dialog_shows_settings_that_clash_with_another_programs(
 
     warning.assert_called_once()
     assert "cv_grouping_regex" in warning.call_args.kwargs["message"]
-    # the other program's changes are used now, which the main window has to show
-    changed.assert_called_once_with()
-    assert cv_group.get_values() == {
-        CV_GROUPING_KEY: CrossValidationGroupingStrategy.FILENAME_PATTERN,
-        CV_GROUPING_REGEX_KEY: "",
-    }
-    assert _group(dialog, ClassifierModeSettingsGroup).get_values() == {
-        CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS
-    }
-
-    _select_filename_pattern(cv_group, "pen_(2)")
-    dialog._on_save()
-
-    warning.assert_called_once()
-    assert changed.call_count == 2
-    assert json.loads(paths.project_file.read_text())["settings"] == {
-        **theirs,
-        "cv_grouping": "Filename Pattern",
-        "cv_grouping_regex": "pen_(2)",
-    }
+    assert "Open the project again" in warning.call_args.kwargs["message"]
+    changed.assert_not_called()
+    assert dialog.result() == 0
+    assert paths.project_file.read_text() == before
 
 
 @pytest.mark.parametrize("edit", ["flag", "stage", "nothing"])

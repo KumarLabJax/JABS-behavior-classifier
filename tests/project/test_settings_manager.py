@@ -401,8 +401,8 @@ def test_save_keeps_changes_another_session_saved(mock_project):
     assert saved["behavior"]["Rearing"] == {"window_size": 9}
     assert saved["behavior"]["Walking"] == {"window_size": 16}
     assert saved["video_files"]["a.mp4"]["metadata"]["exclude_from_training"] is True
-    # the merged result is what the session now holds
-    assert set(gui.behavior_names) == {"Walking", "Rearing"}
+    # the session keeps its own settings, until the project is opened again
+    assert gui.behavior_names == ["Walking"]
 
 
 def test_save_keeps_another_sessions_change_to_a_setting_we_did_not_touch(mock_project):
@@ -660,24 +660,24 @@ def test_saves_from_two_threads_are_both_kept(mock_project, monkeypatch) -> None
     assert reopened.is_video_excluded("b.mp4")
 
 
-def test_changes_that_clash_once_merged_are_refused_and_can_be_retried(mock_project) -> None:
+def test_changes_that_clash_once_merged_are_refused(mock_project) -> None:
     """Two sessions' valid changes can combine into settings JABS can't use."""
-    _write_project_file(
-        mock_project,
-        {"settings": {"cv_grouping": "Individual Animal", "cv_grouping_regex": r"cage_(\d+)"}},
-    )
+    start = {"cv_grouping": "Individual Animal", "cv_grouping_regex": r"cage_(\d+)"}
+    _write_project_file(mock_project, {"settings": start})
     gui = SettingsManager(mock_project.project_paths)
     other = SettingsManager(mock_project.project_paths)
     other.save_project_file({"settings": {"cv_grouping": "Individual Animal"}})
     before = _on_disk_json(mock_project)
-    wanted = {"cv_grouping": "Filename Pattern", "cv_grouping_regex": r"cage_(\d+)"}
+    wanted = {**start, "cv_grouping": "Filename Pattern"}
 
     with pytest.raises(ProjectSettingsError, match="cv_grouping_regex"):
         gui.save_project_file({"settings": wanted})
     assert _on_disk_json(mock_project) == before
+    assert gui.project_settings["settings"] == start
 
-    # the same save now counts the pattern as this session's choice
-    gui.save_project_file({"settings": wanted})
+    # a session that knows the pattern is gone counts it as its own change
+    reopened = SettingsManager(mock_project.project_paths)
+    reopened.save_project_file({"settings": wanted})
     assert _read_project_file(mock_project)["settings"] == wanted
 
 
@@ -689,28 +689,23 @@ def test_a_default_window_size_does_not_replace_saved_ones(mock_project) -> None
     gui.save_project_file({"selected_behavior": "Walking"})
 
     assert _read_project_file(mock_project)["window_sizes"] == [5, 10, 20]
-    assert gui.project_settings["window_sizes"] == [5, 10, 20]
+    assert gui.project_settings["window_sizes"] == [5]
 
 
-@pytest.mark.parametrize("already_merged", [False, True], ids=["new-to-us", "already-merged"])
-def test_changing_a_behavior_does_not_bring_it_back(mock_project, already_merged: bool) -> None:
+def test_changing_a_behavior_does_not_bring_it_back(mock_project) -> None:
     """A setting of a behavior that another program renamed is not saved under the old name."""
-    _write_project_file(
-        mock_project, {"behavior": {"Walking": {"window_size": 5}}, "defaults": {"social": True}}
-    )
+    _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": 5}}})
     gui = SettingsManager(mock_project.project_paths)
     SettingsManager(mock_project.project_paths).rename_behavior("Walking", "Run")
-    if already_merged:
-        gui.save_project_file()
 
-    gui.save_behavior("Walking", {"window_size": 9}, create=False)
+    gui.save_behavior("Walking", {"window_size": 9})
+    gui.save_behavior("Walking", {"window_size": 11})
 
     assert _read_project_file(mock_project)["behavior"] == {"Run": {"window_size": 5}}
-    assert gui.behavior_names == ["Run"]
 
 
-def test_a_session_uses_outside_changes_only_when_it_accepts_them(mock_project) -> None:
-    """With a listener, the settings don't change in the middle of what the session is doing."""
+def test_a_session_keeps_its_own_settings_and_reports_outside_changes(mock_project) -> None:
+    """The settings don't change in the middle of what the session is doing."""
     _write_project_file(mock_project, {"behavior": {"Walking": {"window_size": 5}}})
     gui = SettingsManager(mock_project.project_paths)
     cli = SettingsManager(mock_project.project_paths)
@@ -723,48 +718,17 @@ def test_a_session_uses_outside_changes_only_when_it_accepts_them(mock_project) 
     cli.save_project_file({"selected_behavior": "Walking"})
     gui.save_behavior("Walking", {"window_size": 10})
     reported.assert_not_called()
-    assert gui.accept_outside_changes() == frozenset()
 
     cli.rename_behavior("Walking", "Run")
+    cli.set_video_excluded("a.mp4", True)
     gui.save_project_file({"selected_behavior": "Walking"})
     reported.assert_called_once_with()
-    cli.set_video_excluded("a.mp4", True)
-    # still this session's own settings, and changes to them are still merged
-    assert gui.behavior_names == ["Walking"]
     gui.save_behavior("Added", {"window_size": 7})
     gui.save_behavior("Walking", {"window_size": 11})
+
+    assert set(gui.behavior_names) == {"Walking", "Added"}
     assert gui.get_behavior("Walking")["window_size"] == 11
     assert not gui.is_video_excluded("a.mp4")
-
     saved = _read_project_file(mock_project)
-    assert saved["behavior"] == {"Run": {"window_size": 9}, "Added": {"window_size": 7}}
+    assert saved["behavior"].keys() == {"Run", "Added"}
     assert saved["video_files"] == {"a.mp4": {"metadata": {"exclude_from_training": True}}}
-
-    assert gui.accept_outside_changes() == {"behavior", "video_files"}
-    assert gui.project_settings == saved
-    assert gui.accept_outside_changes() == frozenset()
-    reported.reset_mock()
-    gui.save_project_file()
-    reported.assert_not_called()
-    assert _read_project_file(mock_project) == saved
-
-
-def test_a_refused_save_offers_the_other_programs_changes(mock_project) -> None:
-    """With a listener, accepting them after a clash lets the same values be saved again."""
-    start = {"cv_grouping": "Individual Animal", "cv_grouping_regex": "cage_(1)"}
-    _write_project_file(mock_project, {"settings": start})
-    gui = SettingsManager(mock_project.project_paths)
-    gui.on_outside_change = MagicMock()
-    SettingsManager(mock_project.project_paths).save_project_file(
-        {"settings": {"cv_grouping": "Individual Animal"}}
-    )
-    wanted = {**start, "cv_grouping": "Filename Pattern"}
-
-    with pytest.raises(ProjectSettingsError):
-        gui.save_project_file({"settings": wanted})
-
-    gui.on_outside_change.assert_called_once_with()
-    assert gui.project_settings["settings"] == start
-    assert gui.accept_outside_changes() == {"settings"}
-    gui.save_project_file({"settings": wanted})
-    assert _read_project_file(mock_project)["settings"] == wanted

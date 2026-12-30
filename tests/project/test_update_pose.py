@@ -2294,7 +2294,7 @@ def test_an_update_keeps_settings_saved_while_it_runs(tmp_path, monkeypatch):
     assert set(saved["behavior"]) == {"Walk", "Rear"}
     assert saved["window_sizes"] == [5, 9]
     assert saved["video_files"]["a.avi"]["identities"] > 0
-    assert gui.behavior_names == ["Rear", "Walk"]
+    assert set(gui.behavior_names) == {"Rear", "Walk"}
 
 
 def test_an_update_stops_if_a_behavior_was_renamed_while_it_ran(tmp_path, monkeypatch):

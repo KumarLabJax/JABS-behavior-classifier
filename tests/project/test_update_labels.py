@@ -820,7 +820,6 @@ def test_an_update_keeps_settings_saved_while_it_runs(tmp_path, monkeypatch):
 
     saved = json.loads((target / "jabs" / "project.json").read_text())
     assert set(saved["behavior"]) == {"Walk", "Rear", "Groom"}
-    assert set(gui.behavior_names) == {"Walk", "Rear", "Groom"}
 
 
 def test_applying_labels_stops_if_a_behavior_was_removed(tmp_path):

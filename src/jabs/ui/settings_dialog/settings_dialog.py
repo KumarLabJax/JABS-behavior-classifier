@@ -286,19 +286,12 @@ class BaseSettingsDialog(QDialog):
                 ):
                     return
             except ProjectSettingsError as e:
-                # Another program's change doesn't fit with these. Show both, so that the
-                # user can correct them. The main window loads that change when told that
-                # the settings changed.
-                self.settings_changed.emit()
-                self._load_settings()
-                for group in self._settings_groups:
-                    group.set_values({**self._stored_settings(), **edited})
                 MessageDialog.warning(
                     self,
                     message=(
                         "The settings were not saved, because another program changed the "
-                        f"project and they no longer fit together: {e}. The dialog now "
-                        "shows its changes with yours. Correct them and save again."
+                        f"project and they no longer fit together: {e}. Open the project "
+                        "again to see its changes, then change the settings."
                     ),
                 )
                 return
@@ -552,9 +545,7 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         # save the postprocessing settings for the current behavior
         if behavior_settings and not save_settings(
             self,
-            lambda: self._settings_manager.save_behavior(
-                self._behavior, behavior_settings, create=False
-            ),
+            lambda: self._settings_manager.save_behavior(self._behavior, behavior_settings),
         ):
             return
 
