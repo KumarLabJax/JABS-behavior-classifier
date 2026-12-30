@@ -414,7 +414,7 @@ unparseable header; a version newer than supported; missing or mistyped keys; a 
 or infinite; frames out of range or `start > end`; **overlapping runs within one track** (both line
 numbers are reported); a run with both or neither of `present` and `cleared`; `proposed_by` on a
 cleared run or beside an `agent`; duplicate annotation ids; an `editors` map whose keys are not
-valid editor names or whose values are not UUIDs; and unrecognized record shapes. Cleared
+valid editor names or whose values are not lowercase UUIDs; and unrecognized record shapes. Cleared
 runs count as runs in the overlap check.
 
 **Changing the format.** Readers reject unknown keys and unknown record types. Ignoring them would
