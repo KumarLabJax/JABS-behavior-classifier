@@ -2471,6 +2471,7 @@ def test_bale_resizes_freely_in_x_and_y_across_all_modes_and_stress_states(
         dlg.close()
 
 
+@pytest.mark.usefixtures("isolated_app_settings")
 def test_jabs_core_windows_resize_freely_in_x_and_y(tmp_path: Path) -> None:
     """Guard core JABS windows (`MainWindow`, `BehaviorSearchDialog`, `MessageDialog`, `AnnotationEditDialog`) against X-axis resize locks."""
     from jabs.ui.dialogs.annotation_edit_dialog import AnnotationEditDialog

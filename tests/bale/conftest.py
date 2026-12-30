@@ -76,3 +76,18 @@ def write_unified_pose() -> Callable[..., Path]:
     returns the path.
     """
     return _build_unified_pose
+
+
+@pytest.fixture
+def isolated_app_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a real ``MainWindow`` from changing the JABS settings of whoever runs the tests.
+
+    ``QSettings(org, app)`` always opens the user's own settings, whatever
+    ``QSettings.setDefaultFormat`` says, so the class is replaced instead.
+    """
+    # imported here because the tests that don't use Qt also run without PySide6
+    from PySide6 import QtCore
+
+    path = str(tmp_path / "jabs_settings.ini")
+    real = QtCore.QSettings
+    monkeypatch.setattr(QtCore, "QSettings", lambda *_args: real(path, real.Format.IniFormat))
