@@ -6,7 +6,7 @@ import logging
 import math
 import numbers
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -32,6 +32,11 @@ ARENA_RADIUS_MULT: float = 2.5
 # Zoom is applied later, by cutting the middle out of the crop, so this must stay below half of
 # what the highest zoom (3.0x) shows: 0.5 * 2.4 / 3.0 = 0.4 body lengths.
 _MAX_DRIFT_BODY_LENGTHS: float = 0.25
+# The onset_12h crop ignores a center this far from where the frames around it agree the mouse
+# is. It must be under the 0.5 body lengths the center moves when only the nose is tracked.
+_GLITCH_BODY_LENGTHS: float = 0.4
+# Longest run of badly tracked frames that the onset_12h crop ignores.
+_MAX_GLITCH_FRAMES: int = 2
 _MIN_CROP_SIZE_PX: float = 48.0
 _SLATE_FILL_BGR: tuple[int, int, int] = (43, 43, 43)
 
@@ -396,6 +401,40 @@ def _circular_mean(angles: Sequence[float]) -> float:
     return math.atan2(sum(math.sin(a) for a in angles), sum(math.cos(a) for a in angles))
 
 
+def _steady_anchors(
+    anchor_lookup: Callable[[int], _PoseAnchor],
+    frame_indices: Sequence[int] | npt.NDArray[np.int32],
+    glitch_px: float,
+) -> list[_PoseAnchor]:
+    """Return the anchor for each clip frame, with the centers of tracking glitches replaced.
+
+    Each tracked frame is compared with the nearest tracked frames on both sides, skipping
+    pose gaps. Its center is replaced by their median only if it is more than ``glitch_px``
+    away and more frames than a glitch can last agree on that median. Other centers are kept
+    as tracked, so the crop doesn't lag real movement.
+    """
+    frames = [int(f) for f in frame_indices]
+    if not frames:
+        return []
+    n = _MAX_GLITCH_FRAMES
+    span = [*range(frames[0] - n, frames[0]), *frames, *range(frames[-1] + 1, frames[-1] + n + 1)]
+    tracked = [(f, a) for f, a in ((f, anchor_lookup(f)) for f in span) if a.valid]
+    steady = dict(tracked)
+    for i, (frame, anchor) in enumerate(tracked):
+        window = [a for _, a in tracked[max(0, i - n) : i + n + 1]]
+        med_x = float(np.median([a.center_x for a in window]))
+        med_y = float(np.median([a.center_y for a in window]))
+        agree = [a for a in window if _is_near(a, med_x, med_y, glitch_px)]
+        if len(agree) > n and not _is_near(anchor, med_x, med_y, glitch_px):
+            steady[frame] = replace(anchor, center_x=med_x, center_y=med_y)
+    return [steady.get(f, anchor_lookup(f)) for f in frames]
+
+
+def _is_near(anchor: _PoseAnchor, x: float, y: float, max_px: float) -> bool:
+    """Return True when the anchor's center is within ``max_px`` of ``(x, y)``."""
+    return math.hypot(anchor.center_x - x, anchor.center_y - y) <= max_px
+
+
 def _follow_centers(
     anchors: Iterable[_PoseAnchor],
     start_xy: tuple[float, float],
@@ -433,7 +472,9 @@ def _compute_onset_12h_transforms(
     """Compute fixed-rotation transforms whose center follows the mouse.
 
     The crop starts centered on the mouse at the anchor frame, then follows it outward in
-    both directions so the mouse stays near the middle of the tile for the whole clip.
+    both directions so the mouse stays near the middle of the tile for the whole clip. If
+    the mouse has no pose around the anchor frame, the crop starts from the closest clip
+    frame that has one.
     """
     center_frame = bout_start_frame if ref_frame is None else int(ref_frame)
     anchor_span = range(max(0, center_frame - 1), center_frame + 2)
@@ -449,18 +490,31 @@ def _compute_onset_12h_transforms(
             for _ in per_frame_anchors
         ]
 
-    start_xy = (
-        float(np.median([a.center_x for a in onset_valid])),
-        float(np.median([a.center_y for a in onset_valid])),
+    body_length_px = eff_crop / CROP_BODY_LENGTH_MULT
+    steady_anchors = _steady_anchors(
+        anchor_lookup, frame_indices, _GLITCH_BODY_LENGTHS * body_length_px
     )
+    tracked = [
+        (abs(int(f) - center_frame), a)
+        for f, a in zip(frame_indices, steady_anchors, strict=True)
+        if a.valid
+    ]
+    if tracked:
+        _, start = min(tracked, key=lambda t: t[0])
+        start_xy = (start.center_x, start.center_y)
+    else:
+        start_xy = (
+            float(np.median([a.center_x for a in onset_valid])),
+            float(np.median([a.center_y for a in onset_valid])),
+        )
     oriented = [a for a in onset_valid if not a.unrotated_fallback]
     ref_angle = _circular_mean([a.angle_rad for a in oriented]) if oriented else 0.0
     unrot = not bool(oriented)
 
-    max_drift_px = _MAX_DRIFT_BODY_LENGTHS * eff_crop / CROP_BODY_LENGTH_MULT
+    max_drift_px = _MAX_DRIFT_BODY_LENGTHS * body_length_px
     split = int(np.searchsorted(np.asarray(frame_indices), center_frame))
-    before = _follow_centers(reversed(per_frame_anchors[:split]), start_xy, max_drift_px)
-    after = _follow_centers(per_frame_anchors[split:], start_xy, max_drift_px)
+    before = _follow_centers(reversed(steady_anchors[:split]), start_xy, max_drift_px)
+    after = _follow_centers(steady_anchors[split:], start_xy, max_drift_px)
     return [
         EgocentricTransform(cx, cy, ref_angle, eff_crop, valid=True, unrotated_fallback=unrot)
         for cx, cy in [*reversed(before), *after]

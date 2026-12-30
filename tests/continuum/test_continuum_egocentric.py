@@ -281,6 +281,112 @@ def test_onset_12h_ignores_small_movements_and_holds_through_missing_pose() -> N
     assert all(t.valid for t in txs)
 
 
+def test_onset_12h_stays_near_mouse_through_pose_gap_at_anchor() -> None:
+    """With no pose around the anchor, the crop waits where the mouse was last seen."""
+    n_frames, body_len = 71, 80.0
+    centers = [(200.0 + 0.1 * body_len * i, 300.0) for i in range(n_frames)]
+    pts, mask = _make_pose_frames(n_frames, [0.0] * n_frames, centers, body_len=body_len)
+    gap = slice(8, 14)
+    pts[gap] = np.nan
+    mask[gap] = False
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=10,
+        bout_end_frame=60,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+        anchor_frame=10,
+    )
+    assert [t.center_x for t in txs[gap]] == pytest.approx([centers[7][0]] * 6)
+
+
+@pytest.mark.parametrize("glitch_frames", [(15,), (15, 16), (4,), (10,), (10, 11)])
+@pytest.mark.parametrize("nose_only", [False, True])
+def test_onset_12h_ignores_brief_tracking_glitches(
+    glitch_frames: tuple[int, ...], nose_only: bool
+) -> None:
+    """One or two badly tracked frames don't move the crop off a stationary mouse."""
+    n_frames, body_len = 30, 80.0
+    pts, mask = _make_pose_frames(
+        n_frames, [0.0] * n_frames, [(300.0, 300.0)] * n_frames, body_len=body_len
+    )
+    for frame in glitch_frames:
+        if nose_only:
+            mask[frame] = False
+            mask[frame, int(KeypointIndex.NOSE)] = True
+        else:
+            pts[frame] += body_len
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=10,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+        anchor_frame=10,
+    )
+    assert {(t.center_x, t.center_y) for t in txs} == {(300.0, 300.0)}
+
+
+@pytest.mark.parametrize(
+    ("glitch_frames", "gap"),
+    [
+        ([15], slice(16, 26)),
+        ([10], slice(11, 20)),
+        ([20], slice(12, 20)),
+        ([15, 16], slice(17, 26)),
+        ([15], slice(12, 26)),
+        ([15, 16], slice(12, 13)),
+    ],
+    ids=["before", "anchor_before", "after", "two_before", "inside", "two_after_dropout"],
+)
+def test_onset_12h_ignores_glitch_near_pose_gap(glitch_frames: list[int], gap: slice) -> None:
+    """Badly tracked frames near a gap don't hold the crop off the mouse."""
+    n_frames, body_len = 30, 80.0
+    pts, mask = _make_pose_frames(
+        n_frames, [0.0] * n_frames, [(300.0, 300.0)] * n_frames, body_len=body_len
+    )
+    pts[gap] = np.nan
+    mask[gap] = False
+    pts[glitch_frames], mask[glitch_frames] = pts[0] + 3.0 * body_len, mask[0]
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=10,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+        anchor_frame=10,
+    )
+    assert {(t.center_x, t.center_y) for t in txs} == {(300.0, 300.0)}
+
+
+@pytest.mark.parametrize("step_body_lengths", [0.2, 0.3, 0.45, 0.6])
+def test_onset_12h_keeps_reversing_mouse_in_tile_at_highest_zoom(
+    step_body_lengths: float,
+) -> None:
+    """The glitch filter doesn't lag a mouse that suddenly runs back the way it came."""
+    n_frames, body_len = 30, 80.0
+    step = step_body_lengths * body_len
+    centers = [(300.0 + step * (15 - abs(i - 15)), 300.0) for i in range(n_frames)]
+    pts, mask = _make_pose_frames(n_frames, [0.0] * n_frames, centers, body_len=body_len)
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=0,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+    )
+    drift = [math.dist((t.center_x, t.center_y), c) for t, c in zip(txs, centers, strict=True)]
+    assert max(drift) < 0.5 * DEFAULT_VISIBLE_BODY_LENGTH_MULT * body_len / 3.0
+
+
 def test_nvsn_reduced_pose_fallback_aligns_cleanly() -> None:
     """Envision/NVSN poses lacking neck and center_spine still orient nose to 12 o'clock."""
     pts, mask = _make_pose_frames(4, [0.0] * 4, [(160.0, 160.0)] * 4, nvsn_only=True)
