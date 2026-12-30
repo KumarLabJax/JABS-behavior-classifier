@@ -32,6 +32,7 @@ from jabs.core.enums import (
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import hash_file, is_legacy_pose_file
 from jabs.io.annotations import AnnotationStore, LocalAnnotationStore
+from jabs.io.trained_classifier import read_classifier_info
 from jabs.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -1583,6 +1584,9 @@ class Project:
         Moves every video's labels for this behavior into
         ``archive/<behavior>_<timestamp>.json.gz`` and deletes the behavior's
         classifier and predictions, unless another behavior's are stored under
+        the same name. A multi-class classifier with a class for the behavior is
+        moved to the archive too, and that class gets another name in the saved
+        multi-class predictions, so that neither is taken for a later behavior with
         the same name. Every annotation document is read and edited in memory
         first, and the archive is written before any document is saved, so a
         failure part way cannot lose labels.
@@ -1648,22 +1652,24 @@ class Project:
         # remove predictions, but never the shared multi-class group, which a behavior
         # named like it would point at. Unlike file names, group names always differ if
         # their case does.
-        if safe_behavior == to_safe_name(MULTICLASS_PREDICTION_KEY) or safe_behavior in map(
-            _safe_name_or_none, sharing
-        ):
-            videos_with_predictions = []
-        else:
-            videos_with_predictions = self._video_manager.videos
-        for video in videos_with_predictions:
+        has_own_group = safe_behavior != to_safe_name(
+            MULTICLASS_PREDICTION_KEY
+        ) and safe_behavior not in map(_safe_name_or_none, sharing)
+        # in multi-class mode "None" is the background class and not a behavior
+        has_multiclass_class = behavior != MULTICLASS_NONE_BEHAVIOR
+        for video in self._video_manager.videos:
             pred_file = self._paths.prediction_dir / Path(video).with_suffix(".h5").name
             if not pred_file.exists():
                 continue
             try:
                 with h5py.File(pred_file, "r+") as hf:
-                    if f"predictions/{safe_behavior}" in hf:
+                    if has_own_group and f"predictions/{safe_behavior}" in hf:
                         del hf[f"predictions/{safe_behavior}"]
-            except OSError as e:
-                # the labels are archived by now, so finish removing the behavior
+                    if has_multiclass_class:
+                        self._rename_prediction_class(hf, behavior, f"{behavior} (archived {ts})")
+            except Exception as e:
+                # The labels are archived by now, so finish removing the behavior. Reading a
+                # damaged file raises other errors too, e.g. KeyError.
                 logger.warning(
                     "Unable to remove the predictions for %r from %s: %s", behavior, pred_file, e
                 )
@@ -1672,9 +1678,60 @@ class Project:
         if not sharing:
             for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX):
                 (self._paths.classifier_dir / f"{safe_behavior}{suffix}").unlink(missing_ok=True)
+        if has_multiclass_class:
+            self._archive_multiclass_classifier(behavior, ts)
 
         # save project file
         self._settings_manager.remove_behavior(behavior)
+
+    def _archive_multiclass_classifier(self, behavior: str, timestamp: str) -> None:
+        """Move the saved multi-class classifier to the archive if it has a behavior's class.
+
+        It can't be used once the behavior is gone. Left in place, it would be used again as
+        soon as another behavior got the same name, and predict the archived one. An older
+        file beside it is moved too, so that it doesn't take its place.
+
+        Args:
+            behavior: Behavior that is being archived.
+            timestamp: Text that makes the archived file's name unique.
+        """
+        # Imported here rather than at module scope because jabs.classifier
+        # imports jabs.project, so a top-level import would be circular.
+        from jabs.classifier import MultiClassClassifier
+
+        files = self._saved_classifier_files(
+            self._paths.classifier_dir / MULTICLASS_CLASSIFIER_FILENAME
+        )
+        newest_moved = False
+        for path in files:
+            try:
+                if newest_moved:
+                    behavior_names = [behavior]
+                elif h5py.is_hdf5(path):
+                    # reads the class names without the model, so it works for a classifier
+                    # that can't be loaded here
+                    behavior_names = read_classifier_info(path).behavior_names
+                else:
+                    behavior_names = MultiClassClassifier.from_file(path).behavior_names
+                if behavior in behavior_names:
+                    archived = self._paths.archive_dir / f"{path.stem}_{timestamp}{path.suffix}"
+                    path.replace(archived)
+                    newest_moved = newest_moved or path == files[0]
+                    logger.info(
+                        "Moved %s to %s, because %r was archived",
+                        path,
+                        archived,
+                        behavior,
+                    )
+            except Exception as e:
+                # the labels are archived by now, so finish removing the behavior
+                logger.warning(
+                    "Unable to archive %s, which may have a class for %r. Train it again before "
+                    "giving another behavior that name: %s",
+                    path,
+                    behavior,
+                    e,
+                )
 
     def _open_pose_for_annotations(self, video: str) -> PoseLike | None:
         """Open a video's pose to edit its annotations, or return None when it cannot be opened.
@@ -2463,6 +2520,36 @@ class Project:
             v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in group["class_names"][()]
         ]
 
+    def _rename_prediction_class(
+        self, prediction_file: h5py.File, old_name: str, new_name: str
+    ) -> bool:
+        """Rename a class of a video's multi-class predictions.
+
+        Args:
+            prediction_file: The video's prediction file, open for writing.
+            old_name: Current name of the class.
+            new_name: New name for it.
+
+        Returns:
+            True if the predictions had the class.
+        """
+        names = self._multiclass_class_names(prediction_file)
+        if names is None or old_name not in names:
+            return False
+        names[names.index(old_name)] = new_name
+        group = prediction_file[f"predictions/{to_safe_name(MULTICLASS_PREDICTION_KEY)}"]
+        # written beside the old names first: without any, the predictions can't be read
+        if "new_class_names" in group:
+            del group["new_class_names"]
+        group.create_dataset(
+            "new_class_names",
+            data=np.array(names, dtype=object),
+            dtype=h5py.string_dtype(encoding="utf-8"),
+        )
+        del group["class_names"]
+        group.move("new_class_names", "class_names")
+        return True
+
     def _check_multiclass_predictions_can_be_renamed(self, old_name: str, new_name: str) -> None:
         """Refuse a rename that would give two classes of a video's predictions one name.
 
@@ -2742,17 +2829,9 @@ class Project:
             if not pred_file.exists():
                 continue
             with h5py.File(pred_file, "r+") as hf:
-                names = self._multiclass_class_names(hf)
-                if names is None or old_name not in names:
+                if not self._rename_prediction_class(hf, old_name, new_name):
                     continue
                 group = hf[f"predictions/{safe_multiclass_name}"]
-                names[names.index(old_name)] = new_name
-                del group["class_names"]
-                group.create_dataset(
-                    "class_names",
-                    data=np.array(names, dtype=object),
-                    dtype=h5py.string_dtype(encoding="utf-8"),
-                )
                 # The rename re-saved the classifier with a new content hash, so
                 # repoint this group's classifier metadata at the rewritten file;
                 # the predictions themselves remain valid (only a class name

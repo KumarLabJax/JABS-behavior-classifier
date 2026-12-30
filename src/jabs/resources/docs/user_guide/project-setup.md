@@ -191,7 +191,7 @@ This directory stores the user's labels, stored in one JSON file per labeled vid
 
 ### jabs/archive
 
-This directory contains archived labels. These are compressed files (gzip) containing labels for behaviors that the user has removed from the project. JABS only archives labels. Trained classifiers and predictions are deleted if a user removes a behavior from a project.
+This directory contains archived labels. These are compressed files (gzip) containing labels for behaviors that the user has removed from the project. The behavior's trained classifier and predictions are deleted. A multi-class classifier that was trained with the behavior is moved here, because it can't be used once one of its behaviors is gone. Train a new one to continue classifying in multi-class mode.
 
 ### jabs/cache
 

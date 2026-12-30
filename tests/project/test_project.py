@@ -1965,6 +1965,170 @@ def test_archive_behavior_keeps_the_multiclass_predictions(tmp_path: Path) -> No
         assert list(hf["predictions"]) == [group_name]
 
 
+def _multiclass_project_for_archive(
+    tmp_path: Path, class_names: list[str]
+) -> tuple[Project, Path]:
+    """Return a multi-class project with labels for "Run", and its prediction file.
+
+    The predictions have the given classes and the background class.
+    """
+    labels = VideoLabels("video1.avi", 100)
+    labels.get_track_labels("0", "Run").label_behavior(10, 20)
+    project = _project_for_archive(tmp_path, "video1.avi", labels, _pose_mock_with_mask(100))
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS.value}}
+    )
+    for name in ("Jump", "Run", "Walk"):
+        project.settings_manager.save_behavior(name, {})
+    group_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
+    names = [MULTICLASS_NONE_BEHAVIOR, *class_names]
+    return project, _write_prediction_group(project, "video1", group_name, names)
+
+
+def _prediction_classes(path: Path) -> list[str]:
+    """Return the class names of a video's multi-class predictions."""
+    with h5py.File(path, "r") as hf:
+        group_name = to_safe_name(MULTICLASS_PREDICTION_KEY)
+        return list(hf[f"predictions/{group_name}/class_names"].asstr())
+
+
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+@pytest.mark.parametrize("suffix", [".h5", ".pickle"])
+def test_archive_behavior_retires_its_multiclass_class(
+    tmp_path: Path, mode: ClassifierMode, suffix: str
+) -> None:
+    """A later behavior with the same name must not get the archived one's model."""
+    classes = ["Jump", "Run", "Walk"]
+    project, predictions = _multiclass_project_for_archive(tmp_path, classes)
+    project.settings_manager.save_project_file({"settings": {CLASSIFIER_MODE_KEY: mode.value}})
+    path = project.classifier_dir / f"_multiclass{suffix}"
+    if suffix == ".h5":
+        _trained_multiclass(classes).save(path)
+    else:
+        joblib.dump(_trained_multiclass(classes), path)
+    contents = path.read_bytes()
+
+    project.archive_behavior("Run")
+
+    assert not path.exists()
+    (archived,) = project.project_paths.archive_dir.glob(f"_multiclass_*{suffix}")
+    assert archived.read_bytes() == contents
+    none, jump, run, walk = _prediction_classes(predictions)
+    assert (none, jump, walk) == (MULTICLASS_NONE_BEHAVIOR, "Jump", "Walk")
+    assert run.startswith("Run (archived ")
+
+    # neither is found again under the name, however the new behavior got it
+    project._video_manager.load_annotations.side_effect = lambda v: None
+    project.settings_manager.save_behavior("Sprint", {})
+    project.rename_behavior("Sprint", "Run")
+    assert "Run" not in _prediction_classes(predictions)
+    assert not path.exists()
+
+
+def test_archive_behavior_moves_a_multiclass_classifier_that_cannot_be_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its class names can be read without the model, which another computer may load."""
+    project, _ = _multiclass_project_for_archive(tmp_path, ["Jump", "Run", "Walk"])
+    path = project.classifier_dir / "_multiclass.h5"
+    _trained_multiclass(["Jump", "Run", "Walk"]).save(path)
+    monkeypatch.setattr(
+        MultiClassClassifier, "from_file", MagicMock(side_effect=ValueError("no catboost"))
+    )
+
+    project.archive_behavior("Run")
+
+    assert not path.exists()
+    assert list(project.project_paths.archive_dir.glob("_multiclass_*.h5"))
+
+
+def test_archive_behavior_keeps_a_multiclass_classifier_without_it(tmp_path: Path) -> None:
+    """The behavior was added after training, so the classifier fits the project again."""
+    project, predictions = _multiclass_project_for_archive(tmp_path, ["Jump", "Walk"])
+    path = project.classifier_dir / "_multiclass.h5"
+    _trained_multiclass(["Jump", "Walk"]).save(path)
+
+    project.archive_behavior("Run")
+
+    assert path.exists()
+    assert _prediction_classes(predictions) == [MULTICLASS_NONE_BEHAVIOR, "Jump", "Walk"]
+
+
+def test_archive_behavior_with_an_unreadable_multiclass_classifier(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Its classes are unknown, so it is left alone, and the behavior is still archived."""
+    project, _ = _multiclass_project_for_archive(tmp_path, ["Jump", "Run", "Walk"])
+    path = project.classifier_dir / "_multiclass.pickle"
+    path.write_bytes(b"trained elsewhere")
+
+    project.archive_behavior("Run")
+
+    assert path.read_bytes() == b"trained elsewhere"
+    assert "may have a class for 'Run'" in caplog.text
+    assert "Run" not in project.settings_manager.behavior_names
+
+
+@pytest.mark.parametrize("retrained_with_it", [True, False], ids=["newest-has-it", "older-has-it"])
+def test_archive_behavior_never_brings_back_a_superseded_classifier(
+    tmp_path: Path, retrained_with_it: bool
+) -> None:
+    """An earlier release can have left a newer pickle beside the saved classifier."""
+    project, _ = _multiclass_project_for_archive(tmp_path, ["Jump", "Run", "Walk"])
+    older = project.classifier_dir / "_multiclass.h5"
+    newest = project.classifier_dir / "_multiclass.pickle"
+    with_it, without_it = ["Jump", "Run", "Walk"], ["Jump", "Walk"]
+    _trained_multiclass(without_it if retrained_with_it else with_it).save(older)
+    joblib.dump(_trained_multiclass(with_it if retrained_with_it else without_it), newest)
+    os.utime(older, (100, 100))
+    os.utime(newest, (200, 200))
+
+    project.archive_behavior("Run")
+
+    assert not older.exists()
+    assert newest.exists() != retrained_with_it
+
+
+@pytest.mark.parametrize("problem", ["damaged", "disk-full"])
+def test_archive_behavior_when_predictions_cannot_be_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, problem: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The behavior is still archived, and the other behaviors' predictions stay readable."""
+    classes = ["Jump", "Run", "Walk"]
+    project, predictions = _multiclass_project_for_archive(tmp_path, classes)
+    if problem == "damaged":
+        with h5py.File(predictions, "r+") as hf:
+            group = hf[f"predictions/{to_safe_name(MULTICLASS_PREDICTION_KEY)}"]
+            del group["class_names"]
+            group.create_group("class_names")
+    else:
+        full = MagicMock(side_effect=OSError(28, "No space left on device"))
+        monkeypatch.setattr(h5py.Group, "create_dataset", full)
+
+    project.archive_behavior("Run")
+
+    assert "Run" not in project.settings_manager.behavior_names
+    assert "Unable to remove the predictions" in caplog.text
+    if problem == "disk-full":
+        assert _prediction_classes(predictions) == [MULTICLASS_NONE_BEHAVIOR, *classes]
+
+
+def test_archive_behavior_named_none_keeps_the_background_class(tmp_path: Path) -> None:
+    """A binary project can have a behavior "None", which is not the background class."""
+    project, predictions = _multiclass_project_for_archive(tmp_path, ["Jump", "Walk"])
+    project.settings_manager.save_project_file(
+        {"settings": {CLASSIFIER_MODE_KEY: ClassifierMode.BINARY.value}}
+    )
+    project.settings_manager.save_behavior(MULTICLASS_NONE_BEHAVIOR, {})
+    path = project.classifier_dir / "_multiclass.h5"
+    _trained_multiclass(["Jump", "Walk"]).save(path)
+
+    project.archive_behavior(MULTICLASS_NONE_BEHAVIOR)
+
+    assert path.exists()
+    assert _prediction_classes(predictions) == [MULTICLASS_NONE_BEHAVIOR, "Jump", "Walk"]
+
+
 @pytest.mark.parametrize(
     ("other", "groups_left"),
     [("Walk fast", ["Walk_fast"]), ("walk_fast", ["walk_fast"])],
