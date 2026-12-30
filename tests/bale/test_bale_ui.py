@@ -3400,7 +3400,8 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
     QtWidgets.QApplication.processEvents()
 
     # #6 & #10: CentralWidget.sync_external_video_labels updates player timeline_annotations;
-    # on_annotation_edited / on_annotation_deleted / _save_and_refresh_annotations emit labels_modified.
+    # on_annotation_edited / on_annotation_deleted / _save_and_refresh_annotations change no
+    # labels, so they must not emit labels_modified.
     new_annos = object()
     new_labels = SimpleNamespace(timeline_annotations=new_annos)
     set_annos_calls: list[object] = []
