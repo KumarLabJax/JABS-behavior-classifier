@@ -984,24 +984,30 @@ def test_labels_that_could_not_be_saved_are_saved_before_archiving(
     central._label_behavior()
     assert MessageDialog.error.call_count == 1
 
-    def archive_walk(dialog: ArchiveBehaviorDialog) -> int:
+    label_file = project_dir / "jabs/annotations/a.json"
+    monkeypatch.setattr(ArchiveBehaviorDialog, "exec", lambda _self: 0)
+    monkeypatch.setattr(store, "save_document", save)
+    window.menu_handlers.open_archive_behavior_dialog()
+    assert not label_file.exists(), "saved although nothing was archived"
+
+    def archive_walk_twice(dialog: ArchiveBehaviorDialog) -> int:
+        monkeypatch.setattr(store, "save_document", MagicMock(side_effect=OSError("disk full")))
         dialog._behavior_selection.setCurrentText("Walk")
         dialog._confirm.setChecked(True)
         dialog._archive_button.click()
+        assert MessageDialog.error.call_count == 2
+        assert MessageDialog.error.call_args.kwargs["title"] == "Unable to Archive"
+        assert dialog._behavior_selection.currentText() == "Walk"
+        assert central.controls.behaviors == ["Rear", "Walk"]
+        assert central._labels.get_track_labels("0", "Walk").get_blocks()
+
+        monkeypatch.setattr(store, "save_document", save)
+        dialog._archive_button.click()
+        assert dialog._behavior_selection.findText("Walk") == -1
         return 1
 
-    dialog_exec = MagicMock(side_effect=archive_walk)
-    monkeypatch.setattr(ArchiveBehaviorDialog, "exec", lambda self: dialog_exec(self))
+    monkeypatch.setattr(ArchiveBehaviorDialog, "exec", archive_walk_twice)
     window.menu_handlers.open_archive_behavior_dialog()
-    dialog_exec.assert_not_called()
-    assert MessageDialog.error.call_count == 2
-    assert MessageDialog.error.call_args.kwargs["title"] == "Unable to Archive"
-    assert central.controls.behaviors == ["Rear", "Walk"]
-    assert central._labels.get_track_labels("0", "Walk").get_blocks()
-
-    monkeypatch.setattr(store, "save_document", save)
-    window.menu_handlers.open_archive_behavior_dialog()
-    dialog_exec.assert_called_once()
     assert central.controls.behaviors == ["Rear"]
     [archive] = (project_dir / "jabs/archive").glob("Walk_*.json.gz")
     with gzip.open(archive, "rt") as f:

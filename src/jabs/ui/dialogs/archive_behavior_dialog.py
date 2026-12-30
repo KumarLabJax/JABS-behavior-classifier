@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from PySide6 import QtCore
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -10,12 +12,19 @@ from PySide6.QtWidgets import (
 
 
 class ArchiveBehaviorDialog(QDialog):
-    """dialog to allow a user to select a behavior to archive from the project"""
+    """dialog to allow a user to select a behavior to archive from the project
+
+    Args:
+        behaviors: Names of the behaviors that can be archived.
+        prepare: Called when the user archives a behavior, before anything is changed. The
+            behavior is not archived, and stays in the list, if it returns False.
+    """
 
     behavior_archived = QtCore.Signal(str)
 
-    def __init__(self, behaviors: list[str], *args, **kwargs):
+    def __init__(self, behaviors: list[str], prepare: Callable[[], bool], *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._prepare = prepare
 
         self._behavior_selection = QComboBox()
         self._behavior_selection.addItems(behaviors)
@@ -49,6 +58,9 @@ class ArchiveBehaviorDialog(QDialog):
         self._confirm.setChecked(False)
 
     def __archive(self):
+        if not self._prepare():
+            return
+
         # remove selected behavior from combo box
         behavior = self._behavior_selection.currentText()
         self.__remove_behavior(behavior)

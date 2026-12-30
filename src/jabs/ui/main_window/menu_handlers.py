@@ -502,10 +502,20 @@ class MenuHandlers:
             self._export_progress_dialog = None
 
     def open_archive_behavior_dialog(self) -> None:
-        """Open dialog to archive a behavior and its labels.
+        """Open dialog to archive a behavior and its labels."""
+        archive_dialog = ArchiveBehaviorDialog(
+            self.window._central_widget.behaviors, self._save_labels_to_archive, self.window
+        )
+        archive_dialog.behavior_archived.connect(self.archive_behavior_callback)
+        archive_dialog.exec()
 
-        The archive is made from the label files, so labels that could not be saved earlier
-        are saved first. The dialog is not opened if they still can't be.
+    def _save_labels_to_archive(self) -> bool:
+        """Save label changes that could not be saved earlier, before archiving a behavior.
+
+        The archive is made from the label files, so it would not have them.
+
+        Returns:
+            False if they still can't be saved, which the user is told.
         """
         try:
             self.window._central_widget.save_unsaved_labels()
@@ -514,15 +524,13 @@ class MenuHandlers:
             MessageDialog.error(
                 self.window,
                 title="Unable to Archive",
-                message="No behavior can be archived yet, because the open video has label "
-                "changes that could not be saved. Check that the project folder is still where "
-                "it was opened, and try again.",
+                message="The behavior was not archived, because the open video has label changes "
+                "that could not be saved. Check that the project folder is still where it was "
+                "opened, and try again.",
                 details=str(e),
             )
-            return
-        archive_dialog = ArchiveBehaviorDialog(self.window._central_widget.behaviors, self.window)
-        archive_dialog.behavior_archived.connect(self.archive_behavior_callback)
-        archive_dialog.exec()
+            return False
+        return True
 
     def archive_behavior_callback(self, behavior: str) -> None:
         """Handle behavior archive completion.
