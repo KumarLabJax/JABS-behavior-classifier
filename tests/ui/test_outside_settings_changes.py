@@ -32,6 +32,7 @@ try:
 
     from jabs.ui.dialogs import MessageDialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
+    from jabs.ui.main_window import main_window as main_window_module
     from jabs.ui.main_window.main_window import MainWindow
 
     SKIP_UI_TESTS = False
@@ -513,24 +514,135 @@ def test_opening_the_project_again_when_the_place_is_gone(
     assert window._return_to is None
 
 
-def test_a_project_that_cannot_be_opened_again_is_reported(
+@pytest.fixture
+def without_worker_pool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load projects in the window's loader thread without a pool of worker processes."""
+    loader = main_window_module.ProjectLoaderThread
+    monkeypatch.setattr(
+        main_window_module,
+        "ProjectLoaderThread",
+        lambda path, process_pool, **kwargs: loader(path, process_pool=None, **kwargs),
+    )
+
+
+@pytest.mark.usefixtures("without_worker_pool")
+def test_the_window_keeps_working_when_the_project_cannot_be_opened_again(
     project_dir: Path, open_window: Callable[[], MainWindow]
 ) -> None:
-    """The error is shown, as for any project that can't be opened."""
+    """The error is shown, and the user can go on and is asked again."""
     window = open_window()
-    _other_session(project_dir).save_behavior("Added", {})
     before = window._project
-    pool, window._process_pool = window._process_pool, None
+    _other_session(project_dir).save_behavior("Added", {})
     MessageDialog.confirm.return_value = True
     before.settings_manager.save_project_file()
     project_file = project_dir / "jabs/project.json"
     content = project_file.read_text()
     project_file.write_text("{not json")
-
     _wait_for(lambda: MessageDialog.error.called)
-    window._process_pool = pool
-    assert window._return_to is None
     project_file.write_text(content)
+    MessageDialog.confirm.return_value = False
+
+    assert window._project is before
+    window._central_widget.controls.set_behavior("Rear")
+    window.video_list.select_video("b.avi")
+    _wait_for(lambda: window._central_widget._loaded_video.name == "b.avi")
+    assert MessageDialog.confirm.call_count == 2
+
+
+@pytest.mark.usefixtures("without_worker_pool")
+def test_the_place_is_not_used_for_another_project(
+    project_dir: Path, open_window: Callable[[], MainWindow], tmp_path: Path
+) -> None:
+    """A place that couldn't be gone back to is forgotten."""
+    other_project = shutil.copytree(project_dir, tmp_path / "other")
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_behavior("Rear")
+    central.controls.set_identity_index(1)
+    before = window._project
+    _other_session(project_dir).save_behavior("Added", {})
+    # every pose file becomes unusable, so no video is opened
+    for path in [*project_dir.glob("*pose*"), *(project_dir / "jabs/cache").rglob("*pose*")]:
+        path.write_bytes(b"not a pose file")
+    MessageDialog.confirm.return_value = True
+    before.settings_manager.save_project_file()
+    _wait_for(lambda: window._project not in (None, before))
+    MessageDialog.confirm.return_value = False
+
+    window.open_project(str(other_project))
+    _wait_for(lambda: window._project is not None and central._loaded_video is not None)
+
+    assert central.controls.current_behavior == "Walk"
+    assert _other_session(other_project).project_settings["selected_behavior"] == "Walk"
+    assert central.controls.current_identity_index == 0
+
+
+@pytest.mark.usefixtures("without_worker_pool")
+def test_the_project_opens_again_when_the_selection_cannot_be_saved(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dialog shown while going back to the place doesn't leave the window loading."""
+    window = open_window()
+    central = window._central_widget
+    before = window._project
+    # selecting the behavior stores the size it is shown with, which fails
+    other = _other_session(project_dir)
+    other.save_project_file({"selected_behavior": "Rear"})
+    other.save_behavior("Added", {})
+    content = json.loads((project_dir / "jabs/project.json").read_text())
+    before.settings_manager.on_outside_change = None
+    before.settings_manager.save_project_file()
+    content["behavior"]["Walk"]["window_size"] = None
+    content["selected_behavior"] = "Rear"
+    (project_dir / "jabs/project.json").write_text(json.dumps(content))
+    monkeypatch.setattr(
+        SettingsManager, "save_behavior", MagicMock(side_effect=OSError("read-only"))
+    )
+
+    def error(*_args: Any, **_kwargs: Any) -> None:
+        # the dialog's event loop handles the timer that opens the first video
+        _wait_for(lambda: central._loaded_video is not None)
+
+    MessageDialog.error.side_effect = error
+    window._open_project_again()
+    _wait_for(lambda: MessageDialog.error.called)
+    _wait_for(lambda: window._progress_dialog is None)
+
+    assert window._project not in (None, before)
+    assert central.controls.current_behavior == "Walk"
+
+
+@pytest.mark.usefixtures("without_worker_pool")
+def test_unsaved_labels_are_saved_before_the_project_is_opened_again(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They are only in the window, so it isn't opened again while they can't be saved."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    before = window._project
+    store = before.annotation_store
+    save = store.save_document
+    monkeypatch.setattr(store, "save_document", MagicMock(side_effect=OSError("disk full")))
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 10, 20
+    central._label_behavior()
+    assert MessageDialog.error.call_count == 1
+    _other_session(project_dir).save_behavior("Added", {})
+    MessageDialog.confirm.return_value = True
+
+    _save(window)
+    assert MessageDialog.error.call_count == 2
+    assert window._project is before
+
+    monkeypatch.setattr(store, "save_document", save)
+    _save(window)
+    _wait_for(lambda: window._project not in (None, before) and central._labels is not None)
+
+    assert MessageDialog.confirm.call_count == 2
+    track = central._labels.get_track_labels("0", "Walk")
+    assert [(b["start"], b["end"]) for b in track.get_blocks()] == [(10, 20)]
 
 
 def test_the_question_waits_until_no_dialog_is_open(

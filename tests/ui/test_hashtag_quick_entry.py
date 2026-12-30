@@ -203,6 +203,8 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     )
     stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
+    stub._labels_unsaved = False
+    stub._save_labels = lambda: CentralWidget._save_labels(stub)
     scan = MagicMock()
     stub._project_tags_gather_thread = scan
 
@@ -560,6 +562,8 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     )
     stub.available_annotation_tags = lambda: CentralWidget.available_annotation_tags(stub)
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
+    stub._labels_unsaved = False
+    stub._save_labels = lambda: CentralWidget._save_labels(stub)
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget._on_timeline_annotation_button_clicked(stub)
@@ -607,6 +611,8 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
         _player_widget=MagicMock(),
     )
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
+    stub._labels_unsaved = False
+    stub._save_labels = lambda: CentralWidget._save_labels(stub)
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget.on_annotation_edited(

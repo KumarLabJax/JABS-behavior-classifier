@@ -71,6 +71,7 @@ _IDENTITY_KEY_DISALLOWED_MODIFIERS: Qt.KeyboardModifier = (
 class _Place(NamedTuple):
     """Where the user is in a project, to go back to after opening it again."""
 
+    project: "Project"
     behavior: str
     video: str | None
     identity_index: int
@@ -120,7 +121,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._app_name_long = app_name_long
         self._project = None
         self._project_loader_thread = None
-        # set while the project is opened again, until its first video is loaded
+        # set while the project is opened again, until it goes back to the place's video
         self._return_to: _Place | None = None
         self._feature_cache_scan_thread: FeatureCacheScanThread | None = None
         # a refresh was requested while a scan was running; it starts when that
@@ -454,20 +455,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _project_loaded_callback(self) -> None:
         """Callback function to be called when the project is loaded."""
+        place, self._return_to = self._return_to, None
         self._project = self._project_loader_thread.project
         self._project_loader_thread = None
-        self._project.settings_manager.on_outside_change = partial(
-            self._outside_settings_changed.emit, self._project
-        )
+        self._ask_about_outside_changes()
 
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
         self.video_list.set_project(self._project)
-        if self._return_to is not None:
-            # they do nothing if the project no longer has the behavior or the video
-            self._central_widget.controls.set_behavior(self._return_to.behavior)
-            if self._project.is_usable(self._return_to.video):
-                self.video_list.select_video(self._return_to.video)
+        if place is not None:
+            if place.video in self._project.video_manager.videos and self._project.is_usable(
+                place.video
+            ):
+                # opening the video goes on from here, in _video_list_selection
+                self._return_to = place
+                self.video_list.select_video(place.video)
+            # it does nothing if the project no longer has the behavior
+            self._central_widget.controls.set_behavior(place.behavior)
 
         # Update which controls should be available
         self._menu_refs.export_frame.setEnabled(False)
@@ -626,7 +630,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _project_load_error_callback(self, error: Exception) -> None:
         """Callback function to be called when the project fails to load."""
-        self._return_to = None
+        if self._return_to is not None:
+            # the window still shows the project that was to be opened again
+            self._project, self._return_to = self._return_to.project, None
+            self._ask_about_outside_changes()
         self._project_loader_thread.deleteLater()
         self._project_loader_thread = None
         self._progress_dialog.close()
@@ -788,6 +795,12 @@ class MainWindow(QtWidgets.QMainWindow):
         # to show the new mode even then
         self._central_widget.refresh_search_after_mode_change()
 
+    def _ask_about_outside_changes(self) -> None:
+        """Ask to open the project again the next time a save finds another program's changes."""
+        self._project.settings_manager.on_outside_change = partial(
+            self._outside_settings_changed.emit, self._project
+        )
+
     def _offer_to_open_project_again(self, project: "Project") -> None:
         """Ask once whether to open the project again, because another program changed it.
 
@@ -822,9 +835,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def _open_project_again(self) -> None:
         """Open the current project again, and go back to where the user is in it."""
         central_widget = self._central_widget
+        if not central_widget.save_unsaved_labels():
+            # they are only in the window, and the user was told that they can't be saved
+            self._ask_about_outside_changes()
+            return
         # noinspection PyProtectedMember
         video = central_widget._loaded_video
         self._return_to = _Place(
+            project=self._project,
             behavior=central_widget.behavior,
             video=video.name if video is not None else None,
             identity_index=central_widget.controls.current_identity_index,

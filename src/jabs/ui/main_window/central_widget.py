@@ -229,6 +229,8 @@ class CentralWidget(QtWidgets.QWidget):
 
         #  classifier
         self._classifier = Classifier(n_jobs=-1)
+        # whether the open video's labels have changes that could not be saved
+        self._labels_unsaved = False
         self._training_thread: TrainingThread | None = None
         self._classify_thread: ClassifyThread | None = None
         # videos targeted by the in-flight classification run (None == all videos),
@@ -542,6 +544,7 @@ class CentralWidget(QtWidgets.QWidget):
         # we need to set it to None so that we don't try to cache the current
         # labels when we do so (the current labels belong to the previous project)
         self._labels = None
+        self._labels_unsaved = False
         self._last_edited_range = None
         self._loaded_video = None
 
@@ -624,6 +627,7 @@ class CentralWidget(QtWidgets.QWidget):
             # open poses and any labels that might exist for this video
             self._pose_est = self._project.load_pose_est(path)
             self._labels = self._project.video_manager.load_video_labels(path, self._pose_est)
+            self._labels_unsaved = False
 
             # if no saved labels exist, initialize a new VideoLabels object
             if self._labels is None:
@@ -696,6 +700,7 @@ class CentralWidget(QtWidgets.QWidget):
             # error loading
             failed_pose = self._pose_est
             self._labels = None
+            self._labels_unsaved = False
             self._last_edited_range = None
             self._loaded_video = None
             self._pose_est = None
@@ -1170,6 +1175,24 @@ class CentralWidget(QtWidgets.QWidget):
             self._record_last_edit(identity_index, self._controls.current_behavior, start, end)
         self._label_button_common()
 
+    def _save_labels(self) -> None:
+        """Save the open video's labels, and remember whether that worked.
+
+        Raises:
+            OSError: If they can't be written.
+        """
+        self._labels_unsaved = True
+        self._project.save_annotations(self._labels, self._pose_est)
+        self._labels_unsaved = False
+
+    def save_unsaved_labels(self) -> bool:
+        """Save the open video's labels if the last attempt to save them failed.
+
+        Returns:
+            False if they still can't be saved, which the user is told.
+        """
+        return not self._labels_unsaved or save_or_report(self, self._save_labels)
+
     def _label_button_common(self) -> None:
         """common label button functionality
 
@@ -1183,7 +1206,7 @@ class CentralWidget(QtWidgets.QWidget):
         update while it is switched off. Callers that change something else the frame
         does show, such as a timeline annotation, repaint it themselves.
         """
-        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
+        save_or_report(self, self._save_labels)
         self._controls.disable_label_buttons()
         self._jabs_timeline.clear_selection()
         self._update_label_counts()
@@ -3029,9 +3052,12 @@ class CentralWidget(QtWidgets.QWidget):
                 end=end,
             )
             self._labels.add_annotation(annotation)
+            unsaved = self._labels_unsaved
             try:
-                self._project.save_annotations(self._labels, self._pose_est)
+                self._save_labels()
             except Exception as e:
+                # the annotation is taken out again below
+                self._labels_unsaved = unsaved
                 if isinstance(e, OSError):
                     report_save_error(self, e)
                 if annotation.id is not None:
@@ -3150,9 +3176,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._labels.timeline_annotations.add_annotation(new_data)
 
         # make sure the changes are saved before updating session caches or UI
+        unsaved = self._labels_unsaved
         try:
-            self._project.save_annotations(self._labels, self._pose_est)
+            self._save_labels()
         except Exception as e:
+            # the edit is taken back below
+            self._labels_unsaved = unsaved
             if isinstance(e, OSError):
                 report_save_error(self, e)
             if preserved_id is not None:
@@ -3215,7 +3244,7 @@ class CentralWidget(QtWidgets.QWidget):
             )
 
         # make sure the changes are saved
-        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
+        save_or_report(self, self._save_labels)
 
         # refresh timeline and video player to show updated annotation
         self._jabs_timeline.set_timeline_annotations(
@@ -3225,7 +3254,7 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_and_refresh_annotations(self) -> None:
         """Persist annotation changes and update UI widgets."""
-        save_or_report(self, lambda: self._project.save_annotations(self._labels, self._pose_est))
+        save_or_report(self, self._save_labels)
         self._jabs_timeline.set_timeline_annotations(
             self._labels.timeline_annotations if self._labels is not None else None
         )
@@ -3442,6 +3471,7 @@ class CentralWidget(QtWidgets.QWidget):
                     if reloaded is not None
                     else VideoLabels(self._loaded_video.name, self._pose_est.num_frames)
                 )
+            self._labels_unsaved = False
             self._start_selection(False)
             self._controls.select_button_set_checked(False)
             self._update_label_counts()
