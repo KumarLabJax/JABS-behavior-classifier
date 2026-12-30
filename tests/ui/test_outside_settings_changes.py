@@ -616,6 +616,27 @@ def test_the_project_opens_again_when_the_selection_cannot_be_saved(
     assert window._menu_refs.export_overlay_video.isEnabled()
 
 
+@pytest.mark.usefixtures("without_worker_pool")
+def test_exports_are_off_after_opening_again_without_a_usable_video(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """Stopping the video that was playing doesn't turn them on again."""
+    window = open_window()
+    player = window._central_widget._player_widget
+    before = window._project
+    for path in [*project_dir.glob("*pose*"), *(project_dir / "jabs/cache").rglob("*pose*")]:
+        path.write_bytes(b"not a pose file")
+    player.toggle_play()
+    _wait_for(lambda: player.is_playing_or_pending)
+
+    window._open_project_again()
+    _wait_for(lambda: window._project not in (None, before) and window._progress_dialog is None)
+
+    assert window._central_widget._loaded_video is None
+    assert not window._menu_refs.export_frame.isEnabled()
+    assert not window._menu_refs.export_overlay_video.isEnabled()
+
+
 def _question() -> str:
     """Return the text of the question that was asked last."""
     return MessageDialog.confirm.call_args.kwargs["message"]

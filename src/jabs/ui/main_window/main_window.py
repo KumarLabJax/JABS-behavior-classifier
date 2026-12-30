@@ -461,13 +461,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self._project_loader_thread = None
         self._ask_about_outside_changes()
 
-        # First, because opening the first video enables them again, and a dialog shown
-        # below lets that happen before this is done.
-        self._menu_refs.export_frame.setEnabled(False)
-        self._menu_refs.export_overlay_video.setEnabled(False)
-
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
+        # Here, because set_project enables them if it stops a playing video, and opening the
+        # first video, which the video list starts, does too.
+        self._menu_refs.export_frame.setEnabled(False)
+        self._menu_refs.export_overlay_video.setEnabled(False)
         self.video_list.set_project(self._project)
         if place is not None:
             if place.video in self._project.video_manager.videos and self._project.is_usable(
