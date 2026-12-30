@@ -15,6 +15,8 @@ from jabs.bale.models import BoutRecord
 from jabs.continuum.clip_cache import ClipBufferCache
 from jabs.continuum.clip_extractor import extract_tile_buffers, resolve_adaptive_tile_sizes
 from jabs.continuum.egocentric import (
+    CROP_BODY_LENGTH_MULT,
+    DEFAULT_VISIBLE_BODY_LENGTH_MULT,
     compute_egocentric_transforms,
     compute_peak_motion_frame,
     resolve_body_length_px,
@@ -226,6 +228,57 @@ def test_onset_12h_locks_rotation_while_spine_locked_tracks_turn() -> None:
         crop_size_px=160.0,
     )
     assert abs(tx_spine[3].angle_rad - tx_spine[0].angle_rad) > 1.0
+
+
+@pytest.mark.parametrize("travel_deg", [0.0, 45.0, 90.0, 200.0])
+@pytest.mark.parametrize("anchor_frame", [0, 15, 29])
+def test_onset_12h_keeps_running_mouse_in_tile_at_every_zoom(
+    travel_deg: float, anchor_frame: int
+) -> None:
+    """A mouse running several body lengths stays inside the tile, even at the highest zoom."""
+    n_frames, body_len = 30, 80.0
+    step = 0.25 * body_len
+    ux, uy = math.cos(math.radians(travel_deg)), math.sin(math.radians(travel_deg))
+    centers = [(600.0 + i * step * ux, 600.0 + i * step * uy) for i in range(n_frames)]
+    pts, mask = _make_pose_frames(n_frames, [0.6] * n_frames, centers, body_len=body_len)
+    crop = CROP_BODY_LENGTH_MULT * body_len
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=0,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=crop,
+        anchor_frame=anchor_frame,
+    )
+    drift = [math.dist((t.center_x, t.center_y), c) for t, c in zip(txs, centers, strict=True)]
+    highest_zoom = 3.0
+    assert max(drift) < 0.5 * DEFAULT_VISIBLE_BODY_LENGTH_MULT * body_len / highest_zoom
+    # At 1.0x the nose and tail base stay in view too, not only the body center.
+    assert max(drift) + 0.5 * body_len < 0.5 * DEFAULT_VISIBLE_BODY_LENGTH_MULT * body_len
+    assert drift[anchor_frame] <= 0.5 * step + 1e-3
+    assert len({t.angle_rad for t in txs}) == 1
+
+
+def test_onset_12h_ignores_small_movements_and_holds_through_missing_pose() -> None:
+    """Small shifts don't move the crop, and frames without a pose keep the last center."""
+    centers = [(300.0, 300.0), (300.0, 300.0), (308.0, 295.0), (0.0, 0.0), (400.0, 300.0)]
+    pts, mask = _make_pose_frames(5, [0.0] * 5, centers, body_len=80.0)
+    pts[3] = np.nan
+    mask[3] = False
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(5)),
+        bout_start_frame=0,
+        bout_end_frame=4,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * 80.0,
+    )
+    assert [(t.center_x, t.center_y) for t in txs[:4]] == [(300.0, 300.0)] * 4
+    assert txs[4].center_x == pytest.approx(380.0)
+    assert all(t.valid for t in txs)
 
 
 def test_nvsn_reduced_pose_fallback_aligns_cleanly() -> None:
@@ -449,7 +502,7 @@ def test_peak_impulse_ignores_trailing_escape_run_and_anchors_rotation_on_peak()
     assert peak_f in (1, 2, 3)
     assert peak_f != 5
 
-    # Anchoring onset_12h at frame 4 (rotated 0.70 rad) locks rotation/center at frame 4, not frame 0
+    # Anchoring onset_12h at frame 4 (rotated 0.70 rad) locks rotation and centers on frame 4
     tx_at_0 = compute_egocentric_transforms(
         pose,
         0,
@@ -471,7 +524,7 @@ def test_peak_impulse_ignores_trailing_escape_run_and_anchors_rotation_on_peak()
         anchor_frame=4,
     )
     assert abs(tx_at_4[0].angle_rad - tx_at_0[0].angle_rad) > 0.4
-    assert math.isclose(tx_at_4[0].center_x, 200.0, abs_tol=5.0)
+    assert math.isclose(tx_at_4[4].center_x, 200.0, abs_tol=5.0)
 
 
 def test_extract_tile_buffers_equalize_window_eliminates_short_clip_holds(

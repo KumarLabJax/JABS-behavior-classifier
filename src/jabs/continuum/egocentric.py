@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import numbers
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -28,7 +28,10 @@ FALLBACK_BODY_LENGTH_PX: float = 75.0
 CROP_BODY_LENGTH_MULT: float = 3.2
 DEFAULT_VISIBLE_BODY_LENGTH_MULT: float = 2.4
 ARENA_RADIUS_MULT: float = 2.5
-_EDGE_CLAMP_FRACTION: float = 0.35
+# How far the mouse may drift from the middle of the tile before the onset_12h crop follows it.
+# Zoom is applied later, by cutting the middle out of the crop, so this must stay below half of
+# what the highest zoom (3.0x) shows: 0.5 * 2.4 / 3.0 = 0.4 body lengths.
+_MAX_DRIFT_BODY_LENGTHS: float = 0.25
 _MIN_CROP_SIZE_PX: float = 48.0
 _SLATE_FILL_BGR: tuple[int, int, int] = (43, 43, 43)
 
@@ -393,15 +396,45 @@ def _circular_mean(angles: Sequence[float]) -> float:
     return math.atan2(sum(math.sin(a) for a in angles), sum(math.cos(a) for a in angles))
 
 
+def _follow_centers(
+    anchors: Iterable[_PoseAnchor],
+    start_xy: tuple[float, float],
+    max_drift_px: float,
+) -> list[tuple[float, float]]:
+    """Move a crop center just enough to stay within ``max_drift_px`` of each valid anchor.
+
+    Distance is measured in a straight line, so the limit is the same whichever way the
+    crop is rotated. Frames without a valid pose keep the previous center.
+    """
+    cx, cy = start_xy
+    centers: list[tuple[float, float]] = []
+    for anc in anchors:
+        if anc.valid:
+            dx = anc.center_x - cx
+            dy = anc.center_y - cy
+            dist = math.hypot(dx, dy)
+            if dist > max_drift_px:
+                step = (dist - max_drift_px) / dist
+                cx += step * dx
+                cy += step * dy
+        centers.append((cx, cy))
+    return centers
+
+
 def _compute_onset_12h_transforms(
     per_frame_anchors: list[_PoseAnchor],
     anchor_lookup: Callable[[int], _PoseAnchor],
+    frame_indices: Sequence[int] | npt.NDArray[np.int32],
     bout_start_frame: int,
     bout_end_frame: int,
     eff_crop: float,
     ref_frame: int | None = None,
 ) -> list[EgocentricTransform]:
-    """Compute fixed-rotation anchor-frame transforms with gentle edge clamping."""
+    """Compute fixed-rotation transforms whose center follows the mouse.
+
+    The crop starts centered on the mouse at the anchor frame, then follows it outward in
+    both directions so the mouse stays near the middle of the tile for the whole clip.
+    """
     center_frame = bout_start_frame if ref_frame is None else int(ref_frame)
     anchor_span = range(max(0, center_frame - 1), center_frame + 2)
     onset_valid = [a for a in (anchor_lookup(f) for f in anchor_span) if a.valid]
@@ -416,27 +449,22 @@ def _compute_onset_12h_transforms(
             for _ in per_frame_anchors
         ]
 
-    cur_cx = float(np.median([a.center_x for a in onset_valid]))
-    cur_cy = float(np.median([a.center_y for a in onset_valid]))
+    start_xy = (
+        float(np.median([a.center_x for a in onset_valid])),
+        float(np.median([a.center_y for a in onset_valid])),
+    )
     oriented = [a for a in onset_valid if not a.unrotated_fallback]
     ref_angle = _circular_mean([a.angle_rad for a in oriented]) if oriented else 0.0
     unrot = not bool(oriented)
 
-    half_limit = _EDGE_CLAMP_FRACTION * eff_crop
-    out: list[EgocentricTransform] = []
-    for anc in per_frame_anchors:
-        if anc.valid:
-            dx = anc.center_x - cur_cx
-            dy = anc.center_y - cur_cy
-            if abs(dx) > half_limit or abs(dy) > half_limit:
-                cur_cx += math.copysign(max(0.0, abs(dx) - half_limit), dx)
-                cur_cy += math.copysign(max(0.0, abs(dy) - half_limit), dy)
-        out.append(
-            EgocentricTransform(
-                cur_cx, cur_cy, ref_angle, eff_crop, valid=True, unrotated_fallback=unrot
-            )
-        )
-    return out
+    max_drift_px = _MAX_DRIFT_BODY_LENGTHS * eff_crop / CROP_BODY_LENGTH_MULT
+    split = int(np.searchsorted(np.asarray(frame_indices), center_frame))
+    before = _follow_centers(reversed(per_frame_anchors[:split]), start_xy, max_drift_px)
+    after = _follow_centers(per_frame_anchors[split:], start_xy, max_drift_px)
+    return [
+        EgocentricTransform(cx, cy, ref_angle, eff_crop, valid=True, unrotated_fallback=unrot)
+        for cx, cy in [*reversed(before), *after]
+    ]
 
 
 def _compute_spine_locked_transforms(
@@ -550,6 +578,7 @@ def compute_egocentric_transforms(
         return _compute_onset_12h_transforms(
             per_frame_anchors,
             _anchor_for,
+            frame_indices,
             bout_start_frame,
             bout_end_frame,
             eff_crop,

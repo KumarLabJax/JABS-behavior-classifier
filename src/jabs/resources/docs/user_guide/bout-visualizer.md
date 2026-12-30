@@ -25,7 +25,7 @@ BV runs as a non-modal window alongside both the main JABS player and **BALE (Bo
 
 ## Alignment, Timing & Blind Inspection
 
-- **Pose Centering (`12h` vs `Spine-Locked`):** Open **View** in the secondary toolbar to switch between locking mouse heading upright at the active sync anchor (`12h` — bout start under **Bout Start** sync, or peak frame under **Peak Motion** sync) or continuously tracking body heading per frame (`Spine-Locked`). Hold **`A`** (or toggle **Arena (A)**) to temporarily widen the crop and inspect surrounding cage context without losing your place.
+- **Pose Centering (`12h` vs `Spine-Locked`):** Open **View** in the secondary toolbar to switch between locking mouse heading upright at the active sync anchor (`12h` — bout start under **Bout Start** sync, or peak frame under **Peak Motion** sync) or continuously tracking body heading per frame (`Spine-Locked`). In both modes the picture follows the mouse as it moves, so it stays in the tile for the whole clip wherever it has a tracked pose. Hold **`A`** (or toggle **Arena (A)**) to temporarily widen the crop and inspect surrounding cage context without losing your place.
 - **Bout Timing & Buffer:** Align tiles either on **Bout Start** (`onset`, default) or **Peak Motion**, and adjust pre-bout and post-bout context padding in seconds (default **`0.2 s`** before and after each bout).
 - **Zero-Lag Zoom:** Adjust **Zoom** (`0.75x` to `3.0x`) or press **`+`** / **`-`** / **`0`** to zoom all tiles simultaneously without re-decoding video clips.
 - **Blind Inspection (`B`):** Toggle **Blind (B)** to hide class color dots, badges, timeline colors, and the current-class checkmark while keeping destination choices in the **Relabel** menu so blind bouts can still be labeled objectively.
