@@ -16,8 +16,8 @@ import pytest
 from jabs.core.enums import PoseCapability
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file.convert import LegacyConversionError
-from jabs.pose_estimation import PoseOpenError, conversion_cache
-from jabs.pose_estimation.conversion_cache import converted_path
+from jabs.io.pose_estimation import PoseOpenError, conversion_cache
+from jabs.io.pose_estimation.conversion_cache import converted_path
 from jabs.project import Project, parallel_workers
 from jabs.project import project as project_module
 from jabs.project.parallel_workers import PoseConversionJobSpec, convert_pose

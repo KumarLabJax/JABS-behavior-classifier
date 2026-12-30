@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 _JABS_NWB_FORMAT_VERSION = 1
 
+# The pynwb Subject fields that are free text; a number is written as text.
+SUBJECT_TEXT_FIELDS = ("subject_id", "genotype", "strain", "description")
+
 # Subject fields stored by ndx-jabs' JaxStudySubject (generic JAX study identifiers) and
 # JaxAgingSubject (aging study measurements, which extends JaxStudySubject). Numeric ones
 # are coerced with float(); the rest are written as text.
@@ -153,11 +156,11 @@ def _bounding_box_description(identity_name: str) -> str:
     The description does not promise a single missing-value sentinel, because the
     writer cannot guarantee one. Missing boxes are usually NaN - the legacy v8
     reader initialized its regrouped array with NaN and filled only the slots
-    id_mask marks valid - but ``jabs-cli convert-parquet`` rewrites every NaN coordinate to -1,
-    including rows it marks valid in id_mask, and an integer-typed ``poseest/bbox``
-    dataset cannot hold NaN at all (the NaN fill casts to 0). Normalizing the value
-    here would change the exported coordinates and break the lossless roundtrip, so
-    the ambiguity is documented instead.
+    id_mask marks valid - but ``jabs-cli convert-parquet`` before 0.55 rewrote every
+    NaN coordinate to -1, including rows it marked valid in id_mask, and an
+    integer-typed ``poseest/bbox`` dataset cannot hold NaN at all (the NaN fill casts
+    to 0). Normalizing the value here would change the exported coordinates and break
+    the lossless roundtrip, so the ambiguity is documented instead.
     """
     return (
         f"Per-frame bounding box for identity '{identity_name}': "
@@ -1197,6 +1200,10 @@ class PoseNWBAdapter(Adapter):
             for k, v in subject_meta.items()
             if k in _SUBJECT_FIELDS and not subject_value_is_absent(v)
         }
+        # A number, such as a numeric mouse ID, is written as text, as in the SubjectsTable.
+        for name in SUBJECT_TEXT_FIELDS:
+            if name in kwargs:
+                kwargs[name] = str(kwargs[name])
         dob_raw = subject_meta.get("date_of_birth")
         if not subject_value_is_absent(dob_raw):
             # Accept an already-parsed datetime as well as an ISO 8601 string, so a

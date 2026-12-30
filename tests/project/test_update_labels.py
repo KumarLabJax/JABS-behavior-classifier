@@ -11,7 +11,7 @@ from click.testing import CliRunner
 import jabs.scripts.cli.update_labels as update_labels
 import jabs.scripts.cli.update_pose as update_pose
 from jabs.core.enums import PoseCapability
-from jabs.pose_estimation import conversion_cache
+from jabs.io.pose_estimation import conversion_cache
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
 from jabs.scripts.cli.cli import cli

@@ -33,7 +33,7 @@ from jabs.core.enums import (
     PredictionType,
 )
 from jabs.core.pose_protocol import PoseLike
-from jabs.pose_estimation import PoseOpenError
+from jabs.io.pose_estimation import PoseOpenError
 from jabs.project import Project, TimelineAnnotations, TrackLabels, VideoLabels
 from jabs.project.timeline_annotations import prune_removed_description_hashtags
 from jabs.video_export import LabelMarkerOverlay

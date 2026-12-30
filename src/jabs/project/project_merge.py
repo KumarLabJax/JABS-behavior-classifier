@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
-from jabs.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
+from jabs.io.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
 
 if TYPE_CHECKING:
     from .project import Project

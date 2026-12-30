@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import find_video_files
 from jabs.io.annotations import AnnotationStore
-from jabs.pose_estimation import (
+from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
     open_pose_file,

@@ -17,7 +17,7 @@ from jabs.io.feature_cache import clear_cache, detect_cache_format
 from jabs.io.feature_cache.base import FeatureCacheReader, FeatureCacheWriter
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheWriter
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheWriter
-from jabs.pose_estimation import PoseHashException
+from jabs.io.pose_estimation import PoseHashException
 
 from .base_features import BaseFeatureGroup
 

@@ -17,8 +17,8 @@ from jabs.core.enums import PoseCapability
 from jabs.core.types import SegmentationWindow
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import PoseFileError
-from jabs.pose_estimation import conversion_cache
-from jabs.pose_estimation.conversion_cache import ensure_converted
+from jabs.io.pose_estimation import conversion_cache
+from jabs.io.pose_estimation.conversion_cache import ensure_converted
 from jabs.project import TimelineAnnotations, VideoLabels
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager

@@ -9,7 +9,7 @@ import pytest
 from jabs.core.enums import CacheFormat
 from jabs.core.utils import hash_file
 from jabs.io.feature_cache import IdentityCacheInfo
-from jabs.pose_estimation import conversion_cache
+from jabs.io.pose_estimation import conversion_cache
 from jabs.project import VideoFeatureCacheStatus
 
 try:

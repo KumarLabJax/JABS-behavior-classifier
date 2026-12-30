@@ -31,7 +31,7 @@ from jabs.feature_extraction.social_features import SocialFeatureGroup
 from jabs.io.feature_cache import per_frame_files
 from jabs.io.feature_cache.hdf5 import HDF5FeatureCacheWriter
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheWriter
-from jabs.pose_estimation import Pose, open_pose_file
+from jabs.io.pose_estimation import Pose, open_pose_file
 
 _SAMPLE_V6 = Path(__file__).parents[1] / "data" / "sample_pose_est_v6.h5"
 _VIDEO = "sample.mp4"

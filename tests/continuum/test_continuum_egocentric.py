@@ -28,7 +28,7 @@ from jabs.continuum.models import (
     DecodedClipFrames,
 )
 from jabs.core.pose_skeleton import KeypointIndex
-from jabs.pose_estimation.errors import PoseOpenError
+from jabs.io.pose_estimation.errors import PoseOpenError
 from jabs.project import Project
 
 
@@ -856,7 +856,7 @@ def test_real_pose_without_manifest_fps_falls_back_to_video_header_60fps(tmp_pat
         write_pose_file,
     )
     from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
-    from jabs.pose_estimation import open_pose_file
+    from jabs.io.pose_estimation import open_pose_file
 
     vid60 = tmp_path / "legacy_no_fps.mp4"
     _write_test_mp4(vid60, 120, 60.0)

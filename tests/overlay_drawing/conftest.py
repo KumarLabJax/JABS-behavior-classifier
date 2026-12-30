@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from jabs.core.utils import hash_file
-from jabs.pose_estimation import conversion_cache
+from jabs.io.pose_estimation import conversion_cache
 
 # a 3600-frame v6 file with segmentation for every identity
 SEGMENTATION_SOURCE = Path(__file__).parents[1] / "data" / "sample_pose_est_v6.h5"

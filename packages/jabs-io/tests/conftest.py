@@ -1,5 +1,6 @@
 """Shared fixtures for jabs.io tests."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from unittest.mock import MagicMock
@@ -8,6 +9,23 @@ import numpy as np
 import pytest
 
 from jabs.io.base import Adapter, JSONAdapter, ParquetAdapter
+from jabs.io.pose_estimation import conversion_cache
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _per_user_conversion_cache(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Keep conversions opened without a cache_dir out of the real per-user cache.
+
+    Tests that patch ``conversion_cache.user_cache_dir`` themselves still win.
+    A ``JABS_CACHE_DIR`` set in the developer's environment would override the
+    redirect, so it is cleared.
+    """
+    user_cache = tmp_path_factory.mktemp("user_cache")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(conversion_cache.CACHE_DIR_ENV, raising=False)
+        patch.setattr(conversion_cache, "user_cache_dir", lambda _app: str(user_cache))
+        yield
+
 
 # ---------------------------------------------------------------------------
 # Simple domain dataclass used across test modules

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from jabs.core.enums import PoseCapability
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 
 from .conftest import BBOX_SOURCE, NO_BBOX_SOURCE, POSE_KINDS, copy_pose
 

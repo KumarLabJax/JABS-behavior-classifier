@@ -24,7 +24,11 @@ import logging
 import re
 
 from jabs.core.types.pose import PoseData
-from jabs.io.internal.pose import resolve_identity_subjects, subject_value_is_absent
+from jabs.io.internal.pose import (
+    SUBJECT_TEXT_FIELDS,
+    resolve_identity_subjects,
+    subject_value_is_absent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +48,7 @@ _SEX_VALUES = ("M", "F", "O", "U")
 _C_ELEGANS_SEX_VALUES = ("XO", "XX")
 _C_ELEGANS_SPECIES = ("Caenorhabditis elegans", "C. elegans")
 
-_DOCS_REFERENCE = "docs/user-guide/nwb-export.md (Subjects JSON format)"
+_DOCS_REFERENCE = "Subjects JSON format, on the NWB Export page of the JABS user guide"
 
 
 # Nominal day-count bounds per ISO 8601 duration unit. Years and months are ranges
@@ -237,6 +241,14 @@ def subject_metadata_problems(metadata: dict, *, default_subject_id: str = "") -
             problems.append(
                 f"date_of_birth must be an ISO 8601 datetime string, got {type(dob).__name__}"
             )
+
+    for field in SUBJECT_TEXT_FIELDS:
+        value = metadata.get(field)
+        # The writer writes a number, such as a numeric mouse ID, as text.
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, str | int | float)
+        ):
+            problems.append(f"{field} must be a string, got {type(value).__name__}: {value!r}")
 
     weight = metadata.get("weight")
     if not _missing(metadata, "weight"):

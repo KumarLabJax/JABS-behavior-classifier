@@ -14,7 +14,7 @@ import pytest
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CacheFormat
 from jabs.io.annotations import LocalAnnotationStore, write_document
-from jabs.pose_estimation.conversion_cache import open_unified
+from jabs.io.pose_estimation.conversion_cache import open_unified
 from jabs.project.parallel_workers import (
     BinaryFeatureResult,
     MulticlassFeatureResult,

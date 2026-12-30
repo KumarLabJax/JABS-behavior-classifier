@@ -16,7 +16,7 @@ from jabs.core.constants import (
     WINDOW_SIZES_KEY,
 )
 from jabs.core.utils.process_pool_manager import ProcessPoolManager
-from jabs.pose_estimation import PoseOpenError
+from jabs.io.pose_estimation import PoseOpenError
 from jabs.version import version_str
 
 from ..constants import (

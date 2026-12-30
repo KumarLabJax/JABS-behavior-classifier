@@ -65,8 +65,7 @@ from jabs.core.utils import copy_file_atomic, find_video_files
 from jabs.io.annotations import annotation_filename
 from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.internal.pose_file import convert as pose_convert
-from jabs.io.project import read_project_file, save_project_file
-from jabs.pose_estimation import (
+from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
     is_legacy_pose_file,
@@ -75,8 +74,9 @@ from jabs.pose_estimation import (
     scan_pose_metadata,
     scan_raw_model_metadata,
 )
-from jabs.pose_estimation.conversion_cache import converted_path
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation.conversion_cache import converted_path
+from jabs.io.pose_estimation.pose import Pose
+from jabs.io.project import read_project_file, save_project_file
 from jabs.project import Project
 from jabs.project.parallel_workers import PoseConversionJobSpec, convert_pose
 from jabs.project.timeline_annotations import (

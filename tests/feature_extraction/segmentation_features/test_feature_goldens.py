@@ -44,7 +44,7 @@ import pytest
 from feature_goldens import FRAME_STRIDE, PIXEL_SCALE, compute_features, load_golden
 
 from jabs.feature_extraction.segmentation_features.moment_cache import MomentInfo
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation.pose import Pose
 
 # absolute tolerance of the closest_fov_angles features under Pose (float32 points)
 _FLOAT32_ANGLE_ATOL = 1e-3
