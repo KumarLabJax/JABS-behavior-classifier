@@ -414,8 +414,11 @@ chooses another. Once confirmed, the ID stays the same even if the user name lat
 Hub links it to the subject.
 
 JABS always uses that ID for a Hub project. An explicit `--editor` or `JABS_EDITOR` that names
-someone else is an error. Names for papers come from Hub, so `people` is not used. ADR 0004
-(*Editors in JABS Hub*) asks Hub to check the `editor` values in a document against that ID.
+someone else is an error. When it saves, the Hub store also records the member's Hub user ID for
+that ID in the label file's `editors` map (ADR 0004, *Editor identity*). The files then say which
+account made each label even after they leave Hub, and a labeler ID that two projects gave to
+different people can be told apart. Names for papers come from Hub, so `people` is not used. ADR
+0004 (*Editors in JABS Hub*) asks Hub to check the `editor` values in a document against that ID.
 
 Labels that arrive when a project is connected keep the labelers they have, including IDs that
 belong to no Hub member. Once Hub checks editors, only a curator of the Hub project can send labels
@@ -608,7 +611,8 @@ supports format 2.
    subject, and returned with the member list. The Hub store needs this before it can write labels.
    Hub should also keep the user name from each member's SSO sign-in, where the identity provider
    sends one, so that JABS can suggest it as the ID.
-4. **A check of editors** on label writes, as ADR 0004 describes (*Editors in JABS Hub*).
+4. **A check of editors** on label writes, including the `editors` map, as ADR 0004 describes
+   (*Editors in JABS Hub*).
 
 ## Relationship to existing decisions
 
