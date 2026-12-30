@@ -161,6 +161,22 @@ def _merge_annotations_with_pose(
         )
         return
 
+    # the masks cover the pose's frames, so labels over other frames would end it too
+    for labels in (source_labels, destination_labels):
+        if (
+            labels is not None
+            and any(labels.iter_identity_behavior_labels())
+            and labels.num_frames != destination_pose.num_frames
+        ):
+            logger.warning(
+                "The labels of video %s cover %s frames, but its pose file has %s. "
+                "Skipping annotation merge.",
+                video,
+                labels.num_frames,
+                destination_pose.num_frames,
+            )
+            return
+
     if destination_labels is None:
         # destination project does not have annotations for this video, so we can just copy the source annotations
         _report_progress(f"Adding annotations for video {video} to destination project...")
