@@ -660,6 +660,55 @@ def test_saves_from_two_threads_are_both_kept(mock_project, monkeypatch) -> None
     assert reopened.is_video_excluded("b.mp4")
 
 
+def test_a_behavior_that_labels_are_saved_for_stays_listed(mock_project, monkeypatch) -> None:
+    """Labels saved under a name that another program removed don't belong to no behavior."""
+    _write_project_file(
+        mock_project, {"behavior": {"Walking": {"window_size": "big"}, "Rear": {}, "Groom": {}}}
+    )
+    gui = SettingsManager(mock_project.project_paths)
+    gui.on_outside_change = MagicMock()
+    read = MagicMock(wraps=settings_manager_module.read_project_file)
+    monkeypatch.setattr(settings_manager_module, "read_project_file", read)
+
+    gui.keep_labeled_behaviors(["Walking", "None"])
+    read.assert_not_called()  # it is called for every label edit, so it is quick
+    gui.on_outside_change.assert_not_called()
+
+    other = SettingsManager(mock_project.project_paths)
+    other.rename_behavior("Walking", "Run")
+    other.remove_behavior("Groom")
+    gui.keep_labeled_behaviors(["Rear"])
+    gui.on_outside_change.assert_called_once_with()
+    assert _read_project_file(mock_project)["behavior"].keys() == {"Rear", "Run"}
+
+    # also when the change was seen earlier, and with a value JABS can't use
+    gui.keep_labeled_behaviors(["Walking", "Rear", "None"])
+    saved = _read_project_file(mock_project)["behavior"]
+    assert saved.keys() == {"Rear", "Run", "Walking"}
+    assert saved["Walking"] == {"window_size": "big"}
+    gui.save_behavior("Walking", {"window_size": 9})
+    assert _read_project_file(mock_project)["behavior"]["Walking"] == {"window_size": 9}
+
+
+@pytest.mark.parametrize(
+    "found",
+    [None, "{not json", "[]", '{"behavior": [{}]}'],
+    ids=["missing", "damaged", "list", "behaviors-list"],
+)
+def test_saving_labels_does_not_fail_when_the_settings_cannot_be_read(
+    mock_project, found: str | None
+) -> None:
+    """The labels are saved already, so a problem with the settings doesn't stop the edit."""
+    _write_project_file(mock_project, {"behavior": {"Walking": {}}})
+    gui = SettingsManager(mock_project.project_paths)
+    path = mock_project.project_paths.project_file
+    path.unlink()
+    if found is not None:
+        path.write_text(found)
+
+    gui.keep_labeled_behaviors(["Walking"])
+
+
 def test_changes_that_clash_once_merged_are_refused(mock_project) -> None:
     """Two sessions' valid changes can combine into settings JABS can't use."""
     start = {"cv_grouping": "Individual Animal", "cv_grouping_regex": r"cage_(\d+)"}

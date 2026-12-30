@@ -775,8 +775,9 @@ class MainWindow(QtWidgets.QMainWindow):
             title="Project Changed",
             message=(
                 "Another program changed this project's settings, and this window doesn't "
-                "show its changes. If it renamed or removed a behavior, changes you make to "
-                "that behavior here are not saved. Open the project again before you go on."
+                "show its changes. If it renamed or removed a behavior, labels you add to it "
+                "here are saved under its old name, and changes to its settings may not be "
+                "saved. Open the project again before you go on."
             ),
         )
 

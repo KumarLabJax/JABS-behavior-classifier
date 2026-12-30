@@ -1170,8 +1170,15 @@ class Project:
         Returns:
             None
         """
-        self._save_annotation_documents(
-            {annotations.filename: self._annotation_document(annotations, pose)}
+        document = self._annotation_document(annotations, pose)
+        self._save_annotation_documents({annotations.filename: document})
+        self._settings_manager.keep_labeled_behaviors(
+            {
+                behavior
+                for by_behavior in document["unfragmented_labels"].values()
+                for behavior, bouts in by_behavior.items()
+                if bouts
+            }
         )
 
     def _annotation_document(self, annotations: VideoLabels, pose: PoseLike | None) -> dict:

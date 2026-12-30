@@ -288,7 +288,7 @@ def test_the_user_is_told_once_that_another_program_changed_the_project(
 
     MessageDialog.information.assert_called_once()
     message = MessageDialog.information.call_args.kwargs["message"]
-    assert "renamed or removed a behavior, changes you make to that behavior" in message
+    assert "saved under its old name" in message
     assert controls.behaviors == ["Rear", "Walk"]
     assert window._project.settings_manager.classifier_mode == ClassifierMode.BINARY
     saved = _other_session(project_dir)
@@ -377,3 +377,33 @@ def test_a_behavior_with_an_unusable_window_size_can_be_shown(
     # training reads the stored value
     assert window._project.settings_manager.get_behavior("Walk")["window_size"] == 5
     assert json.loads(project_file.read_text())["behavior"]["Walk"]["window_size"] == 5
+
+
+def test_labels_saved_under_a_renamed_behavior_stay_visible(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """The user is told at the first label edit, and the old name is listed with its labels."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+
+    def label(start: int, end: int) -> None:
+        central.controls.toggle_select_button()
+        central._start_selection(True)
+        central._selection_start, central._selection_end = start, end
+        central._label_behavior()
+        for _ in range(5):
+            QApplication.processEvents()
+
+    label(10, 20)
+    MessageDialog.information.assert_not_called()
+    Project(project_dir, enable_session_tracker=False).rename_behavior("Walk", "Zed")
+
+    label(40, 50)
+
+    MessageDialog.information.assert_called_once()
+    _save(window)
+    reopened = Project(project_dir, enable_session_tracker=False)
+    assert set(reopened.settings_manager.behavior_names) == {"Rear", "Walk", "Zed"}
+    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
+    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
