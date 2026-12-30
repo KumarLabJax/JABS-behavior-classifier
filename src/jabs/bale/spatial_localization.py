@@ -30,8 +30,8 @@ import cv2
 import numpy as np
 import numpy.typing as npt
 
-from jabs.core.pose_skeleton import KeypointIndex
-from jabs.pose_estimation import find_pose_file
+from jabs.core.pose_skeleton import BODY_KEYPOINT_COUNT, MIN_BODY_KEYPOINTS
+from jabs.io.pose_estimation import find_pose_file
 
 from .models import BoutRecord, BoutSpatialResult
 from .trajectory_and_export import load_pose_cached
@@ -41,9 +41,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The body keypoints, nose through the base of the tail, come before the tail keypoints.
-_BODY_KEYPOINT_COUNT = int(KeypointIndex.MID_TAIL)
-_MIN_VALID_KEYPOINTS = 3
 _MAX_SPATIAL_VIDEO_CACHE = 256
 _MAX_SPATIAL_CACHE_BYTES = 128 * 1024 * 1024  # 128 MB hard budget
 _MAX_REF_FRAME_CACHE = 8
@@ -226,13 +223,13 @@ def _compute_body_and_nose_from_identity_arrays(
     finite_xy = np.isfinite(pts_xy[:, :, :, 0]) & np.isfinite(pts_xy[:, :, :, 1])
     mask = mask & finite_xy
 
-    k_body = min(_BODY_KEYPOINT_COUNT, n_kpts)
+    k_body = min(BODY_KEYPOINT_COUNT, n_kpts)
     body_mask = mask[:, :, :k_body]
     counts = body_mask.sum(axis=2)  # (N_id, T)
     safe_pts = np.where(body_mask[:, :, :, None], pts_xy[:, :, :k_body, :], 0.0)
     sums = safe_pts.sum(axis=2, dtype=np.float32)  # (N_id, T, 2)
 
-    min_req = min(_MIN_VALID_KEYPOINTS, k_body)
+    min_req = min(MIN_BODY_KEYPOINTS, k_body)
     valid_frames = counts >= min_req
     body_xy = np.full((n_id, n_frames, 2), np.nan, dtype=np.float32)
     if np.any(valid_frames):

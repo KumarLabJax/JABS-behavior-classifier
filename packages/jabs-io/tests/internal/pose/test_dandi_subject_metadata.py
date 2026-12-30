@@ -7,7 +7,7 @@ import pytest
 
 from jabs.core.pose_skeleton import KeypointIndex
 from jabs.core.types.pose import PoseData
-from jabs.scripts.cli.dandi_subject_metadata import (
+from jabs.io.internal.pose.dandi_subject_metadata import (
     subject_metadata_problems,
     validate_subjects,
 )
@@ -214,6 +214,16 @@ def test_weight_without_a_space_is_rejected() -> None:
 
     assert len(problems) == 1
     assert "[numeric] [unit]" in problems[0]
+
+
+@pytest.mark.parametrize("field", ["subject_id", "genotype", "strain", "description"])
+def test_text_fields_must_be_text(field: str) -> None:
+    """A list has no text form and is reported; a number, such as a mouse ID, has one."""
+    assert subject_metadata_problems({**VALID, field: ["a"]}) == [
+        f"{field} must be a string, got list: ['a']"
+    ]
+    assert subject_metadata_problems({**VALID, field: 12}) == []
+    assert subject_metadata_problems({**VALID, field: None}, default_subject_id="M1") == []
 
 
 def test_all_problems_are_reported_together() -> None:

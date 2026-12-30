@@ -22,7 +22,7 @@ from jabs.bale.bout_ops import (
 from jabs.bale.models import BoutRecord
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.io.internal.pose_file import PoseFileError
-from jabs.pose_estimation.errors import PoseOpenError
+from jabs.io.pose_estimation.errors import PoseOpenError
 from jabs.project import Project
 from jabs.project.video_manager import VideoManager
 

@@ -32,8 +32,23 @@ convention = "google"
 
 [lint.per-file-ignores]
 "__init__.py" = ["F401"]  # Unused imports in __init__ files
+"packages/jabs-io/tests/external/test_sleap.py" = [
+    # pytest.importorskip() for the optional `sleap` extra has to run before the
+    # imports it guards
+    "E402",
+]
+"tests/scripts/test_convert_from_sleap.py" = [
+    # pytest.importorskip() for the optional `sleap` extra has to run before the
+    # imports it guards
+    "E402",
+]
 "packages/jabs-io/tests/internal/pose/test_nwb.py" = [
     # pytest.importorskip() for the optional `nwb` extra has to run before the
+    # imports it guards, so those imports cannot sit at the top of the module
+    "E402",
+]
+"packages/jabs-io/tests/internal/pose_file/convert/test_parquet.py" = [
+    # pytest.importorskip() for the optional `parquet` extra has to run before the
     # imports it guards, so those imports cannot sit at the top of the module
     "E402",
 ]
@@ -42,15 +57,18 @@ convention = "google"
     # imports it guards, so those imports cannot sit at the top of the module
     "E402",
 ]
-"tests/scripts/test_dandi_subject_metadata_writer_agreement.py" = [
+"packages/jabs-io/tests/internal/pose/test_dandi_subject_metadata_writer_agreement.py" = [
     # pytest.importorskip() for the optional `nwb` extra has to run before the
     # imports it guards
     "E402",
 ]
-"tests/scripts/test_convert_to_nwb_dandi_validation.py" = [
+"packages/jabs-io/tests/internal/pose/test_convert_to_nwb_dandi_validation.py" = [
     # pytest.importorskip() for the optional `nwb` extra and for nwbinspector has
     # to run before the imports it guards
     "E402",
+]
+"src/jabs/scripts/cli/convert_from_sleap.py" = [
+    "D301",  # Click uses \b in docstrings to control help formatting
 ]
 "src/jabs/scripts/cli/cli.py" = [
     "D301",  # Click uses \b in docstrings to control help formatting

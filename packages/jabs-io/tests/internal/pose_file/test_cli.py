@@ -271,15 +271,17 @@ def test_validate_non_pose_file_exits_1(name: str, capsys: pytest.CaptureFixture
 
 
 def test_console_script_is_declared() -> None:
-    """The package declares ``jabs-pose-file`` as a console script."""
+    """jabs-io declares ``jabs-pose-file``, and JABS, which declares it too, agrees."""
     try:
-        importlib.metadata.distribution("jabs-io")
+        own = importlib.metadata.distribution("jabs-io").entry_points
     except importlib.metadata.PackageNotFoundError:
         pytest.skip("jabs-io is not installed with metadata")
 
+    target = "jabs.io.internal.pose_file.cli:main"
+    assert [ep.value for ep in own if ep.name == "jabs-pose-file"] == [target]
+    # Installing both writes one script, so every declaration has to be the same.
     scripts = importlib.metadata.entry_points(group="console_scripts")
-    matches = [ep for ep in scripts if ep.name == "jabs-pose-file"]
-    assert [ep.value for ep in matches] == ["jabs.io.internal.pose_file.cli:main"]
+    assert {ep.value for ep in scripts if ep.name == "jabs-pose-file"} == {target}
 
 
 def test_qc_writes_a_verdict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

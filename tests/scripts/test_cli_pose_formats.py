@@ -118,8 +118,9 @@ _SUBJECT = {"species": "Mus musculus", "sex": "M", "age": "P90D"}
 def test_convert_to_nwb(tmp_path: Path, make_pose_file: PoseFileFactory, kind: str) -> None:
     """convert-to-nwb writes one file per identity and records the source format."""
     pytest.importorskip("pynwb")
-    from jabs.pose_estimation import open_pose_file
-    from jabs.scripts.cli.convert_to_nwb import pose_to_pose_data, run_conversion
+    pytest.importorskip("ndx_jabs")  # the sleap extra brings pynwb without it
+    from jabs.io.internal.pose.convert_to_nwb import pose_to_pose_data, run_conversion
+    from jabs.io.pose_estimation import open_pose_file
 
     pose_file = make_pose_file(tmp_path, "clip", kind)
     with open_pose_file(pose_file) as pose:

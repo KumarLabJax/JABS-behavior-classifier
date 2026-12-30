@@ -16,7 +16,7 @@ pytest.importorskip("ndx_pose")
 pytest.importorskip("ndx_jabs")
 pytest.importorskip("ndx_multisubjects")
 
-from pynwb import NWBHDF5IO, NWBFile
+from pynwb import NWBHDF5IO, NWBFile, TimeSeries
 
 from jabs.core.types import PoseData
 from jabs.io.internal.pose import (
@@ -96,6 +96,37 @@ def test_read_video_link_info_unlinked(pose_nwb: Path) -> None:
 
     assert info.num_frames == NUM_FRAMES
     assert info.rate == pytest.approx(FPS)
+    assert info.external_files == []
+    assert info.identity_name == "mouse"
+    assert not info.name_taken
+
+
+def test_read_video_link_info_multisubject(tmp_path: Path) -> None:
+    """A multi-subject file holds no one identity, even when it has only one."""
+    data = PoseData(
+        points=np.zeros((1, NUM_FRAMES, len(KeypointIndex), 2)),
+        point_mask=np.ones((1, NUM_FRAMES, len(KeypointIndex)), dtype=bool),
+        identity_mask=np.ones((1, NUM_FRAMES), dtype=bool),
+        body_parts=[kpt.name for kpt in KeypointIndex],
+        edges=[],
+        fps=FPS,
+        external_ids=["mouse"],
+    )
+    PoseNWBAdapter().write(data, tmp_path / "clip.nwb", multisubject=True)
+
+    assert read_video_link_info(tmp_path / "clip.nwb").identity_name is None
+
+
+def test_read_video_link_info_name_taken(pose_nwb: Path) -> None:
+    """An acquisition object that is not a video but has its name is reported."""
+    with NWBHDF5IO(str(pose_nwb), mode="a", load_namespaces=True) as io:
+        nwbfile = io.read()
+        nwbfile.add_acquisition(TimeSeries(name="video", data=[1.0], unit="n.a.", rate=1.0))
+        io.write(nwbfile)
+
+    info = read_video_link_info(pose_nwb)
+
+    assert info.name_taken
     assert info.external_files == []
 
 

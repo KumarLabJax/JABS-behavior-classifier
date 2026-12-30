@@ -9,7 +9,7 @@ import numpy as np
 from jabs.core.enums import JabsPoseVersion
 from jabs.core.types import PoseData
 from jabs.io import save
-from jabs.pose_estimation.conversion_cache import open_unified
+from jabs.io.pose_estimation.conversion_cache import open_unified
 
 
 def _make_pose(num_frames=4):

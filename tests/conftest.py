@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 import pytest
 
-from jabs.pose_estimation import conversion_cache
+from jabs.io.pose_estimation import conversion_cache
 
 # Render Qt widgets offscreen so UI tests don't open windows and steal focus. Set before
 # any test module creates a QApplication; override with e.g. QT_QPA_PLATFORM=cocoa to

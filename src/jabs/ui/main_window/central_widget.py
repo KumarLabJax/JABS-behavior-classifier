@@ -1,13 +1,14 @@
 import html
 import logging
 import traceback
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QDialog
 from shapely.geometry import Point
@@ -32,7 +33,7 @@ from jabs.core.enums import (
     PredictionType,
 )
 from jabs.core.pose_protocol import PoseLike
-from jabs.pose_estimation import PoseOpenError
+from jabs.io.pose_estimation import PoseOpenError
 from jabs.project import Project, TimelineAnnotations, TrackLabels, VideoLabels
 from jabs.project.timeline_annotations import prune_removed_description_hashtags
 from jabs.video_export import LabelMarkerOverlay
@@ -43,6 +44,8 @@ from ..behavior_timeline import (
 )
 from ..classification_thread import ClassifyThread
 from ..dialogs import AnnotationEditDialog, AnnotationInfoDialog, TrainingReportDialog
+from ..dialogs.annotation_edit_dialog import collect_local_annotation_tags, merge_unique_tags
+from ..dialogs.behavior_search_dialog import GatherTimelineAnnotationTagsThread
 from ..dialogs.message_dialog import MessageDialog
 from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
@@ -205,6 +208,9 @@ class CentralWidget(QtWidgets.QWidget):
 
         self._loaded_video = None
         self._project: Project | None = None
+        self._project_annotation_tags: list[str] = []
+        self._project_tags_gather_thread: GatherTimelineAnnotationTagsThread | None = None
+        self._project_tags_thread_connected: bool = False
         self._labels: VideoLabels | None = None
         self._last_edited_range: tuple[int, str, int, int] | None = None
         self._last_edit_seq: int = 0
@@ -526,7 +532,9 @@ class CentralWidget(QtWidgets.QWidget):
 
     def set_project(self, project: Project) -> None:
         """set the currently opened project"""
+        self._stop_project_annotation_tags_worker()
         self._project = project
+        self._project_annotation_tags = []
 
         # This will get set when the first video in the project is loaded, but
         # we need to set it to None so that we don't try to cache the current
@@ -561,6 +569,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._jabs_timeline.set_timeline_annotations(
             self._labels.timeline_annotations if self._labels is not None else None
         )
+        self._start_project_annotation_tags_worker(project)
 
     @staticmethod
     def _frame_count_mismatch_message(
@@ -693,6 +702,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._jabs_timeline.set_timeline_annotations(
                 self._labels.timeline_annotations if self._labels is not None else None
             )
+            self._update_select_button_state()
             # the player has let go of both: the previous pose, and the new one if it opened
             _close_pose(previous_pose)
             if failed_pose is not previous_pose:
@@ -763,6 +773,17 @@ class CentralWidget(QtWidgets.QWidget):
                     self._start_selection(False)
             case QtCore.Qt.Key.Key_Question:
                 self._player_widget.show_closest()
+            case QtCore.Qt.Key.Key_NumberSign:
+                mods = event.modifiers()
+                has_ctrl_only = bool(mods & Qt.KeyboardModifier.ControlModifier) and not bool(
+                    mods & Qt.KeyboardModifier.AltModifier
+                )
+                if (
+                    not (mods & Qt.KeyboardModifier.MetaModifier)
+                    and not has_ctrl_only
+                    and self._controls.timeline_annotation_button_enabled
+                ):
+                    self._on_timeline_annotation_button_clicked()
             case (
                 QtCore.Qt.Key.Key_0
                 | QtCore.Qt.Key.Key_1
@@ -1461,7 +1482,8 @@ class CentralWidget(QtWidgets.QWidget):
                 return
             if (
                 not isinstance(self._classifier, MultiClassClassifier)
-                or self._classifier.behavior_names != behavior_names
+                # a rename keeps the classifier's order, which can differ from the project's
+                or sorted(self._classifier.behavior_names) != sorted(behavior_names)
             ):
                 self._classifier = MultiClassClassifier(
                     behavior_names,
@@ -1797,19 +1819,31 @@ class CentralWidget(QtWidgets.QWidget):
     def _build_multiclass_overlay_labels(self) -> list[np.ndarray]:
         """Build per-identity LUT-index arrays for the multiclass prediction overlay.
 
-        Maps prediction class indices from ``self._predictions`` to LUT indices:
-        -1 (no pose) -> 0, 0..N-1 -> 1..N.
+        Maps prediction class indices from ``self._predictions`` to LUT indices: -1 (no
+        pose) -> 0, and each class to its place in the project's list, from 1. Every frame
+        is 0 if the predictions were made for other behaviors.
 
         Returns:
             List of arrays, one per identity, with LUT indices for each frame.
         """
         n_frames = self._player_widget.num_frames
+        order = central_widget_mode.saved_class_order(
+            self._multiclass_class_names, self._controls.behaviors
+        )
+        if order is None:
+            return [np.zeros(n_frames, dtype=np.int16)] * self._pose_est.num_identities
+        # indexed by the saved class index plus one, so that -1 comes first
+        lut_indices = np.zeros(len(order) + 1, dtype=np.int16)
+        lut_indices[np.asarray(order) + 1] = np.arange(1, len(order) + 1)
         overlay_labels = []
         for i in range(self._pose_est.num_identities):
             arr = self._predictions.get(i)
             if arr is None:
                 arr = np.full(n_frames, -1, dtype=np.int16)
-            overlay_labels.append(np.where(arr == -1, 0, np.asarray(arr, dtype=np.int16) + 1))
+            # a class index outside the saved classes (bad saved predictions) draws as 0
+            idx = np.asarray(arr, dtype=np.int64) + 1
+            in_range = (idx >= 0) & (idx < len(lut_indices))
+            overlay_labels.append(np.where(in_range, lut_indices[np.where(in_range, idx, 0)], 0))
         return overlay_labels
 
     def _manual_overlay_labels(self, multiclass: bool) -> list[np.ndarray] | None:
@@ -2058,17 +2092,17 @@ class CentralWidget(QtWidgets.QWidget):
             if self._multiclass_export_lut is None:
                 return None, _NO_PREDICTIONS_REASON
 
-            class_names = [MULTICLASS_NONE_BEHAVIOR, *self._controls.behaviors]
-            if self._multiclass_class_names != class_names:
+            order = central_widget_mode.saved_class_order(
+                self._multiclass_class_names, self._controls.behaviors
+            )
+            if order is None:
                 # The color table and the legend are built from the project's current
-                # behavior list, but the label values are class indices from the saved
-                # prediction record. If the project has gained, lost or reordered a
-                # behavior since the video was classified, index 1 no longer means what
-                # the table's entry 1 says, and the export would burn in a marker under
-                # another behavior's name and color. The timeline already falls back to
-                # empty rows when the class count disagrees; refusing here is the same
-                # answer for a file that outlives the session. Re-classifying the video
-                # writes a record that matches and makes the export available again.
+                # behavior list. If the project has gained or lost a behavior since the
+                # video was classified, some classes in the saved prediction record have
+                # no entry there. The timeline falls back to empty rows; refusing here is
+                # the same answer for a file that outlives the session. Re-classifying
+                # the video writes a record that matches and makes the export available
+                # again.
                 return None, _STALE_PREDICTIONS_REASON
 
             multiclass_predictions = self._build_multiclass_overlay_labels()
@@ -2145,6 +2179,9 @@ class CentralWidget(QtWidgets.QWidget):
         probability_rows: list[list[np.ndarray]] = []
         expected_classes = 1 + len(self._controls.behaviors)
         expected_frames = self._player_widget.num_frames
+        order = central_widget_mode.saved_class_order(
+            self._multiclass_class_names, self._controls.behaviors
+        )
 
         def append_empty_rows() -> None:
             empty_pred = np.zeros(expected_frames, dtype=np.int16)
@@ -2156,7 +2193,7 @@ class CentralWidget(QtWidgets.QWidget):
             identity_predictions = self._predictions.get(i)
             identity_probabilities = self._probabilities.get(i)
 
-            if identity_predictions is None or identity_probabilities is None:
+            if order is None or identity_predictions is None or identity_probabilities is None:
                 append_empty_rows()
                 continue
 
@@ -2181,8 +2218,8 @@ class CentralWidget(QtWidgets.QWidget):
             if len(per_class_preds) != expected_classes:
                 append_empty_rows()
                 continue
-            prediction_rows.append(per_class_preds)
-            probability_rows.append(per_class_probs)
+            prediction_rows.append([per_class_preds[index] for index in order])
+            probability_rows.append([per_class_probs[index] for index in order])
 
         return prediction_rows, probability_rows
 
@@ -2749,6 +2786,12 @@ class CentralWidget(QtWidgets.QWidget):
         else:
             self._controls.select_button_enabled = True
 
+        self._controls.timeline_annotation_button_enabled = (
+            self._loaded_video is not None
+            and self._labels is not None
+            and self._pose_est is not None
+        )
+
     def _play_current_bout(self, use_predictions: bool = False) -> None:
         """Play the current bout: contiguous frames with the same label as the current frame.
 
@@ -2785,42 +2828,147 @@ class CentralWidget(QtWidgets.QWidget):
 
         self._player_widget.play_range(*bout)
 
+    def _start_project_annotation_tags_worker(self, project: Project) -> None:
+        """Launch one background scan to cache timeline annotation tags for ``project``."""
+        self._stop_project_annotation_tags_worker()
+        thread = GatherTimelineAnnotationTagsThread(project)
+        thread.tags_ready.connect(self._on_project_annotation_tags_ready)
+        thread.scan_failed.connect(self._on_project_annotation_tags_scan_failed)
+        self._project_tags_gather_thread = thread
+        self._project_tags_thread_connected = True
+        thread.start_tracked()
+
+    def _stop_project_annotation_tags_worker(self, *, wait_ms: int = 0) -> None:
+        """Cancel any active project tag scan and drop the reference to it.
+
+        Args:
+            wait_ms: How long to wait for the scan to exit before terminating it. With 0 it is
+                left to finish the file it is reading.
+        """
+        thread = self._project_tags_gather_thread
+        if thread is None:
+            return
+        thread.cancel()
+        if wait_ms > 0 and not thread.wait(wait_ms):
+            logger.warning(
+                "Project tag scan did not stop within %d ms; terminating thread", wait_ms
+            )
+            thread.terminate()
+            if not thread.wait(500):
+                logger.error("Project tag scan thread could not be stopped")
+        if self._project_tags_thread_connected:
+            with suppress(RuntimeError, TypeError):
+                thread.tags_ready.disconnect(self._on_project_annotation_tags_ready)
+                thread.scan_failed.disconnect(self._on_project_annotation_tags_scan_failed)
+            self._project_tags_thread_connected = False
+        self._project_tags_gather_thread = None
+
+    def _on_project_annotation_tags_ready(self, tags: list[str]) -> None:
+        """Merge cached project tags if the emitting worker is still the active scan."""
+        if self.sender() is not self._project_tags_gather_thread:
+            return
+        self._project_annotation_tags = merge_unique_tags(self._project_annotation_tags, tags)
+        self._stop_project_annotation_tags_worker()
+
+    def _on_project_annotation_tags_scan_failed(self) -> None:
+        """Clear the reference to the failed worker."""
+        if self.sender() is not self._project_tags_gather_thread:
+            return
+        self._stop_project_annotation_tags_worker()
+
+    def _record_annotation_tags(self, annotation: TimelineAnnotations.Annotation) -> None:
+        """Merge tags and inline ``#hashtags`` from an added or edited annotation into cache."""
+        new_tags = [annotation.tag, *annotation.hashtags]
+        self._project_annotation_tags = merge_unique_tags(self._project_annotation_tags, new_tags)
+
+    def stop_background_workers(self) -> None:
+        """Cancel and wait for any background tag-gathering thread owned by this widget."""
+        self._stop_project_annotation_tags_worker(wait_ms=2000)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        """Stop background workers when the central widget closes.
+
+        Args:
+            event: Qt close event delivered to the widget.
+        """
+        self.stop_background_workers()
+        super().closeEvent(event)
+
+    def available_annotation_tags(self) -> list[str]:
+        """Return sorted unique annotation tags from the project cache and active video.
+
+        Returns:
+            Case-insensitively sorted list of unique valid tag names combining
+            cached project-wide tags and the currently loaded video's annotations.
+        """
+        local_tags = (
+            collect_local_annotation_tags(self._labels.timeline_annotations)
+            if self._labels is not None
+            else []
+        )
+        return merge_unique_tags(self._project_annotation_tags, local_tags)
+
     def _on_timeline_annotation_button_clicked(self) -> None:
         """Handle the event when the button to create a new timeline annotation is clicked.
+
+        Uses the active frame selection when ``Select Frames`` is active; otherwise
+        defaults to a single-frame annotation at the current frame.
 
         Note: start, end, tag value, and identity uniquely identify an annotation. If one already exists
         with the same values, do not create a duplicate and show a warning message instead.
         """
-        identity_index = self._controls.current_identity_index
-        display_identity = self._pose_est.identity_index_to_display(identity_index)
-        start = min(self._selection_start, self._curr_frame_index)
-        end = max(self._selection_start, self._curr_frame_index)
+        if self._loaded_video is None or self._labels is None or self._pose_est is None:
+            return
+
+        current_identity_idx = self._controls.current_identity_index
+        has_valid_identity = (
+            self._pose_est.num_identities > 0
+            and 0 <= current_identity_idx < self._pose_est.num_identities
+        )
+        identity_index = current_identity_idx if has_valid_identity else None
+        display_identity = (
+            self._pose_est.identity_index_to_display(identity_index)
+            if identity_index is not None
+            else None
+        )
+        if self._controls.select_button_is_checked and self._selection_start is not None:
+            start, end = sorted([self._selection_start, self._curr_selection_end])
+        else:
+            start = end = self._player_widget.current_frame
 
         dialog = AnnotationEditDialog(
             start,
             end,
             identity_index=identity_index,
             display_identity=display_identity,
+            available_tags=self.available_annotation_tags(),
             parent=self,
         )
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            result = dialog.get_annotation()
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            result = dialog.get_annotation() if accepted else None
+        finally:
+            dialog.deleteLater()
+
+        if result is not None:
             # result keys: tag, color, description, identity_scoped
             tag = result["tag"]
-            identity_index = (
-                self._controls.current_identity_index if result["identity_scoped"] else None
+            selected_identity = (
+                identity_index
+                if (result["identity_scoped"] and identity_index is not None)
+                else None
             )
-            display_identity = (
-                self._pose_est.identity_index_to_display(self._controls.current_identity_index)
-                if identity_index is not None
+            selected_display_identity = (
+                self._pose_est.identity_index_to_display(selected_identity)
+                if selected_identity is not None
                 else None
             )
 
             # Duplicate check: look for an interval with the same (start, end, tag, identity_index)
             if self._labels.timeline_annotations.annotation_exists(
-                start=start, end=end, tag=tag, identity_index=identity_index
+                start=start, end=end, tag=tag, identity_index=selected_identity
             ):
-                if identity_index is None:
+                if selected_identity is None:
                     message = f"A video-level annotation with tag '{tag}' already exists at frames {start}-{end}."
                 else:
                     message = f"An annotation with tag '{tag}' for this identity already exists at frames {start}-{end}."
@@ -2832,14 +2980,29 @@ class CentralWidget(QtWidgets.QWidget):
                 tag=tag,
                 color=result["color"],
                 description=result["description"],
-                identity_index=identity_index,
-                display_identity=display_identity,
+                identity_index=selected_identity,
+                display_identity=selected_display_identity,
                 start=start,
                 end=end,
             )
             self._labels.add_annotation(annotation)
-            self._project.save_annotations(self._labels, self._pose_est)
-            self._label_button_common()
+            try:
+                self._project.save_annotations(self._labels, self._pose_est)
+            except Exception:
+                if annotation.id is not None:
+                    self._labels.timeline_annotations.remove_annotation_by_id(annotation.id)
+                else:
+                    self._labels.timeline_annotations.remove_annotation_by_key(
+                        start=start,
+                        end=end,
+                        tag=tag,
+                        identity_index=selected_identity,
+                        legacy_only=True,
+                    )
+                raise
+            self._record_annotation_tags(annotation)
+            if self._controls.select_button_is_checked:
+                self._start_selection(False)
             self._jabs_timeline.set_timeline_annotations(
                 self._labels.timeline_annotations if self._labels is not None else None
             )
@@ -2941,8 +3104,35 @@ class CentralWidget(QtWidgets.QWidget):
             )
         self._labels.timeline_annotations.add_annotation(new_data)
 
-        # make sure the changes are saved
-        self._project.save_annotations(self._labels, self._pose_est)
+        # make sure the changes are saved before updating session caches or UI
+        try:
+            self._project.save_annotations(self._labels, self._pose_est)
+        except Exception:
+            if preserved_id is not None:
+                self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
+            else:
+                self._labels.timeline_annotations.remove_annotation_by_key(
+                    start=start,
+                    end=end,
+                    tag=new_tag,
+                    identity_index=new_identity,
+                    legacy_only=True,
+                )
+            if existing_data:
+                restore = TimelineAnnotations.Annotation(
+                    start=start,
+                    end=end,
+                    tag=existing_data.get("tag", tag),
+                    color=existing_data.get("color", updated["color"]),
+                    description=existing_data.get("description"),
+                    identity_index=existing_data.get("identity", old_identity),
+                    display_identity=existing_data.get("display_identity"),
+                    id=preserved_id,
+                    extras=existing_data.get("extras"),
+                )
+                self._labels.timeline_annotations.add_annotation(restore)
+            raise
+        self._record_annotation_tags(new_data)
 
         # refresh timeline and video player to show updated annotation
         self._jabs_timeline.set_timeline_annotations(

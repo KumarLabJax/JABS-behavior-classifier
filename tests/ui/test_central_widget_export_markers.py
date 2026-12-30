@@ -352,15 +352,25 @@ def test_the_export_color_table_is_the_timelines_in_multiclass_mode_only(
     assert CentralWidget._multiclass_export_lut.fget(widget) is expected
 
 
+def test_multiclass_predictions_saved_in_another_order_are_exported() -> None:
+    """Renaming a behavior can reorder the project's list; the predictions still match it."""
+    widget = _widget(
+        classifier_mode=ClassifierMode.MULTICLASS,
+        color_lut=_LUT,
+        multiclass_class_names=["None", "Rearing", "Grooming"],
+    )
+    assert _markers(widget).predictions_unavailable is None
+
+
 @pytest.mark.parametrize(
     "stored_names",
     [
-        ["None", "Rearing", "Grooming"],
+        ["None", "Grooming", "Locomotion"],
         ["None", "Grooming"],
         ["None", "Grooming", "Rearing", "Locomotion"],
         None,
     ],
-    ids=["reordered", "behavior-removed", "behavior-added", "names-unknown"],
+    ids=["behavior-replaced", "behavior-removed", "behavior-added", "names-unknown"],
 )
 def test_multiclass_predictions_from_a_record_that_does_not_match_are_refused(
     stored_names: list[str] | None,

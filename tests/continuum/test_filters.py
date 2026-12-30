@@ -28,7 +28,7 @@ from jabs.continuum.filters import (
 from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort
 from jabs.continuum.ordering import select_continuum_samples, select_review_page
 from jabs.core.enums import ClassifierMode
-from jabs.pose_estimation import open_pose_file
+from jabs.io.pose_estimation import open_pose_file
 from jabs.project import Project
 from jabs.project.track_labels import TrackLabels
 

@@ -8227,7 +8227,13 @@ class BaleDialog(QtWidgets.QDialog):
         k: int = DEFAULT_NEAREST_BOUTS_LIMIT,
         anchor_b_idx: int | None = None,
     ) -> None:
-        """Select ``anchor_b_idx`` + its ``k - 1`` nearest kinematic neighbors in ``< 1 ms``."""
+        """Select up to ``k`` nearest mode-eligible bouts to ``anchor_b_idx``.
+
+        When the anchor is mode-eligible, it is included with its ``k - 1``
+        nearest neighbors. Otherwise (for example, a labeled reference in
+        Predictions mode), the anchor is omitted and all ``k`` selected bouts
+        are eligible neighbors.
+        """
         self._closest_preview_raise_timer.stop()
         if self._report is None:
             return

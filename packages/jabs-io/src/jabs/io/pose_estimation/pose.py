@@ -30,7 +30,9 @@ from jabs.core.pose_protocol import (
     source_format_from_path,
 )
 from jabs.core.pose_skeleton import (
+    BODY_KEYPOINTS,
     FULL_CONNECTED_SEGMENTS,
+    MIN_BODY_KEYPOINTS,
     NVSN_CONNECTED_SEGMENTS,
     TAIL_KEYPOINTS,
     KeypointIndex,
@@ -38,6 +40,7 @@ from jabs.core.pose_skeleton import (
 from jabs.core.types import DynamicObjectData, SegmentationWindow
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import ComponentReader, HistoryEntry, PoseFileError
+from jabs.io.internal.pose_file.convert import PARQUET_SOURCE_FORMAT
 
 logger = logging.getLogger(__name__)
 
@@ -68,10 +71,6 @@ _SEGMENTATION_REQUIRED = (_CONTOURS, _CONTOUR_COUNT, _CONTOUR_LENGTH)
 # the frames identity by identity does not re-read a window per identity.
 _SEGMENTATION_BLOCK = 300
 _SEGMENTATION_CACHE_SIZE = 8
-
-# The minimum number of valid non-tail keypoints for an identity to be present,
-# and for a convex hull.
-_MIN_BODY_KEYPOINTS = 3
 
 # Frames per batch when building convex hulls; bounds the shapely points held at
 # once (a whole hour of video at once needs about 4x the memory).
@@ -276,6 +275,9 @@ def is_social(path: Path, converted_from: str | None, slots: int, identities: in
       as a conversion's source) is social iff ``N >= 3``;
     - otherwise a conversion's recorded ``pose_est_v<N>`` source format
       decides the same way;
+    - a conversion from a parquet pose table is social: the table can hold
+      several animals, and earlier releases converted it to a ``pose_est_v8``
+      file;
     - otherwise (a native file, or one whose source records no version) it is
       social iff it has more than one slot or identity.
 
@@ -293,6 +295,8 @@ def is_social(path: Path, converted_from: str | None, slots: int, identities: in
         match = _LEGACY_FORMAT_RE.match(source_format or "")
         if match is not None:
             return int(match.group(1)) >= _FIRST_SOCIAL_LEGACY_VERSION
+    if converted_from == PARQUET_SOURCE_FORMAT:
+        return True
     return max(slots, identities) > 1
 
 
@@ -388,7 +392,8 @@ class Pose:
 
         video = manifest["video"]
         self._fps: int | float = DEFAULT_FPS
-        if video.get("fps") is None:
+        self._records_fps = video.get("fps") is not None
+        if not self._records_fps:
             logger.info("%s records no fps; using %d", self._path.name, DEFAULT_FPS)
         else:
             fps = float(video["fps"])
@@ -433,7 +438,7 @@ class Pose:
             usable = self._reader.read(_SLOT_USABLE)[:, identity_slots].astype(bool).T
         else:
             body = [i for i, name in enumerate(body_parts) if name not in TAIL_KEYPOINTS]
-            usable = valid[..., body].sum(axis=-1) >= _MIN_BODY_KEYPOINTS
+            usable = valid[..., body].sum(axis=-1) >= MIN_BODY_KEYPOINTS
         self._identity_mask = np.ascontiguousarray(usable)
 
         self._identity_to_track: npt.NDArray[np.int32] | None = None
@@ -534,6 +539,11 @@ class Pose:
     def fps(self) -> int | float:
         """The manifest's ``video.fps``, 30 when absent; an int when whole."""
         return self._fps
+
+    @property
+    def records_fps(self) -> bool:
+        """False when the file records no frame rate, so :attr:`fps` is the default."""
+        return self._records_fps
 
     @property
     def pose_file(self) -> Path:
@@ -814,9 +824,9 @@ class Pose:
             return self._convex_hull_cache[identity]
 
         points, point_masks = self.get_identity_poses(identity)
-        body = [k.value for k in KeypointIndex if k.name not in TAIL_KEYPOINTS]
+        body = [keypoint.value for keypoint in BODY_KEYPOINTS]
         valid = point_masks[:, body].astype(bool)
-        has_hull = valid.sum(axis=1) >= _MIN_BODY_KEYPOINTS
+        has_hull = valid.sum(axis=1) >= MIN_BODY_KEYPOINTS
         valid &= has_hull[:, np.newaxis]
 
         hulls = np.full(self.num_frames, None, dtype=object)

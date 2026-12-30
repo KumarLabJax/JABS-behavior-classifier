@@ -60,7 +60,7 @@ from jabs.core.utils import pose_file_stem
 from jabs.feature_extraction import FEATURE_VERSION
 from jabs.io.feature_cache import detect_cache_format
 from jabs.io.feature_cache.parquet import ParquetFeatureCacheReader
-from jabs.pose_estimation import Pose, PoseOpenError, find_pose_file, open_pose_file
+from jabs.io.pose_estimation import Pose, PoseOpenError, find_pose_file, open_pose_file
 
 from .behavior_table_file import TableKind, TableSettings, table_path, write_table
 from .postprocessing import _list_behaviors, load_config_file, resolve_behavior_configs

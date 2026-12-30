@@ -1,6 +1,6 @@
 """The ``PoseLike`` protocol: the pose API JABS callers program against.
 
-The unified ``Pose`` class (``jabs.pose_estimation.Pose``) implements this
+The unified ``Pose`` class (``jabs.io.pose_estimation.Pose``) implements this
 protocol; callers and test stand-ins are typed against ``PoseLike`` so they do
 not depend on it.
 """

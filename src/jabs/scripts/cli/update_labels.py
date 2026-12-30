@@ -50,7 +50,7 @@ from pathlib import Path
 import click
 
 from jabs.core.utils import copy_file_atomic
-from jabs.pose_estimation import get_pose_path
+from jabs.io.pose_estimation import get_pose_path
 from jabs.project import Project
 from jabs.scripts.initialize_project import DEFAULT_PROCESSES
 

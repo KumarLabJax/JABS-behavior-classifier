@@ -9,13 +9,15 @@ platform. These features are grouped into *extras* that you can choose to instal
 | Extra               | Adds                                                                                     | Installs                                                      |
 |---------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------------|
 | `extra-classifiers` | The CatBoost and LightGBM classifier types. See [Choosing a Classifier](classifier-types.md). | `catboost`, `lightgbm`                                        |
-| `nwb`               | Exporting pose data to NWB with `jabs-cli convert-to-nwb`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects`          |
+| `nwb`               | Exporting pose data to NWB with `jabs-pose-file convert-to-nwb`, and linking the NWB files to their videos with `jabs-pose-file link-nwb-video`. See [NWB Export](nwb-export.md). | `pynwb`, `ndx-pose`, `ndx-jabs`, `ndx-multisubjects` (and `opencv-python-headless`, which JABS already installs) |
+| `sleap`             | Converting SLEAP tracking with `jabs-cli convert-from-sleap`. See [Command Line Tools](cli-tools.md#jabs-cli-convert-from-sleap). | `sleap-io`                                                    |
 | `mlflow`            | Logging `jabs-cli cross-validation` runs to an MLflow tracking server. See [Command Line Tools](cli-tools.md#mlflow-logging). | `mlflow`                                                      |
 
 Without an extra, JABS still runs: the features that need it are unavailable. For
 example, classifier types whose packages are not installed are left out of the
-classifier choices, and `jabs-cli convert-to-nwb` stops with an error saying the NWB
-packages are not installed.
+classifier choices, and `jabs-pose-file convert-to-nwb` stops with an error saying the NWB
+packages are not installed. That error suggests `pip install 'jabs-io[nwb]'`, which is for
+using `jabs-io` without JABS. With JABS installed, add the `nwb` extra to JABS as shown below.
 
 ## Installing Extras
 

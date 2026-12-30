@@ -26,8 +26,8 @@ import pytest
 
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.pose_skeleton import KeypointIndex
-from jabs.pose_estimation.conversion_cache import open_unified
-from jabs.pose_estimation.pose import Pose
+from jabs.io.pose_estimation.conversion_cache import open_unified
+from jabs.io.pose_estimation.pose import Pose
 
 from .contract import (
     SAMPLE_VERSIONS,

@@ -1,7 +1,7 @@
 """Deprecated home of the legacy pose reader base class.
 
 The per-version legacy pose readers and their abstract base class were removed;
-JABS opens every pose file as ``jabs.pose_estimation.Pose``, typed against
+JABS opens every pose file as ``jabs.io.pose_estimation.Pose``, typed against
 :class:`jabs.core.pose_protocol.PoseLike`. ``PoseEstimation`` stays for one
 release as a name that only carries the skeleton constants, now in
 :mod:`jabs.core.pose_skeleton`, and warns on every access.

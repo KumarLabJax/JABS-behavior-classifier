@@ -11,7 +11,7 @@ import pytest
 
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import validate
-from jabs.pose_estimation.conversion_cache import converted_path, open_unified
+from jabs.io.pose_estimation.conversion_cache import converted_path, open_unified
 
 from .contract import sample_path
 

@@ -19,6 +19,7 @@ from jabs.classifier import base as base_module
 from jabs.classifier.base import unpickle_classifier
 from jabs.classifier.factories import CATBOOST_AVAILABLE
 from jabs.core.enums import ClassifierType
+from jabs.feature_extraction import FEATURE_VERSION
 from jabs.scripts.classify import load_classifier_file
 
 
@@ -73,6 +74,8 @@ def test_load_unavailable_known_type_raises_unsupported(
     """A known type that's unavailable in this environment raises UnsupportedClassifierError."""
     path = tmp_path / "classifier.pickle"
     clf = Classifier() if cls is Classifier else MultiClassClassifier(["a", "b"])
+    # an untrained classifier records none, and would be reported as outdated first
+    clf._feature_version = FEATURE_VERSION
     joblib.dump(clf, path)
     with (
         patch.object(cls, "_supported_classifier_choices", return_value=set()),

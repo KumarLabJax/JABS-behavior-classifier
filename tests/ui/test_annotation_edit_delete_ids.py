@@ -38,12 +38,16 @@ def qapp() -> QApplication:
 
 def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespace:
     """Create a minimal CentralWidget stub backed by a real TimelineAnnotations tree."""
+    project = SimpleNamespace(save_annotations=MagicMock())
+    labels = SimpleNamespace(timeline_annotations=annotations)
+    pose_est = SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}")
     return SimpleNamespace(
-        _project=SimpleNamespace(save_annotations=MagicMock()),
-        _pose_est=SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}"),
-        _labels=SimpleNamespace(timeline_annotations=annotations),
+        _project=project,
+        _pose_est=pose_est,
+        _labels=labels,
         _jabs_timeline=SimpleNamespace(set_timeline_annotations=MagicMock()),
         _player_widget=SimpleNamespace(update=MagicMock()),
+        _record_annotation_tags=MagicMock(),
     )
 
 
@@ -274,6 +278,7 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
     central_mock = SimpleNamespace(
         on_annotation_edited=MagicMock(),
         on_annotation_deleted=MagicMock(),
+        available_annotation_tags=lambda: [],
     )
     info = AnnotationInfoDialog(
         {
@@ -327,6 +332,9 @@ def test_annotation_edit_and_info_dialogs_propagate_annotation_id(
                 "description": "new",
                 "identity_scoped": True,
             }
+
+        def deleteLater(self) -> None:
+            pass
 
     payload = {
         "id": "uuid-info-9",

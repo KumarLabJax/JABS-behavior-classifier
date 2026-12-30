@@ -25,23 +25,24 @@ save(data_instance, 'frames.parquet')
 
 | Extra     | Installs            | Enables                   |
 |-----------|---------------------|---------------------------|
-| `nwb`     | `pynwb`, `ndx-pose`, `ndx-multisubjects`, `ndx-jabs` | NWB pose file read/write  |
-| `parquet` | `pyarrow`           | Parquet feature cache I/O |
+| `nwb`     | `pynwb`, `ndx-pose`, `ndx-multisubjects`, `ndx-jabs`, `opencv-python-headless` | NWB pose file read/write, `jabs-pose-file convert-to-nwb` and `link-nwb-video` |
+| `sleap`   | `sleap-io`          | Converting SLEAP `.slp` files to pose files |
+| `parquet` | `pyarrow`           | Parquet feature cache I/O, `jabs-pose-file convert-parquet` |
 
 HDF5 is not an extra: `h5py` is a required dependency, since pose files, prediction
 files and the default feature cache are all HDF5. `pyarrow` is a direct dependency of
 `jabs-behavior-classifier`, so the `parquet` backend is available automatically when
-`jabs-io` is installed as part of the full JABS application. The `nwb` extra must
-always be installed explicitly:
+`jabs-io` is installed as part of the full JABS application. The `nwb` and `sleap` extras
+must always be installed explicitly:
 
 ```bash
-pip install "jabs-behavior-classifier[nwb]"
+pip install "jabs-behavior-classifier[nwb,sleap]"
 ```
 
 When using `jabs-io` as a standalone library:
 
 ```bash
-pip install "jabs-io[nwb,parquet]"
+pip install "jabs-io[nwb,sleap,parquet]"
 ```
 
 ## Development
