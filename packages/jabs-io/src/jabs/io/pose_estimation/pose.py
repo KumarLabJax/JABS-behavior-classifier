@@ -6,6 +6,7 @@ loads the keypoint-scale components eagerly on open, and reads segmentation
 lazily in frame windows. It never loads the whole file.
 """
 
+import hashlib
 import logging
 import re
 import shutil
@@ -13,6 +14,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterator
+from functools import cached_property
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -300,6 +302,28 @@ def is_social(path: Path, converted_from: str | None, slots: int, identities: in
     return max(slots, identities) > 1
 
 
+def _hash_points(points: npt.NDArray[np.float32]) -> str:
+    """Hash identity points, as :attr:`Pose.data_hash` describes.
+
+    The value is meant to be stored, so the rule must not change: a different rule
+    needs a different prefix.
+
+    Args:
+        points: ``(F, I, K, 2)`` points as stored, NaN where there is no coordinate.
+
+    Returns:
+        ``"points-blake2b:"`` and the lowercase hex of a 256-bit BLAKE2b digest: of
+        F, I and K as little-endian int64, then of the points as little-endian
+        float32 in C order, with every NaN the same and -0.0 as 0.0.
+    """
+    # adding 0.0 makes the copy that is changed below, and turns -0.0 into 0.0
+    values = points.astype("<f4", copy=False) + np.float32(0)
+    values[np.isnan(values)] = np.nan
+    digest = hashlib.blake2b(np.array(points.shape[:3], dtype="<i8").tobytes(), digest_size=32)
+    digest.update(values.astype("<f4", copy=False).tobytes())
+    return f"points-blake2b:{digest.hexdigest()}"
+
+
 def _release(reader: ComponentReader, cleanup_dir: Path | None) -> None:
     """Close a Pose's reader, then remove the directory it owns, if any.
 
@@ -554,6 +578,25 @@ class Pose:
     def hash(self) -> str:
         """Hash of :attr:`pose_file`."""
         return self._hash
+
+    @cached_property
+    def data_hash(self) -> str:
+        """Hash of the pose itself: the coordinates of each identity in each frame.
+
+        Unlike :attr:`hash`, it is the same for two files that hold the same pose, such
+        as two conversions of one file made at different times, or a legacy file and its
+        conversion. A label made on one of them is on the same animal in the other.
+
+        Nothing else in the file counts: not confidence and point validity, which slots
+        are usable, bounding boxes, segmentation, objects, external identities, scale or
+        metadata. So the two files can differ in :meth:`identity_mask`, which decides the
+        frames whose labels are used, and in their features. Do not use this hash to tell
+        whether either is up to date.
+
+        Read from the file on first use, so the pose must be open then.
+        """
+        points = self._reader.read(_POINTS)[:, : self.num_identities]
+        return _hash_points(points)
 
     @property
     def converter_revision(self) -> int | None:
