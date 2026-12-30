@@ -29,6 +29,7 @@ try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from PySide6.QtCore import Qt
 
+    import jabs.ui.bale
     from jabs.ui.bale.batch_dialog import BatchLabelConfirmDialog
     from jabs.ui.bale.dialog import BaleDialog, _short_video_name
     from jabs.ui.bale.theme import (
@@ -61,21 +62,30 @@ def _ensure_qapp() -> QtWidgets.QApplication:
     return app  # type: ignore[return-value]
 
 
-def test_macos_pyside6_safety_no_qtagg_or_setcursor_in_paintevent() -> None:
-    """Enforce that `bale_dialog.py` never imports `FigureCanvasQTAgg` or calls `setCursor`."""
-    import jabs.ui.bale.dialog as mod
+def _bale_ui_sources() -> dict[str, str]:
+    """Return the source of every module in `jabs.ui.bale`, by file name."""
+    package_dir = Path(jabs.ui.bale.__file__).parent
+    return {path.name: path.read_text(encoding="utf-8") for path in package_dir.glob("*.py")}
 
-    src = Path(mod.__file__).read_text()
-    tree = ast.parse(src)
-    for node in ast.walk(tree):
+
+def test_macos_pyside6_safety_no_qtagg_or_setcursor_in_paintevent() -> None:
+    """Enforce that no BALE UI module imports `FigureCanvasQTAgg` or calls `setCursor`."""
+    nodes = [
+        (name, node)
+        for name, src in _bale_ui_sources().items()
+        for node in ast.walk(ast.parse(src))
+    ]
+    for name, node in nodes:
         if isinstance(node, ast.Import | ast.ImportFrom):
             names = [alias.name for alias in node.names]
             mod_name = getattr(node, "module", "") or ""
-            assert "backend_qtagg" not in mod_name
-            assert "FigureCanvasQTAgg" not in names
-            assert "NavigationToolbar2QT" not in names
+            assert "backend_qtagg" not in mod_name, name
+            assert "FigureCanvasQTAgg" not in names, name
+            assert "NavigationToolbar2QT" not in names, name
         if isinstance(node, ast.Attribute):
-            assert node.attr != "setCursor", "Never call setCursor (triggers macOS PySide6 crash)"
+            assert node.attr != "setCursor", (
+                f"{name}: never call setCursor (triggers macOS PySide6 crash)"
+            )
 
 
 def test_all_buttons_use_nofocus_so_spacebar_always_plays_clip(tmp_path: Path) -> None:
@@ -3338,11 +3348,8 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
     assert "BaleDialog" not in dialogs_pkg.__all__
     assert not hasattr(dialogs_pkg, "BaleDialog")
 
-    # #8: Zero QMessageBox calls in bale_dialog.py
-    bale_dialog_src = (
-        Path(__file__).resolve().parents[2] / "src" / "jabs" / "ui" / "bale" / "dialog.py"
-    ).read_text(encoding="utf-8")
-    assert "QMessageBox" not in bale_dialog_src
+    # #8: Zero QMessageBox calls in the BALE UI modules
+    assert [name for name, src in _bale_ui_sources().items() if "QMessageBox" in src] == []
 
     _ensure_qapp()
     project, _ = _build_synthetic_explorer_project(tmp_path)
