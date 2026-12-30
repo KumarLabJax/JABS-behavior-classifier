@@ -171,8 +171,8 @@ def merge_project_data(
 ) -> dict[str, Any]:
     """Three-way merge of two versions of a project settings file.
 
-    Objects are merged key by key, at every depth. Any other value, lists included, is
-    replaced whole. For each value: if only one side changed it from ``base``, that side
+    Objects are merged key by key, at every depth, and the window sizes one by one. Any
+    other value, other lists included, is replaced whole. For each value: if only one side changed it from ``base``, that side
     wins; if both made the same change, it is kept. If both changed it differently,
     ``ours`` wins and the key is logged as a conflict. A key removed on one side and left
     unchanged on the other is removed.
@@ -231,6 +231,12 @@ def _merge_value(
             if value is not _MISSING:
                 merged[key] = value
         return merged
+    if key_path == (WINDOW_SIZES_KEY,) and isinstance(ours, list) and isinstance(theirs, list):
+        kept = base if isinstance(base, list) else []
+        return [
+            *(size for size in theirs if size in ours or size not in kept),
+            *(size for size in ours if size not in theirs and size not in kept),
+        ]
     name = ".".join(key_path)
     is_behavior_or_video = len(key_path) == 2 and key_path[0] in (BEHAVIORS_KEY, VIDEO_FILES_KEY)
     if is_behavior_or_video and (ours is _MISSING or theirs is _MISSING):

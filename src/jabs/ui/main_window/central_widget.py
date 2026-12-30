@@ -930,6 +930,11 @@ class CentralWidget(QtWidgets.QWidget):
         if self._project is None:
             return
 
+        if self.behavior not in self._project.settings_manager.behavior_names:
+            # A save just picked up that another program renamed or removed it. The main
+            # window calls reload_project_settings once the current event is handled.
+            return
+
         self._project.session_tracker.behavior_selected(self.behavior)
 
         # load up settings for new behavior
@@ -2525,11 +2530,8 @@ class CentralWidget(QtWidgets.QWidget):
         )
         if not saved:
             # show the value the project still has, without saving that one too
-            self._controls.blockSignals(True)
-            try:
+            with QtCore.QSignalBlocker(self._controls):
                 self._update_controls_from_project_settings()
-            finally:
-                self._controls.blockSignals(False)
 
     def _on_use_balance_labels_changed(self) -> None:
         if self.behavior == "":
@@ -2577,7 +2579,7 @@ class CentralWidget(QtWidgets.QWidget):
         if reload_labels:
             self.sync_external_video_labels(self._loaded_video.name)
 
-        if self.behavior == behavior:
+        if self.behavior == behavior and shown[1] == mode:
             # behavior_changed selected the type of the saved classifier
             self._controls.set_classifier_selection(classifier_type)
 
@@ -2588,8 +2590,11 @@ class CentralWidget(QtWidgets.QWidget):
         behavior_metadata = self._project.settings_manager.get_behavior(self.behavior)
         self._window_size = behavior_metadata["window_size"]
         self._controls.set_window_size(behavior_metadata["window_size"])
-        self._controls.use_balance_labels = behavior_metadata["balance_labels"]
-        self._controls.use_symmetric = behavior_metadata["symmetric_behavior"]
+        # The controls save a check box that changes, which would undo a change another
+        # program made since these settings were read.
+        with QtCore.QSignalBlocker(self._controls):
+            self._controls.use_balance_labels = behavior_metadata["balance_labels"]
+            self._controls.use_symmetric = behavior_metadata["symmetric_behavior"]
 
     def _load_cached_classifier(self) -> None:
         self._ensure_classifier_for_mode()

@@ -251,6 +251,27 @@ def test_merge_conflict_keeps_ours_and_warns(caplog: pytest.LogCaptureFixture) -
     assert "behavior.Grooming.window_size" in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("base", "ours", "theirs", "expected"),
+    [
+        ([5], [5, 20], [5, 10], [5, 10, 20]),
+        ([5, 7], [5, 7, 20], [5], [5, 20]),
+        ([5, 7], [5], [5, 7, 10], [5, 10]),
+        ([5], "bad", [5, 10], "bad"),
+    ],
+    ids=["both-added", "they-removed-one", "we-removed-one", "not-a-list"],
+)
+def test_merge_keeps_window_sizes_from_both_sides(
+    base: Any, ours: Any, theirs: Any, expected: Any
+) -> None:
+    """Window sizes are merged one by one, because either side only adds or removes some."""
+    merged = merge_project_data(
+        {"window_sizes": base}, {"window_sizes": ours}, {"window_sizes": theirs}
+    )
+
+    assert merged == {"window_sizes": expected}
+
+
 @pytest.mark.parametrize("section", ["behavior", "video_files"])
 @pytest.mark.parametrize("removed_by", ["us", "them"])
 def test_merge_does_not_bring_back_a_removed_behavior_or_video(

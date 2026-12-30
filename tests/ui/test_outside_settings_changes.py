@@ -23,9 +23,9 @@ import pandas as pd
 import pytest
 
 from jabs.behavior_search import LabelBehaviorSearchQuery
-from jabs.classifier import Classifier
+from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.core.enums import ClassifierMode, ClassifierType
-from jabs.project import Project, VideoLabels
+from jabs.project import Project, TrackLabels, VideoLabels
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
 
@@ -499,3 +499,83 @@ def test_the_timeline_keeps_search_hits_and_the_current_frame(
     assert [
         len(track._timeline_widget._search_results) for track in timeline._label_overview_widgets
     ] == [1, *[0] * (central._pose_est.num_identities - 1)]
+
+
+@pytest.mark.parametrize("change", ["settings-dialog", "archive"])
+def test_a_behavior_that_is_gone_is_not_shown_before_the_window_refreshes(
+    project_dir: Path, open_window: Callable[[], MainWindow], change: str
+) -> None:
+    """A change that finds a behavior gone doesn't fail while the old list is still shown."""
+    _other_session(project_dir).save_behavior("Zed", {})
+    window = open_window()
+    controls = window._central_widget.controls
+    if change == "settings-dialog":
+        _other_session(project_dir).rename_behavior("Walk", "Stroll")
+        # as the Project Settings dialog does
+        window._project.settings_manager.save_project_file()
+        window.on_project_settings_changed()
+        expected = ["Rear", "Stroll", "Zed"]
+    else:
+        # archiving Walk selects the next behavior in the list, which is Zed
+        _other_session(project_dir).remove_behavior("Zed")
+        window.menu_handlers.archive_behavior_callback("Walk")
+        expected = ["Rear"]
+
+    _wait_for(lambda: controls.behaviors == expected)
+
+    assert controls.current_behavior in expected
+    # the open_window fixture checks that no slot raised an error
+
+
+def test_window_uses_the_classifier_saved_for_a_new_mode(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """After another program changes the mode, its saved classifier is ready to use."""
+    window = open_window()
+    central = window._central_widget
+    saved = MultiClassClassifier(["Rear", "Walk"], ClassifierType.RANDOM_FOREST)
+    saved.set_project_settings(window._project)
+    values = np.repeat([0, 1], 20)
+    label = TrackLabels.Label
+    saved.train(
+        {
+            "per_frame": pd.DataFrame({"a": values.astype(float)}),
+            "window": pd.DataFrame({"b": np.zeros(len(values))}),
+            "labels_by_behavior": {
+                name: np.where(values == i, label.BEHAVIOR.value, label.NONE.value)
+                for i, name in enumerate(["Rear", "Walk"])
+            },
+        }
+    )
+    other = Project(project_dir, enable_session_tracker=False)
+    settings = other.settings_manager
+    settings.save_project_file(
+        {"settings": {**settings.project_settings["settings"], "classifier_mode": "multiclass"}}
+    )
+    other.save_classifier(saved)
+    central.controls.set_classifier_selection(ClassifierType.HIST_GRADIENT_BOOSTING)
+
+    _save_and_refresh(window)
+
+    assert central.controls.classifier_mode == ClassifierMode.MULTICLASS
+    assert central.controls.classifier_type == ClassifierType.RANDOM_FOREST
+    assert central.controls.classify_button_enabled
+
+
+def test_selecting_a_behavior_does_not_undo_another_programs_change(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """Showing a behavior's settings doesn't save them."""
+    other = _other_session(project_dir)
+    other.save_behavior("Walk", {"balance_labels": False, "symmetric_behavior": True})
+    other.save_behavior("Rear", {"balance_labels": True, "symmetric_behavior": False})
+    window = open_window()
+    controls = window._central_widget.controls
+    assert controls.current_behavior == "Walk"
+    _other_session(project_dir).save_behavior("Rear", {"symmetric_behavior": True})
+
+    controls.set_behavior("Rear")
+    _wait_for(lambda: controls.use_symmetric and controls.use_balance_labels)
+
+    stored = _other_session(project_dir).get_behavior("Rear")
+    assert (stored["balance_labels"], stored["symmetric_behavior"]) == (True, True)
