@@ -272,7 +272,7 @@ def test_adding_a_window_size_that_cannot_be_saved_changes_nothing(
 def test_the_user_is_told_once_that_another_program_changed_the_project(
     project_dir: Path, open_window: Callable[[], MainWindow]
 ) -> None:
-    """The window keeps its own settings, and both programs' changes are saved."""
+    """The window keeps its own settings, and says which of its changes aren't saved."""
     window = open_window()
     controls = window._central_widget.controls
     _save(window)
@@ -287,6 +287,8 @@ def test_the_user_is_told_once_that_another_program_changed_the_project(
     _save(window)
 
     MessageDialog.information.assert_called_once()
+    message = MessageDialog.information.call_args.kwargs["message"]
+    assert "renamed or removed a behavior, changes you make to that behavior" in message
     assert controls.behaviors == ["Rear", "Walk"]
     assert window._project.settings_manager.classifier_mode == ClassifierMode.BINARY
     saved = _other_session(project_dir)
