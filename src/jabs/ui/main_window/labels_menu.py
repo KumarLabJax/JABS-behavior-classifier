@@ -17,7 +17,6 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from PySide6 import QtGui, QtWidgets
-from PySide6.QtCore import Qt
 
 from jabs.io.labels import (
     TRAINING_FILTER,
@@ -35,6 +34,7 @@ from jabs.io.labels import (
 from jabs.io.project import MigrationError, migrate_project
 
 from ..dialogs import MessageDialog
+from ..dialogs.progress_dialog import create_progress_dialog
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -190,9 +190,19 @@ class LabelsMenu:
         project = self._window._project
         if project is None:
             return
-        QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        # a progress dialog, as JABS shows for other long steps; an override cursor
+        # crashed in Qt's cocoa plugin when set from this slot
+        progress = create_progress_dialog(self._window, "Migrating labels\u2026", 0)
+        progress.show()
+        QtWidgets.QApplication.processEvents()
+
+        def report(done: int, total: int) -> None:
+            progress.setMaximum(total)
+            progress.setValue(done)
+            QtWidgets.QApplication.processEvents()
+
         try:
-            result = migrate_project(project.project_paths)
+            result = migrate_project(project.project_paths, progress=report)
         except (MigrationError, OSError) as e:
             logger.error("Unable to migrate labels", exc_info=True)
             MessageDialog.error(
@@ -200,7 +210,8 @@ class LabelsMenu:
             )
             return
         finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+            progress.close()
+            progress.deleteLater()
         MessageDialog.information(
             self._window,
             "Labels Migrated",
