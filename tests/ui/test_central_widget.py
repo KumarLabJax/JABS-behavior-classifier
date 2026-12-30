@@ -939,14 +939,13 @@ def test_search_hit_selects_the_behavior(
     stub._controls.set_behavior.assert_called_once_with(selected)
 
 
-def test_mode_display_update_refreshes_the_search() -> None:
-    """The search runs again for the new mode, and the rebuilt rows get its highlights."""
+def test_mode_display_update_restores_the_search_highlights() -> None:
+    """The timeline rows are rebuilt without highlights, so they are set again afterwards."""
     calls = MagicMock()
     stub = SimpleNamespace(
         _project=MagicMock(),
         _loaded_video=Path("a.avi"),
         _controls=MagicMock(),
-        _search_bar_widget=calls.search_bar,
         _jabs_timeline=calls.timeline,
         _set_label_track=MagicMock(),
         _update_label_button_color=MagicMock(),
@@ -956,7 +955,6 @@ def test_mode_display_update_refreshes_the_search() -> None:
     CentralWidget.update_classifier_mode_display(stub)
 
     assert [c[0] for c in calls.method_calls] == [
-        "search_bar.refresh_after_mode_change",
         "timeline.set_classifier_mode",
         "update_highlights",
     ]

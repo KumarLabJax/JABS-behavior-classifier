@@ -2228,10 +2228,8 @@ class CentralWidget(QtWidgets.QWidget):
         """Rebuild the timeline layout and refresh labels to reflect the current classifier mode.
 
         Rebuilds the stacked timeline's per-identity widget structure and re-renders
-        all label bars, which has no effect if no video is currently loaded. Also runs
-        the current search again if the mode changes what it matches.
+        all label bars.  Has no effect if no video is currently loaded.
         """
-        self._search_bar_widget.refresh_after_mode_change()
         if self._project is None or self._loaded_video is None:
             return
         self._jabs_timeline.set_classifier_mode(
@@ -2242,6 +2240,10 @@ class CentralWidget(QtWidgets.QWidget):
         self._update_label_button_color()
         # the rebuilt rows start without search highlights
         self._update_timeline_search_results()
+
+    def refresh_search_after_mode_change(self) -> None:
+        """Run the current search again if the classifier mode changed what it matches."""
+        self._search_bar_widget.refresh_after_mode_change()
 
     def _included_counts(self, counts: dict | None) -> dict:
         """Return a counts dict restricted to the videos training uses.

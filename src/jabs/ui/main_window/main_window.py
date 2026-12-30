@@ -742,6 +742,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._project.settings_manager.classifier_mode
         )
         self.menu_handlers.update_mc_layout_actions_enabled_state()
+        # last, because reading the project's files can fail, and the rest of the window has
+        # to show the new mode even then
+        self._central_widget.refresh_search_after_mode_change()
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.
