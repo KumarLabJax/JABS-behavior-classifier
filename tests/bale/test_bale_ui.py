@@ -10081,9 +10081,9 @@ def test_undoing_seen_keeps_a_working_bout_that_to_do_does_not_list(
 
 
 def test_undo_that_goes_to_an_unlisted_bout_updates_everything_that_follows_it(
-    closest_bouts_parity_harness: SimpleNamespace,
+    closest_bouts_parity_harness: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Class picker, scrub line and Bout Visualizer follow, or the next key press is wrong."""
+    """Class picker, scrub line, Bout Visualizer and JABS follow, or the next key press is wrong."""
     dlg = closest_bouts_parity_harness.dlg
     todo_idx, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
     dlg.auto_mark_viewed_action.setChecked(False)
@@ -10101,6 +10101,10 @@ def test_undo_that_goes_to_an_unlisted_bout_updates_everything_that_follows_it(
     dlg._scrubbed_frame = 9050
     focused: list[tuple[str, int, int, int]] = []
     dlg.bout_focus_changed.connect(lambda *bout: focused.append(bout))
+    # JABS is on the right animal, but shows the other bout
+    monkeypatch.setattr(dlg, "_is_main_window_on_bout_track", lambda rec: True)
+    seek = closest_bouts_parity_harness.cw.seek_to_bout
+    seek.reset_mock()
 
     dlg._on_undo_clicked()
     QtWidgets.QApplication.processEvents()
@@ -10109,6 +10113,7 @@ def test_undo_that_goes_to_an_unlisted_bout_updates_everything_that_follows_it(
     assert dlg.target_pos_combo.currentData() == class_name == clean.class_name
     assert dlg._scrubbed_frame is None
     assert focused[-1] == (clean.video, clean.identity, clean.start_frame, clean.end_frame)
+    assert seek.call_args.args[:3] == (clean.video, clean.identity, clean.start_frame)
 
 
 def test_undo_after_switching_mode_does_not_select_a_bout_of_the_other_mode(

@@ -10603,6 +10603,7 @@ class BaleDialog(QtWidgets.QDialog):
                 self._previewed_closest_bout_key is not None
                 and self._previewed_closest_bout_key != self._bout_preview_key(rec_before)
             )
+            working_changed = b_idx != self._selected_bout_idx
             self._selected_bout_idx = b_idx
             self._last_card_bout_idx = None
             filter_switched = False
@@ -10661,7 +10662,11 @@ class BaleDialog(QtWidgets.QDialog):
             if (
                 self.auto_seek_action.isChecked()
                 and self._selected_bout_idx == b_idx
-                and (not self._is_main_window_on_bout_track(rec_before) or previewed_other)
+                and (
+                    working_changed
+                    or previewed_other
+                    or not self._is_main_window_on_bout_track(rec_before)
+                )
             ):
                 self._seek_bout_in_main_window(rec_before, mark_viewed=False)
             elif (
