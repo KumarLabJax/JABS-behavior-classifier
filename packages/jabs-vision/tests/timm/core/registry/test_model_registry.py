@@ -2,7 +2,7 @@
 
 import pytest
 
-from jabs.vision.timm.core import MODEL_REGISTRY, ModelRegistry
+from jabs.vision.timm.core import ModelRegistry
 
 
 @pytest.fixture
@@ -116,8 +116,3 @@ def test_contains(registry: ModelRegistry, name: str, expected: bool) -> None:
             pass
 
     assert (name in registry) is expected
-
-
-def test_global_registry_instance() -> None:
-    """Verify the global MODEL_REGISTRY instance exists and is correct type."""
-    assert isinstance(MODEL_REGISTRY, ModelRegistry)

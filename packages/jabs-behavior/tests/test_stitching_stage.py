@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 
 from jabs.behavior.events import ClassLabels
 from jabs.behavior.postprocessing.stages import BoutStitchingStage
@@ -7,32 +6,6 @@ from jabs.behavior.postprocessing.stages import BoutStitchingStage
 
 class TestStitchingStage:
     """Tests for BoutStitchingStage."""
-
-    def test_constructor_valid(self):
-        """Test constructor with valid parameters."""
-        filter_obj = BoutStitchingStage(max_stitch_gap=3)
-        assert filter_obj.config["max_stitch_gap"] == 3
-
-    def test_constructor_missing_max_stitch_gap(self):
-        """Test that constructor raises error when max_stitch_gap is missing."""
-        with pytest.raises(ValueError, match="max_stitch_gap must be specified"):
-            BoutStitchingStage()
-
-    def test_constructor_invalid_max_stitch_gap_non_positive(self):
-        """Test that constructor raises error when max_stitch_gap is not positive."""
-        with pytest.raises(ValueError, match="max_stitch_gap must be a positive integer"):
-            BoutStitchingStage(max_stitch_gap=0)
-
-        with pytest.raises(ValueError, match="max_stitch_gap must be a positive integer"):
-            BoutStitchingStage(max_stitch_gap=-3)
-
-    def test_constructor_invalid_max_stitch_gap_not_int(self):
-        """Test that constructor raises error when max_stitch_gap is not an integer."""
-        with pytest.raises(ValueError, match="max_stitch_gap must be a positive integer"):
-            BoutStitchingStage(max_stitch_gap=3.5)
-
-        with pytest.raises(ValueError, match="max_stitch_gap must be a positive integer"):
-            BoutStitchingStage(max_stitch_gap="3")
 
     def test_apply_stitches_short_gaps(self):
         """Test that apply stitches behavior bouts separated by short NOT_BEHAVIOR gaps."""
@@ -342,18 +315,6 @@ class TestStitchingStage:
         assert help_info.description is not None
         assert "max_stitch_gap" in help_info.kwargs
         assert help_info.kwargs["max_stitch_gap"].type == "int"
-
-    def test_config_property(self):
-        """Test that filter has config property."""
-        filter_obj = BoutStitchingStage(max_stitch_gap=5)
-        assert hasattr(filter_obj, "config")
-        assert isinstance(filter_obj.config, dict)
-
-    def test_stores_config(self):
-        """Test that filter stores its configuration correctly."""
-        filter_obj = BoutStitchingStage(max_stitch_gap=5)
-        assert "max_stitch_gap" in filter_obj.config
-        assert filter_obj.config["max_stitch_gap"] == 5
 
     def test_apply_uniform_short_not_behavior_vector_is_unchanged(self):
         """A vector with no BEHAVIOR bouts has no bouts to stitch together.

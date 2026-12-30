@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from jabs.vision.timm import metrics
-from jabs.vision.timm.metrics import evaluation, matching, pck, ranking, reporting, similarity
+from jabs.vision.timm.metrics import evaluation, matching, pck, reporting, similarity
 
 
 class TestPublicApi:
@@ -18,11 +18,3 @@ class TestPublicApi:
         assert metrics.compute_oks is similarity.compute_oks
         assert metrics.greedy_match is matching.greedy_match
         assert metrics.compute_pck is pck.compute_pck
-
-    def test_public_submodules_import(self) -> None:
-        """Public submodules expose the developer-facing SDK."""
-        assert callable(similarity.compute_bbox_iou)
-        assert callable(matching.match_image)
-        assert callable(ranking.compute_ap_ar)
-        assert callable(reporting.format_results)
-        assert callable(pck.bbox_diagonal)

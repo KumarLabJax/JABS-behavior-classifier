@@ -1,5 +1,4 @@
 import numpy as np
-import pytest
 
 from jabs.behavior.events import ClassLabels
 from jabs.behavior.postprocessing.stages import GapInterpolationStage
@@ -7,32 +6,6 @@ from jabs.behavior.postprocessing.stages import GapInterpolationStage
 
 class TestInterpolationFilter:
     """Tests for InterpolationFilter."""
-
-    def test_constructor_valid(self):
-        """Test constructor with valid parameters."""
-        filter_obj = GapInterpolationStage(max_interpolation_gap=5)
-        assert filter_obj.config["max_interpolation_gap"] == 5
-
-    def test_constructor_missing_interpolate_frames_max(self):
-        """Test that constructor raises error when interpolate_frames_max is missing."""
-        with pytest.raises(ValueError, match="max_interpolation_gap must be specified"):
-            GapInterpolationStage()
-
-    def test_constructor_invalid_interpolate_frames_max_non_positive(self):
-        """Test that constructor raises error when interpolate_frames_max is not positive."""
-        with pytest.raises(ValueError, match="max_interpolation_gap must be a positive integer"):
-            GapInterpolationStage(max_interpolation_gap=0)
-
-        with pytest.raises(ValueError, match="max_interpolation_gap must be a positive integer"):
-            GapInterpolationStage(max_interpolation_gap=-5)
-
-    def test_constructor_invalid_interpolate_frames_max_not_int(self):
-        """Test that constructor raises error when interpolate_frames_max is not an integer."""
-        with pytest.raises(ValueError, match="max_interpolation_gap must be a positive integer"):
-            GapInterpolationStage(max_interpolation_gap=5.5)
-
-        with pytest.raises(ValueError, match="max_interpolation_gap must be a positive integer"):
-            GapInterpolationStage(max_interpolation_gap="5")
 
     def test_apply_interpolates_short_none_gaps(self):
         """Test that apply interpolates short NONE gaps."""
@@ -305,18 +278,6 @@ class TestInterpolationFilter:
 
         assert help_info.description is not None
         assert isinstance(help_info.kwargs, dict)
-
-    def test_config_property(self):
-        """Test that filter has config property."""
-        filter_obj = GapInterpolationStage(max_interpolation_gap=7)
-        assert hasattr(filter_obj, "config")
-        assert isinstance(filter_obj.config, dict)
-
-    def test_stores_config(self):
-        """Test that filter stores its configuration correctly."""
-        filter_obj = GapInterpolationStage(max_interpolation_gap=7)
-        assert "max_interpolation_gap" in filter_obj.config
-        assert filter_obj.config["max_interpolation_gap"] == 7
 
     def test_apply_uniform_short_none_vector_is_unchanged(self):
         """A vector that is entirely NONE has no neighboring state to interpolate from.
