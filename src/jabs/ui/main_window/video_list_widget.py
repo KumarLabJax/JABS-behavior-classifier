@@ -190,6 +190,8 @@ class VideoListDockWidget(QtWidgets.QDockWidget):
     selectionChanged = QtCore.Signal(str)
     # Emitted when the user chooses "Classify Video" for a video (its filename).
     classify_video_requested = QtCore.Signal(str)
+    # Emitted after a video was excluded from training, or included again.
+    exclusion_changed = QtCore.Signal()
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -330,6 +332,7 @@ class VideoListDockWidget(QtWidgets.QDockWidget):
         item.setData(_EXCLUDED_ROLE, excluded)
         # repaint the row to reflect the new dimmed/italic styling
         self._file_list.viewport().update()
+        self.exclusion_changed.emit()
 
     def _show_video_info(self, video_name: str) -> None:
         """Open the VideoInfoDialog for the given video.

@@ -275,6 +275,35 @@ def test_adding_a_window_size_that_cannot_be_saved_changes_nothing(
     project_dir.with_name("moved").rename(project_dir)
 
 
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_excluding_a_video_from_training_updates_whether_there_is_enough_to_train(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: ClassifierMode,
+) -> None:
+    """Labels of excluded videos don't count, as soon as the video is excluded."""
+
+    def threshold_met(*args: Any, **kwargs: Any) -> bool:
+        """Return whether b.avi is used, as if it had all of the labels."""
+        return "b.avi" in (args[0] if args else kwargs["counts_by_behavior"]["Walk"])
+
+    monkeypatch.setattr("jabs.classifier.Classifier.label_threshold_met", threshold_met)
+    monkeypatch.setattr("jabs.classifier.MultiClassClassifier.label_threshold_met", threshold_met)
+    _change_mode(project_dir, mode)
+    window = open_window()
+    video_list = window.video_list
+    train = window._central_widget.controls
+    export = window._menu_refs.export_training
+    assert train.train_button_enabled and export.isEnabled()
+
+    video_list._set_video_excluded(video_list._file_list.item(1), "b.avi", True)
+    assert not train.train_button_enabled and not export.isEnabled()
+
+    video_list._set_video_excluded(video_list._file_list.item(1), "b.avi", False)
+    assert train.train_button_enabled and export.isEnabled()
+
+
 def test_the_user_is_told_once_that_another_program_changed_the_project(
     project_dir: Path, open_window: Callable[[], MainWindow]
 ) -> None:
