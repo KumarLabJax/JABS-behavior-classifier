@@ -263,16 +263,17 @@ def test_onset_12h_keeps_running_mouse_in_tile_at_every_zoom(
 
 def test_onset_12h_ignores_small_movements_and_holds_through_missing_pose() -> None:
     """Small shifts don't move the crop, and frames without a pose keep the last center."""
-    centers = [(300.0, 300.0), (300.0, 300.0), (308.0, 295.0), (0.0, 0.0), (400.0, 300.0)]
-    pts, mask = _make_pose_frames(5, [0.0] * 5, centers, body_len=80.0)
+    centers = [(300.0, 300.0), (300.0, 300.0), (308.0, 295.0), (0.0, 0.0)]
+    centers += [(400.0, 300.0)] * 3
+    pts, mask = _make_pose_frames(7, [0.0] * 7, centers, body_len=80.0)
     pts[3] = np.nan
     mask[3] = False
     txs = compute_egocentric_transforms(
         _StubPose(pts, mask),
         0,
-        list(range(5)),
+        list(range(7)),
         bout_start_frame=0,
-        bout_end_frame=4,
+        bout_end_frame=6,
         alignment_mode="onset_12h",
         crop_size_px=CROP_BODY_LENGTH_MULT * 80.0,
     )
@@ -340,18 +341,35 @@ def test_onset_12h_ignores_brief_tracking_glitches(
         ([15, 16], slice(17, 26)),
         ([15], slice(12, 26)),
         ([15, 16], slice(12, 13)),
+        ([12], slice(0, 12)),
+        ([25], slice(26, 30)),
+        ([15, 16, 18, 19], slice(0, 0)),
     ],
-    ids=["before", "anchor_before", "after", "two_before", "inside", "two_after_dropout"],
+    ids=[
+        "before",
+        "anchor_before",
+        "after",
+        "two_before",
+        "inside",
+        "two_after_dropout",
+        "after_gap_from_clip_start",
+        "before_gap_to_clip_end",
+        "flicker",
+    ],
 )
-def test_onset_12h_ignores_glitch_near_pose_gap(glitch_frames: list[int], gap: slice) -> None:
+@pytest.mark.parametrize("glitch_body_lengths", [1.0, 3.0])
+def test_onset_12h_ignores_glitch_near_pose_gap(
+    glitch_frames: list[int], gap: slice, glitch_body_lengths: float
+) -> None:
     """Badly tracked frames near a gap don't hold the crop off the mouse."""
     n_frames, body_len = 30, 80.0
     pts, mask = _make_pose_frames(
         n_frames, [0.0] * n_frames, [(300.0, 300.0)] * n_frames, body_len=body_len
     )
+    glitch_pts, tracked = pts[0] + glitch_body_lengths * body_len, mask[0].copy()
     pts[gap] = np.nan
     mask[gap] = False
-    pts[glitch_frames], mask[glitch_frames] = pts[0] + 3.0 * body_len, mask[0]
+    pts[glitch_frames], mask[glitch_frames] = glitch_pts, tracked
     txs = compute_egocentric_transforms(
         _StubPose(pts, mask),
         0,
@@ -385,6 +403,50 @@ def test_onset_12h_keeps_reversing_mouse_in_tile_at_highest_zoom(
     )
     drift = [math.dist((t.center_x, t.center_y), c) for t, c in zip(txs, centers, strict=True)]
     assert max(drift) < 0.5 * DEFAULT_VISIBLE_BODY_LENGTH_MULT * body_len / 3.0
+
+
+@pytest.mark.parametrize("glitch_frames", [[15], [15, 16]])
+@pytest.mark.parametrize("step_body_lengths", [0.15, 0.25, 0.45])
+def test_onset_12h_ignores_glitch_while_mouse_runs(
+    glitch_frames: list[int], step_body_lengths: float
+) -> None:
+    """A glitch during a run doesn't throw the crop off the mouse."""
+    n_frames, body_len = 30, 80.0
+    centers = [(300.0 + step_body_lengths * body_len * i, 300.0) for i in range(n_frames)]
+    pts, mask = _make_pose_frames(n_frames, [0.0] * n_frames, centers, body_len=body_len)
+    pts[glitch_frames] += 3.0 * body_len
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=0,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+    )
+    drift = [math.dist((t.center_x, t.center_y), c) for t, c in zip(txs, centers, strict=True)]
+    assert max(drift) < 0.5 * DEFAULT_VISIBLE_BODY_LENGTH_MULT * body_len / 3.0
+
+
+def test_onset_12h_follows_mouse_seen_briefly_between_long_gaps() -> None:
+    """A mouse that had time to walk somewhere else is followed, even if seen for two frames."""
+    n_frames, body_len = 60, 80.0
+    centers = [(300.0, 300.0)] * n_frames
+    centers[28:30] = [(300.0 + 3.0 * body_len, 300.0)] * 2
+    pts, mask = _make_pose_frames(n_frames, [0.0] * n_frames, centers, body_len=body_len)
+    for gap in (slice(10, 28), slice(30, 50)):
+        pts[gap] = np.nan
+        mask[gap] = False
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=5,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+    )
+    assert [t.center_x for t in txs[28:30]] == pytest.approx([300.0 + 2.75 * body_len] * 2)
 
 
 def test_nvsn_reduced_pose_fallback_aligns_cleanly() -> None:
