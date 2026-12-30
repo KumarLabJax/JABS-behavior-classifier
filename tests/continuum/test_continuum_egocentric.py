@@ -344,6 +344,8 @@ def test_onset_12h_ignores_brief_tracking_glitches(
         ([12], slice(0, 12)),
         ([25], slice(26, 30)),
         ([15, 16, 18, 19], slice(0, 0)),
+        ([15, 17], slice(0, 0)),
+        ([15, 16, 18], slice(0, 0)),
     ],
     ids=[
         "before",
@@ -355,6 +357,8 @@ def test_onset_12h_ignores_brief_tracking_glitches(
         "after_gap_from_clip_start",
         "before_gap_to_clip_end",
         "flicker",
+        "alternating_flicker",
+        "uneven_flicker",
     ],
 )
 @pytest.mark.parametrize("glitch_body_lengths", [1.0, 3.0])
@@ -426,6 +430,38 @@ def test_onset_12h_ignores_glitch_while_mouse_runs(
     )
     drift = [math.dist((t.center_x, t.center_y), c) for t, c in zip(txs, centers, strict=True)]
     assert max(drift) < 0.5 * DEFAULT_VISIBLE_BODY_LENGTH_MULT * body_len / 3.0
+
+
+@pytest.mark.parametrize(
+    ("offsets", "fps"),
+    [
+        ([0.0] * 15 + [1.5, 1.5, None] + [1.5] * 12, 30.0),
+        ([0.0] * 15 + [0.8, 1.6] + [None] * 13, 30.0),
+        ([0.0] * 10 + [None] * 3 + [1.5, 1.5] + [None] * 3 + [0.0] * 12, 10.0),
+    ],
+    ids=["hop_before_dropout", "bolt_then_lost", "walk_at_low_frame_rate"],
+)
+def test_onset_12h_follows_real_movement_near_pose_gaps(
+    offsets: list[float | None], fps: float
+) -> None:
+    """Movement that later frames or the frame rate can explain isn't taken for a glitch."""
+    body_len = 80.0
+    centers = [(300.0 + (o or 0.0) * body_len, 300.0) for o in offsets]
+    pts, mask = _make_pose_frames(len(offsets), [0.0] * len(offsets), centers, body_len=body_len)
+    tracked = [i for i, o in enumerate(offsets) if o is not None]
+    mask[[i for i, o in enumerate(offsets) if o is None]] = False
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(len(offsets))),
+        bout_start_frame=5,
+        bout_end_frame=len(offsets) - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+        fps=fps,
+    )
+    drift = [math.dist((txs[i].center_x, txs[i].center_y), centers[i]) for i in tracked]
+    assert max(drift) < 0.3 * body_len
 
 
 def test_onset_12h_follows_mouse_seen_briefly_between_long_gaps() -> None:

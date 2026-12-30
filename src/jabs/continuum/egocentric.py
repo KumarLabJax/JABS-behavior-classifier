@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import numbers
@@ -32,12 +33,14 @@ ARENA_RADIUS_MULT: float = 2.5
 # Zoom is applied later, by cutting the middle out of the crop, so this must stay below half of
 # what the highest zoom (3.0x) shows: 0.5 * 2.4 / 3.0 = 0.4 body lengths.
 _MAX_DRIFT_BODY_LENGTHS: float = 0.25
-# How much farther than its usual travel the mouse's center must move between two tracked frames
-# to count as a jump. It must be under the 0.5 body lengths the center moves when only the nose
-# is tracked.
+# How much farther than expected the mouse's center must move between two tracked frames to count
+# as a jump. It must be under the 0.5 body lengths the center moves when only the nose is tracked.
 _JUMP_BODY_LENGTHS: float = 0.4
-# How far a mouse may walk per untracked frame, about 55 cm/s at 30 fps, without it being a jump.
-_UNTRACKED_BODY_LENGTHS_PER_FRAME: float = 0.2
+# The same limit where nothing is tracked on one side to show if the mouse came back. Following a
+# smaller jump by mistake still leaves the mouse inside the 1.2 body lengths a tile shows at 1.0x.
+_ONE_SIDED_JUMP_BODY_LENGTHS: float = 1.0
+# Walking speed, about 55 cm/s, allowed for the time between tracked frames beyond 1/30 s.
+_WALK_BODY_LENGTHS_PER_SEC: float = 6.0
 # Longest run of badly tracked frames that the onset_12h crop ignores.
 _MAX_GLITCH_FRAMES: int = 2
 _MIN_CROP_SIZE_PX: float = 48.0
@@ -408,35 +411,51 @@ def _find_glitches(
     frames: npt.NDArray[np.int64],
     centers: npt.NDArray[np.float64],
     body_length_px: float,
+    fps: float,
 ) -> npt.NDArray[np.bool_]:
     """Flag tracked frames where the center jumps away from the mouse for a frame or two.
 
-    A jump is a move farther than the speed in the surrounding frames and the time since the
-    last tracked frame allow. The frames are split into runs at jumps and at pose gaps. A run
-    of a frame or two with a jump on either side is a glitch, unless that covers every frame.
+    The frames are split into runs at pose gaps and at jumps, which are moves farther than the
+    speed in the surrounding frames and the elapsed time explain. A run of a frame or two
+    beside a jump is a glitch if it is a detour from the frames before and after it.
     """
+    glitch = np.zeros(len(frames), dtype=bool)
     if len(frames) < 2:
-        return np.zeros(len(frames), dtype=bool)
+        return glitch
     elapsed = np.diff(frames)
     distance = np.hypot(*np.diff(centers, axis=0).T)
     speed = distance / elapsed
-    n = _MAX_GLITCH_FRAMES
-    nearby = [np.r_[speed[max(0, i - n) : i], speed[i + 1 : i + 1 + n]] for i in range(len(speed))]
-    usual_speed = np.array([np.median(v) if len(v) else 0.0 for v in nearby])
-    allowed = usual_speed * elapsed + body_length_px * (
-        _JUMP_BODY_LENGTHS + _UNTRACKED_BODY_LENGTHS_PER_FRAME * (elapsed - 1)
-    )
-    jump = distance > allowed
-    run = np.concatenate(([0], np.cumsum(jump | (elapsed > 1))))
-    beside_jump = np.isin(run, np.concatenate((run[:-1][jump], run[1:][jump])))
-    glitch = beside_jump & (np.bincount(run)[run] <= n)
-    return glitch if not glitch.all() else np.zeros(len(frames), dtype=bool)
+    # A low percentile, so that a glitch's own jumps don't pass for the mouse's usual speed.
+    k = 2 * _MAX_GLITCH_FRAMES
+    nearby = [np.r_[speed[max(0, i - k) : i], speed[i + 1 : i + 1 + k]] for i in range(len(speed))]
+    usual_speed = np.array([np.percentile(v, 25) if len(v) else 0.0 for v in nearby])
+    walk = _WALK_BODY_LENGTHS_PER_SEC * np.maximum(0.0, elapsed / fps - 1.0 / DEFAULT_FPS)
+    excess = (distance - usual_speed * elapsed) / body_length_px - walk
+    jump = excess > _JUMP_BODY_LENGTHS
+
+    n_frames = len(frames)
+    edges = [0, *(np.flatnonzero(jump | (elapsed > 1)) + 1).tolist(), n_frames]
+    for start, end in itertools.pairwise(edges):
+        if end - start > _MAX_GLITCH_FRAMES:
+            continue
+        # Step ``i`` leads from tracked frame ``i`` to ``i + 1``.
+        if start > 0 and end < n_frames:
+            direct = math.dist(centers[start - 1], centers[end])
+            detour = distance[start - 1] + distance[end - 1] - direct
+            glitch[start:end] = (jump[start - 1] or jump[end - 1]) and (
+                detour > _JUMP_BODY_LENGTHS * body_length_px
+            )
+        elif start > 0 or end < n_frames:
+            step = start - 1 if start > 0 else end - 1
+            glitch[start:end] = excess[step] > _ONE_SIDED_JUMP_BODY_LENGTHS
+    return glitch if not glitch.all() else np.zeros(n_frames, dtype=bool)
 
 
 def _steady_anchors(
     anchor_lookup: Callable[[int], _PoseAnchor],
     frame_indices: Sequence[int] | npt.NDArray[np.int32],
     body_length_px: float,
+    fps: float,
 ) -> list[_PoseAnchor]:
     """Return the anchor for each clip frame, with the centers of tracking glitches replaced.
 
@@ -451,7 +470,7 @@ def _steady_anchors(
     steady = {f: a for f in span if (a := anchor_lookup(f)).valid}
     tracked = np.array(list(steady), dtype=np.int64)
     centers = np.array([(a.center_x, a.center_y) for a in steady.values()]).reshape(-1, 2)
-    glitch = _find_glitches(tracked, centers, body_length_px)
+    glitch = _find_glitches(tracked, centers, body_length_px, fps)
     for f in tracked[glitch].tolist():
         x, y = (float(np.interp(f, tracked[~glitch], c)) for c in centers[~glitch].T)
         steady[f] = replace(steady[f], center_x=x, center_y=y)
@@ -491,6 +510,7 @@ def _compute_onset_12h_transforms(
     bout_end_frame: int,
     eff_crop: float,
     ref_frame: int | None = None,
+    fps: float = DEFAULT_FPS,
 ) -> list[EgocentricTransform]:
     """Compute fixed-rotation transforms whose center follows the mouse.
 
@@ -514,7 +534,9 @@ def _compute_onset_12h_transforms(
         ]
 
     body_length_px = eff_crop / CROP_BODY_LENGTH_MULT
-    steady_anchors = _steady_anchors(anchor_lookup, frame_indices, body_length_px)
+    steady_anchors = _steady_anchors(
+        anchor_lookup, frame_indices, body_length_px, positive_finite(fps) or DEFAULT_FPS
+    )
     tracked = [
         (abs(int(f) - center_frame), a)
         for f, a in zip(frame_indices, steady_anchors, strict=True)
@@ -611,6 +633,7 @@ def compute_egocentric_transforms(
     alignment_mode: AlignmentMode,
     crop_size_px: float,
     anchor_frame: int | None = None,
+    fps: float = DEFAULT_FPS,
 ) -> list[EgocentricTransform]:
     """Compute per-frame 12 o'clock rigid crop transforms for a bout clip window.
 
@@ -624,6 +647,7 @@ def compute_egocentric_transforms(
             every frame to keep the trunk vertical.
         crop_size_px: Side length of the square source crop window in pixels.
         anchor_frame: Optional behavior peak/onset anchor frame overriding ``bout_start_frame``.
+        fps: Actual video frame rate in frames per second.
 
     Returns:
         List of ``EgocentricTransform`` objects aligned 1-to-1 with ``frame_indices``.
@@ -658,6 +682,7 @@ def compute_egocentric_transforms(
             bout_end_frame,
             eff_crop,
             ref_frame=anchor_frame,
+            fps=fps,
         )
     return _compute_spine_locked_transforms(per_frame_anchors, eff_crop)
 

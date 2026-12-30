@@ -381,6 +381,7 @@ def _plan_uncached_windows(
                         alignment_mode=alignment_mode,
                         crop_size_px=crop_px,
                         anchor_frame=anchor_f,
+                        fps=eff_fps,
                     )
                     vid_plans.append(
                         _SampleWindowPlan(
