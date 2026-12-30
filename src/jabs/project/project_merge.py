@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
 from jabs.io.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
 
@@ -267,9 +268,18 @@ def merge_projects(destination: "Project", source: "Project", strategy: MergeStr
         _report_progress(
             f"Adding unique behavior {behavior} from source project to destination project..."
         )
-        destination.settings_manager.save_behavior(
-            behavior, source.settings_manager.get_behavior(behavior)
-        )
+        # saving a value JABS cannot use is refused, which would end the merge part way
+        settings = {}
+        for key, value in source.settings_manager.settings.behaviors[behavior].items():
+            if problems := behavior_settings_problems({key: value}):
+                logger.warning(
+                    "Leaving out a setting of behavior %s that JABS cannot use: %s",
+                    behavior,
+                    problems[0],
+                )
+            else:
+                settings[key] = value
+        destination.settings_manager.save_behavior(behavior, settings)
 
     # for each video in source, load the annotations and merge them into the destination project
     for video in source.video_manager.videos:

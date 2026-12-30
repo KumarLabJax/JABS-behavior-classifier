@@ -1,5 +1,6 @@
 import logging
 import traceback
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -7,7 +8,13 @@ import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
 from PySide6.QtCore import QEvent, Qt
 
-from jabs.core.constants import ORG_NAME
+from jabs.core.constants import (
+    BEHAVIORS_KEY,
+    ORG_NAME,
+    PROJECT_SETTINGS_KEY,
+    VIDEO_FILES_KEY,
+    WINDOW_SIZES_KEY,
+)
 from jabs.core.utils.process_pool_manager import ProcessPoolManager
 from jabs.io.pose_estimation import PoseOpenError
 from jabs.version import version_str
@@ -23,6 +30,7 @@ from ..dialogs.progress_dialog import create_progress_dialog
 from ..feature_cache_scan_thread import FeatureCacheScanThread
 from ..player_widget import PlayerWidget
 from ..project_loader_thread import ProjectLoaderThread
+from ..save_settings import save_settings
 from .central_widget import CentralWidget
 from .constants import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RECENT_PROJECTS_MAX
 from .menu_builder import MenuBuilder
@@ -33,6 +41,9 @@ if TYPE_CHECKING:
     from jabs.project import Project, VideoFeatureCacheStatus
 
 logger = logging.getLogger(__name__)
+
+# how often to check whether a dialog that delays showing changed settings has closed
+_MODAL_RETRY_MS = 250
 
 # How long to wait at shutdown for a running feature cache scan to stop on its own,
 # so the thread is not destroyed mid-run. The scan is short; this is only a safety
@@ -75,6 +86,9 @@ class MainWindow(QtWidgets.QMainWindow):
         *args: Additional positional arguments for QMainWindow.
         **kwargs: Additional keyword arguments for QMainWindow.
     """
+
+    # the project, and the settings another program changed in it (a frozenset of keys)
+    _outside_settings_changed = QtCore.Signal(object, object)
 
     def __init__(
         self,
@@ -135,6 +149,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # Connect central widget signals to behavior events
         self._central_widget.controls.behavior_changed.connect(self.behavior_changed_event)
         self._central_widget.controls.new_behavior_label.connect(self.behavior_label_add_event)
+        # queued, because any save can find a change: in the middle of an update of these
+        # same widgets, or in a worker thread
+        self._outside_settings_changed.connect(
+            self._show_outside_settings_changes, Qt.ConnectionType.QueuedConnection
+        )
 
         # Setup dock widgets
         self._setup_dock_widgets()
@@ -335,11 +354,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def behavior_label_add_event(self, behaviors: list[str]) -> None:
         """handle project updates required when user adds new behavior labels"""
+        settings_manager = self._project.settings_manager
         # check for new behaviors
         for behavior in behaviors:
-            if behavior not in self._project.settings_manager.project_settings["behavior"]:
-                # save new behavior with default settings
-                self._project.settings_manager.save_behavior(behavior, {})
+            if behavior in settings_manager.behavior_names:
+                continue
+            # save new behavior with default settings
+            if not save_settings(self, partial(settings_manager.save_behavior, behavior, {})):
+                self._central_widget.controls.discard_new_behavior(behavior)
 
     def display_status_message(self, message: str, duration: int = 3000) -> None:
         """display a message in the main window status bar
@@ -423,6 +445,9 @@ class MainWindow(QtWidgets.QMainWindow):
         """Callback function to be called when the project is loaded."""
         self._project = self._project_loader_thread.project
         self._project_loader_thread = None
+        self._project.settings_manager.on_outside_change = partial(
+            self._outside_settings_changed.emit, self._project
+        )
 
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
@@ -742,6 +767,36 @@ class MainWindow(QtWidgets.QMainWindow):
             self._project.settings_manager.classifier_mode
         )
         self.menu_handlers.update_mc_layout_actions_enabled_state()
+
+    def _show_outside_settings_changes(self, project: "Project", changed: frozenset[str]) -> None:
+        """Show settings that another program changed, once a save has picked them up.
+
+        Args:
+            project: Project whose settings changed.
+            changed: Top-level keys of ``project.json`` that changed.
+        """
+        if project is not self._project:
+            return
+        if QtWidgets.QApplication.activeModalWidget() is not None:
+            # A dialog is showing these settings, or was opened part way through an update
+            # of the widgets, or training is using them. Wait until it closes.
+            QtCore.QTimer.singleShot(
+                _MODAL_RETRY_MS,
+                self,
+                partial(self._show_outside_settings_changes, project, changed),
+            )
+            return
+        message = "Loaded project settings changed by another program"
+        if not changed.isdisjoint({BEHAVIORS_KEY, PROJECT_SETTINGS_KEY, WINDOW_SIZES_KEY}):
+            behavior = self._central_widget.behavior
+            self._central_widget.reload_project_settings()
+            self.menu_handlers.update_mc_layout_actions_enabled_state()
+            if self._central_widget.behavior != behavior:
+                message = f"Another program renamed or removed the behavior {behavior}"
+        if VIDEO_FILES_KEY in changed:
+            self.video_list.refresh_excluded()
+            self._central_widget.set_train_button_enabled_state()
+        self.display_status_message(message, 5000)
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

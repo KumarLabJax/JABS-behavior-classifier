@@ -51,6 +51,7 @@ from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
 from ..main_control_widget import MainControlWidget
 from ..player_widget import PlayerWidget
+from ..save_settings import save_settings
 from ..search_bar_widget import SearchBarWidget
 from ..training_thread import TrainingThread
 from . import central_widget_mode
@@ -854,7 +855,13 @@ class CentralWidget(QtWidgets.QWidget):
 
     def remove_behavior(self, behavior: str) -> None:
         """remove a behavior from the list of behaviors"""
-        self._controls.remove_behavior(behavior)
+        names = self._project.settings_manager.behavior_names
+        if set(names) <= set(self._controls.behaviors):
+            self._controls.remove_behavior(behavior)
+        else:
+            # The save that removed it picked up behaviors another program added. Without
+            # them, the controls could ask for a first behavior the project doesn't need.
+            self.reload_project_settings()
 
     @property
     def controls(self) -> MainControlWidget:
@@ -957,7 +964,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._update_label_button_color()
         self.set_train_button_enabled_state()
 
-        self._project.settings_manager.save_project_file({"selected_behavior": self.behavior})
+        try:
+            self._project.settings_manager.save_project_file({"selected_behavior": self.behavior})
+        except OSError as e:
+            # it only sets which behavior is selected when the project is opened again
+            logger.warning("Unable to save the selected behavior: %s", e)
+            self.status_message.emit("Unable to save which behavior is selected", 5000)
 
     def _update_label_button_color(self) -> None:
         """Tint the Label Behavior button to match the selected behavior.
@@ -2231,12 +2243,18 @@ class CentralWidget(QtWidgets.QWidget):
         """
         if self._project is None or self._loaded_video is None:
             return
+        self._rebuild_timeline()
+        self._set_label_track()
+        self._update_label_button_color()
+
+    def _rebuild_timeline(self) -> None:
+        """Lay out the timeline for the current mode and behaviors, keeping the active animal."""
         self._jabs_timeline.set_classifier_mode(
             self._project.settings_manager.classifier_mode,
             self._controls.behaviors,
         )
-        self._set_label_track()
-        self._update_label_button_color()
+        # rebuilding it makes the first animal active
+        self._jabs_timeline.active_identity_index = self._controls.current_identity_index
 
     def _included_counts(self, counts: dict | None) -> dict:
         """Return a counts dict restricted to the videos training uses.
@@ -2481,7 +2499,12 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _save_window_sizes(self, window_sizes: list[int]) -> None:
         """save the window sizes to the project settings"""
-        self._project.settings_manager.save_project_file({"window_sizes": window_sizes})
+        save_settings(
+            self,
+            lambda: self._project.settings_manager.save_project_file(
+                {"window_sizes": window_sizes}
+            ),
+        )
 
     def update_behavior_settings(self, key: str, val: Any) -> None:
         """propagates an updated setting to the project"""
@@ -2489,7 +2512,19 @@ class CentralWidget(QtWidgets.QWidget):
         if self.behavior == "":
             return
 
-        self._project.settings_manager.save_behavior(self.behavior, {key: val})
+        saved = save_settings(
+            self,
+            lambda: self._project.settings_manager.save_behavior(
+                self.behavior, {key: val}, create=False
+            ),
+        )
+        if not saved:
+            # show the value the project still has, without saving that one too
+            self._controls.blockSignals(True)
+            try:
+                self._update_controls_from_project_settings()
+            finally:
+                self._controls.blockSignals(False)
 
     def _on_use_balance_labels_changed(self) -> None:
         if self.behavior == "":
@@ -2508,6 +2543,38 @@ class CentralWidget(QtWidgets.QWidget):
 
         self.update_behavior_settings("symmetric_behavior", self._controls.use_symmetric)
         self._update_classifier_controls()
+
+    def reload_project_settings(self) -> None:
+        """Show the project's settings again, after another program changed them.
+
+        The selected behavior stays selected unless the project no longer has it, and so
+        does the classifier type chosen for it. If the behaviors or the mode changed, the
+        open video's labels are read again too, because a program that renames a behavior
+        renames its labels: saving the ones in memory would bring the old name back.
+        """
+        behavior = self.behavior
+        classifier_type = self._controls.classifier_type
+        shown = (self._controls.behaviors, self._controls.classifier_mode)
+
+        settings = dict(self._project.settings)
+        if behavior in settings["behavior"]:
+            settings["selected_behavior"] = behavior
+        mode = self._project.settings_manager.classifier_mode
+        self._controls.update_project_settings(settings, emit=False)
+
+        reload_labels = (
+            shown != (self._controls.behaviors, mode) and self._loaded_video is not None
+        )
+        if reload_labels:
+            # before behavior_changed, whose handler shows predictions in the new layout
+            self._rebuild_timeline()
+        self._controls.set_classifier_mode(mode)
+        if reload_labels:
+            self.sync_external_video_labels(self._loaded_video.name)
+
+        if self.behavior == behavior:
+            # behavior_changed selected the type of the saved classifier
+            self._controls.set_classifier_selection(classifier_type)
 
     def _update_controls_from_project_settings(self) -> None:
         if self._project is None or self.behavior is None:

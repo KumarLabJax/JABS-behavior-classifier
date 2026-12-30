@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,6 +12,7 @@ from jabs.core.constants import (
     POSTPROCESSING_KEY,
 )
 from jabs.core.enums import ClassifierMode, CrossValidationGroupingStrategy
+from jabs.project.settings_manager import SettingsManager
 
 try:
     from PySide6.QtCore import Qt
@@ -27,7 +29,9 @@ try:
         PostprocessingEvaluationSettingsGroup,
     )
     from jabs.ui.settings_dialog.settings_dialog import (
+        MessageDialog,
         PostprocessingSettingsDialog,
+        ProjectSettingsDialog,
         _OverlapCheckThread,
     )
 
@@ -284,7 +288,7 @@ class _FakePostprocessingSettingsManager:
     def get_behavior(self, _behavior: str) -> dict:
         return dict(self._behavior_settings)
 
-    def save_behavior(self, behavior: str, data: dict) -> None:
+    def save_behavior(self, behavior: str, data: dict, *, create: bool = True) -> None:
         self.saved.append((behavior, data))
 
 
@@ -399,3 +403,120 @@ def test_propagate_size_change_without_parent_stops_at_the_group() -> None:
     group._propagate_size_change()
 
     group._find_parent_dialog.assert_not_called()
+
+
+def _project_dialog(tmp_path, settings: dict) -> tuple["ProjectSettingsDialog", SimpleNamespace]:
+    """Return a Project Settings dialog on a real settings file, and the file's paths."""
+    paths = SimpleNamespace(project_file=tmp_path / "project.json")
+    paths.project_file.write_text(json.dumps({"settings": settings}))
+    project = SimpleNamespace(video_manager=SimpleNamespace(videos=[]))
+    return ProjectSettingsDialog(SettingsManager(paths), project), paths
+
+
+def _group(dialog: "ProjectSettingsDialog", kind: type):
+    """Return the dialog's settings group of a type."""
+    return next(group for group in dialog._settings_groups if isinstance(group, kind))
+
+
+def test_project_dialog_saves_only_what_the_user_changed(tmp_path) -> None:
+    """Settings another program changed, and ones the dialog doesn't know, are kept."""
+    dialog, paths = _project_dialog(
+        tmp_path, {"cache_format": "hdf5", "cv_grouping": "Video", "later": 1}
+    )
+    SettingsManager(paths).save_project_file(
+        {"settings": {"cache_format": "parquet", "cv_grouping": "Video", "later": 1}}
+    )
+    _select_filename_pattern(_group(dialog, CrossValidationSettingsGroup), "cage_(1)")
+
+    dialog._on_save()
+
+    assert json.loads(paths.project_file.read_text())["settings"] == {
+        "cache_format": "parquet",
+        "cv_grouping": "Filename Pattern",
+        "cv_grouping_regex": "cage_(1)",
+        "later": 1,
+    }
+
+
+def test_project_dialog_replaces_an_unusable_value_with_the_default_it_shows(tmp_path) -> None:
+    """Saving stores what the dialog shows in place of a value JABS can't use."""
+    dialog, paths = _project_dialog(tmp_path, {"cv_grouping": "By Cage", "cache_format": "hdf5"})
+
+    dialog._on_save()
+
+    saved = json.loads(paths.project_file.read_text())["settings"]
+    assert saved["cv_grouping"] == CrossValidationGroupingStrategy.INDIVIDUAL.value
+
+
+def test_project_dialog_shows_settings_that_clash_with_another_programs(
+    tmp_path, monkeypatch
+) -> None:
+    """After a refused save the dialog shows both programs' changes, and undoes neither."""
+    dialog, paths = _project_dialog(
+        tmp_path,
+        {
+            "cache_format": "hdf5",
+            "classifier_mode": "binary",
+            "cv_grouping": "Individual Animal",
+            "cv_grouping_regex": "cage_(1)",
+        },
+    )
+    cv_group = _group(dialog, CrossValidationSettingsGroup)
+    # the pattern is already there, so the user changes only the grouping
+    _select_filename_pattern(cv_group, "cage_(1)")
+    theirs = {
+        "cache_format": "parquet",
+        "classifier_mode": "multiclass",
+        "cv_grouping": "Individual Animal",
+    }
+    SettingsManager(paths).save_project_file({"settings": theirs})
+    warning = MagicMock()
+    monkeypatch.setattr(MessageDialog, "warning", warning)
+    changed = MagicMock()
+    dialog.settings_changed.connect(changed)
+
+    dialog._on_save()
+
+    warning.assert_called_once()
+    assert "cv_grouping_regex" in warning.call_args.kwargs["message"]
+    changed.assert_not_called()
+    assert cv_group.get_values() == {
+        CV_GROUPING_KEY: CrossValidationGroupingStrategy.FILENAME_PATTERN,
+        CV_GROUPING_REGEX_KEY: "",
+    }
+    assert _group(dialog, ClassifierModeSettingsGroup).get_values() == {
+        CLASSIFIER_MODE_KEY: ClassifierMode.MULTICLASS
+    }
+
+    _select_filename_pattern(cv_group, "pen_(2)")
+    dialog._on_save()
+
+    warning.assert_called_once()
+    changed.assert_called_once_with()
+    assert json.loads(paths.project_file.read_text())["settings"] == {
+        **theirs,
+        "cv_grouping": "Filename Pattern",
+        "cv_grouping_regex": "pen_(2)",
+    }
+
+
+def test_dialogs_report_a_project_that_cannot_be_written(tmp_path, monkeypatch) -> None:
+    """Saving to a project folder that is gone shows an error and keeps the dialog open."""
+    folder = tmp_path / "jabs"
+    folder.mkdir()
+    dialog, paths = _project_dialog(folder, {"cv_grouping": "Video"})
+    SettingsManager(paths).save_behavior("Walk", {})
+    postprocessing = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+    folder.rename(tmp_path / "moved")
+    error = MagicMock()
+    monkeypatch.setattr(MessageDialog, "error", error)
+
+    for shown in (dialog, postprocessing):
+        error.reset_mock()
+        accept = MagicMock()
+        monkeypatch.setattr(shown, "accept", accept)
+        shown._on_save()
+        error.assert_called_once()
+        accept.assert_not_called()
+
+    assert not folder.exists()

@@ -15,8 +15,9 @@ round-trips unchanged even when it holds keys this release does not know.
 from __future__ import annotations
 
 import copy
+import json
 import reprlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -52,10 +53,14 @@ __all__ = [
     "ProjectSettingsError",
     "ProjectVideo",
     "behavior_settings_problems",
+    "new_settings_problems",
 ]
 
 # keeps a problem message readable when the offending value is a large list or dict
-_describe = reprlib.Repr(maxstring=60, maxother=60, maxlist=4, maxdict=4).repr
+_repr = reprlib.Repr()
+_repr.maxstring = _repr.maxother = 60
+_repr.maxlist = _repr.maxdict = 4
+_describe = _repr.repr
 
 
 class ProjectSettingsError(ValueError):
@@ -75,6 +80,47 @@ class ProjectSettingsError(ValueError):
         super().__init__("; ".join(self.problems))
 
 
+class _UnusableValueError(ValueError):
+    """A stored value cannot be used.
+
+    Attributes:
+        values: The value, or only the parts of it that cannot be used.
+    """
+
+    def __init__(self, message: str, values: Iterable[Any]) -> None:
+        """Create the error.
+
+        Args:
+            message: What the value must be, and what it is.
+            values: The value, or only the parts of it that cannot be used.
+        """
+        self.values = tuple(values)
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class _Problem:
+    """A stored value JABS cannot use.
+
+    Attributes:
+        message: Description that names where the value is stored.
+        causes: The setting's name with each value at fault, as JSON text. They don't
+            name the behavior, so a problem has the same causes after its behavior is
+            renamed, or in a behavior created from the project defaults.
+    """
+
+    message: str
+    causes: frozenset[tuple[str, str]]
+
+
+def _problem(setting: str, message: str, *values: Any) -> _Problem:
+    """Return a problem caused by ``values`` of ``setting``."""
+    return _Problem(
+        message,
+        frozenset((setting, json.dumps(v, sort_keys=True, default=repr)) for v in values),
+    )
+
+
 def _is_int(value: object) -> bool:
     """Return True for an int that is not a bool (a JSON true is an int in Python)."""
     return isinstance(value, int) and not isinstance(value, bool)
@@ -84,48 +130,47 @@ def _positive_int(value: Any) -> int:
     """Return ``value`` if it is a positive integer.
 
     Raises:
-        ValueError: If it is not.
+        _UnusableValueError: If it is not.
     """
     if _is_int(value) and value > 0:
         return value
-    raise ValueError(f"must be a positive integer, not {_describe(value)}")
+    raise _UnusableValueError(f"must be a positive integer, not {_describe(value)}", [value])
+
+
+def _is_flag(value: object) -> bool:
+    """Return True for a bool, or for 0 or 1, which feature extraction reads as one."""
+    return isinstance(value, bool) or (_is_int(value) and value in (0, 1))
 
 
 def _flag(value: Any) -> bool:
-    """Return ``value`` if it is true or false.
+    """Return a true or false value, which can be stored as 1 or 0.
 
     Raises:
-        ValueError: If it is not a bool.
+        _UnusableValueError: If it is neither a bool nor 0 or 1.
     """
-    if isinstance(value, bool):
-        return value
-    raise ValueError(f"must be true or false, not {_describe(value)}")
-
-
-def _legacy_flag(value: Any) -> bool:
-    """Return a true or false value that older releases may have written as 1 or 0.
-
-    Raises:
-        ValueError: If it is neither a bool nor 0 or 1.
-    """
-    if isinstance(value, bool):
-        return value
-    if _is_int(value) and value in (0, 1):
+    if _is_flag(value):
         return bool(value)
-    raise ValueError(f"must be true or false, not {_describe(value)}")
+    raise _UnusableValueError(f"must be true or false, not {_describe(value)}", [value])
 
 
 def _flag_map(value: Any) -> dict[str, bool]:
     """Return a mapping of names to true or false.
 
     Raises:
-        ValueError: If ``value`` is not such a mapping.
+        _UnusableValueError: If ``value`` is not such a mapping.
     """
-    if isinstance(value, Mapping) and all(
-        isinstance(name, str) and isinstance(enabled, bool) for name, enabled in value.items()
-    ):
-        return dict(value)
-    raise ValueError(f"must map names to true or false, not {_describe(value)}")
+    unusable: list[Any] = [value]
+    if isinstance(value, Mapping):
+        unusable = [
+            [name, enabled]
+            for name, enabled in value.items()
+            if not (isinstance(name, str) and _is_flag(enabled))
+        ]
+    if unusable:
+        raise _UnusableValueError(
+            f"must map names to true or false, not {_describe(value)}", unusable
+        )
+    return {name: bool(enabled) for name, enabled in value.items()}
 
 
 def _stage_list(value: Any) -> tuple[dict[str, Any], ...]:
@@ -135,19 +180,23 @@ def _stage_list(value: Any) -> tuple[dict[str, Any], ...]:
     postprocessing pipeline.
 
     Raises:
-        ValueError: If ``value`` is not a list of objects.
+        _UnusableValueError: If ``value`` is not a list of objects.
     """
-    if isinstance(value, list) and all(isinstance(stage, Mapping) for stage in value):
-        return tuple(copy.deepcopy(dict(stage)) for stage in value)
-    raise ValueError(f"must be a list of stage configurations, not {_describe(value)}")
+    unusable: list[Any] = [value]
+    if isinstance(value, list):
+        unusable = [stage for stage in value if not isinstance(stage, Mapping)]
+    if unusable:
+        raise _UnusableValueError(
+            f"must be a list of stage configurations, not {_describe(value)}", unusable
+        )
+    return tuple(copy.deepcopy(dict(stage)) for stage in value)
 
 
 # How each behavior setting is read, keyed by its name in project.json. A parser returns
-# the value JABS uses, or raises ValueError for a value JABS cannot use.
+# the value JABS uses, or raises _UnusableValueError for a value JABS cannot use.
 _BEHAVIOR_PARSERS: dict[str, Callable[[Any], Any]] = {
     "window_size": _positive_int,
-    # older releases stored this one as 0 or 1
-    "cm_units": _legacy_flag,
+    "cm_units": _flag,
     "social": _flag,
     "segmentation": _flag,
     "static_objects": _flag_map,
@@ -232,14 +281,14 @@ class BehaviorSettings:
                     try:
                         values[key] = parse(source[key])
                         break
-                    except ValueError:
+                    except _UnusableValueError:
                         continue
 
         landmarks: dict[str, bool] = {}
         for source in (defaults, stored):
             try:
                 landmarks.update(_flag_map(source.get("static_objects", {})))
-            except ValueError:
+            except _UnusableValueError:
                 continue
         values["static_objects"] = landmarks
 
@@ -289,16 +338,56 @@ def behavior_settings_problems(stored: Any) -> list[str]:
     Returns:
         One description for each value JABS cannot use, empty if there are none.
     """
+    return [problem.message for problem in _behavior_problems(stored)]
+
+
+def _behavior_problems(stored: Any, where: str = "") -> list[_Problem]:
+    """Find the stored behavior settings JABS cannot use.
+
+    Args:
+        stored: A behavior's settings as stored in ``project.json``.
+        where: Text to start each message with.
+
+    Returns:
+        One problem for each setting JABS cannot use, empty if there are none.
+    """
     if not isinstance(stored, Mapping):
-        return [f"must be an object, not {_describe(stored)}"]
+        message = f"{where}must be an object, not {_describe(stored)}"
+        return [_problem(BEHAVIORS_KEY, message, stored)]
     problems = []
     for key, parse in _BEHAVIOR_PARSERS.items():
         if key in stored:
             try:
                 parse(stored[key])
-            except ValueError as e:
-                problems.append(f"{key} {e}")
+            except _UnusableValueError as e:
+                problems.append(_problem(key, f"{where}{key} {e}", *e.values))
     return problems
+
+
+def new_settings_problems(content: Any, *earlier: Any) -> list[str]:
+    """Describe the values JABS cannot use that no earlier version of the file held.
+
+    A value counts as held if the same setting had it anywhere, in any behavior or in the
+    project defaults. Renaming a behavior, creating one from the defaults, or changing
+    another entry of the same list or object therefore adds no problem.
+
+    Args:
+        content: Content of ``project.json`` to check.
+        *earlier: Earlier versions of the content to compare it with.
+
+    Returns:
+        One description for each such value, empty if there are none.
+    """
+    problems = ProjectSettings._read(content)[1]
+    if not problems:
+        return []
+    held = {
+        cause
+        for version in earlier
+        for problem in ProjectSettings._read(version)[1]
+        for cause in problem.causes
+    }
+    return [problem.message for problem in problems if not problem.causes <= held]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -410,9 +499,15 @@ class ProjectSettings:
         Returns:
             The settings.
         """
-        problems: list[str] = []
+        return cls._read(data)[0]
+
+    @classmethod
+    def _read(cls, data: Any) -> tuple[ProjectSettings, list[_Problem]]:
+        """Read the content of a file, and find the values in it JABS cannot use."""
+        problems: list[_Problem] = []
         if not isinstance(data, Mapping):
-            problems.append(f"the file must hold a JSON object, not {_describe(data)}")
+            message = f"the file must hold a JSON object, not {_describe(data)}"
+            problems.append(_problem("", message, data))
             data = {}
         values: dict[str, Any] = {}
 
@@ -426,31 +521,35 @@ class ProjectSettings:
 
         if WINDOW_SIZES_KEY in data:
             sizes = data[WINDOW_SIZES_KEY]
-            if isinstance(sizes, list) and sizes and all(_is_int(s) and s > 0 for s in sizes):
-                values["window_sizes"] = tuple(sizes)
-            else:
-                problems.append(
+            unusable: list[Any] = [sizes]
+            if isinstance(sizes, list) and sizes:
+                unusable = [s for s in sizes if not (_is_int(s) and s > 0)]
+            if unusable:
+                message = (
                     f"{WINDOW_SIZES_KEY} must be a list of positive integers, "
                     f"not {_describe(sizes)}"
                 )
+                problems.append(_problem(WINDOW_SIZES_KEY, message, *unusable))
+            else:
+                values["window_sizes"] = tuple(sizes)
 
         selected = data.get(SELECTED_BEHAVIOR_KEY)
         if selected is None or isinstance(selected, str):
             values["selected_behavior"] = selected
         else:
-            problems.append(f"{SELECTED_BEHAVIOR_KEY} must be a string, not {_describe(selected)}")
+            message = f"{SELECTED_BEHAVIOR_KEY} must be a string, not {_describe(selected)}"
+            problems.append(_problem(SELECTED_BEHAVIOR_KEY, message, selected))
 
         behaviors: dict[str, Mapping[str, Any]] = {}
         for name, stored in _object(data, BEHAVIORS_KEY, problems).items():
-            problems.extend(f"behavior {name!r}: {p}" for p in behavior_settings_problems(stored))
+            problems.extend(_behavior_problems(stored, f"behavior {name!r}: "))
             behaviors[name] = copy.deepcopy(stored) if isinstance(stored, Mapping) else {}
         values["behaviors"] = behaviors
 
         if DEFAULT_BEHAVIOR_SETTINGS_KEY in data:
             stored_defaults = data[DEFAULT_BEHAVIOR_SETTINGS_KEY]
             problems.extend(
-                f"{DEFAULT_BEHAVIOR_SETTINGS_KEY}: {p}"
-                for p in behavior_settings_problems(stored_defaults)
+                _behavior_problems(stored_defaults, f"{DEFAULT_BEHAVIOR_SETTINGS_KEY}: ")
             )
             if isinstance(stored_defaults, Mapping):
                 values["defaults"] = copy.deepcopy(stored_defaults)
@@ -465,14 +564,16 @@ class ProjectSettings:
         if version is None or isinstance(version, str):
             values["version"] = version
         else:
-            problems.append(f"{PROJECT_VERSION_KEY} must be a string, not {_describe(version)}")
+            message = f"{PROJECT_VERSION_KEY} must be a string, not {_describe(version)}"
+            problems.append(_problem(PROJECT_VERSION_KEY, message, version))
 
         values["extra"] = {
             key: copy.deepcopy(value)
             for key, value in data.items()
             if key not in _KNOWN_TOP_LEVEL_KEYS
         }
-        return cls(**values, problems=tuple(problems))
+        settings = cls(**values, problems=tuple(problem.message for problem in problems))
+        return settings, problems
 
     @property
     def behavior_names(self) -> list[str]:
@@ -519,27 +620,27 @@ class ProjectSettings:
         return entry is not None and entry.excluded_from_training
 
 
-def _object(data: Mapping[str, Any], key: str, problems: list[str]) -> Mapping[str, Any]:
+def _object(data: Mapping[str, Any], key: str, problems: list[_Problem]) -> Mapping[str, Any]:
     """Return the object stored under ``key``, or an empty one if it is missing or not one.
 
     Args:
         data: Object to read from.
         key: Key to read.
-        problems: List to append a description to if the value is not an object.
+        problems: List to append a problem to if the value is not an object.
     """
     value = data.get(key, {})
     if isinstance(value, Mapping):
         return value
-    problems.append(f"{key} must be an object, not {_describe(value)}")
+    problems.append(_problem(key, f"{key} must be an object, not {_describe(value)}", value))
     return {}
 
 
-def _project_section(section: Mapping[str, Any], problems: list[str]) -> dict[str, Any]:
+def _project_section(section: Mapping[str, Any], problems: list[_Problem]) -> dict[str, Any]:
     """Read the known keys of the ``settings`` section.
 
     Args:
         section: The ``settings`` object.
-        problems: List to append a description to for each value JABS cannot use.
+        problems: List to append a problem to for each value JABS cannot use.
 
     Returns:
         Field values for :class:`ProjectSettings`; a value JABS cannot use is left out
@@ -557,53 +658,59 @@ def _project_section(section: Mapping[str, Any], problems: list[str]) -> dict[st
             values[field_name] = enum(section[key])
         except ValueError:
             choices = ", ".join(repr(member.value) for member in enum)
-            problems.append(
+            message = (
                 f"{PROJECT_SETTINGS_KEY}.{key} must be one of {choices}, "
                 f"not {_describe(section[key])}"
             )
+            problems.append(_problem(key, message, section[key]))
 
     regex = section.get(CV_GROUPING_REGEX_KEY, "")
     if not isinstance(regex, str):
-        problems.append(
+        message = (
             f"{PROJECT_SETTINGS_KEY}.{CV_GROUPING_REGEX_KEY} must be a string, "
             f"not {_describe(regex)}"
         )
+        problems.append(_problem(CV_GROUPING_REGEX_KEY, message, regex))
         regex = ""
     values["cv_grouping_regex"] = regex
     if values.get("cv_grouping_strategy") == CrossValidationGroupingStrategy.FILENAME_PATTERN:
         try:
             compile_grouping_regex(regex)
         except ValueError as e:
-            problems.append(f"{PROJECT_SETTINGS_KEY}.{CV_GROUPING_REGEX_KEY}: {e}")
+            message = f"{PROJECT_SETTINGS_KEY}.{CV_GROUPING_REGEX_KEY}: {e}"
+            problems.append(_problem(CV_GROUPING_REGEX_KEY, message, regex))
     return values
 
 
-def _video(name: str, entry: Any, problems: list[str]) -> ProjectVideo:
+def _video(name: str, entry: Any, problems: list[_Problem]) -> ProjectVideo:
     """Read one entry of ``video_files``.
 
     Args:
         name: Video file name.
         entry: The stored entry.
-        problems: List to append a description to for each value JABS cannot use.
+        problems: List to append a problem to for each value JABS cannot use.
 
     Returns:
         What the entry records; a value JABS cannot use is left at its default.
     """
     if not isinstance(entry, Mapping):
-        problems.append(f"video {name!r} must be an object, not {_describe(entry)}")
+        message = f"video {name!r} must be an object, not {_describe(entry)}"
+        problems.append(_problem(VIDEO_FILES_KEY, message, entry))
         return ProjectVideo()
     identities = entry.get(VIDEO_IDENTITIES_KEY)
     if identities is not None and not (_is_int(identities) and identities >= 0):
-        problems.append(
+        message = (
             f"video {name!r}: {VIDEO_IDENTITIES_KEY} must be a non-negative integer, "
             f"not {_describe(identities)}"
         )
+        problems.append(_problem(VIDEO_IDENTITIES_KEY, message, identities))
         identities = None
     metadata = entry.get(VIDEO_METADATA_KEY, {})
     if not isinstance(metadata, Mapping):
-        problems.append(
+        message = (
             f"video {name!r}: {VIDEO_METADATA_KEY} must be an object, not {_describe(metadata)}"
         )
+        problems.append(_problem(VIDEO_METADATA_KEY, message, metadata))
         metadata = {}
     return ProjectVideo(
         identities=identities,

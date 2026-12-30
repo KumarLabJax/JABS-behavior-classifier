@@ -57,6 +57,7 @@ def write_document(path: Path, document: AnnotationDocumentContent) -> None:
     Raises:
         OSError: If the file cannot be written.
     """
+    path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, document)
 
 
