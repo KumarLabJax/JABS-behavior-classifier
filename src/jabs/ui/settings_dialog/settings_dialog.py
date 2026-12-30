@@ -1,3 +1,5 @@
+from typing import Any
+
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QResizeEvent, QShowEvent
@@ -27,7 +29,7 @@ from jabs.core.types import ProjectSettingsError
 from jabs.project import Project
 from jabs.project.settings_manager import SettingsManager
 from jabs.ui.dialogs.message_dialog import MessageDialog
-from jabs.ui.save_settings import save_settings
+from jabs.ui.save_or_report import save_or_report
 
 from .cache_format_settings_group import CacheFormatSettingsGroup
 from .classifier_mode_settings_group import ClassifierModeSettingsGroup
@@ -281,24 +283,17 @@ class BaseSettingsDialog(QDialog):
             }
             settings = {"settings": {**self._stored_settings(), **edited}}
             try:
-                if not save_settings(
+                if not save_or_report(
                     self, lambda: self._settings_manager.save_project_file(settings)
                 ):
                     return
             except ProjectSettingsError as e:
-                # Another program's change doesn't fit with these. Show both, so that the
-                # user can correct them. The main window loads that change when told that
-                # the settings changed.
-                self.settings_changed.emit()
-                self._load_settings()
-                for group in self._settings_groups:
-                    group.set_values({**self._stored_settings(), **edited})
                 MessageDialog.warning(
                     self,
                     message=(
                         "The settings were not saved, because another program changed the "
-                        f"project and they no longer fit together: {e}. The dialog now "
-                        "shows its changes with yours. Correct them and save again."
+                        f"project and they no longer fit together: {e}. Open the project "
+                        "again to see its changes, then change the settings."
                     ),
                 )
                 return
@@ -524,7 +519,33 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         # to it based on stage_name
         for group in self._settings_groups:
             group.set_values(all_settings)
-        self._loaded_values = self._behavior_values()
+        # A stored value that is shown differently, because JABS can't use it as it is, is
+        # left out here, so that saving replaces it with the one shown.
+        self._loaded_values = {
+            key: value
+            for key, value in self._behavior_values().items()
+            if self._is_shown_as_stored(key, value, behavior_settings)
+        }
+
+    @staticmethod
+    def _is_shown_as_stored(key: str, shown: Any, stored: dict) -> bool:
+        """Return whether the dialog shows a setting as the behavior stores it.
+
+        Args:
+            key: Name of the setting.
+            shown: Value the dialog shows.
+            stored: The behavior's stored settings.
+
+        Returns:
+            True if they are the same, or if the behavior doesn't store the setting. A
+            stage it doesn't store is shown as disabled, which is the same too.
+        """
+        if key not in stored:
+            return True
+        if key == POSTPROCESSING_KEY:
+            names = [stage["stage_name"] for stage in stored[key]]
+            shown = [stage for stage in shown if stage["stage_name"] in names]
+        return stored[key] == shown
 
     def _behavior_values(self) -> dict:
         """Return the settings the dialog shows, as a behavior stores them."""
@@ -546,15 +567,13 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         behavior_settings = {
             key: value
             for key, value in self._behavior_values().items()
-            if value != self._loaded_values[key]
+            if key not in self._loaded_values or value != self._loaded_values[key]
         }
 
         # save the postprocessing settings for the current behavior
-        if behavior_settings and not save_settings(
+        if behavior_settings and not save_or_report(
             self,
-            lambda: self._settings_manager.save_behavior(
-                self._behavior, behavior_settings, create=False
-            ),
+            lambda: self._settings_manager.save_behavior(self._behavior, behavior_settings),
         ):
             return
 

@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
 from jabs.core.constants import (
@@ -99,20 +99,18 @@ class SettingsManager:
     changes with this session's. A save that would store a value JABS cannot use raises
     :class:`~jabs.core.types.ProjectSettingsError` and writes nothing; values that were
     already in the file are only logged when it is read. A save that raises any error
-    also leaves the settings in memory as the file has them.
+    leaves the settings in memory as they were.
 
-    Another program's changes are used as soon as a save finds them, unless
-    :attr:`on_outside_change` is set. A window sets it so that the settings don't change
-    while it is in the middle of showing them.
+    The session keeps using its own settings, so that they don't change while it is in
+    the middle of something. Open the project again to use another program's changes.
 
     A read-only manager reads the file the same way, and every method that would change
     the settings raises :class:`~jabs.core.exceptions.ProjectReadOnlyError` before it
     changes anything.
 
     Attributes:
-        on_outside_change: Called when a save finds that another program changed the
-            settings, in the thread that saved. The changes are kept in the file, and this
-            session uses them once :meth:`accept_outside_changes` is called.
+        on_outside_change: Called when a save finds that the file has changes from another
+            program, in the thread that saved.
     """
 
     def __init__(self, project_paths: "ProjectPaths", *, read_only: bool = False):
@@ -125,18 +123,22 @@ class SettingsManager:
         self._paths = project_paths
         self._read_only = read_only
         self._lock = threading.RLock()
-        # the content as last read from or written to the file, which save_project_file
-        # merges this session's changes against
+        # the settings as last read or saved, without other programs' changes, which
+        # save_project_file merges this session's changes against
         self._base: dict[str, Any] = {}
         self._project_info: dict[str, Any] = {}
-        # the file's content, if it has changes this session doesn't use yet
-        self._outside: dict[str, Any] | None = None
+        # what the file held when this session last looked: its behaviors, and its
+        # modification time and size, which tell whether it has changed since
+        self._listed_behaviors: frozenset[str] = frozenset()
+        self._file_state: tuple[int, int] | None = None
         self.on_outside_change: Callable[[], None] | None = None
 
+        self._file_state = self._read_file_state()
         content = read_project_file(self._paths.project_file)
         for problem in sorted(ProjectSettings.from_dict(content).problems):
             logger.warning("%s: %s", self._paths.project_file, problem)
         self._use(content)
+        self._found(content)
 
     def __getstate__(self) -> dict[str, Any]:
         """Return the state to pickle, for a project that is sent to a worker process.
@@ -151,44 +153,10 @@ class SettingsManager:
         self._lock = threading.RLock()
 
     def _use(self, content: Mapping[str, Any]) -> None:
-        """Make ``content`` this session's settings, as last read from or written to the file."""
+        """Make ``content`` this session's settings, as last read or saved."""
         self._base = copy.deepcopy(dict(content))
         # one assignment, because other threads read the settings
         self._project_info = _with_default_keys(content)
-
-    def _outside_changes(self) -> frozenset[str]:
-        """Return the top-level keys that another program changed and this session doesn't use."""
-        if self._outside is None:
-            return frozenset()
-        outside, own = _with_default_keys(self._outside), _with_default_keys(self._base)
-        return frozenset(
-            key for key in {*outside, *own} - _PER_SESSION_KEYS if outside.get(key) != own.get(key)
-        )
-
-    def _found(self, on_disk: Mapping[str, Any]) -> None:
-        """Handle what the file holds now, which can include another program's changes.
-
-        Args:
-            on_disk: The file's content.
-        """
-        self._outside = dict(on_disk)
-        if self.on_outside_change is None or not self._outside_changes():
-            self.accept_outside_changes()
-        else:
-            self.on_outside_change()
-
-    @_one_at_a_time
-    def accept_outside_changes(self) -> frozenset[str]:
-        """Start using the changes other programs saved, which :attr:`on_outside_change` reported.
-
-        Returns:
-            The top-level keys that changed, empty if there was nothing to accept.
-        """
-        changed = self._outside_changes()
-        if self._outside is not None:
-            self._use(self._outside)
-            self._outside = None
-        return changed
 
     def _refuse_new_problems(self, content: Mapping[str, Any], on_disk: Mapping[str, Any]) -> None:
         """Refuse to save a value JABS cannot use, unless the file already holds it.
@@ -200,21 +168,78 @@ class SettingsManager:
         Raises:
             ProjectSettingsError: If ``content`` adds such a value.
         """
-        problems = new_settings_problems(content, self._base, on_disk)
-        if not problems:
-            return
-        if on_disk != self._base:
-            # Two programs' changes may not fit together. Start from the other program's,
-            # so that saving again counts every value given as a change of this session's.
-            self._found(on_disk)
-        raise ProjectSettingsError(problems)
+        if problems := new_settings_problems(content, self._base, on_disk):
+            raise ProjectSettingsError(problems)
 
-    def _save(self, content: dict[str, Any]) -> None:
+    def _read_file_state(self) -> tuple[int, int] | None:
+        """Return the file's modification time and size, or None if there is no file."""
+        try:
+            status = self._paths.project_file.stat()
+        except OSError:
+            return None
+        return status.st_mtime_ns, status.st_size
+
+    def _found(self, on_disk: Mapping[str, Any]) -> None:
+        """Remember what the file holds, and report another program's changes in it.
+
+        Args:
+            on_disk: The file's content.
+        """
+        listed = on_disk.get(BEHAVIORS_KEY)
+        self._listed_behaviors = frozenset(listed if isinstance(listed, Mapping) else ())
+        own = self._project_info
+        on_disk = _with_default_keys(on_disk)
+        if self.on_outside_change is not None and any(
+            on_disk.get(key) != own.get(key) for key in {*on_disk, *own} - _PER_SESSION_KEYS
+        ):
+            self.on_outside_change()
+
+    @_changes_settings
+    def keep_labeled_behaviors(self, labeled: Iterable[str]) -> None:
+        """List a behavior again if another program renamed or removed it.
+
+        Call this after saving labels. They are saved under the names this session has, and
+        would otherwise belong to no behavior.
+
+        Args:
+            labeled: Names that labels were saved for. Any that aren't one of this
+                session's behaviors are ignored.
+
+        Raises:
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
+        try:
+            state = self._read_file_state()
+            if state is None:
+                return
+            if state != self._file_state:
+                on_disk = read_project_file(self._paths.project_file)
+                self._file_state = state
+                # a damaged file can hold something else, which the next save replaces
+                self._found(on_disk if isinstance(on_disk, dict) else {})
+            behaviors = self._project_info[BEHAVIORS_KEY]
+            missing = {name for name in labeled if name in behaviors} - self._listed_behaviors
+            if missing:
+                logger.warning(
+                    "Listing %s again, which another program renamed or removed, because "
+                    "labels were saved for it",
+                    ", ".join(sorted(missing)),
+                )
+                kept = {k: v for k, v in self._base[BEHAVIORS_KEY].items() if k not in missing}
+                # without them in the base, they count as behaviors this session adds
+                self._save(dict(self._project_info), base={**self._base, BEHAVIORS_KEY: kept})
+        except (OSError, ValueError) as e:
+            # the labels are saved, and the next save of the settings reports the problem
+            logger.warning("Unable to check %s: %s", self._paths.project_file, e)
+
+    def _save(self, content: dict[str, Any], base: Mapping[str, Any] | None = None) -> None:
         """Save the project's settings, and use them once they are saved.
 
         Args:
             content: All of the settings: a changed copy of the current ones, never the
                 current ones themselves, so that a failed save changes nothing.
+            base: Settings that the changes were made to, if not the ones last read or
+                saved.
 
         Raises:
             ProjectSettingsError: If the save would store a value JABS cannot use.
@@ -224,8 +249,12 @@ class SettingsManager:
         # plain JSON values, so that they can be compared with the file's
         content = json.loads(json.dumps(content))
         written = save_project_file(
-            self._paths.project_file, content, base=self._base, check=self._refuse_new_problems
+            self._paths.project_file,
+            content,
+            base=self._base if base is None else base,
+            check=self._refuse_new_problems,
         )
+        self._file_state = self._read_file_state()
         self._use(content)
         self._found(written)
 
@@ -472,7 +501,7 @@ class SettingsManager:
         self._save(content)
 
     @_changes_settings
-    def save_behavior(self, behavior: str, data: dict, *, create: bool = True) -> None:
+    def save_behavior(self, behavior: str, data: dict) -> None:
         """Save a behavior to project file.
 
         ``data`` is merged into the behavior's existing settings. A behavior
@@ -485,9 +514,6 @@ class SettingsManager:
         Args:
             behavior: Behavior name.
             data: Dictionary of behavior settings.
-            create: Whether to add the behavior if the project doesn't have it. If False,
-                nothing is saved then. Use that to change a behavior the user is working
-                with, which another program can have renamed or removed.
 
         Raises:
             ProjectSettingsError: If ``data`` holds a value JABS cannot use. Nothing is
@@ -497,12 +523,6 @@ class SettingsManager:
         content = copy.deepcopy(self._project_info)
         behaviors = content.setdefault(BEHAVIORS_KEY, {})
         if behavior not in behaviors:
-            if not create:
-                logger.warning(
-                    "Not saving settings of behavior %s, which another program renamed or removed",
-                    behavior,
-                )
-                return
             behaviors[behavior] = copy.deepcopy(content.get(DEFAULT_BEHAVIOR_SETTINGS_KEY, {}))
         behaviors[behavior].update(data)
         self._save(content)

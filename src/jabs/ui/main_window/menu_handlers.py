@@ -38,7 +38,7 @@ from ..dialogs import (
 from ..dialogs.progress_dialog import create_progress_dialog
 from ..export_training_thread import ExportTrainingDataThread
 from ..player_widget import PlayerWidget
-from ..save_settings import save_settings
+from ..save_or_report import save_or_report
 from ..settings_dialog import (
     JabsSettingsDialog,
     PostprocessingSettingsDialog,
@@ -511,13 +511,7 @@ class MenuHandlers:
             behavior: Name of the archived behavior
         """
         self.window._project.archive_behavior(behavior)
-        # First, because the controls ask for a new behavior when they drop the only one they
-        # list, although another program can have added one. If this fills the list again,
-        # the behavior is gone from it, and one with that name is new.
-        if not self.window.load_outside_settings_changes():
-            self.window._central_widget.remove_behavior(behavior)
-        # archiving took the behavior's labels out of the label files
-        self.window._central_widget.reload_labels()
+        self.window._central_widget.remove_behavior(behavior)
 
     def show_project_pruning_dialog(self) -> None:
         """Open dialog to prune videos without labels from the project."""
@@ -1068,9 +1062,9 @@ class MenuHandlers:
         """
         behavior = self.window._central_widget.behavior
         settings_manager = self.window._project.settings_manager
-        if not save_settings(
+        if not save_or_report(
             self.window,
-            lambda: settings_manager.save_behavior(behavior, {setting: value}, create=False),
+            lambda: settings_manager.save_behavior(behavior, {setting: value}),
         ):
             # check the menu items for the values the project still has
             self.window.behavior_changed_event(behavior)

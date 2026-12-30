@@ -1,4 +1,5 @@
 import copy
+import errno
 import getpass
 import gzip
 import json
@@ -1195,9 +1196,26 @@ class Project:
 
         Returns:
             None
+
+        Raises:
+            OSError: If the labels can't be written, or if the project folder is gone.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
-        self._save_annotation_documents(
-            {annotations.filename: self._annotation_document(annotations, pose)}
+        self._check_writable("save labels")
+        if not self._paths.jabs_dir.is_dir():
+            # saving would create it again, in the place that the project was moved from
+            raise FileNotFoundError(
+                errno.ENOENT, "The project was moved or deleted", str(self._paths.jabs_dir)
+            )
+        document = self._annotation_document(annotations, pose)
+        self._save_annotation_documents({annotations.filename: document})
+        self._settings_manager.keep_labeled_behaviors(
+            {
+                behavior
+                for by_behavior in document["unfragmented_labels"].values()
+                for behavior, bouts in by_behavior.items()
+                if bouts
+            }
         )
 
     def _annotation_document(self, annotations: VideoLabels, pose: PoseLike | None) -> dict:

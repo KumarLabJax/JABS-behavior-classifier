@@ -7,10 +7,14 @@ from typing import TYPE_CHECKING
 
 from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
+from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.pose_estimation import PoseOpenError, get_pose_path, open_pose_file
 
 if TYPE_CHECKING:
+    from jabs.core.pose_protocol import PoseLike
+
     from .project import Project
+    from .video_labels import VideoLabels
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,32 @@ def unique_videos(project1: "Project", project2: "Project") -> tuple[set[str], s
     return unique_to_project1, unique_to_project2
 
 
+def _is_same_pose(source_pose: "PoseLike", destination_pose: "PoseLike") -> bool:
+    """Return whether labels made on one pose are on the same animals in the other.
+
+    The files may differ. A pose file records when it was converted, so converting
+    the same source again gives another file with the same pose.
+
+    Args:
+        source_pose: The source project's pose, open.
+        destination_pose: The destination project's pose, open.
+    """
+    # identical files are the usual case, and need no more reading
+    return (
+        source_pose.hash == destination_pose.hash
+        or source_pose.data_hash == destination_pose.data_hash
+    )
+
+
+def _identities_not_in_pose(labels: "VideoLabels", pose: "PoseLike") -> set[str]:
+    """Return the labeled identities that a pose does not have, as the labels name them."""
+    return {
+        identity
+        for identity, _, _ in labels.iter_identity_behavior_labels()
+        if not (identity.isdecimal() and int(identity) < pose.num_identities)
+    }
+
+
 def _merge_annotations_with_pose(
     destination: "Project",
     source: "Project",
@@ -116,9 +146,48 @@ def _merge_annotations_with_pose(
         destination_pose = destination.load_pose_est(destination.video_manager.video_path(video))
         destination_labels = destination.video_manager.load_video_labels(video)
 
-    if source_pose.hash != destination_pose.hash:
+    try:
+        same_pose = _is_same_pose(source_pose, destination_pose)
+    except (PoseFileError, OSError, LookupError, ValueError) as e:
+        # comparing the poses reads the open files again
+        logger.warning(
+            "Cannot read the pose file of video %s, so its annotations are not merged: %s",
+            video,
+            e,
+        )
+        return
+    if not same_pose:
         logger.warning("Pose hash mismatch for video %s. Skipping annotation merge.", video)
         return
+
+    # labels are saved with each identity's mask, so one the pose lacks would end the merge
+    unknown = _identities_not_in_pose(source_labels, destination_pose)
+    if destination_labels is not None:
+        unknown |= _identities_not_in_pose(destination_labels, destination_pose)
+    if unknown:
+        logger.warning(
+            "The labels of video %s name identities that its pose file does not have (%s). "
+            "Skipping annotation merge.",
+            video,
+            ", ".join(sorted(unknown)),
+        )
+        return
+
+    # the masks cover the pose's frames, so labels over other frames would end it too
+    for labels in (source_labels, destination_labels):
+        if (
+            labels is not None
+            and any(labels.iter_identity_behavior_labels())
+            and labels.num_frames != destination_pose.num_frames
+        ):
+            logger.warning(
+                "The labels of video %s cover %s frames, but its pose file has %s. "
+                "Skipping annotation merge.",
+                video,
+                labels.num_frames,
+                destination_pose.num_frames,
+            )
+            return
 
     if destination_labels is None:
         # destination project does not have annotations for this video, so we can just copy the source annotations
@@ -160,8 +229,9 @@ def _merge_annotations_without_pose(
     Annotations are JSON and do not need the pose: the documents are merged
     as :class:`VideoLabels` and saved without fragmenting the blocks by the
     identity mask (see :meth:`VideoLabels.as_dict`). External identities are
-    carried over from the documents. As for a usable video, nothing is
-    merged when the two pose files differ.
+    carried over from the documents. Nothing is merged when the two pose files
+    differ. Unlike for a usable video, that means the files' own hashes, because
+    the poses in them cannot be compared.
 
     Args:
         destination: The project to merge into.
@@ -203,10 +273,23 @@ def _merge_annotations_without_pose(
     if destination_document is None:
         _report_progress(f"Adding annotations for video {video} to destination project...")
     else:
+        destination_labels = VideoLabels.load(destination_document)
+        # labels over different frames cannot be merged; timeline annotations alone can
+        if (
+            any(labels.iter_identity_behavior_labels())
+            and labels.num_frames != destination_labels.num_frames
+        ):
+            logger.warning(
+                "The labels of video %s cover %s frames in the source project, but %s in the "
+                "destination project. Skipping annotation merge.",
+                video,
+                labels.num_frames,
+                destination_labels.num_frames,
+            )
+            return
         _report_progress(
             f"Merging annotations for video {video} from source project into destination project..."
         )
-        destination_labels = VideoLabels.load(destination_document)
         destination_labels.merge(labels, strategy)
         labels = destination_labels
 

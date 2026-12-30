@@ -645,6 +645,8 @@ jabs-cli merge <destination_project> <source_project> --merge-strategy <STRATEGY
 
 Videos present only in the source project are copied into the destination project along with their pose files, and behaviors defined only in the source project are added to the destination project's `project.json`. Labels for videos already in the destination project are merged annotation by annotation using the selected strategy.
 
+Labels are merged only if both projects have the same pose for the video: the same coordinates for the same identities. Otherwise the video's labels are skipped, with a warning, because an identity could be a different animal in each project. The pose files themselves can differ, for example because each project converted the same file. The exception is a Parquet table that one project converted with an earlier release, to a `_pose_est_v8.h5` file: see [`jabs-cli convert-parquet`](#jabs-cli-convert-parquet). If a pose file cannot be used, only labels of identical pose files are merged, and only if they cover the same number of frames in both projects. A video is also skipped, with a warning, if its labels in either project name an identity that the pose file does not have, or cover a different number of frames than the pose file.
+
 Both paths must already be valid JABS project directories, and they must be different directories.
 
 **Example:**
@@ -1058,9 +1060,9 @@ JABS finds a pose file by its name, so name the output after the video: `mice.mp
 `mice_pose.h5`.
 
 JABS recognizes a pose file by its contents, and the file records when it was converted.
-Converting the same SLEAP file again therefore gives JABS a different pose file: cached features
-are recomputed, and labels are not merged between two projects whose pose files differ. Convert
-a SLEAP file once and share the pose file.
+Converting the same SLEAP file again therefore gives JABS a different pose file, and cached
+features are recomputed. To avoid that, convert a SLEAP file once and share the pose file. Labels
+are not affected: [`jabs-cli merge`](#jabs-cli-merge) compares the poses, not the files.
 
 ### Options
 
@@ -1125,10 +1127,14 @@ POSES.parquet OUT.h5` takes the same options, apart from `--out-dir` and `--over
 replaces an existing `OUT.h5`).
 
 JABS recognizes a pose file by its contents, and by default the file records when it was
-converted. Converting the same table again therefore gives JABS a different pose file: cached
-features are recomputed, and labels are not merged between two projects whose pose files differ.
-Convert a table once and share the pose file, or give every conversion the same `--created` time
-and use the same JABS version.
+converted. Converting the same table again therefore gives JABS a different pose file, and cached
+features are recomputed. To avoid that, convert a table once and share the pose file, or give
+every conversion the same `--created` time and use the same JABS version. Labels are not
+affected: [`jabs-cli merge`](#jabs-cli-merge) compares the poses, not the files.
+
+The exception is a `_pose_est_v8.h5` file that an earlier release converted from the table. Its
+coordinates were cut to whole pixels, so unless the table has only whole-pixel coordinates,
+converting it again gives a different pose, and `jabs-cli merge` skips the video's labels.
 
 ### Usage
 

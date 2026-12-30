@@ -540,6 +540,8 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
     project.save_annotations.side_effect = OSError("disk full")
+    report = MagicMock()
+    monkeypatch.setattr(central_widget_mod, "report_save_error", report)
 
     stub = SimpleNamespace(
         _loaded_video=Path("vid.mp4"),
@@ -561,6 +563,7 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget._on_timeline_annotation_button_clicked(stub)
+    report.assert_called_once()  # the user is told
 
     assert timeline_ann.serialize() == []
     assert stub._project_annotation_tags == ["Existing"]
@@ -568,7 +571,9 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     stub._jabs_timeline.set_timeline_annotations.assert_not_called()
 
 
-def test_edit_annotation_save_failure_restores_previous_entry_and_cache() -> None:
+def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """If saving an edited annotation raises OSError, prior entry and cache stay intact."""
     timeline_ann = TimelineAnnotations.load(
         [
@@ -588,6 +593,8 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache() -> Non
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
     project.save_annotations.side_effect = OSError("disk full")
+    report = MagicMock()
+    monkeypatch.setattr(central_widget_mod, "report_save_error", report)
 
     stub = SimpleNamespace(
         _labels=labels,
@@ -612,6 +619,7 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache() -> Non
                 "identity_scoped": True,
             },
         )
+    report.assert_called_once()  # the user is told
 
     serialized = timeline_ann.serialize()
     assert len(serialized) == 1
