@@ -125,6 +125,18 @@ class SettingsManager:
             logger.warning("%s: %s", self._paths.project_file, problem)
         self._use(content, expected=content)
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the state to pickle, for a project that is sent to a worker process.
+
+        The lock can't be pickled, and the listener belongs to this process.
+        """
+        return {**self.__dict__, "_lock": None, "on_outside_change": None}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickled manager, with a lock of its own."""
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
     def _use(self, content: Mapping[str, Any], expected: Mapping[str, Any]) -> None:
         """Make what the file holds now this session's settings.
 

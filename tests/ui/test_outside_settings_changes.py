@@ -405,3 +405,56 @@ def test_adding_a_behavior_that_cannot_be_saved_changes_nothing(
     MessageDialog.error.assert_called_once()
     assert controls.current_behavior == "Rear"
     project_dir.with_name("moved").rename(project_dir)
+
+
+def _window_sizes(controls: MainControlWidget) -> list[int]:
+    """Return the sizes the window size drop-down lists."""
+    return [controls._window_size.itemData(i) for i in range(controls._window_size.count())]
+
+
+def test_adding_a_window_size_saves_it_once(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rebuilding the list saves only the new list and the new selection."""
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (20, True))
+    changes: list[int] = []
+    controls.window_size_changed.connect(changes.append)
+
+    controls._new_window_size()
+
+    assert _window_sizes(controls) == [5, 20]
+    assert changes == [20]
+    saved = _other_session(project_dir)
+    assert saved.project_settings["window_sizes"] == [5, 20]
+    assert saved.get_behavior("Walk")["window_size"] == 20
+    MessageDialog.warning.assert_called_once()
+
+
+def test_adding_a_window_size_that_cannot_be_saved_changes_nothing(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user gets one error, and no message that the size was added."""
+    other = _other_session(project_dir)
+    other.save_project_file({"window_sizes": [5, 10]})
+    other.save_behavior("Walk", {"window_size": 10})
+    window = open_window()
+    controls = window._central_widget.controls
+    monkeypatch.setattr(QInputDialog, "getInt", lambda *_args, **_kwargs: (20, True))
+    project_dir.rename(project_dir.with_name("moved"))
+
+    controls._new_window_size()
+
+    MessageDialog.error.assert_called_once()
+    MessageDialog.warning.assert_not_called()
+    assert _window_sizes(controls) == [5, 10]
+    assert controls._window_size.currentData() == 10
+
+    # selecting a listed size reports the failure once, and goes back
+    MessageDialog.error.reset_mock()
+    controls.set_window_size(5)
+    MessageDialog.error.assert_called_once()
+    assert controls._window_size.currentData() == 10
+    assert window._central_widget.window_size == 10
+    project_dir.with_name("moved").rename(project_dir)
