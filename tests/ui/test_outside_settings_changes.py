@@ -361,7 +361,7 @@ def test_changing_the_window_keeps_another_programs_changes(
 def test_a_behavior_with_an_unusable_window_size_can_be_shown(
     project_dir: Path, open_window: Callable[[], MainWindow], stored: object
 ) -> None:
-    """It is shown with the default window size, and its counts and labels are loaded."""
+    """It is shown with the default window size, which training then uses too."""
     project_file = project_dir / "jabs" / "project.json"
     content = json.loads(project_file.read_text())
     content["behavior"]["Walk"]["window_size"] = stored
@@ -372,4 +372,6 @@ def test_a_behavior_with_an_unusable_window_size_can_be_shown(
     assert window._central_widget.controls.current_behavior == "Walk"
     assert window._central_widget.window_size == 5
     assert window._central_widget._counts is not None
-    assert json.loads(project_file.read_text())["behavior"]["Walk"]["window_size"] == stored
+    # training reads the stored value
+    assert window._project.settings_manager.get_behavior("Walk")["window_size"] == 5
+    assert json.loads(project_file.read_text())["behavior"]["Walk"]["window_size"] == 5

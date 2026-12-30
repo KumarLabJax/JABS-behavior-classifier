@@ -2538,8 +2538,18 @@ class CentralWidget(QtWidgets.QWidget):
         if self._project is None or self.behavior is None:
             return
 
+        settings_manager = self._project.settings_manager
         # a stored value that JABS can't use, such as a null window size, reads as the default
-        settings = self._project.settings_manager.behavior_settings(self.behavior)
+        settings = settings_manager.behavior_settings(self.behavior)
+        shown = {
+            "window_size": settings.window_size,
+            "balance_labels": settings.balance_labels,
+            "symmetric_behavior": settings.symmetric_behavior,
+        }
+        stored = settings_manager.get_behavior(self.behavior)
+        if any(stored.get(key) != value for key, value in shown.items()):
+            # training uses the stored values, so store the ones that are shown
+            save_settings(self, lambda: settings_manager.save_behavior(self.behavior, shown))
         self._window_size = settings.window_size
         self._controls.set_window_size(settings.window_size)
         self._controls.use_balance_labels = settings.balance_labels

@@ -1,3 +1,5 @@
+from typing import Any
+
 from PySide6 import QtCore
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QResizeEvent, QShowEvent
@@ -517,7 +519,33 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         # to it based on stage_name
         for group in self._settings_groups:
             group.set_values(all_settings)
-        self._loaded_values = self._behavior_values()
+        # A stored value that is shown differently, because JABS can't use it as it is, is
+        # left out here, so that saving replaces it with the one shown.
+        self._loaded_values = {
+            key: value
+            for key, value in self._behavior_values().items()
+            if self._is_shown_as_stored(key, value, behavior_settings)
+        }
+
+    @staticmethod
+    def _is_shown_as_stored(key: str, shown: Any, stored: dict) -> bool:
+        """Return whether the dialog shows a setting as the behavior stores it.
+
+        Args:
+            key: Name of the setting.
+            shown: Value the dialog shows.
+            stored: The behavior's stored settings.
+
+        Returns:
+            True if they are the same, or if the behavior doesn't store the setting. A
+            stage it doesn't store is shown as disabled, which is the same too.
+        """
+        if key not in stored:
+            return True
+        if key == POSTPROCESSING_KEY:
+            names = [stage["stage_name"] for stage in stored[key]]
+            shown = [stage for stage in shown if stage["stage_name"] in names]
+        return stored[key] == shown
 
     def _behavior_values(self) -> dict:
         """Return the settings the dialog shows, as a behavior stores them."""
@@ -539,7 +567,7 @@ class PostprocessingSettingsDialog(BaseSettingsDialog):
         behavior_settings = {
             key: value
             for key, value in self._behavior_values().items()
-            if value != self._loaded_values[key]
+            if key not in self._loaded_values or value != self._loaded_values[key]
         }
 
         # save the postprocessing settings for the current behavior

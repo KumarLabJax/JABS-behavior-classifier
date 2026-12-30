@@ -476,6 +476,56 @@ def test_project_dialog_reports_settings_that_clash_with_another_programs(
     assert paths.project_file.read_text() == before
 
 
+_DURATION = {
+    "stage_name": "BoutDurationFilterStage",
+    "enabled": True,
+    "parameters": {"min_duration": 4},
+}
+_STITCHING = {
+    "stage_name": "BoutStitchingStage",
+    "enabled": True,
+    "parameters": {"max_stitch_gap": 3},
+}
+
+
+@pytest.mark.parametrize(
+    ("stored", "saved"),
+    [
+        (
+            {POSTPROCESSING_KEY: [{**_DURATION, "parameters": {"min_duration": 0}}]},
+            {"min_duration": 1},
+        ),
+        ({EVALUATE_POSTPROCESSING_IN_CV_KEY: "yes"}, {EVALUATE_POSTPROCESSING_IN_CV_KEY: True}),
+        ({POSTPROCESSING_KEY: [_DURATION, _STITCHING]}, {"order": ["stitch", "duration"]}),
+        ({POSTPROCESSING_KEY: [_STITCHING, _DURATION]}, {}),
+        ({POSTPROCESSING_KEY: [_DURATION]}, {}),
+        ({}, {}),
+    ],
+    ids=["parameter", "flag", "order", "as-shown", "only-some-stages", "nothing-stored"],
+)
+def test_postprocessing_dialog_stores_what_it_shows(tmp_path, stored: dict, saved: dict) -> None:
+    """Saving without an edit replaces only what the dialog shows differently from the file."""
+    paths = SimpleNamespace(project_file=tmp_path / "project.json")
+    paths.project_file.write_text(json.dumps({"behavior": {"Walk": stored}}))
+    dialog = PostprocessingSettingsDialog(SettingsManager(paths), behavior="Walk")
+
+    dialog._on_save()
+
+    now = json.loads(paths.project_file.read_text())["behavior"]["Walk"]
+    if not saved:
+        assert now == stored
+    elif "min_duration" in saved:
+        stage = next(
+            s for s in now[POSTPROCESSING_KEY] if s["stage_name"] == _DURATION["stage_name"]
+        )
+        assert stage["parameters"] == saved
+    elif "order" in saved:
+        enabled = [s["stage_name"] for s in now[POSTPROCESSING_KEY] if s["enabled"]]
+        assert enabled == [_STITCHING["stage_name"], _DURATION["stage_name"]]
+    else:
+        assert now == saved
+
+
 @pytest.mark.parametrize("edit", ["flag", "stage", "nothing"])
 def test_postprocessing_dialog_saves_only_what_the_user_changed(tmp_path, edit: str) -> None:
     """Stages another program configured while the dialog was open are kept."""
