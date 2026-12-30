@@ -199,3 +199,27 @@ def test_mode_change_repeats_searches_that_depend_on_the_mode(
     bar.refresh_after_mode_change()
     bar.refresh_after_mode_change()
     assert search.call_count == searches
+
+
+def test_a_failed_search_clears_the_previous_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hits from before a failed search aren't left on display, and the search is retried."""
+    _app = QApplication.instance() or QApplication([])
+    hits = [SearchHit("video1", "0", "Walk", 5, 9)]
+    search = MagicMock(side_effect=[hits, OSError("truncated file"), hits])
+    monkeypatch.setattr(search_bar_module, "search_behaviors", search)
+    project = MagicMock()
+    project.settings_manager.classifier_mode = ClassifierMode.BINARY
+    bar = SearchBarWidget()
+    bar.update_project(project)
+    emitted: list[list[SearchHit]] = []
+    bar.search_results_changed.connect(emitted.append)
+    bar.update_search(LabelBehaviorSearchQuery("Walk", positive=True))
+
+    project.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
+    with pytest.raises(OSError, match="truncated file"):
+        bar.refresh_after_mode_change()
+    assert bar.result_count_label.text() == "(Not found)"
+
+    bar.refresh_after_mode_change()
+    assert bar.result_count_label.text() == "(1 results)"
+    assert emitted == [hits, [], hits]

@@ -146,22 +146,25 @@ class SearchBarWidget(QtWidgets.QWidget):
         """Set the behavior search query and update the text label."""
         self._search_query = search_query
         self._search_results = []
-        self._search_mode = self._project_classifier_mode()
+        self._search_mode = None
         self._current_result_index = None
 
-        if search_query is None:
-            self.setVisible(False)
-        else:
-            self.setVisible(True)
-            self.text_label.setText(_describe_query(search_query))
-            self._search_results = search_behaviors(self._project, search_query)
-            logger.debug("search returned %d hits", len(self._search_results))
-            if isinstance(search_query, CustomBoutListSearchQuery) and self._search_results:
-                self._current_result_index = 0
-
-        self._update_result_count_label()
-        self.search_results_changed.emit(self._search_results)
-        self.current_search_hit_changed.emit(self.current_search_hit)
+        try:
+            if search_query is None:
+                self.setVisible(False)
+            else:
+                self.setVisible(True)
+                self.text_label.setText(_describe_query(search_query))
+                self._search_results = search_behaviors(self._project, search_query)
+                self._search_mode = self._project_classifier_mode()
+                logger.debug("search returned %d hits", len(self._search_results))
+                if isinstance(search_query, CustomBoutListSearchQuery) and self._search_results:
+                    self._current_result_index = 0
+        finally:
+            # a failed search has no results, so don't leave the previous ones on display
+            self._update_result_count_label()
+            self.search_results_changed.emit(self._search_results)
+            self.current_search_hit_changed.emit(self.current_search_hit)
 
     def refresh_after_mode_change(self) -> None:
         """Run the current search again if the classifier mode changed what it matches.
