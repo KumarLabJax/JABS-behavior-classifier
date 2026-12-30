@@ -1802,6 +1802,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._last_card_bout_idx: int | None = None
         self._scrubbed_frame: int | None = None
         self._lasso_selected_indices: list[int] = []
+        self._bout_before_custom_selection: int | None = None
         self._custom_selection_label: str = ""
         self._custom_selection_preserve_order: bool = False
         self._scatter_default_limits: tuple[tuple[float, float], tuple[float, float]] | None = None
@@ -5375,6 +5376,15 @@ class BaleDialog(QtWidgets.QDialog):
             return vis + self._scatter_backdrop_indices()
         return vis
 
+    def _bout_in_active_queue(self, b_idx: int) -> bool:
+        """Return whether the active queue tab lists a bout because it still needs review.
+
+        Such a bout is pinned when it is marked Seen, so that it stays listed.
+        """
+        return (self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)) or (
+            self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx)
+        )
+
     def _bout_matches_active_queue_tab(self, b_idx: int) -> bool:
         """Return whether bout index `b_idx` belongs to the active queue tab (`To Do` / `Done` / `All`)."""
         if self._report is None:
@@ -5800,9 +5810,7 @@ class BaleDialog(QtWidgets.QDialog):
         if rec.bout_id in self._reviewed_bout_ids or rec.bout_id in self._deleted_bout_ids:
             return False
 
-        was_in_active_queue = (
-            self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)
-        ) or (self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx))
+        was_in_active_queue = self._bout_in_active_queue(b_idx)
         self._ensure_origin_snapshot(rec)
         self._reviewed_bout_ids.add(rec.bout_id)
         self._examined_only_bout_ids.add(rec.bout_id)
@@ -7832,6 +7840,7 @@ class BaleDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------
     def _clear_custom_selection_state(self) -> None:
         self._lasso_selected_indices.clear()
+        self._bout_before_custom_selection = None
         self._selected_cohort_filters = None
         self._custom_selection_label = ""
         self._custom_selection_preserve_order = False
@@ -8008,6 +8017,8 @@ class BaleDialog(QtWidgets.QDialog):
             self._table_sort_col = None
             self.table.horizontalHeader().setSortIndicatorShown(False)
 
+        if not self._lasso_selected_indices:
+            self._bout_before_custom_selection = self._selected_bout_idx
         self._lasso_selected_indices = valid
         self._selected_cohort_filters = None
         self._custom_selection_label = label
@@ -8139,13 +8150,48 @@ class BaleDialog(QtWidgets.QDialog):
         self._apply_custom_selection(selected, "Lasso", additive=additive)
 
     def _on_clear_box_filter(self) -> None:
+        """Clear the custom selection.
+
+        If the table no longer lists the working bout, go back to the one from before the
+        selection. Making a selection can pick a working bout without moving JABS, so JABS is
+        moved to the bout too.
+        """
         had_sel = bool(self._lasso_selected_indices)
+        working = self._selected_bout_idx
+        before = self._bout_before_custom_selection
         self._clear_custom_selection_state()
-        if had_sel:
-            self._populate_table(redraw_scatter_on_change=False)
-            self._draw_scatter()
-        else:
+        if not had_sel:
             self._populate_table()
+            return
+        if (
+            working not in self._filtered_bout_indices()
+            and before is not None
+            and before in self._mode_eligible_indices()
+        ):
+            self._go_to_bout_without_seeking(before)
+        else:
+            self._populate_table(redraw_scatter_on_change=False)
+        self._draw_scatter()
+        now = self._selected_bout_idx
+        if (
+            now is not None
+            and now != working
+            and self._report is not None
+            and self.auto_seek_action.isChecked()
+        ):
+            self._seek_bout_in_main_window(
+                self._report.feature_matrix.records[now], b_idx=now, mark_viewed=False
+            )
+
+    def _go_to_bout_without_seeking(self, b_idx: int) -> None:
+        """Rebuild the table and make a bout the working one, whether or not it is listed.
+
+        It is selected as by a click on the map, so that the card, the class picker, and an open
+        Bout Visualizer follow, but JABS is not moved.
+        """
+        self._selected_bout_idx = None
+        self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
+        self._on_scatter_point_clicked(b_idx, seek_and_mark=False)
 
     def _get_active_repr_matrix(self) -> np.ndarray:
         """Return cached `(N_bouts, D)` standardized/weighted feature matrix (`< 0.8 ms`)."""
@@ -9695,6 +9741,8 @@ class BaleDialog(QtWidgets.QDialog):
                         redraw_scatter_on_change=False,
                         preserve_none_selection=True,
                     )
+                elif edited_row is None and edited_b_idx not in self._filtered_bout_indices():
+                    self._populate_table_without_working_bout(edited_b_idx)
                 else:
                     self._populate_table(redraw_scatter_on_change=False)
             else:
@@ -9818,6 +9866,18 @@ class BaleDialog(QtWidgets.QDialog):
             return
         self._toggle_bout_examined(self._selected_bout_idx)
 
+    def _populate_table_without_working_bout(self, working_b_idx: int) -> None:
+        """Rebuild the table when it doesn't list the working bout, and keep working on it.
+
+        ``_populate_table`` alone would move to the first row, away from the bout JABS shows.
+        """
+        scrubbed_frame = self._scrubbed_frame
+        self._selected_bout_idx = None
+        self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
+        self._selected_bout_idx = working_b_idx
+        self._scrubbed_frame = scrubbed_frame
+        self._update_inspector_card(sync_mc_target=False, redraw_plot=True)
+
     def _refresh_unselected_bout_membership(self, b_idx: int) -> None:
         """Resync counts, table membership, and Closest Bouts without moving the working bout."""
         self._update_queue_filter_counts()
@@ -9835,11 +9895,7 @@ class BaleDialog(QtWidgets.QDialog):
             prev_scroll = vbar.value() if vbar is not None else 0
             working_off_table = prev_working is not None and prev_working not in new_filtered
             if working_off_table:
-                self._selected_bout_idx = None
-                self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
-                self._selected_bout_idx = prev_working
-                self._scrubbed_frame = prev_scrub
-                self._update_inspector_card(sync_mc_target=False, redraw_plot=True)
+                self._populate_table_without_working_bout(prev_working)
                 card_refreshed = True
             else:
                 self._populate_table(
@@ -9925,9 +9981,7 @@ class BaleDialog(QtWidgets.QDialog):
             self._examined_store.unmark(rec)
             status_txt = "↺ Unmarked Seen"
         else:
-            was_in_active_queue = (
-                self._queue_filter == "needs_review" and self._bout_needs_review(b_idx)
-            ) or (self._queue_filter == "label_edges" and self._bout_is_label_halo(b_idx))
+            was_in_active_queue = self._bout_in_active_queue(b_idx)
             self._reviewed_bout_ids.add(rec.bout_id)
             self._examined_only_bout_ids.add(rec.bout_id)
             if was_in_active_queue:
@@ -9969,9 +10023,10 @@ class BaleDialog(QtWidgets.QDialog):
         for gi in valid_idxs:
             rec = records[gi]
             self._ensure_origin_snapshot(rec)
+            if self._bout_in_active_queue(gi):
+                self._pinned_needs_review_bout_ids.add(rec.bout_id)
             self._reviewed_bout_ids.add(rec.bout_id)
             self._examined_only_bout_ids.add(rec.bout_id)
-            self._pinned_needs_review_bout_ids.add(rec.bout_id)
             self._saved_notes_by_bout[rec.bout_id] = note
             to_mark.append(rec)
         self._examined_store.mark_many(to_mark, action="examined", note=note)
@@ -10554,6 +10609,7 @@ class BaleDialog(QtWidgets.QDialog):
                 self._previewed_closest_bout_key is not None
                 and self._previewed_closest_bout_key != self._bout_preview_key(rec_before)
             )
+            working_changed = b_idx != self._selected_bout_idx
             self._selected_bout_idx = b_idx
             self._last_card_bout_idx = None
             filter_switched = False
@@ -10599,12 +10655,24 @@ class BaleDialog(QtWidgets.QDialog):
                 self._update_bout_scatter_selection_ring()
                 self._schedule_scatter_redraw()
             else:
-                self._populate_table(redraw_scatter_on_change=False)
+                # a bout from another mode, whose edit was undone after switching, isn't eligible
+                if (
+                    not filter_switched
+                    and b_idx not in new_filtered
+                    and b_idx in self._mode_eligible_indices()
+                ):
+                    self._go_to_bout_without_seeking(b_idx)
+                else:
+                    self._populate_table(redraw_scatter_on_change=False)
                 self._draw_scatter()
             if (
                 self.auto_seek_action.isChecked()
                 and self._selected_bout_idx == b_idx
-                and (not self._is_main_window_on_bout_track(rec_before) or previewed_other)
+                and (
+                    working_changed
+                    or previewed_other
+                    or not self._is_main_window_on_bout_track(rec_before)
+                )
             ):
                 self._seek_bout_in_main_window(rec_before, mark_viewed=False)
             elif (
