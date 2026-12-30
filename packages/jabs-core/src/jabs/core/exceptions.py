@@ -43,3 +43,7 @@ class MissingOptionalDependencyError(ImportError):
     def __init__(self, message: str, *, extra: str) -> None:
         super().__init__(message)
         self.extra = extra
+
+
+class ProjectReadOnlyError(Exception):
+    """Raised when something tries to change a project that was opened read-only."""

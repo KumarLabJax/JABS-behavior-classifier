@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 from jabs.core.utils import to_safe_name
+from jabs.io.project import ProjectPaths
 from jabs.project.prediction_manager import (
     MULTICLASS_PREDICTION_KEY,
     PredictionManager,
@@ -10,19 +11,12 @@ from jabs.project.prediction_manager import (
 )
 
 
-class MockProjectPaths:
-    """Class to simulate project paths."""
-
-    def __init__(self, base_path):
-        self.prediction_dir = base_path / "predictions"
-        self.prediction_dir.mkdir(parents=True, exist_ok=True)
-
-
 class MockProject:
     """Class to simulate a project."""
 
     def __init__(self, base_path):
-        self.project_paths = MockProjectPaths(base_path)
+        self.project_paths = ProjectPaths(base_path)
+        self.project_paths.prediction_dir.mkdir(parents=True, exist_ok=True)
         self.settings_manager = MockSettingsManager()
         self.video_manager = MockVideoManager()
 

@@ -1,8 +1,9 @@
+import html
 import logging
 import traceback
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import shiboken6
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# how often to check whether the dialog has closed that a question about the project waits for
+_MODAL_RETRY_MS = 250
+
 # How long to wait at shutdown for a running feature cache scan to stop on its own,
 # so the thread is not destroyed mid-run. The scan is short; this is only a safety
 # margin.
@@ -63,6 +67,16 @@ _IDENTITY_KEY_DISALLOWED_MODIFIERS: Qt.KeyboardModifier = (
     | Qt.KeyboardModifier.AltModifier
     | Qt.KeyboardModifier.MetaModifier
 )
+
+
+class _Place(NamedTuple):
+    """Where the user is in a project, to go back to after opening it again."""
+
+    project: "Project"
+    behavior: str
+    video: str | None
+    identity_index: int
+    frame: int
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -108,6 +122,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._app_name_long = app_name_long
         self._project = None
         self._project_loader_thread = None
+        # set while the project is opened again, until it goes back to the place's video
+        self._return_to: _Place | None = None
         self._feature_cache_scan_thread: FeatureCacheScanThread | None = None
         # a refresh was requested while a scan was running; it starts when that
         # scan finishes, keeping at most one scan in flight
@@ -142,7 +158,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._central_widget.controls.new_behavior_label.connect(self.behavior_label_add_event)
         # queued, because the save can be part of an update of the window, or in another thread
         self._outside_settings_changed.connect(
-            self._report_outside_settings_change, Qt.ConnectionType.QueuedConnection
+            self._offer_to_open_project_again, Qt.ConnectionType.QueuedConnection
         )
 
         # Setup dock widgets
@@ -412,7 +428,14 @@ class MainWindow(QtWidgets.QMainWindow):
             )
             return
         try:
+            place, self._return_to = self._return_to, None
             self._central_widget.load_video(self._project.video_manager.video_path(filename))
+            if place is not None and place.video == filename:
+                controls = self._central_widget.controls
+                if 0 <= place.identity_index < controls.identity_selection.count():
+                    controls.set_identity_index(place.identity_index)
+                # noinspection PyProtectedMember
+                self._central_widget._player_widget.seek_to_frame(place.frame)
             self._menu_refs.export_frame.setEnabled(True)
             self._menu_refs.export_overlay_video.setEnabled(True)
         except PoseOpenError as e:
@@ -433,19 +456,29 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _project_loaded_callback(self) -> None:
         """Callback function to be called when the project is loaded."""
+        place, self._return_to = self._return_to, None
         self._project = self._project_loader_thread.project
         self._project_loader_thread = None
-        self._project.settings_manager.on_outside_change = partial(
-            self._outside_settings_changed.emit, self._project
-        )
+        self._ask_about_outside_changes()
 
         # The central_widget updates main_control_widget
         self._central_widget.set_project(self._project)
-        self.video_list.set_project(self._project)
-
-        # Update which controls should be available
+        # Here, because set_project enables them if it stops a playing video, and opening the
+        # first video, which the video list starts, does too.
         self._menu_refs.export_frame.setEnabled(False)
         self._menu_refs.export_overlay_video.setEnabled(False)
+        self.video_list.set_project(self._project)
+        if place is not None:
+            if place.video in self._project.video_manager.videos and self._project.is_usable(
+                place.video
+            ):
+                # opening the video goes on from here, in _video_list_selection
+                self._return_to = place
+                self.video_list.select_video(place.video)
+            # it does nothing if the project no longer has the behavior
+            self._central_widget.controls.set_behavior(place.behavior)
+
+        # Update which controls should be available
         self._menu_refs.archive_behavior.setEnabled(True)
         self._menu_refs.prune_action.setEnabled(True)
         self._menu_refs.settings_action.setEnabled(True)
@@ -600,6 +633,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _project_load_error_callback(self, error: Exception) -> None:
         """Callback function to be called when the project fails to load."""
+        if self._return_to is not None:
+            # the window still shows the project that was to be opened again
+            self._project, self._return_to = self._return_to.project, None
+            self._ask_about_outside_changes()
         self._project_loader_thread.deleteLater()
         self._project_loader_thread = None
         self._progress_dialog.close()
@@ -763,25 +800,85 @@ class MainWindow(QtWidgets.QMainWindow):
         # to show the new mode even then
         self._central_widget.refresh_search_after_mode_change()
 
-    def _report_outside_settings_change(self, project: "Project") -> None:
-        """Tell the user once that another program changed the open project's settings.
+    def _ask_about_outside_changes(self) -> None:
+        """Ask to open the project again the next time a save finds another program's changes."""
+        self._project.settings_manager.on_outside_change = partial(
+            self._outside_settings_changed.emit, self._project
+        )
+
+    def _offer_to_open_project_again(self, project: "Project") -> None:
+        """Ask once whether to open the project again, because another program changed it.
 
         Args:
             project: Project whose settings changed.
         """
         if project is not self._project or project.settings_manager.on_outside_change is None:
             return
+        if (
+            QtWidgets.QApplication.activeModalWidget() is not None
+            or self._central_widget.is_loading_video
+        ):
+            # a dialog or training is using the project, or a video is partly loaded
+            QtCore.QTimer.singleShot(
+                _MODAL_RETRY_MS, self, partial(self._offer_to_open_project_again, project)
+            )
+            return
         project.settings_manager.on_outside_change = None
-        MessageDialog.information(
+        if MessageDialog.confirm(
             self,
             title="Project Changed",
-            message=(
-                "Another program changed this project's settings, and this window doesn't "
-                "show its changes. If it renamed or removed a behavior, labels you add to it "
-                "here are saved under its old name, and changes to its settings may not be "
-                "saved. Open the project again before you go on."
-            ),
+            message=self._open_again_question(),
+            accept_text="Open Again",
+            reject_text="Not Now",
+        ):
+            self._open_project_again()
+
+    def _open_again_question(self) -> str:
+        """Return the question to open the project again, with what the user would lose."""
+        paragraphs = [
+            "Another program changed this project, and this window doesn't show its changes. "
+            "If it renamed or removed a behavior, labels you add to it here are saved under "
+            "its old name, and changes to its settings may not be saved.",
+            "Open the project again to see the changes. If the other program is still "
+            "running, let it finish first. You can also open the project again later, from "
+            "the File menu.",
+        ]
+        closing = [
+            name
+            for name, dialog in (
+                ("BALE", self._bale_dialog),
+                ("the Bout Visualizer", self.continuum_dialog),
+            )
+            if dialog is not None and shiboken6.isValid(dialog) and dialog.isVisible()
+        ]
+        if closing:
+            paragraphs.append(
+                f"This closes {' and '.join(closing)}. Anything there that isn't saved is lost."
+            )
+        if self._central_widget.has_review_queue:
+            paragraphs.append("This clears the BALE review queue from the search bar.")
+        if (video := self._central_widget.video_with_unsaved_labels) is not None:
+            paragraphs.append(
+                f"Your last label changes in {html.escape(video)} could not be saved, and are "
+                "lost if you open the project again now. To keep them, choose Not Now and "
+                "change a label in that video, which saves them all. That replaces any label "
+                "changes the other program made in that video."
+            )
+        return "<br><br>".join(paragraphs)
+
+    def _open_project_again(self) -> None:
+        """Open the current project again, and go back to where the user is in it."""
+        central_widget = self._central_widget
+        # noinspection PyProtectedMember
+        video = central_widget._loaded_video
+        self._return_to = _Place(
+            project=self._project,
+            behavior=central_widget.behavior,
+            video=video.name if video is not None else None,
+            identity_index=central_widget.controls.current_identity_index,
+            frame=central_widget._player_widget.current_frame,
         )
+        self.open_project(str(self._project.project_paths.project_dir))
 
     def on_app_settings_changed(self) -> None:
         """Slot called when application settings are changed via JabsSettingsDialog.

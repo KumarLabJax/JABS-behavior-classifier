@@ -2,8 +2,8 @@ from typing import TYPE_CHECKING
 
 import jabs.feature_extraction as feature_extraction
 from jabs.core.enums import PoseCapability, ProjectDistanceUnit
+from jabs.io.project import ProjectPaths
 
-from .project_paths import ProjectPaths
 from .video_manager import VideoManager
 
 if TYPE_CHECKING:

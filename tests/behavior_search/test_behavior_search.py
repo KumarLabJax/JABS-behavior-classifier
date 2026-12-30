@@ -25,6 +25,7 @@ from jabs.behavior_search.behavior_search_util import (
 from jabs.core.enums import ClassifierMode
 from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
 from jabs.io import save
+from jabs.io.project import ProjectPaths
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
 
 
@@ -1397,10 +1398,12 @@ def _multiclass_file_project(
     """Return a multi-class project that reads its predictions from real prediction files.
 
     Args:
-        tmp_path: Directory for the prediction files.
+        tmp_path: Project directory to save the prediction files in.
         class_names: Class names to save for each video's predictions, or None to save
             them as binary predictions.
     """
+    paths = ProjectPaths(tmp_path)
+    paths.prediction_dir.mkdir(parents=True)
     for video, names in class_names.items():
         save(
             BehaviorPrediction(
@@ -1416,7 +1419,7 @@ def _multiclass_file_project(
                 pose_hash="hash",
                 class_names=names,
             ),
-            (tmp_path / video).with_suffix(".h5"),
+            paths.prediction_file(video),
         )
     project = _make_project(
         videos=list(class_names),
@@ -1426,7 +1429,7 @@ def _multiclass_file_project(
         },
         classifier_mode=ClassifierMode.MULTICLASS,
     )
-    project.project_paths.prediction_dir = tmp_path
+    project.project_paths = paths
     project.prediction_manager = PredictionManager(project)
     return project
 
