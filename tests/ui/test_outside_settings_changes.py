@@ -612,37 +612,88 @@ def test_the_project_opens_again_when_the_selection_cannot_be_saved(
     assert central.controls.current_behavior == "Walk"
 
 
-@pytest.mark.usefixtures("without_worker_pool")
-def test_unsaved_labels_are_saved_before_the_project_is_opened_again(
+def _question() -> str:
+    """Return the text of the question that was asked last."""
+    return MessageDialog.confirm.call_args.kwargs["message"]
+
+
+def test_the_question_says_that_unsaved_labels_would_be_lost(
     project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """They are only in the window, so it isn't opened again while they can't be saved."""
+    """They are only in the window. Saving them could replace another program's labels."""
     window = open_window()
     central = window._central_widget
     central.controls.set_identity_index(0)
-    before = window._project
-    store = before.annotation_store
+    store = window._project.annotation_store
     save = store.save_document
     monkeypatch.setattr(store, "save_document", MagicMock(side_effect=OSError("disk full")))
-    central.controls.toggle_select_button()
-    central._start_selection(True)
-    central._selection_start, central._selection_end = 10, 20
-    central._label_behavior()
-    assert MessageDialog.error.call_count == 1
-    _other_session(project_dir).save_behavior("Added", {})
-    MessageDialog.confirm.return_value = True
 
-    _save(window)
-    assert MessageDialog.error.call_count == 2
-    assert window._project is before
+    def label(start: int, end: int) -> None:
+        central.controls.toggle_select_button()
+        central._start_selection(True)
+        central._selection_start, central._selection_end = start, end
+        central._label_behavior()
 
+    label(10, 20)
     monkeypatch.setattr(store, "save_document", save)
+    _other_session(project_dir).save_behavior("Added", {})
     _save(window)
-    _wait_for(lambda: window._project not in (None, before) and central._labels is not None)
 
-    assert MessageDialog.confirm.call_count == 2
-    track = central._labels.get_track_labels("0", "Walk")
-    assert [(b["start"], b["end"]) for b in track.get_blocks()] == [(10, 20)]
+    MessageDialog.confirm.assert_called_once()
+    assert "a.avi" in _question()
+    assert "could not be saved" in _question()
+    # nothing was written meanwhile, and the next label edit saves them all, as it says
+    assert not (project_dir / "jabs/annotations/a.json").exists()
+    label(40, 50)
+    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
+    assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
+
+
+@pytest.mark.parametrize("companion", ["_bale_dialog", "continuum_dialog", None])
+def test_the_question_says_which_windows_opening_again_closes(
+    project_dir: Path, open_window: Callable[[], MainWindow], companion: str | None
+) -> None:
+    """BALE and the Bout Visualizer hold work that isn't saved."""
+    window = open_window()
+    if companion is not None:
+        dialog = QDialog(window)
+        dialog.show()
+        setattr(window, companion, dialog)
+    _other_session(project_dir).save_behavior("Added", {})
+
+    _save(window)
+
+    MessageDialog.confirm.assert_called_once()
+    assert ("BALE" in _question()) is (companion == "_bale_dialog")
+    assert ("Bout Visualizer" in _question()) is (companion == "continuum_dialog")
+    assert "could not be saved" not in _question()
+
+
+def test_the_question_waits_until_the_video_is_loaded(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Loading a video handles events part way, when the window shows a mix of two videos."""
+    window = open_window()
+    central = window._central_widget
+    reset = central._player_widget.reset
+    asked: list[bool] = []
+
+    def handle_events() -> None:
+        _other_session(project_dir).save_behavior("Added", {})
+        _save(window)
+        asked.append(MessageDialog.confirm.called)
+        reset()
+
+    load = central._player_widget.load_video
+    monkeypatch.setattr(
+        central._player_widget, "load_video", lambda *args: (handle_events(), load(*args))
+    )
+    window.video_list.select_video("b.avi")
+    _wait_for(lambda: MessageDialog.confirm.called)
+
+    assert asked == [False]
+    assert central._loaded_video.name == "b.avi"
+    MessageDialog.confirm.assert_called_once()
 
 
 def test_the_question_waits_until_no_dialog_is_open(

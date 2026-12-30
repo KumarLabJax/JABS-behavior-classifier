@@ -231,6 +231,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._classifier = Classifier(n_jobs=-1)
         # whether the open video's labels have changes that could not be saved
         self._labels_unsaved = False
+        self._loading_video = False
         self._training_thread: TrainingThread | None = None
         self._classify_thread: ClassifyThread | None = None
         # videos targeted by the in-flight classification run (None == all videos),
@@ -621,6 +622,7 @@ class CentralWidget(QtWidgets.QWidget):
             self._start_selection(False)
             self._controls.select_button_set_checked(False)
 
+        self._loading_video = True
         try:
             self._loaded_video = path
 
@@ -715,6 +717,8 @@ class CentralWidget(QtWidgets.QWidget):
             if failed_pose is not previous_pose:
                 _close_pose(failed_pose)
             raise e
+        finally:
+            self._loading_video = False
 
         # The player and timeline now hold the new pose, so the previous one is
         # referenced nowhere: close it now rather than when it is collected, so its
@@ -1185,13 +1189,17 @@ class CentralWidget(QtWidgets.QWidget):
         self._project.save_annotations(self._labels, self._pose_est)
         self._labels_unsaved = False
 
-    def save_unsaved_labels(self) -> bool:
-        """Save the open video's labels if the last attempt to save them failed.
+    @property
+    def video_with_unsaved_labels(self) -> str | None:
+        """Name of the open video if the last attempt to save its labels failed, else None."""
+        if self._labels_unsaved and self._loaded_video is not None:
+            return self._loaded_video.name
+        return None
 
-        Returns:
-            False if they still can't be saved, which the user is told.
-        """
-        return not self._labels_unsaved or save_or_report(self, self._save_labels)
+    @property
+    def is_loading_video(self) -> bool:
+        """Whether a video is being loaded, when the window can show parts of two videos."""
+        return self._loading_video
 
     def _label_button_common(self) -> None:
         """common label button functionality

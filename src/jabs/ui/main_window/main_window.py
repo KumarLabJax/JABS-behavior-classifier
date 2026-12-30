@@ -1,3 +1,4 @@
+import html
 import logging
 import traceback
 from functools import partial
@@ -809,8 +810,11 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         if project is not self._project or project.settings_manager.on_outside_change is None:
             return
-        if QtWidgets.QApplication.activeModalWidget() is not None:
-            # a dialog is using the project, or training is
+        if (
+            QtWidgets.QApplication.activeModalWidget() is not None
+            or self._central_widget.is_loading_video
+        ):
+            # a dialog or training is using the project, or a video is partly loaded
             QtCore.QTimer.singleShot(
                 _MODAL_RETRY_MS, self, partial(self._offer_to_open_project_again, project)
             )
@@ -819,26 +823,45 @@ class MainWindow(QtWidgets.QMainWindow):
         if MessageDialog.confirm(
             self,
             title="Project Changed",
-            message=(
-                "Another program changed this project, and this window doesn't show its "
-                "changes. If it renamed or removed a behavior, labels you add to it here are "
-                "saved under its old name, and changes to its settings may not be saved."
-                "<br><br>Open the project again to see the changes. If the other program is "
-                "still running, let it finish first. You can also open the project again "
-                "later, from the File menu."
-            ),
+            message=self._open_again_question(),
             accept_text="Open Again",
             reject_text="Not Now",
         ):
             self._open_project_again()
 
+    def _open_again_question(self) -> str:
+        """Return the question to open the project again, with what the user would lose."""
+        paragraphs = [
+            "Another program changed this project, and this window doesn't show its changes. "
+            "If it renamed or removed a behavior, labels you add to it here are saved under "
+            "its old name, and changes to its settings may not be saved.",
+            "Open the project again to see the changes. If the other program is still "
+            "running, let it finish first. You can also open the project again later, from "
+            "the File menu.",
+        ]
+        closing = [
+            name
+            for name, dialog in (
+                ("BALE", self._bale_dialog),
+                ("the Bout Visualizer", self.continuum_dialog),
+            )
+            if dialog is not None and shiboken6.isValid(dialog) and dialog.isVisible()
+        ]
+        if closing:
+            paragraphs.append(
+                f"This closes {' and '.join(closing)}. Anything there that isn't saved is lost."
+            )
+        if (video := self._central_widget.video_with_unsaved_labels) is not None:
+            paragraphs.append(
+                f"Your last label changes in {html.escape(video)} could not be saved, and are "
+                "lost if you open the project again now. To keep them, choose Not Now and "
+                "change a label in that video, which saves them all."
+            )
+        return "<br><br>".join(paragraphs)
+
     def _open_project_again(self) -> None:
         """Open the current project again, and go back to where the user is in it."""
         central_widget = self._central_widget
-        if not central_widget.save_unsaved_labels():
-            # they are only in the window, and the user was told that they can't be saved
-            self._ask_about_outside_changes()
-            return
         # noinspection PyProtectedMember
         video = central_widget._loaded_video
         self._return_to = _Place(
