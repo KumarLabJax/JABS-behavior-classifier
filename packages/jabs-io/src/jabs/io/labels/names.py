@@ -1,0 +1,47 @@
+"""The rules for editor and agent names in label files."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from typing import Final
+
+MAX_EDITOR_LENGTH: Final = 128
+"""The longest an editor name may be, in characters."""
+
+_AGENT_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,127}")
+
+
+def is_valid_editor_name(name: object) -> bool:
+    """Return whether a value can name an editor.
+
+    An editor name is a string of 1 to :data:`MAX_EDITOR_LENGTH` characters with no control
+    characters and no leading or trailing whitespace. It is case-sensitive and is not
+    normalized, so OS user names work as they are.
+
+    Args:
+        name: The candidate name.
+
+    Returns:
+        True if it is a valid editor name.
+    """
+    if not isinstance(name, str) or not 0 < len(name) <= MAX_EDITOR_LENGTH:
+        return False
+    if name != name.strip():
+        return False
+    return not any(unicodedata.category(c) == "Cc" for c in name)
+
+
+def is_valid_agent_name(name: object) -> bool:
+    """Return whether a value can name an agent.
+
+    An agent name matches ``[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,127}``. The recommended form is
+    ``<tool>/<model-or-version>``, such as ``claude-code/claude-opus-5-5``.
+
+    Args:
+        name: The candidate name.
+
+    Returns:
+        True if it is a valid agent name.
+    """
+    return isinstance(name, str) and _AGENT_RE.fullmatch(name) is not None

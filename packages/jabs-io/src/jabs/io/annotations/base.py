@@ -1,24 +1,32 @@
 """Abstract interface for a JABS project's behavior annotation documents.
 
-A JABS project keeps the behavior labels for each video in a single JSON
-document (``jabs/annotations/<video>.json``). This module defines the storage
-contract over those documents so that no other part of JABS opens one directly.
+A JABS project keeps the behavior labels for each video in a single document: in label
+format 1, ``jabs/annotations/<video>.json``; in label format 2 (ADR 0004),
+``jabs/labels/<video>.jsonl``. This module defines the storage contract over those
+documents so that no other part of JABS opens one directly.
 :class:`~jabs.io.annotations.local.LocalAnnotationStore` backs a project
 directory on disk; a Hub-backed store can cache and sync the same documents
 without any caller changing.
 
-The unit of storage is the **serialized document** - the dict that
-``VideoLabels.as_dict()`` produces and ``VideoLabels.load()`` consumes - rather
-than a ``VideoLabels`` object. Keeping the interface at the dict level is what
-lets it live in ``jabs.io``: building a ``VideoLabels`` requires pose data,
-which belongs to layers above this one.
+A store has two sets of methods. The dict-level ones (``load_document``,
+``save_document``) carry format 1's serialized document, the dict that
+``VideoLabels.as_dict()`` produces; they are used only in a format 1 project. The
+document-level ones (``load_labels``, ``save_labels``) carry a
+:class:`~jabs.io.labels.LabelDocument` with an opaque version token, and the save is a
+compare-and-swap: it raises
+:class:`~jabs.io.annotations.errors.AnnotationConflict` if someone else saved the video
+since the document was loaded. ``load_labels`` also reads a format 1 project, through
+``from_v1``.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
+
+if TYPE_CHECKING:
+    from jabs.io.labels import LabelDocument
 
 AnnotationDocumentContent: TypeAlias = dict[str, Any]
 
@@ -46,7 +54,11 @@ class AnnotationDocument(NamedTuple):
     version: int
 
 
-def annotation_filename(video_name: str) -> str:
+LABEL_FORMAT_SUFFIXES: dict[int, str] = {1: ".json", 2: ".jsonl"}
+"""The suffix of a label document file in each label format."""
+
+
+def annotation_filename(video_name: str, label_format: int = 1) -> str:
     """Return the document filename a video's annotations are stored under.
 
     The name is derived from the video filename, so ``video1.avi`` and
@@ -55,12 +67,20 @@ def annotation_filename(video_name: str) -> str:
 
     Args:
         video_name: Video filename. A path is accepted and reduced to its final
-            component.
+            component. A document filename maps to itself.
+        label_format: The project's label format: 1 for ``.json``, 2 for ``.jsonl``.
 
     Returns:
         The document filename, e.g. ``"video1.json"``.
+
+    Raises:
+        ValueError: For an unknown label format.
     """
-    return Path(Path(video_name).name).with_suffix(".json").name
+    try:
+        suffix = LABEL_FORMAT_SUFFIXES[label_format]
+    except KeyError:
+        raise ValueError(f"unknown label format: {label_format!r}") from None
+    return Path(Path(video_name).name).with_suffix(suffix).name
 
 
 class AnnotationStore(ABC):
@@ -69,7 +89,75 @@ class AnnotationStore(ABC):
     Implementations are keyed by video filename. A store does not assume a
     document exists for every video in the project: a video that has never been
     labeled simply has no document.
+
+    A store knows its project's label format, and whether the project is multi-class
+    (:attr:`exclusive`), so the documents it loads are marked correctly. The project
+    tells it when the mode changes.
     """
+
+    _exclusive: bool = False
+
+    @property
+    def exclusive(self) -> bool:
+        """Whether the project is multi-class: at most one behavior per identity and frame."""
+        return self._exclusive
+
+    @exclusive.setter
+    def exclusive(self, value: bool) -> None:
+        self._exclusive = bool(value)
+
+    @property
+    @abstractmethod
+    def label_format(self) -> int:
+        """The label format the store keeps documents in: 1 or 2."""
+
+    @abstractmethod
+    def load_labels(self, video_name: str) -> LabelDocument | None:
+        """Load a video's labels as a document.
+
+        The document's ``version`` is the stored version, and its ``base`` an unchanging
+        copy of it. A format 1 document is converted through ``from_v1``, so its labels
+        are marked legacy.
+
+        Args:
+            video_name: Video filename, or a document filename.
+
+        Returns:
+            The document, or None if the store holds none for this video.
+
+        Raises:
+            LabelFormatError: If the stored document is invalid.
+            OSError: If it cannot be read.
+        """
+
+    @abstractmethod
+    def save_labels(self, document: LabelDocument, *, unconditional: bool = False) -> str:
+        """Save a video's labels, if no one else saved them since ``document.version``.
+
+        On success the document's ``version`` and ``base`` are updated to what was saved.
+
+        Args:
+            document: The labels. Its ``video`` names the video.
+            unconditional: Skip the version check. Only migration and ``labels check
+                --fix`` use it.
+
+        Returns:
+            The new version token.
+
+        Raises:
+            AnnotationConflict: If the stored version is no longer ``document.version``.
+            LabelStoreBusy: If another writer holds the video's lock for too long.
+            WrongLabelFormatError: If the store does not keep format 2 documents.
+            OSError: If the document cannot be written.
+        """
+
+    @abstractmethod
+    def label_version(self, video_name: str) -> str:
+        """Return the version a video's labels are stored at, or ``ABSENT`` if none.
+
+        Args:
+            video_name: Video filename, or a document filename.
+        """
 
     @abstractmethod
     def load_document(self, video_name: str) -> AnnotationDocument | None:

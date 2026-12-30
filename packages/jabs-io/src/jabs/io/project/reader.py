@@ -15,12 +15,9 @@ from pathlib import Path
 from jabs.core.enums import ClassifierMode
 from jabs.core.types import ProjectSettings
 from jabs.core.utils import find_video_files, pose_file_stem
-from jabs.io.annotations import (
-    AnnotationDocumentContent,
-    LocalAnnotationStore,
-    annotation_filename,
-)
+from jabs.io.annotations import LocalAnnotationStore, annotation_filename
 from jabs.io.feature_cache import IdentityCacheInfo, inspect_video_cache
+from jabs.io.labels import LabelDocument
 from jabs.io.pose_estimation import get_pose_path
 
 from . import pose_attribute_cache
@@ -38,8 +35,8 @@ class ProjectReader:
     The settings are read once, when the reader is made. Every other method looks at
     the project folder when it is called.
 
-    Labels are read from the project folder. Only label format 1
-    (``jabs/annotations/``) can be read; see :mod:`jabs.io.project.label_format`.
+    Labels are read from the project folder, in label format 1 (``jabs/annotations/``)
+    or 2 (``jabs/labels/``); see :mod:`jabs.io.project.label_format`.
 
     Args:
         project_dir: The project directory.
@@ -68,7 +65,13 @@ class ProjectReader:
             pose_dir=Path(pose_dir) if pose_dir is not None else None,
         )
         self._settings = load_project_settings(self._paths.project_file)
-        self._annotation_store = LocalAnnotationStore(self._paths.annotations_dir)
+        status = self.label_format_status()
+        self._label_format = status.label_format if status.readable else 1
+        self._annotation_store = LocalAnnotationStore(
+            self._paths.annotations_dir if self._label_format == 1 else self._paths.labels_dir,
+            label_format=self._label_format,
+            exclusive=self._settings.classifier_mode == ClassifierMode.MULTICLASS,
+        )
         logger.debug("Reading project %s", project_dir)
 
     @property
@@ -134,26 +137,31 @@ class ProjectReader:
         """
         self.label_format_status().raise_if_unreadable()
         documents = set(self._annotation_store.document_filenames())
-        return [video for video in self.videos() if annotation_filename(video) in documents]
+        return [
+            video
+            for video in self.videos()
+            if annotation_filename(video, self._label_format) in documents
+        ]
 
-    def load_labels(self, video: str) -> AnnotationDocumentContent | None:
-        """Read a video's label document.
+    def load_labels(self, video: str) -> LabelDocument | None:
+        """Read a video's labels, in either label format.
+
+        Labels in format 1 are converted, so they are marked legacy.
 
         Args:
             video: Video file name.
 
         Returns:
-            The document as stored, or None if the video has none.
+            The labels, or None if the video has none.
 
         Raises:
             UnsupportedLabelFormatError: If the labels are in a format this release
                 cannot read.
-            json.JSONDecodeError: If the document is not valid JSON.
-            OSError: If the document exists but cannot be read.
+            LabelFormatError: If the stored labels are invalid.
+            OSError: If the labels exist but cannot be read.
         """
         self.label_format_status().raise_if_unreadable()
-        document = self._annotation_store.load_document(video)
-        return document.content if document is not None else None
+        return self._annotation_store.load_labels(video)
 
     def classifier_file(self, behavior: str | None = None) -> Path | None:
         """Return the file of the classifier the project would load for a behavior.

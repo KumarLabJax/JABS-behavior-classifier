@@ -121,7 +121,9 @@ def test_reader_lists_the_project(project_dir: Path) -> None:
         "c.avi": None,
     }
     assert reader.labeled_videos() == ["a.avi"]
-    assert reader.load_labels("a.avi") == LABELS
+    labels = reader.load_labels("a.avi")
+    assert labels is not None
+    assert (labels.video, labels.num_frames, labels.behaviors()) == ("a.avi", 100, [])
     assert reader.load_labels("b.avi") is None
     assert reader.classifier_files() == {
         "grooming": jabs / "classifiers" / "grooming.h5",
@@ -224,13 +226,13 @@ def test_classifier_file_requires_behavior_in_binary_mode(project_dir: Path) -> 
         ProjectReader(project_dir).classifier_file()
 
 
-def test_format_2_labels_are_refused_not_reported_missing(project_dir: Path) -> None:
+def test_format_3_labels_are_refused_not_reported_missing(project_dir: Path) -> None:
     """Labels in a format this release cannot read raise instead of reading as none."""
-    _write_json(project_dir / "jabs" / "project.json", {LABEL_FORMAT_KEY: 2})
+    _write_json(project_dir / "jabs" / "project.json", {LABEL_FORMAT_KEY: 3})
     reader = ProjectReader(project_dir)
 
-    assert reader.label_format_status().label_format == 2
-    with pytest.raises(UnsupportedLabelFormatError, match="format 2"):
+    assert reader.label_format_status().label_format == 3
+    with pytest.raises(UnsupportedLabelFormatError, match="format 3"):
         reader.labeled_videos()
     with pytest.raises(UnsupportedLabelFormatError):
         reader.load_labels("a.avi")
