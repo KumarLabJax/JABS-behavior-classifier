@@ -322,6 +322,18 @@ class VideoLabels:
                 track_labels.merge(other_track_labels, strategy)
         self._annotations.merge(other._annotations)
 
+    def remove_behavior(self, behavior: str) -> None:
+        """Remove a behavior's labels from all identities in this VideoLabels object.
+
+        Only removes them in memory; does not update any associated files on disk.
+
+        Args:
+            behavior: Name of the behavior to remove. Identities without labels for it are
+                left as they are.
+        """
+        for behaviors in self._identity_labels.values():
+            behaviors.pop(behavior, None)
+
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior across all identities in this VideoLabels object.
 

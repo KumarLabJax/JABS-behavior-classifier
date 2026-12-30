@@ -19,10 +19,14 @@ from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
+import pandas as pd
 import pytest
 
-from jabs.core.enums import ClassifierMode
-from jabs.project import Project
+from jabs.behavior_search import LabelBehaviorSearchQuery
+from jabs.classifier import Classifier
+from jabs.core.enums import ClassifierMode, ClassifierType
+from jabs.io.pose_estimation.pose import Pose
+from jabs.project import Project, VideoLabels
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
 
@@ -437,3 +441,188 @@ def test_labels_are_not_saved_where_the_project_was_moved_from(
     document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
     assert [bout["start"] for bout in document["unfragmented_labels"]["0"]["Walk"]] == [10, 40]
     MessageDialog.error.assert_called_once()
+
+
+def _write_labels(project_dir: Path, behavior: str, start: int, end: int) -> None:
+    """Label a bout of animal 0 in a.avi."""
+    project = Project(project_dir, enable_session_tracker=False)
+    video = project.video_manager.video_path("a.avi")
+    pose = project.load_pose_est(video)
+    labels = project.video_manager.load_video_labels("a.avi", pose) or VideoLabels(
+        "a.avi", pose.num_frames
+    )
+    labels.get_track_labels("0", behavior).label_behavior(start, end)
+    project.save_annotations(labels, pose)
+    pose.close()
+
+
+def _saved_bouts(project_dir: Path) -> dict[str, list[tuple[int, int]]]:
+    """Return animal 0's labeled bouts in a.avi, by behavior."""
+    document = json.loads((project_dir / "jabs/annotations/a.json").read_text())
+    return {
+        behavior: [(bout["start"], bout["end"]) for bout in bouts]
+        for behavior, bouts in document["unfragmented_labels"]["0"].items()
+    }
+
+
+def _train(project: Project, behavior: str, classifier_type: ClassifierType) -> None:
+    """Train a classifier for a behavior on made-up values, and save it."""
+    classifier = Classifier(classifier_type)
+    classifier.behavior_name = behavior
+    classifier.set_dict_settings(project.settings_manager.get_behavior(behavior))
+    values = np.repeat([0.0, 1.0], 20)
+    classifier.train(
+        {"training_data": pd.DataFrame({"a": values}), "training_labels": values.astype(np.int8)}
+    )
+    project.save_classifier(classifier, behavior)
+
+
+@pytest.mark.parametrize("archived", ["Rear", "Walk"], ids=["not-selected", "selected"])
+def test_the_multiclass_timeline_follows_added_and_archived_behaviors(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    archived: str,
+) -> None:
+    """Each behavior has rows in the timeline, also right after it is added or archived."""
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+    window = open_window()
+    central = window._central_widget
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("Added", True))
+
+    central.controls._new_label()
+    assert central._jabs_timeline.behavior_names == ["Added", "Rear", "Walk"]
+
+    central.controls.set_behavior("Walk")
+    window.menu_handlers.archive_behavior_callback(archived)
+    remaining = [name for name in ("Added", "Rear", "Walk") if name != archived]
+    assert central.controls.behaviors == remaining
+    assert central._jabs_timeline.behavior_names == remaining
+    # one row for each behavior, and one for None
+    assert len(central._jabs_timeline._prediction_overview_widgets[0]) == 3
+
+
+@pytest.mark.parametrize("animal", [0, 1])
+def test_adding_a_behavior_keeps_the_frames_being_selected(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    animal: int,
+) -> None:
+    """The multi-class timeline is laid out again, and still highlights the selection."""
+    _change_mode(project_dir, ClassifierMode.MULTICLASS)
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(animal)
+    central._player_widget.seek_to_frame(30)
+    _wait_for(lambda: central._curr_frame_index == 30)
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_args: ("Added", True))
+
+    central.controls._new_label()
+
+    assert central.controls.select_button_is_checked
+    tracks = central._jabs_timeline._label_overview_widgets
+    selected = [track._label_widget._selection_start for track in tracks]
+    assert selected == [30 if i == animal else None for i in range(len(tracks))]
+
+
+@pytest.mark.parametrize("archived", ["Rear", "Walk"], ids=["not-selected", "selected"])
+def test_labeling_after_archiving_does_not_bring_the_archived_labels_back(
+    project_dir: Path, open_window: Callable[[], MainWindow], archived: str
+) -> None:
+    """The archived behavior's labels are dropped from the open video's labels in memory."""
+    for behavior in ("Rear", "Walk"):
+        _write_labels(project_dir, behavior, 10, 20)
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    kept = "Walk" if archived == "Rear" else "Rear"
+
+    window.menu_handlers.archive_behavior_callback(archived)
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+
+    assert _saved_bouts(project_dir) == {kept: [(10, 20), (40, 50)]}
+
+
+def test_a_new_behavior_with_an_archived_name_starts_without_labels(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archiving the only behavior asks for a new one, which can have the same name."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    window.menu_handlers.archive_behavior_callback("Rear")
+    monkeypatch.setattr(QInputDialog, "exec", lambda _self: 1)
+    monkeypatch.setattr(QInputDialog, "textValue", lambda _self: "Walk")
+
+    window.menu_handlers.archive_behavior_callback("Walk")
+
+    assert window._central_widget.controls.behaviors == ["Walk"]
+    assert not window._central_widget._labels.get_track_labels("0", "Walk").get_blocks()
+
+
+def _save_mode(window: MainWindow, mode: ClassifierMode) -> None:
+    """Save Project Settings with a classifier mode, as the dialog does."""
+    settings = window._project.settings_manager
+    section = settings.project_settings["settings"]
+    settings.save_project_file({"settings": {**section, "classifier_mode": mode.value}})
+    window.on_project_settings_changed()
+
+
+@pytest.mark.parametrize("mode", list(ClassifierMode))
+def test_saving_project_settings_keeps_what_the_timeline_shows(
+    project_dir: Path, open_window: Callable[[], MainWindow], mode: ClassifierMode
+) -> None:
+    """The timeline stays on the active animal and frame, and keeps the search hits."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    central = window._central_widget
+    central._search_bar_widget.update_search(
+        LabelBehaviorSearchQuery(behavior_label="Walk", positive=True)
+    )
+    central.controls.set_identity_index(1)
+    central._player_widget.seek_to_frame(57)
+    _wait_for(lambda: central._curr_frame_index == 57)
+
+    _save_mode(window, mode)
+
+    timeline = central._jabs_timeline
+    assert timeline._classifier_mode == mode
+    assert timeline.active_identity_index == central.controls.current_identity_index == 1
+    tracks = timeline._label_overview_widgets
+    assert {track._timeline_widget._current_frame for track in tracks} == {57}
+    assert [len(track._timeline_widget._search_results) for track in tracks] == [1, 0, 0]
+
+
+def test_a_video_without_animals_does_not_stop_a_mode_change(
+    open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No animal is active when the open video's pose has none."""
+    monkeypatch.setattr(Pose, "num_identities", property(lambda _self: 0))
+    monkeypatch.setattr(Pose, "identities", property(lambda _self: []))
+    window = open_window()
+
+    _save_mode(window, ClassifierMode.MULTICLASS)
+
+    assert window._central_widget.controls._classifier_mode == ClassifierMode.MULTICLASS
+    assert window._central_widget._jabs_timeline.active_identity_index is None
+
+
+def test_saving_project_settings_keeps_the_classifier_type_chosen_next(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """Settings that don't change the mode don't load the saved classifier again."""
+    _train(
+        Project(project_dir, enable_session_tracker=False), "Walk", ClassifierType.RANDOM_FOREST
+    )
+    window = open_window()
+    controls = window._central_widget.controls
+    controls.set_classifier_selection(ClassifierType.HIST_GRADIENT_BOOSTING)
+
+    _save_mode(window, ClassifierMode.BINARY)
+
+    assert controls.classifier_type == ClassifierType.HIST_GRADIENT_BOOSTING

@@ -649,8 +649,9 @@ class MainControlWidget(QtWidgets.QWidget):
         remaining = len(self._behaviors) - (1 if idx != -1 else 0)
         if remaining > 0:
             if idx != -1:
-                self.behavior_selection.removeItem(idx)
+                # first, because removing the item can emit behavior_changed
                 self._behaviors.remove(behavior)
+                self.behavior_selection.removeItem(idx)
             return
 
         # No behaviors are left, so open the first-behavior prompt. Keep the selection
@@ -814,6 +815,11 @@ class MainControlWidget(QtWidgets.QWidget):
         # Send a signal that we have an updated list of window sizes. A listener that can't
         # save it sets the previous list again.
         self.new_window_sizes.emit(sizes)
+
+    @property
+    def classifier_mode(self) -> ClassifierMode:
+        """return the classifier mode the controls show"""
+        return self._classifier_mode
 
     def set_classifier_mode(self, mode: ClassifierMode, emit: bool = True) -> None:
         """Update the labeling UI to reflect the current classifier mode.
