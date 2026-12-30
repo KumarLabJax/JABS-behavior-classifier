@@ -369,6 +369,39 @@ def test_merge_skips_annotations_of_an_unusable_video_whose_pose_differs(
     assert _foo_blocks(_labels_document(dest, "bad.avi")) == [(15, 30, False)]
 
 
+@pytest.mark.parametrize("has_labels", [True, False], ids=["labels", "timeline-only"])
+def test_merge_of_an_unusable_video_with_another_frame_count_in_each_project(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, has_labels: bool
+) -> None:
+    """Its labels are skipped with a warning, and later videos are still merged.
+
+    Timeline annotations alone are merged, whatever the frame counts.
+    """
+    note = {"start": 5, "end": 9, "tag": "note", "color": "#FF0000"}
+    _write_labels(tmp_path / "src", "a.avi", [(10, 20, True)] if has_labels else [], [note])
+    _write_labels(tmp_path / "src", "b.avi", [(30, 40, True)])
+    _write_labels(tmp_path / "dest", "a.avi", [(15, 30, False)])
+    path = tmp_path / "src" / "jabs" / "annotations" / "a.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"num_frames": 100}))
+    poses = {"a.avi": UNUSABLE_POSE, "b.avi": USABLE_POSE}
+    src, dest = (_real_project(tmp_path / p, poses) for p in ("src", "dest"))
+    assert not dest.is_usable("a.avi")
+    before = _labels_document(dest, "a.avi")
+
+    with caplog.at_level(logging.WARNING, logger="jabs.project.project_merge"):
+        merge_projects(dest, src, MergeStrategy.BEHAVIOR_WINS)
+
+    after = _labels_document(dest, "a.avi")
+    warned = any("a.avi" in r.getMessage() and "100" in r.getMessage() for r in caplog.records)
+    assert warned == has_labels
+    if has_labels:
+        assert after == before
+    else:
+        assert [a["tag"] for a in after["annotations"]] == ["note"]
+        assert _foo_blocks(after) == [(15, 30, False)]
+    assert _foo_blocks(_labels_document(dest, "b.avi")) == [(30, 40, True)]
+
+
 def _unified_project(project_dir: Path, video: str, pose: PoseFile, created: str) -> "Project":
     """Create a project with one stub video and a unified pose file written at ``created``."""
     project_dir.mkdir(parents=True, exist_ok=True)

@@ -261,10 +261,23 @@ def _merge_annotations_without_pose(
     if destination_document is None:
         _report_progress(f"Adding annotations for video {video} to destination project...")
     else:
+        destination_labels = VideoLabels.load(destination_document)
+        # labels over different frames cannot be merged; timeline annotations alone can
+        if (
+            any(labels.iter_identity_behavior_labels())
+            and labels.num_frames != destination_labels.num_frames
+        ):
+            logger.warning(
+                "The labels of video %s cover %s frames in the source project, but %s in the "
+                "destination project. Skipping annotation merge.",
+                video,
+                labels.num_frames,
+                destination_labels.num_frames,
+            )
+            return
         _report_progress(
             f"Merging annotations for video {video} from source project into destination project..."
         )
-        destination_labels = VideoLabels.load(destination_document)
         destination_labels.merge(labels, strategy)
         labels = destination_labels
 
