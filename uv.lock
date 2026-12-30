@@ -1910,6 +1910,7 @@ nwb = [
     { name = "ndx-jabs" },
     { name = "ndx-multisubjects" },
     { name = "ndx-pose" },
+    { name = "opencv-python-headless" },
     { name = "pynwb" },
 ]
 parquet = [
@@ -1948,6 +1949,7 @@ requires-dist = [
     { name = "ndx-multisubjects", marker = "extra == 'nwb'", specifier = ">=0.1.1" },
     { name = "ndx-pose", marker = "extra == 'nwb'", specifier = ">=0.2.2" },
     { name = "numpy", specifier = ">=2.0.0,<3.0.0" },
+    { name = "opencv-python-headless", marker = "extra == 'nwb'", specifier = ">=4.8.1.78,<5.0.0" },
     { name = "platformdirs", specifier = ">=4.9.6" },
     { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=18.0.0" },
     { name = "pynwb", marker = "extra == 'nwb'", specifier = ">=3.1.3" },

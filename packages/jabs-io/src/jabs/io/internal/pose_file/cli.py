@@ -1,4 +1,4 @@
-"""The ``jabs-pose-file`` command: convert pose files and tables, validate and QC pose files.
+"""The ``jabs-pose-file`` command: convert, validate and QC pose files, and export them to NWB.
 
 ::
 
@@ -10,6 +10,7 @@
     jabs-pose-file convert-to-nwb POSE.h5 OUT.nwb --subjects SUBJECTS.json [--multisubject]
         [--session-description TEXT] [--session-metadata SESSION.json]
         [--no-segmentation] [--cache-dir DIR]
+    jabs-pose-file link-nwb-video NWB_DIR VIDEO_DIR [--dry-run] [--no-verify] [--verbose]
     jabs-pose-file validate FILE.h5 [--deep]
     jabs-pose-file qc FILE.h5 -o qc_verdict.json [--threshold T]
         [--corners [--corners-aspect-ratio R [--corners-max-deviation F]]]
@@ -29,7 +30,9 @@ frame, and exits 1 when pyarrow (the ``parquet`` extra) is not installed.
 ``convert-to-nwb`` exits 1 when the pose file cannot be read or has no
 identities, the output is not named ``.nwb``, a JSON file is not a JSON object,
 the session metadata has a value of the wrong type, the subject metadata fails
-DANDI's checks, or the ``nwb`` extra is not installed. Any other exception is a
+DANDI's checks, or the ``nwb`` extra is not installed. ``link-nwb-video`` exits
+1 when any file could not be linked, a directory does not exist or holds no
+``.nwb`` file, or the ``nwb`` extra is not installed. Any other exception is a
 bug and is left to raise.
 
 ``qc`` exits 0 whenever it writes a verdict, whatever its checks found: QC
@@ -50,6 +53,14 @@ from pathlib import Path
 
 from jabs.core.exceptions import MissingOptionalDependencyError
 from jabs.io.internal.pose.convert_to_nwb import require_nwb_support, run_conversion
+from jabs.io.internal.pose.link_nwb_video import (
+    LinkResult,
+    find_nwb_files,
+    format_result,
+    link_videos,
+    require_link_support,
+    summarize,
+)
 from jabs.io.internal.pose_file.convert import (
     ConversionReport,
     LegacyConversionError,
@@ -161,8 +172,8 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="jabs-pose-file",
         description=(
-            "Convert legacy JABS pose files and parquet pose tables, and validate and QC "
-            "jabs.pose-file files."
+            "Convert legacy JABS pose files and parquet pose tables, validate and QC "
+            "jabs.pose-file files, and convert pose files to NWB and link them to their videos."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -303,6 +314,47 @@ def _parser() -> argparse.ArgumentParser:
             "keep the conversion of a legacy pose file here, so later runs reuse it; by "
             "default it is made in a temporary directory removed when done"
         ),
+    )
+
+    link = commands.add_parser(
+        "link-nwb-video",
+        help="link NWB pose files to their videos so DANDI accepts the videos",
+        description=(
+            "Link JABS pose NWB files to their source videos. DANDI accepts a video only "
+            "when an NWB file points to it, so each NWB file in NWB_DIR gets an ImageSeries "
+            "referencing the video with the same name and an .mp4 extension in VIDEO_DIR "
+            "(session1.nwb is linked to session1.mp4). A file convert-to-nwb wrote for one "
+            "identity, such as session1_mouse_a.nwb, is linked to session1_mouse_a.mp4 or else "
+            "to session1.mp4. The two directories may be the same. "
+            "The video is referenced, not copied, by a path relative to the NWB file, which "
+            "is how dandi organize --update-external-file-paths finds it, so keep both "
+            "directories where they are until dandi organize has run. Files already linked "
+            "to their video are skipped, so the command can be run again. A file is left "
+            "unchanged if its video is missing, cannot be opened, or has a different frame "
+            "count or frame rate than the pose data; the exit status is 1 if any file could "
+            "not be linked. Needs the nwb extra."
+        ),
+    )
+    link.add_argument("nwb_dir", type=_path, metavar="NWB_DIR", help="the directory of NWB files")
+    link.add_argument("video_dir", type=_path, metavar="VIDEO_DIR", help="the directory of videos")
+    link.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="list what would be linked without modifying any NWB file",
+    )
+    link.add_argument(
+        "--verify",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "open each video and check that its frame count and frame rate match the pose "
+            "data (default: --verify)"
+        ),
+    )
+    link.add_argument(
+        "--verbose",
+        action="store_true",
+        help="list every file, not only those that could not be linked",
     )
 
     check = commands.add_parser(
@@ -560,6 +612,53 @@ def _convert_to_nwb(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_progress(line: str) -> None:
+    """Print a line of a batch's progress; the batch goes on when it cannot be printed."""
+    try:
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            # A file name the output's encoding lacks, such as in a C locale.
+            encoding = sys.stdout.encoding
+            print(line.encode(encoding, "backslashreplace").decode(encoding), flush=True)
+    except OSError:
+        # Whatever read the output, such as head, is gone, or the disk it went to is full.
+        # Send the rest nowhere, or Python fails again when it flushes stdout on exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+
+
+def _link_nwb_video(args: argparse.Namespace) -> int:
+    """Run ``link-nwb-video``."""
+    nwb_dir, video_dir = args.nwb_dir, args.video_dir
+    for directory in (nwb_dir, video_dir):
+        if not directory.is_dir():
+            print(f"error: {directory} is not a directory", file=sys.stderr)
+            return 1
+    nwb_files = find_nwb_files(nwb_dir)
+    if not nwb_files:
+        print(f"error: no .nwb files found in {nwb_dir}", file=sys.stderr)
+        return 1
+    try:
+        require_link_support(verify=args.verify)
+    except ImportError as error:
+        print(f"error: {_one_line(error)}", file=sys.stderr)
+        return 1
+
+    # A dry run lists every file: that list is what it is for.
+    listed = args.verbose or args.dry_run
+
+    def report(result: LinkResult) -> None:
+        """Print a file's line as soon as its result is known."""
+        if listed or result.status.is_problem:
+            _print_progress(format_result(result))
+
+    results = link_videos(
+        nwb_files, video_dir, dry_run=args.dry_run, verify=args.verify, on_result=report
+    )
+    _print_progress(summarize(results))
+    return 1 if any(result.status.is_problem for result in results) else 0
+
+
 def _validate(args: argparse.Namespace) -> int:
     """Run ``validate``."""
     # validate never raises for a malformed file, a non-HDF5 one included:
@@ -657,8 +756,9 @@ def main(argv: list[str] | None = None) -> int:
 
     Returns:
         The exit code: 0 on success, 1 on a refused conversion, a file
-        with a validation error, or a file ``qc`` cannot read. A usage error
-        exits 2 through argparse.
+        with a validation error, a file ``qc`` cannot read, or an NWB file that
+        could not be linked to its video. A usage error exits 2 through
+        argparse.
     """
     parser = _parser()
     args = parser.parse_args(argv)
@@ -686,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
         return _convert_parquet(args)
     if args.command == "convert-to-nwb":
         return _convert_to_nwb(args)
+    if args.command == "link-nwb-video":
+        return _link_nwb_video(args)
     if args.command == "qc":
         return _qc(args)
     return _validate(args)

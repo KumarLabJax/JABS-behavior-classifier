@@ -25,7 +25,7 @@ save(data_instance, 'frames.parquet')
 
 | Extra     | Installs            | Enables                   |
 |-----------|---------------------|---------------------------|
-| `nwb`     | `pynwb`, `ndx-pose`, `ndx-multisubjects`, `ndx-jabs` | NWB pose file read/write, `jabs-pose-file convert-to-nwb` |
+| `nwb`     | `pynwb`, `ndx-pose`, `ndx-multisubjects`, `ndx-jabs`, `opencv-python-headless` | NWB pose file read/write, `jabs-pose-file convert-to-nwb` and `link-nwb-video` |
 | `sleap`   | `sleap-io`          | Converting SLEAP `.slp` files to pose files |
 | `parquet` | `pyarrow`           | Parquet feature cache I/O, `jabs-pose-file convert-parquet` |
 
