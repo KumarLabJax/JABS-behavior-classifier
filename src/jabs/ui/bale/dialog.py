@@ -1802,6 +1802,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._last_card_bout_idx: int | None = None
         self._scrubbed_frame: int | None = None
         self._lasso_selected_indices: list[int] = []
+        self._bout_before_custom_selection: int | None = None
         self._custom_selection_label: str = ""
         self._custom_selection_preserve_order: bool = False
         self._scatter_default_limits: tuple[tuple[float, float], tuple[float, float]] | None = None
@@ -7839,6 +7840,7 @@ class BaleDialog(QtWidgets.QDialog):
     # ------------------------------------------------------------------
     def _clear_custom_selection_state(self) -> None:
         self._lasso_selected_indices.clear()
+        self._bout_before_custom_selection = None
         self._selected_cohort_filters = None
         self._custom_selection_label = ""
         self._custom_selection_preserve_order = False
@@ -8015,6 +8017,8 @@ class BaleDialog(QtWidgets.QDialog):
             self._table_sort_col = None
             self.table.horizontalHeader().setSortIndicatorShown(False)
 
+        if not self._lasso_selected_indices:
+            self._bout_before_custom_selection = self._selected_bout_idx
         self._lasso_selected_indices = valid
         self._selected_cohort_filters = None
         self._custom_selection_label = label
@@ -8146,17 +8150,48 @@ class BaleDialog(QtWidgets.QDialog):
         self._apply_custom_selection(selected, "Lasso", additive=additive)
 
     def _on_clear_box_filter(self) -> None:
+        """Clear the custom selection.
+
+        If the table no longer lists the working bout, go back to the one from before the
+        selection. Making a selection can pick a working bout without moving JABS, so JABS is
+        moved to the bout too.
+        """
         had_sel = bool(self._lasso_selected_indices)
+        working = self._selected_bout_idx
+        before = self._bout_before_custom_selection
         self._clear_custom_selection_state()
-        if had_sel:
-            working = self._selected_bout_idx
-            if working is not None and working not in self._filtered_bout_indices():
-                self._populate_table_without_working_bout(working)
-            else:
-                self._populate_table(redraw_scatter_on_change=False)
-            self._draw_scatter()
-        else:
+        if not had_sel:
             self._populate_table()
+            return
+        if (
+            working not in self._filtered_bout_indices()
+            and before is not None
+            and before in self._mode_eligible_indices()
+        ):
+            self._go_to_bout_without_seeking(before)
+        else:
+            self._populate_table(redraw_scatter_on_change=False)
+        self._draw_scatter()
+        now = self._selected_bout_idx
+        if (
+            now is not None
+            and now != working
+            and self._report is not None
+            and self.auto_seek_action.isChecked()
+        ):
+            self._seek_bout_in_main_window(
+                self._report.feature_matrix.records[now], b_idx=now, mark_viewed=False
+            )
+
+    def _go_to_bout_without_seeking(self, b_idx: int) -> None:
+        """Rebuild the table and make a bout the working one, whether or not it is listed.
+
+        It is selected as by a click on the map, so that the card, the class picker, and an open
+        Bout Visualizer follow, but JABS is not moved.
+        """
+        self._selected_bout_idx = None
+        self._populate_table(redraw_scatter_on_change=False, preserve_none_selection=True)
+        self._on_scatter_point_clicked(b_idx, seek_and_mark=False)
 
     def _get_active_repr_matrix(self) -> np.ndarray:
         """Return cached `(N_bouts, D)` standardized/weighted feature matrix (`< 0.8 ms`)."""
@@ -10613,8 +10648,13 @@ class BaleDialog(QtWidgets.QDialog):
                 self._update_bout_scatter_selection_ring()
                 self._schedule_scatter_redraw()
             else:
-                if not filter_switched and b_idx not in new_filtered:
-                    self._populate_table_without_working_bout(b_idx)
+                # a bout from another mode, whose edit was undone after switching, isn't eligible
+                if (
+                    not filter_switched
+                    and b_idx not in new_filtered
+                    and b_idx in self._mode_eligible_indices()
+                ):
+                    self._go_to_bout_without_seeking(b_idx)
                 else:
                     self._populate_table(redraw_scatter_on_change=False)
                 self._draw_scatter()

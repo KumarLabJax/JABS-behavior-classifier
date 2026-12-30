@@ -10080,21 +10080,83 @@ def test_undoing_seen_keeps_a_working_bout_that_to_do_does_not_list(
     assert _table_bouts(dlg) == [todo_idx]
 
 
-def test_clearing_a_map_selection_keeps_a_working_bout_that_to_do_does_not_list(
+def test_undo_that_goes_to_an_unlisted_bout_updates_everything_that_follows_it(
     closest_bouts_parity_harness: SimpleNamespace,
 ) -> None:
-    """The working bout was listed only as part of the selection, and JABS still shows it."""
+    """Class picker, scrub line and Bout Visualizer follow, or the next key press is wrong."""
     dlg = closest_bouts_parity_harness.dlg
     todo_idx, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
     dlg.auto_mark_viewed_action.setChecked(False)
-    dlg._apply_custom_selection([todo_idx, clean_idx], "Map Selection")
-    dlg._select_and_scroll_row(dlg.table, dlg._find_table_row_for_bout(clean_idx))
-    title = dlg.card_title_lbl.text()
-    dlg._mark_cohort_examined([todo_idx, clean_idx])
+    clean = dlg._report.feature_matrix.records[clean_idx]
+    dlg._on_scatter_point_clicked(clean_idx)
+    class_name = dlg.target_pos_combo.currentData()
+    dlg._on_toggle_examined_v_clicked()
+    dlg._on_scatter_point_clicked(todo_idx)
+    other = next(
+        i
+        for i in range(dlg.target_pos_combo.count())
+        if dlg.target_pos_combo.itemData(i) != class_name
+    )
+    dlg.target_pos_combo.setCurrentIndex(other)
+    dlg._scrubbed_frame = 9050
+    focused: list[tuple[str, int, int, int]] = []
+    dlg.bout_focus_changed.connect(lambda *bout: focused.append(bout))
+
+    dlg._on_undo_clicked()
+    QtWidgets.QApplication.processEvents()
+
+    assert dlg._selected_bout_idx == clean_idx
+    assert dlg.target_pos_combo.currentData() == class_name == clean.class_name
+    assert dlg._scrubbed_frame is None
+    assert focused[-1] == (clean.video, clean.identity, clean.start_frame, clean.end_frame)
+
+
+def test_undo_after_switching_mode_does_not_select_a_bout_of_the_other_mode(
+    closest_bouts_parity_harness: SimpleNamespace,
+) -> None:
+    """Predictions refuses to select a hand-labeled bout, so undo must not either."""
+    dlg = closest_bouts_parity_harness.dlg
+    _, clean_idx = _show_todo_with_one_bout(closest_bouts_parity_harness)
+    records = dlg._report.feature_matrix.records
+    records[clean_idx] = dc_replace(records[clean_idx], origin_source="labeled", source="labeled")
+    dlg.auto_mark_viewed_action.setChecked(False)
+    dlg._on_scatter_point_clicked(clean_idx)
+    dlg._on_toggle_examined_v_clicked()
+    dlg.mode_predict_btn.setChecked(True)
+    dlg._on_mode_pill_clicked(1)
+    QtWidgets.QApplication.processEvents()
+    assert clean_idx not in dlg._mode_eligible_indices()
+
+    dlg._on_undo_clicked()
+    QtWidgets.QApplication.processEvents()
+
+    assert dlg._selected_bout_idx != clean_idx
+
+
+@pytest.mark.parametrize("opened", [True, False], ids=["opened-a-row", "picked-by-selection"])
+def test_clearing_a_map_selection_returns_to_the_bout_from_before_it(
+    closest_bouts_parity_harness: SimpleNamespace, opened: bool
+) -> None:
+    """To Do lists the working bout only as part of the selection, so BALE and JABS go back."""
+    h = closest_bouts_parity_harness
+    dlg = h.dlg
+    todo_idx, clean_idx = _show_todo_with_one_bout(h)
+    dlg.auto_mark_viewed_action.setChecked(False)
+    dlg._on_scatter_point_clicked(todo_idx)
+    if opened:
+        dlg._apply_custom_selection([todo_idx, clean_idx], "Map Selection")
+        dlg._select_and_scroll_row(dlg.table, dlg._find_table_row_for_bout(clean_idx))
+        dlg._mark_cohort_examined([todo_idx, clean_idx])
+    else:
+        dlg._apply_custom_selection([clean_idx], "Map Selection")
+    assert dlg._selected_bout_idx == clean_idx
+    h.cw.seek_to_bout.reset_mock()
 
     dlg._on_clear_box_filter()
     QtWidgets.QApplication.processEvents()
 
-    assert dlg._selected_bout_idx == clean_idx
-    assert dlg.card_title_lbl.text() == title
+    todo = dlg._report.feature_matrix.records[todo_idx]
+    assert dlg._selected_bout_idx == todo_idx
+    assert {item.row() for item in dlg.table.selectedItems()} == {0}
     assert _table_bouts(dlg) == [todo_idx]
+    assert h.cw.seek_to_bout.call_args.args[:3] == (todo.video, todo.identity, todo.start_frame)
