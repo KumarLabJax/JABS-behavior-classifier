@@ -1208,13 +1208,14 @@ class CentralWidget(QtWidgets.QWidget):
         self._project.save_annotations(self._labels, self._pose_est)
         self._labels_unsaved = False
 
-    def save_unsaved_labels(self) -> bool:
+    def save_unsaved_labels(self) -> None:
         """Save the open video's labels if the last attempt to save them failed.
 
-        Returns:
-            False if they still can't be saved, which the user is told.
+        Raises:
+            OSError: If they still can't be saved.
         """
-        return not self._labels_unsaved or save_or_report(self, self._save_labels)
+        if self._labels_unsaved:
+            self._save_labels()
 
     @property
     def video_with_unsaved_labels(self) -> str | None:

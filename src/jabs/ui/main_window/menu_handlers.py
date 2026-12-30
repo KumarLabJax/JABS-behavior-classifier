@@ -6,6 +6,7 @@ MainWindow to improve code organization and maintainability.
 """
 
 import contextlib
+import logging
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,6 +51,8 @@ from .constants import USE_NATIVE_FILE_DIALOG
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
+
+logger = logging.getLogger(__name__)
 
 # Keep the existing key so users retain the last-used directory across the rename.
 _SETTINGS_EXPORT_FRAME_DIR = "ui/save_frame_last_dir"
@@ -499,7 +502,24 @@ class MenuHandlers:
             self._export_progress_dialog = None
 
     def open_archive_behavior_dialog(self) -> None:
-        """Open dialog to archive a behavior and its labels."""
+        """Open dialog to archive a behavior and its labels.
+
+        The archive is made from the label files, so labels that could not be saved earlier
+        are saved first. The dialog is not opened if they still can't be.
+        """
+        try:
+            self.window._central_widget.save_unsaved_labels()
+        except OSError as e:
+            logger.error("Unable to save labels before archiving a behavior", exc_info=e)
+            MessageDialog.error(
+                self.window,
+                title="Unable to Archive",
+                message="No behavior can be archived yet, because the open video has label "
+                "changes that could not be saved. Check that the project folder is still where "
+                "it was opened, and try again.",
+                details=str(e),
+            )
+            return
         archive_dialog = ArchiveBehaviorDialog(self.window._central_widget.behaviors, self.window)
         archive_dialog.behavior_archived.connect(self.archive_behavior_callback)
         archive_dialog.exec()
@@ -510,9 +530,6 @@ class MenuHandlers:
         Args:
             behavior: Name of the archived behavior
         """
-        if not self.window._central_widget.save_unsaved_labels():
-            # the archive is made from the label files, which don't have them
-            return
         self.window._project.archive_behavior(behavior)
         self.window._central_widget.remove_behavior(behavior)
 

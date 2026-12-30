@@ -35,7 +35,7 @@ try:
     from PySide6 import QtCore
     from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QPushButton
 
-    from jabs.ui.dialogs import MessageDialog
+    from jabs.ui.dialogs import ArchiveBehaviorDialog, MessageDialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
     from jabs.ui.main_window import main_window as main_window_module
     from jabs.ui.main_window.main_window import MainWindow
@@ -984,13 +984,24 @@ def test_labels_that_could_not_be_saved_are_saved_before_archiving(
     central._label_behavior()
     assert MessageDialog.error.call_count == 1
 
-    window.menu_handlers.archive_behavior_callback("Walk")
+    def archive_walk(dialog: ArchiveBehaviorDialog) -> int:
+        dialog._behavior_selection.setCurrentText("Walk")
+        dialog._confirm.setChecked(True)
+        dialog._archive_button.click()
+        return 1
+
+    dialog_exec = MagicMock(side_effect=archive_walk)
+    monkeypatch.setattr(ArchiveBehaviorDialog, "exec", lambda self: dialog_exec(self))
+    window.menu_handlers.open_archive_behavior_dialog()
+    dialog_exec.assert_not_called()
     assert MessageDialog.error.call_count == 2
+    assert MessageDialog.error.call_args.kwargs["title"] == "Unable to Archive"
     assert central.controls.behaviors == ["Rear", "Walk"]
     assert central._labels.get_track_labels("0", "Walk").get_blocks()
 
     monkeypatch.setattr(store, "save_document", save)
-    window.menu_handlers.archive_behavior_callback("Walk")
+    window.menu_handlers.open_archive_behavior_dialog()
+    dialog_exec.assert_called_once()
     assert central.controls.behaviors == ["Rear"]
     [archive] = (project_dir / "jabs/archive").glob("Walk_*.json.gz")
     with gzip.open(archive, "rt") as f:
