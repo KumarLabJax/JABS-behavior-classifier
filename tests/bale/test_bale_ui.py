@@ -6857,6 +6857,13 @@ def test_bale_inspector_panels_and_buttons_no_clipping_on_narrow_window(tmp_path
         )
         vid_rep.records.append(stress_rec)
         dlg.mode_videos_btn.click()
+        # that scans the videos in the background, and the report would replace this one
+        for _ in range(250):
+            QtWidgets.QApplication.processEvents()
+            if dlg._video_worker is None:
+                break
+            time.sleep(0.02)
+        assert dlg._video_worker is None
         dlg._on_video_summary_finished(vid_rep, dlg._active_video_scope_key())
         dlg._selected_video_name = stress_rec.video
         dlg._video_scrubbed_frame = 640

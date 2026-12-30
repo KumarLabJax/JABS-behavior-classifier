@@ -199,6 +199,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # Handle event where user selects a different video in the playlist
         self.video_list.selectionChanged.connect(self._video_list_selection)
 
+        # Only the labels of videos used for training count toward having enough to train
+        self.video_list.exclusion_changed.connect(
+            self._central_widget.set_train_button_enabled_state
+        )
+
         # Classify a single video from the video list context menu, and keep the
         # menu action's availability in sync with the classifier's readiness
         self.video_list.classify_video_requested.connect(

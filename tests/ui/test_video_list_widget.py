@@ -77,11 +77,14 @@ def test_set_video_excluded_persists_and_updates_row():
     widget = VideoListDockWidget()
     widget.set_project(project)
     item = _item_for(widget, "a.avi")
+    changed = MagicMock()
+    widget.exclusion_changed.connect(changed)
 
     widget._set_video_excluded(item, "a.avi", True)
 
     project.settings_manager.set_video_excluded.assert_called_once_with("a.avi", True)
     assert item.data(_EXCLUDED_ROLE) is True
+    changed.assert_called_once_with()
 
 
 def test_text_pen_color_dims_excluded_rows_in_all_states():
