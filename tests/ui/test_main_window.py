@@ -488,3 +488,18 @@ def test_key_press_does_not_forward_modified_digit_keys(monkeypatch, modifier: s
 
     central.keyPressEvent.assert_not_called()
     super_key_press.assert_called_once_with(event)
+
+
+def test_a_failed_search_does_not_stop_a_mode_change() -> None:
+    """The timeline, controls and menus show the new mode even if the search can't run again."""
+    stub = MagicMock()
+    stub._central_widget.refresh_search_after_mode_change.side_effect = OSError("truncated file")
+
+    with pytest.raises(OSError, match="truncated file"):
+        MainWindow.on_project_settings_changed(stub)
+
+    stub._central_widget.update_classifier_mode_display.assert_called_once_with()
+    stub._central_widget.controls.set_classifier_mode.assert_called_once_with(
+        stub._project.settings_manager.classifier_mode
+    )
+    stub.menu_handlers.update_mc_layout_actions_enabled_state.assert_called_once_with()

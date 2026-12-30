@@ -7,10 +7,12 @@ from .behavior_search_util import (
     PredictionBehaviorSearchQuery,
     PredictionSearchKind,
     SearchHit,
+    SearchPage,
     TimelineAnnotationSearchQuery,
     collect_project_timeline_annotation_tags,
     parse_search_tag_input,
     search_behaviors,
+    search_behaviors_page,
 )
 
 __all__ = [
@@ -20,8 +22,10 @@ __all__ = [
     "PredictionBehaviorSearchQuery",
     "PredictionSearchKind",
     "SearchHit",
+    "SearchPage",
     "TimelineAnnotationSearchQuery",
     "collect_project_timeline_annotation_tags",
     "parse_search_tag_input",
     "search_behaviors",
+    "search_behaviors_page",
 ]

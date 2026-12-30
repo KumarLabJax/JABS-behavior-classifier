@@ -16,6 +16,7 @@ from shapely.geometry import Point
 import jabs.feature_extraction
 from jabs.behavior_search import (
     CustomBoutListSearchQuery,
+    LabelBehaviorSearchQuery,
     SearchHit,
     TimelineAnnotationSearchQuery,
 )
@@ -2237,6 +2238,12 @@ class CentralWidget(QtWidgets.QWidget):
         )
         self._set_label_track()
         self._update_label_button_color()
+        # the rebuilt rows start without search highlights
+        self._update_timeline_search_results()
+
+    def refresh_search_after_mode_change(self) -> None:
+        """Run the current search again if the classifier mode changed what it matches."""
+        self._search_bar_widget.refresh_after_mode_change()
 
     def _included_counts(self, counts: dict | None) -> dict:
         """Return a counts dict restricted to the videos training uses.
@@ -2728,8 +2735,15 @@ class CentralWidget(QtWidgets.QWidget):
                 self._controls.set_identity_index(selected_id)
 
             # update the behavior in the controls to match the search hit
-            if search_hit.behavior is not None:
-                self._controls.set_behavior(search_hit.behavior)
+            behavior = search_hit.behavior
+            if behavior == MULTICLASS_NONE_BEHAVIOR:
+                # a negative label in a multi-class project: "None" can't be selected, so
+                # select the behavior that was searched for
+                query = self._search_bar_widget.behavior_search_query
+                if isinstance(query, LabelBehaviorSearchQuery) and query.behavior_label:
+                    behavior = query.behavior_label
+            if behavior is not None:
+                self._controls.set_behavior(behavior)
 
             self.search_hit_loaded.emit(search_hit)
 
