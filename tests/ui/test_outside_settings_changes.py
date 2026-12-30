@@ -889,6 +889,25 @@ def test_labeling_after_archiving_does_not_bring_the_archived_labels_back(
     assert _saved_bouts(project_dir) == {kept: [(10, 20), (40, 50)]}
 
 
+def test_archiving_a_behavior_another_program_renamed_keeps_its_labels(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """They are in the label file under the new name, which the next label saved keeps."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    Project(project_dir, enable_session_tracker=False).rename_behavior("Walk", "Stroll")
+
+    window.menu_handlers.archive_behavior_callback("Walk")
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+
+    assert _saved_bouts(project_dir) == {"Stroll": [(10, 20)], "Rear": [(40, 50)]}
+
+
 def test_a_new_behavior_with_an_archived_name_starts_without_labels(
     project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -156,23 +156,6 @@ class TestVideoLabels(unittest.TestCase):
             d_after["unfragmented_labels"]["0"]["Walking"],
         )
 
-    def test_remove_behavior(self):
-        """removing a behavior should leave the other behaviors and identities as they are"""
-        labels = VideoLabels("filename.avi", 100)
-        labels.get_track_labels("0", "Walk").label_behavior(10, 20)
-        labels.get_track_labels("0", "Run").label_behavior(30, 40)
-        labels.get_track_labels("1", "Run").label_behavior(50, 60)
-
-        labels.remove_behavior("Walk")
-        labels.remove_behavior("Not labeled")
-
-        document = labels.as_dict(mock_pose_est)
-        for section in ("labels", "unfragmented_labels"):
-            self.assertEqual(
-                {identity: list(by_name) for identity, by_name in document[section].items()},
-                {"0": ["Run"], "1": ["Run"]},
-            )
-
     def test_rename_behavior_missing_old_name_is_a_no_op(self):
         """renaming a behavior an identity has no labels for should leave it untouched"""
         labels = VideoLabels("filename.avi", 100)

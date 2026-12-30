@@ -865,9 +865,9 @@ class CentralWidget(QtWidgets.QWidget):
 
     def remove_behavior(self, behavior: str) -> None:
         """remove an archived behavior from the list of behaviors and the open video's labels"""
-        if self._labels is not None:
-            # archiving took them out of the label file, and saving these would put them back
-            self._labels.remove_behavior(behavior)
+        if self._loaded_video is not None:
+            # archiving changed the label file, and saving the labels in memory would undo that
+            self.sync_external_video_labels(self._loaded_video.name)
         self._controls.remove_behavior(behavior)
         if self._timeline_behaviors_changed():
             self.update_classifier_mode_display()
