@@ -2248,13 +2248,18 @@ class CentralWidget(QtWidgets.QWidget):
         self._update_label_button_color()
 
     def _rebuild_timeline(self) -> None:
-        """Lay out the timeline for the current mode and behaviors, keeping the active animal."""
+        """Lay out the timeline for the current mode and behaviors.
+
+        That replaces its tracks, so set again what they show about the open video apart
+        from its labels and predictions, which the caller sets.
+        """
         self._jabs_timeline.set_classifier_mode(
             self._project.settings_manager.classifier_mode,
             self._controls.behaviors,
         )
-        # rebuilding it makes the first animal active
         self._jabs_timeline.active_identity_index = self._controls.current_identity_index
+        self._jabs_timeline.set_current_frame(self._player_widget.current_frame)
+        self._update_timeline_search_results()
 
     def _included_counts(self, counts: dict | None) -> dict:
         """Return a counts dict restricted to the videos training uses.

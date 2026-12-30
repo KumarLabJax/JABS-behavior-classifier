@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from jabs.behavior_search import LabelBehaviorSearchQuery
 from jabs.classifier import Classifier
 from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.project import Project, VideoLabels
@@ -458,3 +459,43 @@ def test_adding_a_window_size_that_cannot_be_saved_changes_nothing(
     assert controls._window_size.currentData() == 10
     assert window._central_widget.window_size == 10
     project_dir.with_name("moved").rename(project_dir)
+
+
+@pytest.mark.parametrize("change", ["behavior-added", "mode-changed-here"])
+def test_the_timeline_keeps_search_hits_and_the_current_frame(
+    project_dir: Path, open_window: Callable[[], MainWindow], change: str
+) -> None:
+    """Laying the timeline out again doesn't clear what it shows about the open video."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    central = window._central_widget
+    central._search_bar_widget.update_search(
+        LabelBehaviorSearchQuery(behavior_label="Walk", positive=True)
+    )
+    central._player_widget.seek_to_frame(57)
+    _wait_for(lambda: central._curr_frame_index == 57)
+    track = central._jabs_timeline._label_overview_widgets[0]
+    assert len(track._timeline_widget._search_results) == 1
+
+    if change == "behavior-added":
+        _other_session(project_dir).save_behavior("Added", {})
+        _save_and_refresh(window)
+    else:
+        settings = window._project.settings_manager
+        settings.save_project_file(
+            {
+                "settings": {
+                    **settings.project_settings["settings"],
+                    "classifier_mode": "multiclass",
+                }
+            }
+        )
+        window.on_project_settings_changed()
+
+    timeline = central._jabs_timeline
+    assert timeline._label_overview_widgets[0] is not track
+    tracks = [*timeline._label_overview_widgets, *timeline._prediction_overview_widgets[0]]
+    assert {track._timeline_widget._current_frame for track in tracks} == {57}
+    assert [
+        len(track._timeline_widget._search_results) for track in timeline._label_overview_widgets
+    ] == [1, *[0] * (central._pose_est.num_identities - 1)]
