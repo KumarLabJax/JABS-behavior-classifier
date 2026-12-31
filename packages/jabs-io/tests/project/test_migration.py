@@ -116,7 +116,9 @@ def _archives(paths: ProjectPaths) -> list[Path]:
     return sorted(p for p in paths.archive_dir.iterdir() if p.name.startswith("annotations-v1-"))
 
 
-def _migrate_until(paths: ProjectPaths, stop: Callable[[], bool]) -> None:
+def _migrate_until(
+    paths: ProjectPaths, stop: Callable[[], bool], assume_editor: Editor | None = None
+) -> None:
     """Run a migration that stops, as if its process died, at the first check where stop() holds."""
     original = migration._MigrationSession.check
 
@@ -128,7 +130,7 @@ def _migrate_until(paths: ProjectPaths, stop: Callable[[], bool]) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(migration._MigrationSession, "check", check)
         with pytest.raises(_Crash):
-            migrate_project(paths)
+            migrate_project(paths, assume_editor=assume_editor)
 
 
 def _stopped_after_staging(paths: ProjectPaths) -> Callable[[], bool]:
@@ -751,6 +753,17 @@ def test_recover_converts_a_file_saved_between_the_stop_and_the_recovery(
     assert _runs(paths.labels_dir / "a.jsonl") == [
         ("grooming", 0, 50, 60, LabelValue.BEHAVIOR, Editor("dave", legacy=True))
     ]
+
+
+def test_recover_attributes_labels_as_the_migration_was_told_to(paths: ProjectPaths) -> None:
+    """The next session to open the project does not know who was named on the command line."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths), assume_editor=Editor("carol"))
+    _write_v1(paths, _v1("a.avi", None, [(50, 60, True)]))
+
+    recover_migration(paths)
+
+    [run] = _runs(paths.labels_dir / "a.jsonl")
+    assert run[-1] == Editor("carol", legacy=True)
 
 
 def test_recover_breaks_the_lock_of_a_session_that_died(paths: ProjectPaths) -> None:

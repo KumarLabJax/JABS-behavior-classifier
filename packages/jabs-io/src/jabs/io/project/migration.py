@@ -205,8 +205,8 @@ class _MigrationSession:
 def migration_in_progress(paths: ProjectPaths) -> bool:
     """Return whether another session seems to hold the project's migration lock.
 
-    A lock whose process is gone or that nobody renewed for :data:`STALE_AFTER` seconds
-    does not count; the next migration or recovery takes it over.
+    A lock that nobody renewed for :data:`STALE_AFTER` seconds does not count; the next
+    migration or recovery takes it over, and does so at once if its process is gone.
     """
     lock = paths.jabs_dir / MIGRATION_LOCK
     try:
@@ -405,7 +405,9 @@ def _stage(
     sources = (
         visible_files(paths.annotations_dir, ".json") if paths.annotations_dir.is_dir() else []
     )
-    record: dict[str, Any] = {"files": {}, "archives": []}
+    # a recovery converts files saved since, and must attribute them the same way
+    editor = None if assume_editor is None else assume_editor.user
+    record: dict[str, Any] = {"files": {}, "archives": [], "assume_editor": editor}
     staging.mkdir(parents=True)
     try:
         for done, source in enumerate(sources):
@@ -437,6 +439,8 @@ def _finish(
 ) -> MigrationResult:
     """Steps 3 to 5: archive the format 1 labels, convert again what changed, record format 2."""
     record = _read_record(paths)
+    if assume_editor is None and record.get("assume_editor") is not None:
+        assume_editor = Editor(record["assume_editor"])
     session.check()
     # step 3: archive jabs/annotations, as often as an older version creates it again
     while True:
