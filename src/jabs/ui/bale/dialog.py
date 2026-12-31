@@ -1838,6 +1838,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._reselect_bout_key_on_finish: tuple[str, int, int, int] | None = None
         self._pending_recalc_count: int = 0
         self._external_labels_dirty: bool = False
+        self._labels_changed_while_analyzing = False
         self._video_labels_dirty: bool = False
         self._ignoring_self_label_signal: bool = False
         self._ignoring_self_seek_signal: bool = False
@@ -3173,6 +3174,10 @@ class BaleDialog(QtWidgets.QDialog):
             sig = self._central_widget.labels_modified
             sig.connect(self._on_external_jabs_labels_modified)
             self._central_widget_connections.append((sig, self._on_external_jabs_labels_modified))
+        if hasattr(self._central_widget, "outside_labels_loaded"):
+            sig = self._central_widget.outside_labels_loaded
+            sig.connect(self._on_outside_labels_loaded)
+            self._central_widget_connections.append((sig, self._on_outside_labels_loaded))
         if hasattr(self._central_widget, "search_hit_loaded"):
             sig = self._central_widget.search_hit_loaded
             sig.connect(self._on_external_search_hit_loaded)
@@ -3556,6 +3561,27 @@ class BaleDialog(QtWidgets.QDialog):
             )
         if source_tag == "external":
             self.status_summary_label.setText("Synced label from JABS and advanced to next bout.")
+
+    def _on_outside_labels_loaded(self, video_name: str) -> None:
+        """Offer to rescore after another program changed the main window's video.
+
+        The bouts stay as they are until then. Unlike the user's own edits, these labels
+        review no bout and mark no video as Seen.
+        """
+        if self._is_closing:
+            return
+        self._external_labels_dirty = True
+        self._labels_changed_while_analyzing = self._active_worker is not None
+        self._video_labels_dirty = True
+        self._video_report_key = None
+        self._update_recalc_button_badge()
+        self._refresh_cv_badge_from_project({video_name})
+        if self._mode == "videos":
+            self.refresh_video_summary(force=True)
+            return
+        self.status_summary_label.setText(
+            f"Another program changed the labels of {video_name} — click ↻ (R) to rescore."
+        )
 
     def _on_external_jabs_labels_modified(self) -> None:
         if self._ignoring_self_label_signal or self._is_closing:
@@ -4864,7 +4890,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True)
         self._update_undo_button()
         self._pending_recalc_count = 0
-        self._external_labels_dirty = False
+        # the analysis can have read the labels before another program saved them
+        self._external_labels_dirty = self._labels_changed_while_analyzing
+        self._labels_changed_while_analyzing = False
         self._repr_matrix_cache = None
         self._last_card_bout_idx = None
 

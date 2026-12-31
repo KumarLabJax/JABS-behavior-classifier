@@ -1845,3 +1845,23 @@ def test_saving_leaves_annotations_of_other_tools_alone(
 
     [stored] = read_labels(_label_file(project_dir)).annotations()
     assert (stored.id, stored.editor, stored.extras) == (annotation_id, ALICE, extras)
+
+
+@pytest.mark.parametrize(
+    ("annotation_id", "tag"), [("  ", "note"), ("a", "two words")], ids=["blank-id", "other-tag"]
+)
+def test_merge_keeps_annotations_the_window_cannot_show(
+    project: Project, project_dir: Path, tmp_path: Path, annotation_id: str, tag: str
+) -> None:
+    """A source video can have only annotations, with ids or tags of another tool."""
+    source_dir = tmp_path / "source"
+    shutil.copytree(project_dir, source_dir)
+    _save_baseline(project)
+    document = LabelDocument("a.avi", FRAMES)
+    document.upsert_annotation(TimelineAnnotation(annotation_id, 5, 8, tag, "#FF0000"), BOB)
+    _store(source_dir).save_labels(document)
+
+    merge_projects(project, _open(source_dir), MergeStrategy.DESTINATION_WINS)
+
+    [merged] = read_labels(_label_file(project_dir)).annotations()
+    assert (merged.id, merged.tag, merged.editor) == (annotation_id, tag, BOB)

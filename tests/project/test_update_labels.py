@@ -753,6 +753,13 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         update_labels,
+        "_require_staged_poses_open",
+        lambda _project, videos, _role, processes: sequence.append(
+            f"open {', '.join(videos)} with {processes}"
+        ),
+    )
+    monkeypatch.setattr(
+        update_labels,
         "Project",
         lambda *args, **kwargs: SimpleNamespace(
             project_paths=SimpleNamespace(), label_mismatch=lambda _video: None
@@ -777,6 +784,7 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
             target_dir,
             source_dir,
             min_iou=0.5,
+            processes=7,
         )
     )
 
@@ -788,6 +796,8 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
     assert sequence.index("preflight") < sequence.index("backup")
     assert sequence.index("backup") < sequence.index("apply")
     assert sequence.index("seed") < sequence.index("remap")
+    # in parallel, before anything opens the poses one at a time
+    assert sequence.index("open video1.avi with 7") < sequence.index("remap")
     assert sequence.index("remap") < sequence.index("apply")
     # The preflighted videos and the update-labels description phrase reach the remap.
     assert captured_remap["videos"] == ["video1.avi"]

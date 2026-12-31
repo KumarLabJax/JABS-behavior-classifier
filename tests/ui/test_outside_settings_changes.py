@@ -45,6 +45,7 @@ try:
     from PySide6.QtWidgets import QApplication, QDialog, QInputDialog, QPushButton
 
     from jabs.ui.dialogs import ArchiveBehaviorDialog, MessageDialog
+    from jabs.ui.dialogs.progress_dialog import create_progress_dialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
     from jabs.ui.main_window import central_widget as central_widget_module
     from jabs.ui.main_window import labels_menu as labels_menu_module
@@ -1810,12 +1811,41 @@ def test_other_windows_are_told_about_labels_another_program_saved(
 ) -> None:
     """BALE and the Bout Visualizer show the open video's labels too."""
     central = open_window()._central_widget
-    modified = MagicMock()
+    modified, loaded, synced = MagicMock(), MagicMock(), MagicMock()
     central.labels_modified.connect(modified)
+    central.outside_labels_loaded.connect(loaded)
+    central.external_labels_synced.connect(synced)
 
     _write_labels(project_dir, "Walk", 40, 50)
     central._poll_label_file()
     central._poll_label_file()
 
     assert central._labels.document.behaviors() == ["Walk"]
-    modified.assert_called_once()
+    loaded.assert_called_once_with("a.avi")
+    synced.assert_called_once_with("a.avi")
+    # which BALE takes for the user's own edits
+    modified.assert_not_called()
+
+
+@pytest.mark.parametrize("loads", [True, False])
+def test_the_loading_dialog_is_gone_before_messages_are_shown(
+    project_dir: Path, open_window: Callable[[], MainWindow], loads: bool
+) -> None:
+    """It is always on top, ignores being closed, and is only deleted later."""
+    _save_for_another_pose(project_dir, "b.avi")
+    window = open_window()
+    loading = create_progress_dialog(window, "Loading Project...", 0)
+    loading.show()
+    window._progress_dialog = loading
+    visible: list[bool] = []
+    message = MessageDialog.warning if loads else MessageDialog.error
+    message.side_effect = lambda *_args, **_kwargs: visible.append(loading.isVisible())
+
+    if loads:
+        window._project_loader_thread = SimpleNamespace(project=window._project)
+        window._project_loaded_callback()
+    else:
+        window._project_loader_thread = MagicMock()
+        window._project_load_error_callback(OSError("drive gone"))
+
+    assert visible and not any(visible)

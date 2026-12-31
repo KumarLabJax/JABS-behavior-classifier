@@ -10220,3 +10220,48 @@ def test_readiness_badge_leaves_out_unconfirmed_ai_labels_after_an_edit() -> Non
 
     project.load_counts.assert_called_once_with("a.avi", "groom", project.training_label_filter)
     assert report.cv_track_counts == {("a.avi", 0): (10, 0)}
+
+
+@pytest.mark.parametrize("while_analyzing", [False, True])
+def test_bale_offers_to_rescore_when_another_program_changes_labels(
+    tmp_path: Path, while_analyzing: bool
+) -> None:
+    """Nobody has looked at those labels, so they review no bout and mark no video as Seen."""
+    _ensure_qapp()
+    proj, report, cw = _build_mc_ui_test_harness(tmp_path, all_multiclass=False)
+    prediction = report.feature_matrix.records[3]
+    cw.loaded_video = proj.dir / "cage1.top.mp4"
+    cw.labels = VideoLabels("cage1.top.mp4", 220)
+    dlg = BaleDialog(proj, central_widget=cw)
+    dlg._init_refresh_timer.stop()
+    try:
+        dlg._on_analysis_finished(report, included_preds=True)
+        assert "•" not in dlg.recalc_btn.text()
+        dlg.auto_advance_action.setChecked(True)
+        dlg.table.selectRow(dlg._find_table_row_for_bout(3) or 0)
+        cw.labels.get_track_labels("0", "Turn_Left").label_behavior(
+            prediction.start_frame, prediction.end_frame
+        )
+        dlg._active_worker = MagicMock() if while_analyzing else None
+        before, reviewed = dc_replace(prediction), set(dlg._reviewed_bout_ids)
+
+        with patch.object(dlg, "_refresh_cv_badge_from_project") as counts:
+            dlg._on_outside_labels_loaded("cage1.top.mp4")
+
+        counts.assert_called_once_with({"cage1.top.mp4"})
+        assert "Another program changed" in dlg.status_summary_label.text()
+        assert while_analyzing or "•" in dlg.recalc_btn.text()
+        assert prediction == before
+        assert dlg._reviewed_bout_ids == reviewed
+        assert not dlg._auto_advance_timer.isActive()
+        with patch.object(dlg, "_mark_loaded_jabs_video_seen") as seen:
+            mode, dlg._mode = dlg._mode, "videos"
+            dlg._on_outside_labels_loaded("cage1.top.mp4")
+            dlg._mode = mode
+        seen.assert_not_called()
+
+        # an analysis that was running can have read the labels before they changed
+        dlg._on_analysis_finished(report, included_preds=True)
+        assert ("•" in dlg.recalc_btn.text()) is while_analyzing
+    finally:
+        dlg.close()

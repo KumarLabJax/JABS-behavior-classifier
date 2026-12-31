@@ -187,6 +187,10 @@ class CentralWidget(QtWidgets.QWidget):
     # sync_external_video_labels without triggering labels_modified.
     external_labels_synced = QtCore.Signal(str)
 
+    # Emitted when the open video's labels are loaded again, because another program saved
+    # them. BALE takes labels_modified for the user's own edits, which review its bouts.
+    outside_labels_loaded = QtCore.Signal(str)
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
@@ -3299,9 +3303,7 @@ class CentralWidget(QtWidgets.QWidget):
         tag = key["tag"]
         old_identity = key["identity"]
         raw_key_id = key.get("id")
-        annotation_id = (
-            raw_key_id.strip() if isinstance(raw_key_id, str) and raw_key_id.strip() else None
-        )
+        annotation_id = raw_key_id if isinstance(raw_key_id, str) and raw_key_id.strip() else None
 
         if annotation_id is not None:
             existing = self._labels.timeline_annotations.find_by_id(annotation_id)
@@ -3397,7 +3399,7 @@ class CentralWidget(QtWidgets.QWidget):
         handler only used internally in CentralWidget.
         """
         raw_id = payload.get("id")
-        annotation_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+        annotation_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else None
         if annotation_id is not None:
             self._labels.timeline_annotations.remove_annotation_by_id(annotation_id)
         else:
@@ -3802,8 +3804,9 @@ class CentralWidget(QtWidgets.QWidget):
             return
         labels.replace_document(document, self._pose_est.identity_index_to_display)
         self._show_changed_labels()
-        # BALE and the Bout Visualizer show these labels too
-        self.labels_modified.emit()
+        # the Bout Visualizer and BALE show these labels too
+        self.external_labels_synced.emit(video.name)
+        self.outside_labels_loaded.emit(video.name)
         self.status_message.emit(f"Loaded labels another program saved for {video.name}", 5000)
 
     def _refuse_labels_of_another_pose(self, video: str) -> None:

@@ -479,3 +479,22 @@ def test_legacy_edit_delete_and_id_to_legacy_collision_with_mixed_siblings(
     assert set(by_id) == {"uuid-1", "uuid-2"}
     assert by_id["uuid-2"]["tag"] == "shake"
     assert by_id["uuid-2"]["description"] == "coexist-ok"
+
+
+def test_an_annotation_with_spaces_around_its_id_can_be_edited_and_deleted() -> None:
+    """Another tool can write such an id, and it is kept as it is."""
+    annotations = TimelineAnnotations.load(
+        [{"id": " a ", "start": 10, "end": 12, "tag": "shake", "color": "#111111", "by": "x"}]
+    )
+    stub = _make_central_widget_stub(annotations)
+    key = {"id": " a ", "start": 10, "end": 12, "tag": "shake", "identity": None}
+    updated = {"tag": "shake", "color": "#FF0000", "description": "", "identity_scoped": False}
+
+    CentralWidget.on_annotation_edited(stub, key, updated)
+
+    [entry] = annotations.serialize()
+    assert (entry["id"], entry["color"], entry["by"]) == (" a ", "#FF0000", "x")
+
+    CentralWidget.on_annotation_deleted(stub, key)
+
+    assert len(annotations) == 0

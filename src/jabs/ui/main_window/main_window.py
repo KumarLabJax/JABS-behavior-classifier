@@ -532,7 +532,8 @@ class MainWindow(QtWidgets.QMainWindow):
         # find out which videos already have cached features, without blocking
         self.refresh_feature_cache_status()
 
-        self._progress_dialog.close()
+        # it ignores being closed, and would stay on top of the messages shown next
+        self._progress_dialog.hide()
         self._progress_dialog.deleteLater()
         self._progress_dialog = None
 
@@ -739,7 +740,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self._ask_about_outside_changes()
         self._project_loader_thread.deleteLater()
         self._project_loader_thread = None
-        self._progress_dialog.close()
+        # it ignores being closed, and would stay on top of the messages shown next
+        self._progress_dialog.hide()
         self._progress_dialog.deleteLater()
         self._progress_dialog = None
         MessageDialog.error(

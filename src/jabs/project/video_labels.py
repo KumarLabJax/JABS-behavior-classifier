@@ -428,10 +428,11 @@ class VideoLabels:
             ValueError: If ``other`` has labels and covers a different number of frames.
         """
         other_document = other.document
-        if other_document.tracks() or other._tracks:
-            if self.num_frames != other.num_frames:
-                raise ValueError("Cannot merge VideoLabels with different sizes")
+        if self.num_frames == other.num_frames:
+            # also without labels, for annotations the interval tree can't hold
             self._document.merge_from(other_document, strategy)
+        elif other_document.tracks() or other._tracks:
+            raise ValueError("Cannot merge VideoLabels with different sizes")
         self._annotations.merge(other._annotations)
         # copied with who made them: one only in the tree is credited to this editor
         for annotation in self._annotations.iter_annotations():
