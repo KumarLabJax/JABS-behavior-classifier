@@ -531,6 +531,12 @@ class MainWindow(QtWidgets.QMainWindow):
             MessageDialog.warning(
                 self, "Unusable Videos", message=notice.message, details=notice.details
             )
+        # known by now: showing the first behavior counted every video's labels
+        notice = self._project.mismatched_labels_notice()
+        if notice is not None:
+            MessageDialog.warning(
+                self, "Labels Not Used", message=notice.message, details=notice.details
+            )
         self._show_labeler()
         self._offer_label_migration()
 

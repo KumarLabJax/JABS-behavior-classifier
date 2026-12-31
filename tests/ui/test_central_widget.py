@@ -70,17 +70,6 @@ def test_included_counts_drops_unusable_videos():
     assert set(result.keys()) == {"a.avi"}
 
 
-def test_included_project_bout_totals_excludes_unusable_videos():
-    """Bout totals for the training report leave out unusable videos."""
-    counts = {
-        "a.avi": {0: {"unfragmented_bout_counts": (3, 2)}},
-        "b.avi": {0: {"unfragmented_bout_counts": (10, 10)}},  # unusable
-    }
-    stub = _stub_widget(set(), frozenset({"b.avi"}))
-    stub._counts = counts
-    assert CentralWidget._included_project_bout_totals(stub) == (3, 2)
-
-
 def test_included_counts_no_exclusions_returns_all():
     """With nothing excluded, all videos are retained."""
     counts = {"a.avi": {0: {}}, "b.avi": {0: {}}}
@@ -149,29 +138,6 @@ def test_train_disabled_for_one_group_when_all_kfold_is_checked():
     CentralWidget.set_train_button_enabled_state(stub)
 
     assert stub._controls.train_button_enabled is False
-
-
-def _bout_stub_widget(counts: dict, excluded: set[str]) -> SimpleNamespace:
-    """Stand-in exposing what _included_project_bout_totals reads from self."""
-    stub = _stub_widget(excluded)
-    stub._counts = counts
-    return stub
-
-
-def test_included_project_bout_totals_excludes_excluded_videos():
-    """Bout totals for the report sum only non-excluded videos."""
-    counts = {
-        "a.avi": {0: {"unfragmented_bout_counts": (3, 2)}},
-        "b.avi": {0: {"unfragmented_bout_counts": (10, 10)}},  # excluded
-    }
-    stub = _bout_stub_widget(counts, {"b.avi"})
-    assert CentralWidget._included_project_bout_totals(stub) == (3, 2)
-
-
-def test_included_project_bout_totals_handles_none_counts():
-    """No counts yet -> zero totals (no crash)."""
-    stub = _bout_stub_widget(None, set())
-    assert CentralWidget._included_project_bout_totals(stub) == (0, 0)
 
 
 def test_frame_count_mismatch_message_none_when_equal():
@@ -615,7 +581,6 @@ def _train_stub() -> SimpleNamespace:
     stub._controls = SimpleNamespace(
         current_behavior="Walking", behaviors=["Walking"], all_kfold=False, kfold_value=1
     )
-    stub._included_project_bout_totals = MagicMock(return_value=(5, 5))
     return stub
 
 

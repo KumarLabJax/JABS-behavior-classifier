@@ -105,14 +105,12 @@ def _train_final_multiclass(
 
 
 def _multiclass_class_counts(
-    project: Project,
     classifier: MultiClassClassifier,
     features: CVFeatures,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Count labeled frames and bouts per class over the videos trained on.
 
     Args:
-        project: Project the labels come from.
         classifier: Multi-class classifier supplying the ordered class names.
         features: Feature payload from ``Project.get_multiclass_labeled_features``.
 
@@ -130,16 +128,7 @@ def _multiclass_class_counts(
         name: int(np.sum(merged_labels == class_idx)) for class_idx, name in enumerate(class_names)
     }
 
-    settings_manager = project.settings_manager
-    bout_counts: dict[str, int] = {}
-    for class_name in class_names:
-        bouts = 0
-        for video, video_counts in project.counts(class_name).items():
-            if settings_manager.is_video_excluded(video):
-                continue
-            for identity_counts in video_counts.values():
-                bouts += identity_counts["unfragmented_bout_counts"][0]
-        bout_counts[class_name] = bouts
+    bout_counts = {name: features["bout_counts"][name][0] for name in class_names}
     return frame_counts, bout_counts
 
 
@@ -558,17 +547,9 @@ def run_cross_validation(
     class_frame_counts: dict[str, int] | None = None
     class_bout_counts: dict[str, int] | None = None
     if is_multiclass:
-        class_frame_counts, class_bout_counts = _multiclass_class_counts(
-            project, classifier, features
-        )
+        class_frame_counts, class_bout_counts = _multiclass_class_counts(classifier, features)
     else:
-        # get bout counts for the videos trained on
-        for video, video_counts in project.counts(behavior).items():
-            if project.settings_manager.is_video_excluded(video):
-                continue
-            for _identity, counts in video_counts.items():
-                behavior_bouts += counts["unfragmented_bout_counts"][0]
-                not_behavior_bouts += counts["unfragmented_bout_counts"][1]
+        behavior_bouts, not_behavior_bouts = features["bout_counts"][behavior]
 
         # get labeled frame counts for the videos trained on
         mask = included_row_mask(features)

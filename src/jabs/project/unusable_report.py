@@ -10,7 +10,12 @@ so they can be tested without Qt.
 from collections.abc import Collection, Mapping, Sequence
 from typing import NamedTuple
 
-__all__ = ["UnusableNotice", "skipped_training_notice", "unusable_videos_notice"]
+__all__ = [
+    "UnusableNotice",
+    "mismatched_labels_notice",
+    "skipped_training_notice",
+    "unusable_videos_notice",
+]
 
 
 class UnusableNotice(NamedTuple):
@@ -62,14 +67,33 @@ def unusable_videos_notice(
     return UnusableNotice(message, "\n".join(lines))
 
 
+def mismatched_labels_notice(mismatched: Mapping[str, str]) -> UnusableNotice | None:
+    """Summarize the videos whose labels were not made against their pose file.
+
+    Args:
+        mismatched: The videos, mapped to why their labels can't be used.
+
+    Returns:
+        The notice, or None when there is no such video.
+    """
+    if not mismatched:
+        return None
+    message = (
+        f"The labels of {_videos(len(mismatched))} were not made against the pose file in the "
+        "project. They are left out of training, and don't count toward enabling it."
+    )
+    lines = [f"{video}: {reason}" for video, reason in sorted(mismatched.items())]
+    return UnusableNotice(message, "\n".join(lines))
+
+
 def skipped_training_notice(
-    skipped: Sequence[str], unusable: Mapping[str, str]
+    skipped: Sequence[str], reasons: Mapping[str, str]
 ) -> UnusableNotice | None:
-    """Summarize labeled videos left out of a training run because their pose is unusable.
+    """Summarize the labeled videos left out of a training run.
 
     Args:
         skipped: Labeled videos that were not trained on.
-        unusable: Unusable videos mapped to the reason.
+        reasons: Videos that can't be trained on, mapped to the reason.
 
     Returns:
         The notice, or None when no labeled video was skipped.
@@ -79,7 +103,7 @@ def skipped_training_notice(
     message = (
         f"{_videos(len(skipped))} with labels for this training run "
         f"{'was' if len(skipped) == 1 else 'were'} left out because the pose file "
-        "cannot be opened. The classifier was trained without their labels."
+        "cannot be opened or does not fit the labels. The classifier was trained without their labels."
     )
-    lines = [f"{video}: {unusable.get(video, 'unusable')}" for video in sorted(skipped)]
+    lines = [f"{video}: {reasons.get(video, 'unusable')}" for video in sorted(skipped)]
     return UnusableNotice(message, "\n".join(lines))

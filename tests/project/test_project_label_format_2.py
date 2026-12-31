@@ -16,6 +16,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import cv2
 import numpy as np
@@ -39,6 +40,8 @@ from jabs.io.labels import (
     EditorMergeConflict,
     LabelDocument,
     LabelFilter,
+    LabelFormatError,
+    LabelProvenance,
     LabelSource,
     LabelValue,
     MergeConflict,
@@ -637,6 +640,96 @@ def test_counts_when_the_labels_and_pose_differ_in_length(
     assert counts["a.avi"][0]["fragmented_frame_counts"] == (0, 0)
     assert counts["b.avi"][2]["fragmented_frame_counts"][0] > 0
     assert any("a.avi" in record.getMessage() for record in caplog.records)
+
+
+def test_labels_of_another_pose_do_not_enable_training(
+    project: Project, project_dir: Path
+) -> None:
+    """Training leaves such a video out, so only the counts of its labels as made show them."""
+    document = LabelDocument("a.avi", FRAMES, pose=OTHER_POSE)
+    document.set_label(BEHAVIOR, 0, 10, 19, LabelValue.BEHAVIOR, ALICE)
+    _store(project_dir).save_labels(document)
+
+    # counted once, and then read from the cache
+    for session in (project, _open(project_dir)):
+        [counts] = session.load_counts("a.avi", BEHAVIOR).values()
+        assert counts["fragmented_frame_counts"] == (0, 0)
+        assert counts["unfragmented_frame_counts"] == (10, 0)
+
+
+@pytest.mark.parametrize("left_out", ["excluded", "unusable", "another pose"])
+def test_reported_labels_are_the_ones_trained_on(
+    project: Project, project_dir: Path, left_out: str
+) -> None:
+    """Bouts and provenance leave out what training did: b.avi, and AI labels in a.avi."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 19)
+    labels.get_track_labels("0", BEHAVIOR).label_not_behavior(30, 39)
+    labels.editor = ALICE_VIA_AGENT
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(50, 59)
+    project.save_annotations(labels, pose)
+    other = LabelDocument("b.avi", FRAMES, pose=OTHER_POSE if left_out == "another pose" else None)
+    other.set_label(BEHAVIOR, 0, 10, 19, LabelValue.BEHAVIOR, ALICE)
+    _store(project_dir).save_labels(other)
+    if left_out == "excluded":
+        project.settings_manager.set_video_excluded("b.avi", True)
+    elif left_out == "unusable":
+        project._mark_unusable("b.avi", "damaged")
+
+    features, _ = project.get_labeled_features(BEHAVIOR)
+
+    assert features["bout_counts"] == {BEHAVIOR: (1, 1)}
+    record = LabelProvenance.from_dict(json.loads(features["label_provenance"]))
+    assert sum(record.used_frames.values()) == 20
+    assert np.count_nonzero(~features["excluded_rows"]) == 20
+    assert sum(record.used_bouts.values()) == 2
+
+
+def test_a_damaged_label_file_is_reported_before_features_are_computed(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The error names the file, instead of a worker failing after a long extraction."""
+    _save_baseline(project)
+    _save_baseline(project, "b.avi")
+    path = _label_file(project_dir, "b.avi")
+    path.write_text(path.read_text(encoding="utf-8") + "not JSON\n", encoding="utf-8")
+    collect = MagicMock()
+    monkeypatch.setattr(project, "_collect_features_parallel", collect)
+
+    for get_features in (
+        lambda: project.get_labeled_features(BEHAVIOR),
+        project.get_multiclass_labeled_features,
+    ):
+        with pytest.raises(LabelFormatError, match=r"b\.jsonl"):
+            get_features()
+
+    collect.assert_not_called()
+
+
+def test_the_user_is_told_which_labels_do_not_fit_their_pose(
+    project: Project, project_dir: Path
+) -> None:
+    """Before training, also when the counts come from the cache, and after it."""
+    _save_baseline(project, "b.avi")
+    document = LabelDocument("a.avi", FRAMES, pose=OTHER_POSE)
+    document.set_label(BEHAVIOR, 0, 10, 19, LabelValue.BEHAVIOR, ALICE)
+    _store(project_dir).save_labels(document)
+
+    for session in (project, _open(project_dir)):
+        session.counts(BEHAVIOR)
+        notice = session.mismatched_labels_notice()
+        assert notice is not None
+        assert notice.details.startswith("a.avi: its labels were made against a different pose")
+
+    project.get_labeled_features(BEHAVIOR)
+    skipped = project.skipped_training_notice([BEHAVIOR])
+    assert skipped is not None
+    assert skipped.details == notice.details
+    assert project.skipped_training_notice(["rear"]) is None
+
+    project.settings_manager.set_video_excluded("a.avi", True)
+    assert project.mismatched_labels_notice() is None
+    assert project.skipped_training_notice([BEHAVIOR]) is None
 
 
 def test_agent_only_identity_is_not_a_training_identity(project: Project) -> None:

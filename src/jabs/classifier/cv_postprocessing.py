@@ -35,6 +35,7 @@ from .inference import predict_identity
 if TYPE_CHECKING:
     from jabs.behavior.postprocessing import PostprocessingPipeline
     from jabs.core.pose_protocol import PoseLike
+    from jabs.io.labels import LabelFilter
     from jabs.project import Project
     from jabs.project.video_labels import VideoLabels
 
@@ -67,22 +68,22 @@ def _identity_labels(
     identity: int,
     behavior: str,
     pose_est: PoseLike,
+    label_filter: LabelFilter,
 ) -> npt.NDArray[np.int8]:
     """Extract one identity's ground-truth label vector for a behavior.
 
-    Frames where the identity does not exist are forced to
-    ``TrackLabels.Label.NONE`` by
-    :meth:`~jabs.project.track_labels.TrackLabels.labels_masked_to_identity`,
-    the same call
-    :func:`~jabs.project.parallel_workers.collect_binary_labeled_features`
-    makes, so the frames scored here are exactly the fold's test rows and the
-    two cannot drift apart.
+    Frames where the identity does not exist, and labels the training filter leaves
+    out, such as AI labels no person has confirmed, are ``TrackLabels.Label.NONE``.
+    :func:`~jabs.project.parallel_workers.collect_binary_labeled_features` selects
+    frames by the same rules, so the frames scored here are exactly the fold's test
+    rows.
 
     Args:
         labels_obj: The video's already-loaded annotations.
         identity: Identity to extract labels for.
         behavior: Behavior being evaluated.
         pose_est: Pose estimation for the video, used for the identity mask.
+        label_filter: Which labels training uses.
 
     Returns:
         A new per-frame label vector. ``labels_obj`` is left untouched - masking
@@ -91,7 +92,7 @@ def _identity_labels(
         underlying array by reference.
     """
     return labels_obj.get_track_labels(str(identity), behavior).labels_masked_to_identity(
-        pose_est.identity_mask(identity)
+        pose_est.identity_mask(identity), label_filter
     )
 
 
@@ -153,7 +154,9 @@ def evaluate_group_with_postprocessing(
             if status_callback:
                 status_callback(f"Postprocessing evaluation: {video} [{identity}]")
 
-            labels = _identity_labels(labels_obj, identity, behavior, pose_est)
+            labels = _identity_labels(
+                labels_obj, identity, behavior, pose_est, project.training_label_filter
+            )
             labeled = labels != TrackLabels.Label.NONE
             if not labeled.any():
                 continue

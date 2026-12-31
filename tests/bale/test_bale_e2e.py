@@ -364,9 +364,7 @@ def _train_and_predict_project(
     else:
         assert behavior is not None
         clf = Classifier(ClassifierType.RANDOM_FOREST)
-        train_strategy = BinaryTrainingStrategy(
-            classifier=clf, project=project, behavior=behavior, bout_counts=(0, 0)
-        )
+        train_strategy = BinaryTrainingStrategy(classifier=clf, project=project, behavior=behavior)
         target_behavior = behavior
 
     features, _ = train_strategy.collect_features(

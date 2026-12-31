@@ -1468,8 +1468,6 @@ class CentralWidget(QtWidgets.QWidget):
             self._classifier,
             self._project,
             self._controls.current_behavior,
-            # report bout counts reflect only the videos trained on
-            self._included_project_bout_totals(),
             np.inf if self._controls.all_kfold else self._controls.kfold_value,
             parent=self,
         )
@@ -1710,8 +1708,8 @@ class CentralWidget(QtWidgets.QWidget):
             )
             self._training_cv_warning = None
 
-        # Labeled videos left out because their pose is unusable; computed now,
-        # since a video can become unusable while the run collects features.
+        # Labeled videos left out because their pose is unusable or doesn't fit the
+        # labels; computed now, since collecting features is what finds them.
         skipped = self._project.skipped_training_notice(self._training_behaviors())
         if skipped is not None:
             MessageDialog.warning(
@@ -2452,26 +2450,6 @@ class CentralWidget(QtWidgets.QWidget):
             for video, identities in counts.items()
             if self._project.is_trainable(video)
         }
-
-    def _included_project_bout_totals(self) -> tuple[int, int]:
-        """Project bout totals (behavior, not-behavior) over non-excluded videos.
-
-        Used for the training report so its bout counts reflect only the data the
-        classifier was trained on. The Label Summary still shows all videos.
-
-        Returns:
-            Tuple of (behavior bouts, not-behavior bouts) summed over the current
-            behavior's counts for videos not excluded from training.
-        """
-        behavior_bouts = 0
-        not_behavior_bouts = 0
-        for video, video_counts in (self._counts or {}).items():
-            if not self._project.is_trainable(video):
-                continue
-            for identity_counts in video_counts.values():
-                behavior_bouts += identity_counts["unfragmented_bout_counts"][0]
-                not_behavior_bouts += identity_counts["unfragmented_bout_counts"][1]
-        return behavior_bouts, not_behavior_bouts
 
     def set_train_button_enabled_state(self) -> None:
         """set the enabled property of the train button

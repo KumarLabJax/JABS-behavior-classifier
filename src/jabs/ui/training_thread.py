@@ -47,7 +47,6 @@ class TrainingThread(QThread):
         classifier (Classifier): The classifier instance to train.
         project (Project): The project containing data and settings.
         behavior (str): The behavior label to train on.
-        bout_counts (tuple[int, int]): Tuple containing counts of behavior and not-behavior bouts.
         k (int, optional): Number of cross-validation splits. Defaults to 1.
         parent (QWidget or None, optional): Optional parent widget.
     """
@@ -64,7 +63,6 @@ class TrainingThread(QThread):
         classifier: Classifier | MultiClassClassifier,
         project: Project,
         behavior: str,
-        bout_counts: tuple[int, int],
         k: int = 1,
         parent: QWidget | None = None,
     ):
@@ -75,7 +73,6 @@ class TrainingThread(QThread):
         self._k = k
         self._should_terminate = False
         self._training_log_dir = project.project_paths.training_log_dir
-        self._bout_counts = bout_counts
         self._cv_warning: str | None = None
 
     def request_termination(self) -> None:
@@ -103,7 +100,6 @@ class TrainingThread(QThread):
             classifier=self._classifier,
             project=self._project,
             behavior=self._behavior,
-            bout_counts=self._bout_counts,
         )
 
     def run(self) -> None:

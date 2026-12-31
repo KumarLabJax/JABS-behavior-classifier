@@ -8,6 +8,7 @@ spot to extend the fakes as more UI thread tests are added.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -197,7 +198,8 @@ class FakeTrainingProject:
             should_terminate_callable()
         if progress_callable is not None:
             progress_callable()
-        return self._binary_features, {0: {"video": "video.avi", "identity": 0}}
+        features = {"bout_counts": {behavior: (3, 4)}, **self._binary_features}
+        return features, {0: {"video": "video.avi", "identity": 0}}
 
     def get_multiclass_labeled_features(
         self,
@@ -212,12 +214,9 @@ class FakeTrainingProject:
             should_terminate_callable()
         if progress_callable is not None:
             progress_callable()
-        return self._multiclass_features, {}
-
-    @staticmethod
-    def counts(_behavior: str, _label_filter: object = None) -> dict:
-        """Return a single-video, single-identity bout-count entry."""
-        return {"video.avi": {0: {"unfragmented_bout_counts": (1, 0)}}}
+        # one bout of every class
+        features = {"bout_counts": defaultdict(lambda: (1, 0)), **self._multiclass_features}
+        return features, {}
 
 
 class FakeClassifyingProject:

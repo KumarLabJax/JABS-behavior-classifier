@@ -26,8 +26,8 @@ import pytest
 from jabs.behavior_search import LabelBehaviorSearchQuery, SearchHit
 from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.core.enums import ClassifierMode, ClassifierType
-from jabs.io.annotations import LabelStoreBusy, ProjectMigratedError
-from jabs.io.labels import LabelDocument, read_labels
+from jabs.io.annotations import LabelStoreBusy, LocalAnnotationStore, ProjectMigratedError
+from jabs.io.labels import Editor, LabelDocument, LabelValue, read_labels
 from jabs.io.pose_estimation.pose import Pose
 from jabs.project import Project, VideoLabels
 from jabs.project.project_paths import ProjectPaths
@@ -1273,3 +1273,17 @@ def test_a_migrated_project_keeps_its_behaviors_in_an_old_window(
     assert not window.menu_handlers._save_labels_to_archive()
 
     assert "again" in MessageDialog.error.call_args.kwargs["details"]
+
+
+def test_opening_a_project_names_the_labels_that_do_not_fit_their_pose(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """They don't count toward enabling training, so the user has to know why."""
+    document = LabelDocument("b.avi", _FRAMES, pose="points-blake2b:" + "0" * 64)
+    document.set_label("Walk", 0, 10, 20, LabelValue.BEHAVIOR, Editor("alice"))
+    LocalAnnotationStore(project_dir / "jabs/labels", label_format=2).save_labels(document)
+
+    open_window()
+
+    [call] = [c for c in MessageDialog.warning.call_args_list if "Labels Not Used" in c.args]
+    assert "b.avi" in call.kwargs["details"]

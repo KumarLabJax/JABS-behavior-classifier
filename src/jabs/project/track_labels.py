@@ -162,7 +162,9 @@ class TrackLabels:
         return self._document.labels(self._behavior, self._identity, label_filter=label_filter)
 
     def labels_masked_to_identity(
-        self, identity_mask: npt.NDArray[np.bool_] | npt.NDArray[np.integer]
+        self,
+        identity_mask: npt.NDArray[np.bool_] | npt.NDArray[np.integer],
+        label_filter: LabelFilter | None = None,
     ) -> npt.NDArray[np.int8]:
         """Return the labels with frames the identity is absent from cleared.
 
@@ -175,12 +177,17 @@ class TrackLabels:
         Args:
             identity_mask: Per-frame mask, truthy where the identity exists, as returned by
                 ``PoseLike.identity_mask``. Any dtype that converts to bool is accepted.
+            label_filter: Only labels whose editor the filter accepts, such as the ones
+                training uses; None for every label.
 
         Returns:
             A new label array of the same length as the stored labels.
         """
         return self._document.labels(
-            self._behavior, self._identity, mask=np.asarray(identity_mask, dtype=bool)
+            self._behavior,
+            self._identity,
+            label_filter=label_filter,
+            mask=np.asarray(identity_mask, dtype=bool),
         )
 
     def get_frame_label(self, frame_index: int) -> int:

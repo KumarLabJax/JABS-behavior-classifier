@@ -261,17 +261,25 @@ def _load_label_document(annotations_path: Path, exclusive: bool) -> LabelDocume
         return None
 
 
-def _pose_mismatch(document: LabelDocument, pose_est: "PoseLike") -> str | None:
-    """Return why labels can't be used with a pose, or None if they can."""
-    if document.pose is not None and document.pose != pose_est.data_hash:
+def pose_mismatch(
+    document: LabelDocument, pose_hash: str | None, num_pose_frames: int
+) -> str | None:
+    """Return why labels can't be used with a pose, or None if they can.
+
+    Args:
+        document: The labels.
+        pose_hash: The pose's ``data_hash``.
+        num_pose_frames: The number of frames in the pose.
+    """
+    if document.pose is not None and document.pose != pose_hash:
         return (
             "its labels were made against a different pose file; put that pose file back or "
             "remap the labels with jabs-cli update-pose"
         )
-    if document.num_frames != pose_est.num_frames:
+    if document.num_frames != num_pose_frames:
         return (
             f"its labels cover {document.num_frames} frames but its pose file has "
-            f"{pose_est.num_frames}; put back the pose file the labels were made with"
+            f"{num_pose_frames}; put back the pose file the labels were made with"
         )
     return None
 
@@ -314,7 +322,11 @@ def _open_pose_and_labels(
     _, video_frame_count = get_fps_and_nframes(str(job["video_path"]))
     _warn_on_frame_count_mismatch(job["video"], video_frame_count, pose_est.num_frames)
     document = _load_label_document(job["annotations_path"], job["exclusive"])
-    skipped = None if document is None else _pose_mismatch(document, pose_est)
+    skipped = None
+    if document is not None:
+        # hashing the pose reads all of it, so only for labels that name one
+        pose_hash = None if document.pose is None else pose_est.data_hash
+        skipped = pose_mismatch(document, pose_hash, pose_est.num_frames)
     return pose_est, document, LabelFilter.from_dict(job["label_filter"]), skipped
 
 

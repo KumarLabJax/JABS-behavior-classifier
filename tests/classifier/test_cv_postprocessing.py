@@ -11,7 +11,9 @@ from jabs.behavior.postprocessing.stages import BoutStitchingStage
 from jabs.classifier import cv_postprocessing
 from jabs.classifier.cv_postprocessing import evaluate_group_with_postprocessing
 from jabs.classifier.inference import IdentityPrediction
+from jabs.io.labels import TRAINING_FILTER, Editor, LabelFilter
 from jabs.project.track_labels import TrackLabels
+from jabs.project.video_labels import VideoLabels
 
 NONE = int(TrackLabels.Label.NONE)
 NOT_BEHAVIOR = int(TrackLabels.Label.NOT_BEHAVIOR)
@@ -34,7 +36,9 @@ class _FakeTrackLabels:
     def get_labels(self) -> np.ndarray:
         return self.labels
 
-    def labels_masked_to_identity(self, identity_mask: np.ndarray) -> np.ndarray:
+    def labels_masked_to_identity(
+        self, identity_mask: np.ndarray, label_filter: LabelFilter | None = None
+    ) -> np.ndarray:
         masked = self.labels.copy()
         masked[~np.asarray(identity_mask, dtype=bool)] = NONE
         return masked
@@ -76,6 +80,7 @@ class _FakeProject:
         poses: dict[str, _FakePose],
     ) -> None:
         self.feature_dir = "features"
+        self.training_label_filter = TRAINING_FILTER
         self.cache_format = "hdf5"
         self._poses = poses
         self.video_labels = {
@@ -405,3 +410,36 @@ def test_evaluation_honors_terminate_callback(monkeypatch) -> None:
             window_size=5,
             terminate_callback=_terminate,
         )
+
+
+@pytest.mark.parametrize(
+    ("label_filter", "scored"),
+    [(TRAINING_FILTER, [BEHAVIOR] * 3), (LabelFilter(), [BEHAVIOR] * 3 + [NOT_BEHAVIOR] * 4)],
+    ids=["people-only", "with-ai"],
+)
+def test_only_labels_training_uses_are_scored(
+    monkeypatch: pytest.MonkeyPatch, label_filter: LabelFilter, scored: list[int]
+) -> None:
+    """AI labels no person has confirmed are ground truth only if training includes them."""
+    labels = VideoLabels("a.avi", 10, editor=Editor("alice"))
+    labels.get_track_labels("0", "Walk").label_behavior(0, 2)
+    labels.editor = Editor("alice", agent="claude-code/claude-opus-5-5")
+    labels.get_track_labels("0", "Walk").label_not_behavior(5, 8)
+    project = _FakeProject({}, {"a.avi": _FakePose(10, {0: np.ones(10, dtype=bool)})})
+    project.video_labels["a.avi"] = labels
+    project.training_label_filter = label_filter
+    _patch_prediction(monkeypatch, {0: np.full(10, BEHAVIOR, dtype=np.int8)})
+
+    evaluation = evaluate_group_with_postprocessing(
+        classifier=None,
+        project=project,
+        behavior="Walk",
+        members=[("a.avi", 0)],
+        pipeline=_stitching_pipeline(),
+        behavior_settings={},
+        window_size=5,
+    )
+
+    assert evaluation is not None
+    assert evaluation.truth.tolist() == scored
+    assert len(evaluation.raw) == len(evaluation.postprocessed) == len(scored)

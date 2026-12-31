@@ -68,6 +68,7 @@ def _make_features(n_groups: int, excluded_groups: set[int] | None = None) -> di
         "labels_by_behavior": labels_by_behavior,
         "groups": groups,
         "excluded_rows": np.isin(groups, list(excluded_groups or ())),
+        "bout_counts": dict.fromkeys(classes, (5, 0)),
     }
 
 
@@ -86,10 +87,6 @@ def _make_project(features: dict, behavior_names: list[str] | None = None) -> mo
     n_groups = len(np.unique(features["groups"]))
     group_mapping = {g: {"video": f"vid_{g}.avi", "identity": None} for g in range(n_groups)}
     project.get_multiclass_labeled_features.return_value = (features, group_mapping)
-    project.counts.return_value = {
-        "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 0)}},
-        "vid_1.avi": {0: {"unfragmented_bout_counts": (3, 0)}},
-    }
     project.feature_manager.distance_unit = ProjectDistanceUnit.CM
     return project
 
@@ -267,9 +264,8 @@ def test_train_final_multiclass_drops_excluded_groups() -> None:
 def test_multiclass_class_counts_cover_every_class() -> None:
     """Frame and bout counts are reported for the None class and every behavior."""
     classifier = MultiClassClassifier(BEHAVIORS, classifier_type=ClassifierType.RANDOM_FOREST)
-    project = _make_project(_make_features(n_groups=3))
 
-    frames, bouts = _multiclass_class_counts(project, classifier, _make_features(n_groups=3))
+    frames, bouts = _multiclass_class_counts(classifier, _make_features(n_groups=3))
 
     expected = dict.fromkeys(classifier.get_class_names(), 3 * ROWS_PER_CLASS_PER_GROUP)
     assert frames == expected

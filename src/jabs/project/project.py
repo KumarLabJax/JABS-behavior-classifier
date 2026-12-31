@@ -6,13 +6,13 @@ import logging
 import os
 import re
 import shutil
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import h5py
 import numpy as np
@@ -100,6 +100,7 @@ from .parallel_workers import (
     collect_binary_labeled_features,
     collect_multiclass_labeled_features,
     convert_pose,
+    pose_mismatch,
     scan_video_metadata,
 )
 from .prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
@@ -107,7 +108,12 @@ from .project_utils import to_safe_name
 from .session_tracker import SessionTracker
 from .settings_manager import SettingsManager
 from .track_labels import TrackLabels
-from .unusable_report import UnusableNotice, skipped_training_notice, unusable_videos_notice
+from .unusable_report import (
+    UnusableNotice,
+    mismatched_labels_notice,
+    skipped_training_notice,
+    unusable_videos_notice,
+)
 from .video_labels import VideoLabels
 from .video_manager import VideoManager
 
@@ -319,6 +325,21 @@ def _write_label_archive(path: Path, videos: Mapping[str, dict]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class _CountedPose:
+    """What counting a video's labels needs from its pose.
+
+    Attributes:
+        num_frames: The number of frames in the pose.
+        data_hash: The hash labels made against the pose record.
+        identity_masks: Each identity's per-frame mask.
+    """
+
+    num_frames: int
+    data_hash: str | None
+    identity_masks: dict[int, npt.NDArray[np.bool_]]
+
+
 class Project:
     """Represents a JABS project, managing data, settings, and operations for a project directory.
 
@@ -468,7 +489,9 @@ class Project:
         if read_only:
             self._annotation_store = ReadOnlyAnnotationStore(self._annotation_store)
         # each video's identity masks, keyed by its pose file's stat token
-        self._identity_mask_cache: dict[str, tuple[str, dict[int, npt.NDArray[np.bool_]]]] = {}
+        self._counted_pose_cache: dict[str, tuple[str, _CountedPose]] = {}
+        # why training leaves out the labels of a video, as last found by counting them
+        self._label_mismatches: dict[str, str] = {}
         self._label_counts_cache = LabelCountsCache(
             self._paths.cache_dir / "label_counts.json" if self._paths.cache_dir else None,
             read_only=read_only,
@@ -798,25 +821,42 @@ class Project:
         if notice is not None:
             logger.warning("%s", notice.as_text())
 
+    def mismatched_labels_notice(self) -> UnusableNotice | None:
+        """Summarize the videos whose labels don't fit their pose file, for the user.
+
+        Knows the videos whose labels were counted, as :meth:`counts` does for all of them.
+
+        Returns:
+            The notice, or None when there is none that isn't excluded from training.
+        """
+        return mismatched_labels_notice(
+            {
+                video: reason
+                for video, reason in self._label_mismatches.items()
+                if self.is_trainable(video)
+            }
+        )
+
     def skipped_training_notice(self, behaviors: Iterable[str]) -> UnusableNotice | None:
-        """Summarize the labeled videos a training run left out because they are unusable.
+        """Summarize the labeled videos a training run left out.
 
         Args:
             behaviors: The behaviors (or classes) trained.
 
         Returns:
-            The notice, or None when no unusable video, not excluded from
-            training, has labels for any of ``behaviors``.
+            The notice, or None when every video that has labels for any of ``behaviors``,
+            and is not excluded from training, has a usable pose file its labels fit.
         """
         behaviors = list(behaviors)
+        reasons = {**self._training_skipped, **self._unusable_videos}
         skipped = [
             video
             for video in self._video_manager.videos
-            if not self.is_usable(video)
+            if video in reasons
             and not self._settings_manager.is_video_excluded(video)
             and any(has_labels(self.load_counts(video, b)) for b in behaviors)
         ]
-        return skipped_training_notice(skipped, self._unusable_videos)
+        return skipped_training_notice(skipped, reasons)
 
     def prepare_poses(self, progress: Callable[[int, int], None]) -> None:
         """Convert every usable legacy pose file that is not yet in the conversion cache.
@@ -2279,14 +2319,54 @@ class Project:
                 counts[video] = self.load_counts(video, behavior, label_filter)
         return counts
 
+    def _training_documents(self) -> Iterator[LabelDocument]:
+        """Yield the labels of every video the last feature collection used for training."""
+        for video in self._video_manager.videos:
+            if video in self._training_skipped or not self.is_trainable(video):
+                continue
+            document = self.load_label_document(video)
+            if document is not None:
+                yield document
+
+    def _used_labels(self, behaviors: Collection[str]) -> dict[str, Any]:
+        """Describe the labels training uses, for its features payload.
+
+        Called right after features are collected, so that a report made after training
+        does not count labels saved meanwhile.
+
+        Args:
+            behaviors: The behaviors (or classes) trained.
+
+        Returns:
+            ``label_provenance``, which labels were used by source, as ``LabelProvenance``
+            JSON, and ``bout_counts``, each behavior's number of behavior and not-behavior
+            bouts.
+        """
+        record = LabelProvenance(self._training_label_filter)
+        bout_counts = dict.fromkeys(behaviors, (0, 0))
+        for document in self._training_documents():
+            record.add(document, behaviors)
+            for bout in document.bouts(label_filter=self._training_label_filter):
+                if bout.behavior in bout_counts:
+                    present, absent = bout_counts[bout.behavior]
+                    is_behavior = bout.value is LabelValue.BEHAVIOR
+                    bout_counts[bout.behavior] = (
+                        present + is_behavior,
+                        absent + (not is_behavior),
+                    )
+        for line in record.describe():
+            logger.info("%s", line)
+        return {"label_provenance": record.to_json(), "bout_counts": bout_counts}
+
     def label_provenance(
         self, behaviors: Collection[str], label_filter: LabelFilter | None = None
     ) -> LabelProvenance:
         """Count the labels training would see, by where they came from.
 
-        Counts the labels of the usable videos not excluded from training: frames and
-        bouts labeled by people, confirmed from AI proposals, unconfirmed AI labels and
-        legacy labels, in all and as the filter lets them through.
+        Counts the labels of the usable videos not excluded from training, or in
+        :attr:`training_skipped` since the last feature collection: frames and bouts
+        labeled by people, confirmed from AI proposals, unconfirmed AI labels and legacy
+        labels, in all and as the filter lets them through.
 
         Args:
             behaviors: The behaviors (or classes) trained.
@@ -2296,12 +2376,8 @@ class Project:
         record = LabelProvenance(
             self._training_label_filter if label_filter is None else label_filter
         )
-        for video in self._video_manager.videos:
-            if not self.is_usable(video) or self._settings_manager.is_video_excluded(video):
-                continue
-            document = self.load_label_document(video)
-            if document is not None:
-                record.add(document, behaviors)
+        for document in self._training_documents():
+            record.add(document, behaviors)
         for line in record.describe():
             logger.info("%s", line)
         return record
@@ -2576,6 +2652,8 @@ class Project:
                       is marked excluded from training
                     - 'label_provenance': which labels were used, by source, as
                       ``LabelProvenance`` JSON (see :meth:`label_provenance`)
+                    - 'bout_counts': {<behavior>: (behavior bouts, not-behavior bouts)} in
+                      the labels that were used
 
                 The values in the first dict are suitable for `Classifier.leave_one_group_out()`.
                 'excluded_rows' has to be passed along to it (and to
@@ -2592,7 +2670,7 @@ class Project:
         """
         self._check_writable("compute and cache features")
         behavior_settings = self._settings_manager.get_behavior(behavior)
-        label_provenance = self.label_provenance([behavior] if behavior else []).to_json()
+        trained_behaviors = [behavior] if behavior else []
         videos = list(self._video_manager.videos)
         if grouping_strategy is None:
             grouping_strategy = self.settings_manager.cv_grouping_strategy
@@ -2606,7 +2684,7 @@ class Project:
                 "labels": np.array([], dtype=np.int8),
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
-                "label_provenance": label_provenance,
+                **self._used_labels(trained_behaviors),
             }, {}
 
         usable_videos = self._usable(videos)
@@ -2619,6 +2697,9 @@ class Project:
         for video in usable_videos:
             if should_terminate_callable:
                 should_terminate_callable()
+            # a damaged label file is reported now, by name and line, and not by a worker
+            # after hours of feature extraction
+            self.load_label_document(video)
             job: BinaryFeatureLoadJobSpec = {
                 **self._build_feature_load_job_base(video, behavior_settings),
                 "behavior_name": behavior,
@@ -2631,6 +2712,8 @@ class Project:
             progress_callable,
             should_terminate_callable,
         )
+        # after collecting, which finds the videos whose labels can't be used
+        used_labels = self._used_labels(trained_behaviors)
 
         all_per_frame: list[pd.DataFrame] = []
         all_window: list[pd.DataFrame] = []
@@ -2652,7 +2735,7 @@ class Project:
                 "labels": np.array([], dtype=np.int8),
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
-                "label_provenance": label_provenance,
+                **used_labels,
             }, {}
 
         key_to_gid, group_mapping = self._assign_cv_group_ids(
@@ -2684,7 +2767,7 @@ class Project:
             "labels": labels_arr,
             "groups": groups,
             "excluded_rows": excluded_rows,
-            "label_provenance": label_provenance,
+            **used_labels,
         }, group_mapping
 
     def get_multiclass_labeled_features(
@@ -2727,9 +2810,7 @@ class Project:
         """
         self._check_writable("compute and cache features")
         behavior_names = list(self.settings_manager.behavior_names)
-        label_provenance = self.label_provenance(
-            [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
-        ).to_json()
+        trained_behaviors = [MULTICLASS_NONE_BEHAVIOR, *behavior_names]
         if behavior_settings is None:
             behavior_settings = self.get_project_defaults()
         videos = list(self._video_manager.videos)
@@ -2745,7 +2826,7 @@ class Project:
                 "labels_by_behavior": {},
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
-                "label_provenance": label_provenance,
+                **self._used_labels(trained_behaviors),
             }, {}
 
         usable_videos = self._usable(videos)
@@ -2758,6 +2839,9 @@ class Project:
         for video in usable_videos:
             if should_terminate_callable:
                 should_terminate_callable()
+            # a damaged label file is reported now, by name and line, and not by a worker
+            # after hours of feature extraction
+            self.load_label_document(video)
             job: MulticlassFeatureLoadJobSpec = {
                 **self._build_feature_load_job_base(video, behavior_settings),
                 "behavior_names": behavior_names,
@@ -2770,6 +2854,8 @@ class Project:
             progress_callable,
             should_terminate_callable,
         )
+        # after collecting, which finds the videos whose labels can't be used
+        used_labels = self._used_labels(trained_behaviors)
 
         all_per_frame: list[pd.DataFrame] = []
         all_window: list[pd.DataFrame] = []
@@ -2814,7 +2900,7 @@ class Project:
                 "labels_by_behavior": {},
                 "groups": np.array([], dtype=np.int32),
                 "excluded_rows": np.array([], dtype=bool),
-                "label_provenance": label_provenance,
+                **used_labels,
             }, {}
 
         key_to_gid, group_mapping = self._assign_cv_group_ids(
@@ -2857,7 +2943,7 @@ class Project:
             "labels_by_behavior": labels_by_behavior_arr,
             "groups": groups,
             "excluded_rows": excluded_rows,
-            "label_provenance": label_provenance,
+            **used_labels,
         }, group_mapping
 
     def clear_cache(self):
@@ -2903,8 +2989,8 @@ class Project:
             (behavior, not behavior) pair. "Unfragmented" counts the labels as made;
             "fragmented" leaves out frames where the identity is missing from the pose,
             so a bout the identity drops out of is split. A format 2 video whose pose is
-            unusable, or covers another number of frames than the labels, has fragmented
-            counts of zero, since its identity mask is unknown.
+            unusable, or is not the one the labels were made against, has fragmented
+            counts of zero, since training leaves the video out.
         """
         video = Path(video).name
         if self.label_format == 1:
@@ -2935,47 +3021,60 @@ class Project:
         if token is not None:
             cached = self._label_counts_cache.get(video, document.version, token, label_filter)
             if cached is not None:
+                self._note_mismatch(video, self._label_counts_cache.mismatch(video))
                 return cached
-        masks = None if token is None else self._identity_masks(video, token)
-        fitting_masks = masks
-        if any(len(mask) != document.num_frames for mask in (masks or {}).values()):
-            logger.warning(
-                "The labels of %s cover %d frames, but its pose file has another number, so "
-                "they are not counted for training",
-                video,
-                document.num_frames,
-            )
-            fitting_masks = None
+        pose = None if token is None else self._counted_pose(video, token)
+        mismatch = (
+            None if pose is None else pose_mismatch(document, pose.data_hash, pose.num_frames)
+        )
+        self._note_mismatch(video, mismatch)
+        masks = None if pose is None or mismatch is not None else pose.identity_masks
         counts = {
             behavior: count_document(
-                document, behavior, identity_masks=fitting_masks, label_filter=label_filter
+                document, behavior, identity_masks=masks, label_filter=label_filter
             )
             for behavior in document.behaviors()
         }
-        if token is not None and masks is not None:
-            self._label_counts_cache.put(video, document.version, token, label_filter, counts)
+        if token is not None and pose is not None:
+            self._label_counts_cache.put(
+                video, document.version, token, label_filter, counts, mismatch
+            )
         return counts
 
-    def _identity_masks(self, video: str, token: str) -> dict[int, npt.NDArray[np.bool_]] | None:
-        """Return every identity's mask for a video's pose, kept in memory per pose token.
+    def _note_mismatch(self, video: str, reason: str | None) -> None:
+        """Remember, and log once, why a video's labels are not counted for training."""
+        if reason is None:
+            self._label_mismatches.pop(video, None)
+        elif self._label_mismatches.get(video) != reason:
+            self._label_mismatches[video] = reason
+            logger.warning("The labels of %s are not used for training: %s", video, reason)
+
+    def _counted_pose(self, video: str, token: str) -> "_CountedPose | None":
+        """Return what label counts need from a video's pose, kept in memory per pose token.
 
         Counting labels after every edit would otherwise open the pose file each time.
 
         Returns:
-            The masks, or None if the pose cannot be opened.
+            It, or None if the pose cannot be opened.
         """
-        cached = self._identity_mask_cache.get(video)
+        cached = self._counted_pose_cache.get(video)
         if cached is not None and cached[0] == token:
             return cached[1]
         pose = self._open_pose_for_annotations(video)
         if pose is None:
             return None
         try:
-            masks = {i: pose.identity_mask(i).astype(bool) for i in range(pose.num_identities)}
+            counted = _CountedPose(
+                num_frames=pose.num_frames,
+                data_hash=pose.data_hash,
+                identity_masks={
+                    i: pose.identity_mask(i).astype(bool) for i in range(pose.num_identities)
+                },
+            )
         finally:
             pose.close()
-        self._identity_mask_cache[video] = (token, masks)
-        return masks
+        self._counted_pose_cache[video] = (token, counted)
+        return counted
 
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior throughout the project.

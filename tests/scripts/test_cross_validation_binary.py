@@ -43,6 +43,7 @@ def project() -> mock.MagicMock:
         "labels": np.tile(video_labels, len(VIDEOS)).astype(np.int8),
         "groups": np.repeat([0, 0, 1, 2], 2 * ROWS_PER_CLASS),
         "excluded_rows": row_videos == EXCLUDED_VIDEO,
+        "bout_counts": {"Walk": (6, 9)},
     }
     group_mapping = {
         gid: {"video": None, "identity": None, "label": f"cage_{gid + 1}"} for gid in range(3)
@@ -60,9 +61,6 @@ def project() -> mock.MagicMock:
     )
     fake.get_project_defaults.return_value = dict(SETTINGS)
     fake.get_labeled_features.return_value = (features, group_mapping)
-    fake.counts.return_value = {
-        video: {0: {"unfragmented_bout_counts": (2, 3)}} for video in VIDEOS
-    }
     fake.feature_manager.distance_unit = ProjectDistanceUnit.CM
     return fake
 
@@ -70,7 +68,7 @@ def project() -> mock.MagicMock:
 def test_excluded_video_is_never_trained_on_or_counted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project: mock.MagicMock
 ) -> None:
-    """An excluded video is tested on, but left out of every fit and the reported counts."""
+    """An excluded video is tested on, but left out of every fit and the reported frames."""
     project_cls = mock.MagicMock(return_value=project)
     project_cls.is_valid_project_directory.return_value = True
     monkeypatch.setattr(cv_module, "Project", project_cls)
@@ -98,5 +96,4 @@ def test_excluded_video_is_never_trained_on_or_counted(
     data = json.loads(report.read_text())
     assert data["frames_behavior"] == 3 * ROWS_PER_CLASS
     assert data["frames_not_behavior"] == 3 * ROWS_PER_CLASS
-    assert data["bouts_behavior"] == 3 * 2
-    assert data["bouts_not_behavior"] == 3 * 3
+    assert (data["bouts_behavior"], data["bouts_not_behavior"]) == (6, 9)

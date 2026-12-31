@@ -23,7 +23,7 @@ from jabs.io.labels import LabelFilter, TrackLabelCounts
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 CountsByBehavior = dict[str, dict[int, TrackLabelCounts]]
 """Counts keyed by behavior, then identity."""
@@ -95,6 +95,14 @@ class LabelCountsCache:
         except (TypeError, ValueError, AttributeError):
             return None
 
+    def mismatch(self, video: str) -> str | None:
+        """Return why the labels a video's counts are for don't fit its pose, or None.
+
+        Only valid right after :meth:`get` returned the video's counts.
+        """
+        reason = self._load()[video].get("mismatch")
+        return reason if isinstance(reason, str) else None
+
     def put(
         self,
         video: str,
@@ -102,8 +110,12 @@ class LabelCountsCache:
         pose_token: str,
         label_filter: LabelFilter | None,
         counts: CountsByBehavior,
+        mismatch: str | None = None,
     ) -> None:
-        """Store a video's counts, and write the file unless a batch is open."""
+        """Store a video's counts, and write the file unless a batch is open.
+
+        ``mismatch`` is why the labels don't fit the pose, or None if they do.
+        """
         entries = self._load()
         entry = entries.get(video)
         if (
@@ -111,7 +123,12 @@ class LabelCountsCache:
             or entry.get("labels") != labels_version
             or entry.get("pose") != pose_token
         ):
-            entry = {"labels": labels_version, "pose": pose_token, "filters": {}}
+            entry = {
+                "labels": labels_version,
+                "pose": pose_token,
+                "mismatch": mismatch,
+                "filters": {},
+            }
             entries[video] = entry
         entry["filters"][filter_key(label_filter)] = {
             behavior: {str(identity): c.to_list() for identity, c in by_identity.items()}
