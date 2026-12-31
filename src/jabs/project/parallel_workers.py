@@ -273,8 +273,8 @@ def pose_mismatch(
     """
     if document.pose is not None and document.pose != pose_hash:
         return (
-            "its labels were made against a different pose file; put that pose file back or "
-            "remap the labels with jabs-cli update-pose"
+            "its labels were made against a different pose file; put that pose file back. To "
+            "use another one, then move the labels to it with jabs-cli update-pose"
         )
     if document.num_frames != num_pose_frames:
         return (

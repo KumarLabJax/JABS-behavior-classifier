@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 import pytest
 
+import jabs.io.pose_estimation.pose as pose_module
 import jabs.project.project as project_module
 from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_CLASSIFIER_FILENAME
@@ -49,6 +50,7 @@ from jabs.io.labels import (
     LabelSource,
     LabelValue,
     MergeConflict,
+    TimelineAnnotation,
     encode_jsonl,
     from_v1,
     read_labels,
@@ -1747,3 +1749,99 @@ def test_pruning_keeps_a_video_with_only_labels_jabs_cannot_use(
     pruned = [paths.video_path.name for paths in get_videos_to_prune(tab_project)]
 
     assert pruned == ["b.avi"]
+
+
+# ---- counting labels while a project loads --------------------------------------------------
+
+
+@pytest.mark.parametrize("names_pose", [True, False], ids=["saved", "migrated"])
+def test_labels_are_counted_before_the_window_needs_them(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch, names_pose: bool
+) -> None:
+    """The loader's thread reads the pose files, and hashes them only if labels name one."""
+    document = LabelDocument(
+        "a.avi", FRAMES, pose=_pose(project).data_hash if names_pose else None
+    )
+    document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, BOB)
+    _store(project_dir).save_labels(document)
+    loading = _open(project_dir)
+    hashed = MagicMock(wraps=pose_module._hash_points)
+    monkeypatch.setattr(pose_module, "_hash_points", hashed)
+    progress: list[tuple[int, int]] = []
+
+    loading.prepare_label_counts(lambda done, total: progress.append((done, total)))
+
+    assert progress == [(1, 2), (2, 2)]
+    assert hashed.call_count == int(names_pose)
+    monkeypatch.setattr(loading, "load_pose_est", MagicMock(side_effect=AssertionError))
+    counts = loading.counts(BEHAVIOR, loading.training_label_filter)
+    assert counts["a.avi"][0]["unfragmented_frame_counts"] == (11, 0)
+
+
+def test_labels_that_name_a_pose_later_are_still_checked(
+    project: Project, project_dir: Path
+) -> None:
+    """The pose's hash was not read for the migrated labels counted first."""
+    document = LabelDocument("a.avi", FRAMES)
+    document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, BOB)
+    _store(project_dir).save_labels(document)
+    assert project.label_mismatch("a.avi") is None
+
+    document.pose = OTHER_POSE
+    _store(project_dir).save_labels(document)
+
+    assert "different pose file" in project.label_mismatch("a.avi")
+
+
+# ---- labels and annotations other tools wrote -----------------------------------------------
+
+
+def test_merge_without_a_pose_skips_labels_made_for_different_ones(
+    project_dir: Path,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pose files are the same now, but the labels are of different animals."""
+    monkeypatch.setenv("JABS_STRICT_POSE_CONVERSION", "1")
+    projects = []
+    for name, pose in (("destination", OTHER_POSE), ("source", OTHER_POSE[:-1] + "1")):
+        directory = tmp_path / name
+        shutil.copytree(project_dir, directory)
+        shutil.copyfile(UNUSABLE_POSE, directory / "a_pose_est_v8.h5")
+        opened = _open(directory, new_label_format=2)
+        document = LabelDocument("a.avi", FRAMES, pose=pose)
+        document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, BOB)
+        _store(directory).save_labels(document)
+        projects.append(opened)
+    destination, source = projects
+    before = _label_file(destination.dir).read_bytes()
+
+    merge_projects(destination, source, MergeStrategy.DESTINATION_WINS)
+
+    assert "different pose files in the two projects" in caplog.text
+    assert _label_file(destination.dir).read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("annotation_id", "extras"),
+    [(" a ", None), ("  ", None), ("a", {"display_identity": "7", "kept": 1})],
+    ids=["padded-id", "blank-id", "reserved-extras"],
+)
+def test_saving_leaves_annotations_of_other_tools_alone(
+    project: Project, project_dir: Path, annotation_id: str, extras: dict[str, Any] | None
+) -> None:
+    """An id may be any string, and nothing may be added or taken over by loading and saving."""
+    annotation = TimelineAnnotation(annotation_id, 5, 8, "note", "#FF0000", extras=extras)
+    document = LabelDocument("a.avi", FRAMES)
+    document.upsert_annotation(annotation, ALICE)
+    _store(project_dir).save_labels(document)
+    bobs = _open(project_dir, editor=BOB)
+
+    for start in (10, 30, 50):
+        labels, pose = _labels(bobs)
+        labels.get_track_labels("0", BEHAVIOR).label_behavior(start, start + 5)
+        bobs.save_annotations(labels, pose)
+
+    [stored] = read_labels(_label_file(project_dir)).annotations()
+    assert (stored.id, stored.editor, stored.extras) == (annotation_id, ALICE, extras)

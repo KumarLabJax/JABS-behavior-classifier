@@ -504,8 +504,15 @@ def _block(bout: Any) -> dict[str, Any]:
 
 
 def annotation_to_v1(annotation: TimelineAnnotation) -> dict[str, Any]:
-    """Return a timeline annotation as a format 1 entry, with its extras at the top level."""
-    entry: dict[str, Any] = dict(annotation.extras or {})
+    """Return a timeline annotation as a format 1 entry, with its extras at the top level.
+
+    Extras named like a field of the entry are left out: they would replace it.
+    """
+    entry: dict[str, Any] = {
+        key: value
+        for key, value in (annotation.extras or {}).items()
+        if key not in _V1_ANNOTATION_FIELDS
+    }
     raw_identity = entry.pop("raw_identity", None)
     entry.update(
         {

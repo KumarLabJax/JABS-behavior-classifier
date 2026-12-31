@@ -75,14 +75,15 @@ def parse_nonneg_identity(raw_identity: object) -> int:
 
 
 def _normalize_annotation_id(raw_id: object) -> str | None:
-    """Return a stripped non-empty annotation ID string, or None when invalid/empty."""
-    if not isinstance(raw_id, str):
-        return None
-    stripped = raw_id.strip()
-    return stripped if stripped else None
+    """Return an annotation ID as it is, or None when it is not a string or is blank.
+
+    Whitespace around it is kept: a label file's IDs are any string, and an annotation whose
+    ID changed here would be taken for a new one when the labels are saved.
+    """
+    return raw_id if isinstance(raw_id, str) and raw_id.strip() else None
 
 
-def _clean_extras(raw_extras: Mapping[str, Any] | None) -> dict[str, Any] | None:
+def clean_extras(raw_extras: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Deep-copy unknown serialized fields while filtering reserved core keys."""
     if not isinstance(raw_extras, Mapping) or not raw_extras:
         return None
@@ -232,7 +233,7 @@ def prune_removed_description_hashtags(
     Returns:
         Updated deep-copied ``extras`` dict, or ``None`` if no extra keys remain.
     """
-    cleaned = _clean_extras(extras)
+    cleaned = clean_extras(extras)
     if cleaned is None:
         return None
     raw_explicit = cleaned.get("hashtags")
@@ -411,7 +412,7 @@ class TimelineAnnotations:
                 )
                 annotation_id = reminted
             payload["id"] = annotation_id
-        extras = _clean_extras(annotation.extras)
+        extras = clean_extras(annotation.extras)
         if extras is not None:
             payload["extras"] = extras
         self._tree[annotation.start : annotation.end + 1] = payload
@@ -489,7 +490,7 @@ class TimelineAnnotations:
                 )
                 continue
 
-            extras = _clean_extras(entry)
+            extras = clean_extras(entry)
 
             # Note: description and identity are optional fields
             raw_identity = entry.get("identity")
@@ -563,7 +564,7 @@ class TimelineAnnotations:
                 identity_index=data.get("identity"),
                 display_identity=data.get("display_identity"),
                 id=_normalize_annotation_id(data.get("id")),
-                extras=_clean_extras(data.get("extras")),
+                extras=clean_extras(data.get("extras")),
                 hashtags=stored_hashtags,
             )
 

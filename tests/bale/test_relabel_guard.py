@@ -21,10 +21,18 @@ from jabs.bale.relabel_guard import (
     apply_bout_edit,
     split_gap_frames,
 )
+from jabs.continuum.cohort import collect_bookmarked_bout_records
 from jabs.core.enums import ClassifierMode
 from jabs.core.pose_protocol import PoseLike
 from jabs.io.annotations import LabelStoreBusy, LocalAnnotationStore, edit_labels
-from jabs.io.labels import Editor, LabelDocument, LabelFilter, LabelRun, LabelValue
+from jabs.io.labels import (
+    Editor,
+    LabelDocument,
+    LabelFilter,
+    LabelRun,
+    LabelValue,
+    TimelineAnnotation,
+)
 from jabs.project import Project, VideoLabels
 from jabs.project.project import SavedLabels
 
@@ -469,3 +477,27 @@ def test_bouts_made_for_another_pose_file_are_not_learned_from(project: Project)
     assert {record.video for record in records} == {"a.avi"}
     # nor do they hide predictions made for the pose file the project has now
     assert {video for video, _ in _load_annotated_frame_masks(project, None, "groom")} == {"a.avi"}
+
+
+def test_bookmarked_ai_labels_are_not_learned_from(project: Project) -> None:
+    """The Bout Visualizer's bookmarks follow the same rules as its other scopes."""
+    other_pose = LabelDocument("b.avi", 120, pose="points-blake2b:" + "0" * 64)
+    other_pose.set_label("groom", 0, 10, 20, LabelValue.BEHAVIOR, BOB)
+    note = TimelineAnnotation("n1", 12, 14, "check", "#FF0000", identity=0, description="#check")
+    other_pose.upsert_annotation(note, BOB)
+    project.annotation_store.save_labels(other_pose)
+    labels, pose = _video_labels(project)
+    for annotation_id, start in (("n1", 12), ("n2", 42)):
+        labels.document.upsert_annotation(
+            dataclasses.replace(note, id=annotation_id, start=start, end=start + 2), BOB
+        )
+    labels.replace_document(labels._document)
+    project.save_annotations(labels, pose)
+
+    records = collect_bookmarked_bout_records(project, behavior="groom")
+
+    # bob's agent proposed the bout from frame 10, and bob made the one from frame 40
+    assert [(r.video, r.start_frame, r.trains_models) for r in records] == [
+        ("a.avi", 10, False),
+        ("a.avi", 40, True),
+    ]

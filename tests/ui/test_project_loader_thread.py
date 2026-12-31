@@ -75,3 +75,24 @@ def test_a_failed_conversion_step_still_loads_the_project(monkeypatch):
 
     assert loaded == [True]
     assert errors == []
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_labels_are_counted_before_the_project_is_loaded(monkeypatch, fails: bool):
+    """Counting can read every pose file, so it runs here; if it fails, the project still opens."""
+    events: list[object] = []
+    project = mock.MagicMock()
+
+    def count(progress):
+        progress(1, 2)
+        if fails:
+            raise OSError("drive gone")
+
+    project.prepare_label_counts.side_effect = count
+    thread = _loader(monkeypatch, project)
+    thread.label_count_progress.connect(lambda done, total: events.append((done, total)))
+    thread.project_loaded.connect(lambda: events.append("loaded"))
+
+    thread.run()
+
+    assert events == [(1, 2), "loaded"]

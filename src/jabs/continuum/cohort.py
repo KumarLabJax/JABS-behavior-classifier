@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
-from jabs.bale.bout_extractor import collect_labeled_bout_records, extract_bout_feature_matrix
+from jabs.bale.bout_extractor import (
+    collect_labeled_bout_records,
+    extract_bout_feature_matrix,
+    mostly_accepted,
+)
 from jabs.bale.comment_tags import load_project_annotation_docs, load_project_comment_annotations
 from jabs.bale.models import (
     BoutFeatureMatrix,
@@ -22,7 +26,7 @@ from jabs.bale.outlier_and_confusion import compute_confusion_and_outliers
 from jabs.bale.prediction_extractor import collect_predicted_bout_records
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.io.labels import LabelDocument, LabelValue
+from jabs.io.labels import Bout, LabelDocument, LabelValue
 from jabs.project.track_labels import TrackLabels
 
 from .filters import extract_bout_comments
@@ -89,11 +93,11 @@ def _find_overlapping_manual_label(
     start_frame: int,
     end_frame: int,
     is_multiclass: bool,
-) -> tuple[str, str, bool, int, int] | None:
-    """Return ``(behavior, class_name, is_positive, start_frame, end_frame)`` on overlap."""
+) -> tuple[str, str, bool, Bout] | None:
+    """Return ``(behavior, class_name, is_positive, bout)`` on overlap."""
     if doc is None:
         return None
-    best: tuple[int, tuple[str, str, bool, int, int]] | None = None
+    best: tuple[int, tuple[str, str, bool, Bout]] | None = None
     for bout in doc.bouts(identity=identity):
         b_start, b_end = bout.start, bout.end
         if b_start <= end_frame and b_end >= start_frame:
@@ -108,7 +112,7 @@ def _find_overlapping_manual_label(
                 is_pos = is_present
                 cls_name = beh_name if is_pos else f"Not-{beh_name}"
             overlap = min(b_end, end_frame) - max(b_start, start_frame) + 1
-            candidate = (beh_name, cls_name, is_pos, b_start, b_end)
+            candidate = (beh_name, cls_name, is_pos, bout)
             if best is None or overlap > best[0]:
                 best = (overlap, candidate)
     return best[1] if best is not None else None
@@ -264,6 +268,9 @@ def collect_bookmarked_bout_records(
 
     for video in sorted(comment_map.keys()):
         doc = docs.get(video)
+        if project.label_mismatch(video) is not None:
+            # made for another pose file, so neither the labels nor the notes fit the features
+            continue
         for ann in comment_map[video]:
             if ann.identity is None:
                 continue
@@ -279,15 +286,16 @@ def collect_bookmarked_bout_records(
                 is_multiclass=is_multiclass,
             )
             if manual is not None:
-                beh, cls_name, is_pos, m_start, m_end = manual
-                rec_start = max(0, m_start)
-                rec_end = max(rec_start, m_end)
+                beh, cls_name, is_pos, bout = manual
+                rec_start = max(0, bout.start)
+                rec_end = max(rec_start, bout.end)
                 block_key = (video, identity, rec_start, rec_end, cls_name)
                 if block_key in seen_manual_blocks:
                     continue
                 seen_manual_blocks.add(block_key)
                 source = "labeled"
                 mean_prob = float("nan")
+                trains_models = mostly_accepted(doc, bout, project.training_label_filter)
             else:
                 rec_start = start_frame
                 rec_end = end_frame
@@ -306,6 +314,7 @@ def collect_bookmarked_bout_records(
                 is_pos = pred_summary.is_positive
                 mean_prob = pred_summary.mean_pred_prob
                 source = "predicted"
+                trains_models = True
 
             dur = rec_end - rec_start + 1
             records.append(
@@ -321,6 +330,7 @@ def collect_bookmarked_bout_records(
                     end_frame=rec_end,
                     duration_frames=dur,
                     mean_pred_prob=mean_prob,
+                    trains_models=trains_models,
                 )
             )
             next_id += 1

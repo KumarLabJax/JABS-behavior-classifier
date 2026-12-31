@@ -887,7 +887,7 @@ def compute_fast_bout_quantiles(
     return np.concatenate([stats_7.astype(np.float32, copy=False), meta]), valid_fraction
 
 
-def _mostly_accepted(document: LabelDocument, bout: Bout, label_filter: LabelFilter) -> bool:
+def mostly_accepted(document: LabelDocument, bout: Bout, label_filter: LabelFilter) -> bool:
     """Return whether a filter accepts at least half of a bout's frames.
 
     A bout joins neighboring frames with one label, whoever set them, so a few frames an
@@ -978,7 +978,7 @@ def collect_labeled_bout_records(
                                 start_frame=s,
                                 end_frame=e,
                                 duration_frames=dur,
-                                trains_models=_mostly_accepted(document, bout, training_filter),
+                                trains_models=mostly_accepted(document, bout, training_filter),
                             )
                         )
                         bout_id += 1
@@ -1007,7 +1007,7 @@ def collect_labeled_bout_records(
                             start_frame=s,
                             end_frame=e,
                             duration_frames=dur,
-                            trains_models=_mostly_accepted(document, bout, training_filter),
+                            trains_models=mostly_accepted(document, bout, training_filter),
                         )
                     )
                     bout_id += 1

@@ -212,7 +212,8 @@ class VideoManager:
                     message=(
                         f"The labels of {video_filename} were made against a different pose "
                         "file than the one in the project. Put back the pose file the labels "
-                        "were made with, or remap them with jabs-cli update-pose."
+                        "were made with. To use another one, then move the labels to it with "
+                        "jabs-cli update-pose."
                     ),
                 )
             pose = fresh

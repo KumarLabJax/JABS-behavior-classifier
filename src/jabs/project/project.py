@@ -340,7 +340,7 @@ class _CountedPose:
 
     Attributes:
         num_frames: The number of frames in the pose.
-        data_hash: The hash labels made against the pose record.
+        data_hash: The hash labels made against the pose record, or None if it was not needed.
         identity_masks: Each identity's per-frame mask.
     """
 
@@ -846,6 +846,25 @@ class Project:
                 if self.is_trainable(video)
             }
         )
+
+    def prepare_label_counts(self, progress: Callable[[int, int], None] | None = None) -> None:
+        """Count the labels of every video of a format 2 project, and cache the counts.
+
+        The counts leave out frames where the animal is missing from the pose, so the first
+        time each labeled video's pose file is read. The project loader does this in its
+        thread; otherwise the first behavior shown would do it in the GUI's.
+
+        Args:
+            progress: Called with (videos counted, videos in all).
+        """
+        if self.label_format == 1:
+            return
+        videos = self._video_manager.videos
+        with self._label_counts_cache:
+            for done, video in enumerate(videos, start=1):
+                self._label_counts_v2(video, self.training_label_filter)
+                if progress is not None:
+                    progress(done, len(videos))
 
     def label_mismatch(self, video: str) -> str | None:
         """Return why a video's labels can't be used, or None if they can.
@@ -3151,7 +3170,11 @@ class Project:
             return {}
         if document is None:
             return {}
-        pose = None if token is None else self._counted_pose(video, token)
+        pose = (
+            None
+            if token is None
+            else self._counted_pose(video, token, needs_hash=document.pose is not None)
+        )
         mismatch = (
             None if pose is None else pose_mismatch(document, pose.data_hash, pose.num_frames)
         )
@@ -3177,27 +3200,36 @@ class Project:
             self._label_mismatches[video] = reason
             logger.warning("The labels of %s are not used for training: %s", video, reason)
 
-    def _counted_pose(self, video: str, token: str) -> "_CountedPose | None":
+    def _counted_pose(self, video: str, token: str, *, needs_hash: bool) -> "_CountedPose | None":
         """Return what label counts need from a video's pose, kept in memory per pose token.
 
         Counting labels after every edit would otherwise open the pose file each time.
+
+        Args:
+            video: The video.
+            token: What identifies the pose file as it is now.
+            needs_hash: Whether ``data_hash`` is needed. Reading it takes all of the pose's
+                coordinates, and migrated labels name no pose to compare it with.
 
         Returns:
             It, or None if the pose cannot be opened.
         """
         cached = self._counted_pose_cache.get(video)
-        if cached is not None and cached[0] == token:
-            return cached[1]
+        counted = cached[1] if cached is not None and cached[0] == token else None
+        if counted is not None and (counted.data_hash is not None or not needs_hash):
+            return counted
         pose = self._open_pose_for_annotations(video)
         if pose is None:
             return None
         try:
             counted = _CountedPose(
                 num_frames=pose.num_frames,
-                data_hash=pose.data_hash,
+                data_hash=pose.data_hash if needs_hash else None,
                 identity_masks={
                     i: pose.identity_mask(i).astype(bool) for i in range(pose.num_identities)
-                },
+                }
+                if counted is None
+                else counted.identity_masks,
             )
         finally:
             pose.close()

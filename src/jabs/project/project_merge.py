@@ -314,6 +314,18 @@ def _merge_annotations_without_pose(
         return
 
     destination_document = None if copied else destination.load_label_document(video)
+    if (
+        destination_document is not None
+        and None not in (source_document.pose, destination_document.pose)
+        and source_document.pose != destination_document.pose
+    ):
+        # the pose files are the same now, but each can have been replaced since labeling
+        logger.warning(
+            "The labels of video %s were made against different pose files in the two projects. "
+            "Skipping annotation merge.",
+            video,
+        )
+        return
     labels = VideoLabels.from_document(source_document, editor=destination.editor)
     if destination_document is None:
         _report_progress(f"Adding annotations for video {video} to destination project...")

@@ -77,6 +77,7 @@ from .update_pose import (
     _record_label_versions,
     _report_labels_not_updated,
     _require_behaviors_kept,
+    _require_labels_fit_pose,
     _restore_cleanup_paths,
     _run_staged_label_remap,
     _seed_stage_project,
@@ -552,6 +553,8 @@ def update_project_labels_in_place(
             pose_dir=project_dir,
             validate_project_dir=False,
         )
+
+        _require_labels_fit_pose(label_source_project, labeled_videos)
 
         total_success, total_skipped = _run_staged_label_remap(
             label_source_project,

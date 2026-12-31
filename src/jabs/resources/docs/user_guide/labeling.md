@@ -106,7 +106,7 @@ When another program, such as an assistant, saves labels for the video you have 
 
 ### Labels Made Against Another Pose File
 
-Format 2 labels record which pose file they were made against, by a hash of its coordinates. If a video's pose file has been replaced by one with different coordinates, its labels may be on the wrong animals, so JABS refuses to open the video with them. Put back the pose file the labels were made with, or move the labels to the new pose file with `jabs-cli update-pose`.
+Format 2 labels record which pose file they were made against, by a hash of its coordinates. If a video's pose file has been replaced by one with different coordinates, its labels may be on the wrong animals, so JABS refuses to open the video with them. Put back the pose file the labels were made with. To use the new pose file, put it in another folder and then run `jabs-cli update-pose`, which needs both files: it moves the labels to the right animals and replaces the pose file.
 
 ## Keyboard Shortcuts
 

@@ -1768,3 +1768,54 @@ def test_a_second_pose_replacement_is_reported_again(
         label_file.write_bytes(fitting)
         central.sync_external_video_labels("a.avi")
         assert [bout.start for bout in central._labels.document.bouts("Walk", 0)] == [40]
+
+
+def test_training_says_which_label_file_is_damaged(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other videos' labels can enable Train, and it must not just do nothing."""
+    _write_labels(project_dir, "Walk", 40, 50)
+    central = open_window()._central_widget
+    (project_dir / "jabs/labels/b.jsonl").write_bytes(b"<<<<<<< ours\n")
+    thread = MagicMock()
+    monkeypatch.setattr(central_widget_module, "TrainingThread", thread)
+
+    central._train_button_clicked()
+
+    assert MessageDialog.error.call_args.kwargs["title"] == "Unable to Train"
+    assert "b.jsonl" in MessageDialog.error.call_args.kwargs["details"]
+    thread.assert_not_called()
+
+
+def test_the_summary_counts_none_labels_of_an_animal_without_other_labels(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a multi-class project the None class is a label of its own."""
+    settings = {"settings": {"classifier_mode": ClassifierMode.MULTICLASS}}
+    Project(project_dir, enable_session_tracker=False).settings_manager.save_project_file(settings)
+    _write_labels(project_dir, "None", 40, 50)
+    central = open_window()._central_widget
+    shown = MagicMock()
+    monkeypatch.setattr(central._controls, "set_frame_counts", shown)
+    central.controls.set_identity_index(0)
+
+    central._update_label_counts()
+
+    # frames of the behavior and of None: this animal's, then the project's
+    assert shown.call_args.args[:4] == (0, 11, 0, 11)
+
+
+def test_other_windows_are_told_about_labels_another_program_saved(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """BALE and the Bout Visualizer show the open video's labels too."""
+    central = open_window()._central_widget
+    modified = MagicMock()
+    central.labels_modified.connect(modified)
+
+    _write_labels(project_dir, "Walk", 40, 50)
+    central._poll_label_file()
+    central._poll_label_file()
+
+    assert central._labels.document.behaviors() == ["Walk"]
+    modified.assert_called_once()

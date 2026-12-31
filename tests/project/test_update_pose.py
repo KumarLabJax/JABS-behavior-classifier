@@ -161,7 +161,7 @@ def test_preflight_selects_only_latest_replacement_pose(tmp_path, monkeypatch):
         staticmethod(lambda _path: 10),
     )
 
-    videos, replacement_pose_files, live_annotations, identity_counts = (
+    videos, replacement_pose_files, live_annotations, identity_counts, _ = (
         update_pose._preflight_update_inputs(project_dir, new_pose_dir)
     )
 
@@ -258,7 +258,7 @@ def test_preflight_allows_timeline_annotations(tmp_path, monkeypatch):
         staticmethod(lambda _path: 10),
     )
 
-    videos, replacement_pose_files, live_annotations, identity_counts = (
+    videos, replacement_pose_files, live_annotations, identity_counts, _ = (
         update_pose._preflight_update_inputs(project_dir, new_pose_dir)
     )
 
@@ -566,6 +566,7 @@ def test_update_project_pose_in_place_uses_preexisting_window_sizes_for_feature_
                 {"video1.avi": new_pose_dir / "video1_pose_est_v8.h5"},
                 set(),
                 {"video1.avi": 2},
+                {},
             )
         ),
     )
@@ -1460,7 +1461,7 @@ def test_preflight_update_inputs_tolerates_orphans_and_warns(tmp_path, monkeypat
         staticmethod(lambda _path: 10),
     )
 
-    videos, _, live_annotations, _ = update_pose._preflight_update_inputs(
+    videos, _, live_annotations, *_ = update_pose._preflight_update_inputs(
         project_dir, new_pose_dir, tolerate_orphan_identities=True
     )
 
@@ -2159,7 +2160,7 @@ def test_preflight_skips_the_live_pose_of_an_unlabeled_video(tmp_path, monkeypat
         update_pose.VideoReader, "get_nframes_from_file", staticmethod(lambda _path: 120)
     )
 
-    videos, replacement_pose_files, live_annotations, _counts = (
+    videos, replacement_pose_files, live_annotations, _counts, _ = (
         update_pose._preflight_update_inputs(project_dir, new_pose_dir)
     )
 

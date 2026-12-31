@@ -754,7 +754,9 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(
         update_labels,
         "Project",
-        lambda *args, **kwargs: SimpleNamespace(project_paths=SimpleNamespace()),
+        lambda *args, **kwargs: SimpleNamespace(
+            project_paths=SimpleNamespace(), label_mismatch=lambda _video: None
+        ),
     )
     captured_remap: dict[str, object] = {}
 

@@ -88,7 +88,8 @@ class _VideoPose:
                 self.data_hash,
                 message=(
                     f"The labels of {self.video} were made against a different pose file. "
-                    "Put that pose file back, or remap the labels with jabs-cli update-pose."
+                    "Put that pose file back. To use another one, then move the labels to it "
+                    "with jabs-cli update-pose."
                 ),
             )
 

@@ -307,6 +307,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # Note: Process pool warming happens on startup and is shared across all projects
         # No need to interrupt or restart warming when opening projects
         self._progress_dialog = create_progress_dialog(self, "Loading Project...", 0)
+        # loading has several steps, and the dialog would close at the end of the first
+        self._progress_dialog.setAutoReset(False)
+        self._progress_dialog.setAutoClose(False)
         self._progress_dialog.show()
 
         # Clear the current project reference (no need to shut down executor - it's shared)
@@ -332,6 +335,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._project_loader_thread.project_loaded.connect(self._project_loaded_callback)
         self._project_loader_thread.load_error.connect(self._project_load_error_callback)
         self._project_loader_thread.conversion_progress.connect(self._pose_conversion_progress)
+        self._project_loader_thread.label_count_progress.connect(self._label_count_progress)
         self._project_loader_thread.start()
 
     def changeEvent(self, event: QEvent) -> None:
@@ -425,9 +429,22 @@ class MainWindow(QtWidgets.QMainWindow):
             completed: Legacy pose files converted so far.
             total: Legacy pose files to convert.
         """
+        self._show_load_progress("Converting pose files", completed, total)
+
+    def _label_count_progress(self, completed: int, total: int) -> None:
+        """Show progress counting labels while the project loads.
+
+        Args:
+            completed: Videos whose labels are counted so far.
+            total: Videos in the project.
+        """
+        self._show_load_progress("Counting labels", completed, total)
+
+    def _show_load_progress(self, step: str, completed: int, total: int) -> None:
+        """Show how far a step of loading the project is, if its dialog is open."""
         if self._progress_dialog is None:
             return
-        self._progress_dialog.setLabelText(f"Converting pose files ({completed} of {total})...")
+        self._progress_dialog.setLabelText(f"{step} ({completed} of {total})...")
         self._progress_dialog.setMaximum(total)
         self._progress_dialog.setValue(completed)
 

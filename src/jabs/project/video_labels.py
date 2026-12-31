@@ -33,7 +33,7 @@ from jabs.io.labels import (
     from_v1,
 )
 
-from .timeline_annotations import TimelineAnnotations
+from .timeline_annotations import TimelineAnnotations, clean_extras
 from .track_labels import TrackLabels, default_editor
 
 logger = logging.getLogger(__name__)
@@ -153,10 +153,13 @@ class VideoLabels:
         """Build the interval tree from a document's annotations.
 
         One from a format 1 file that ends past the last frame keeps its own frames, so that
-        a format 1 project saves it back as it was.
+        a format 1 project saves it back as it was. One with a blank id is left out, since the
+        tree would give it a new one each time.
         """
         outside = {a.id: a for a in document.outside_annotations}
-        entries = [annotation_to_v1(outside.pop(a.id, a)) for a in document.annotations()]
+        entries = [
+            annotation_to_v1(outside.pop(a.id, a)) for a in document.annotations() if a.id.strip()
+        ]
         entries.extend(annotation_to_v1(a) for a in outside.values())
         if not entries:
             return TimelineAnnotations()
@@ -191,7 +194,7 @@ class VideoLabels:
                 continue
             current = self._fitted(annotation)
             existing = document.annotation(annotation.id)
-            if existing is not None and existing.same_content(current):
+            if existing is not None and _as_in_tree(existing).same_content(current):
                 continue
             document.upsert_annotation(current, self.editor)
         for annotation_id in self._tree_ids - seen:
@@ -459,6 +462,16 @@ class VideoLabels:
         """
         self._document.rename_behavior(old_name, new_name)
         self._tracks = {k: v for k, v in self._tracks.items() if k[1] not in (old_name, new_name)}
+
+
+def _as_in_tree(annotation: TimelineAnnotation) -> TimelineAnnotation:
+    """Return a stored annotation as the interval tree holds it.
+
+    The tree leaves out extras named like a field of an annotation, which another tool can
+    have written. That alone does not make the annotation a changed one.
+    """
+    extras = clean_extras(annotation.extras)
+    return dataclasses.replace(annotation, extras=extras)
 
 
 def _to_document_annotation(annotation: TimelineAnnotations.Annotation) -> TimelineAnnotation:

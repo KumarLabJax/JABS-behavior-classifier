@@ -71,6 +71,8 @@ _CLICK_THRESHOLD = 20
 _DEBOUNCE_SEARCH_DELAY_MS = 100
 # how often the open video's label file is checked for changes another program saved
 _LABEL_POLL_MS = 3000
+# what an identity without labels for a behavior counts as in the label summary
+_NO_LABEL_COUNTS = {"unfragmented_frame_counts": (0, 0), "unfragmented_bout_counts": (0, 0)}
 
 # Why a label marker cannot be exported, shown as the tooltip on the disabled checkbox
 # in the export options dialog. The two prediction cases need different things from the
@@ -1472,7 +1474,18 @@ class CentralWidget(QtWidgets.QWidget):
         self._ensure_classifier_for_mode()
 
         window_size = self._feature_window_size()
-        if not self._confirm_training_features(window_size):
+        try:
+            if not self._confirm_training_features(window_size):
+                return
+        except (LabelFormatError, OSError) as e:
+            logger.error("Unable to read the labels to train on", exc_info=e)
+            MessageDialog.error(
+                self,
+                title="Unable to Train",
+                message="A video's label file can't be read. Repair it or put back an earlier "
+                "version, and train again.",
+                details=str(e),
+            )
             return
 
         # reset training report
@@ -2564,7 +2577,9 @@ class CentralWidget(QtWidgets.QWidget):
 
         for video, video_counts in self._counts.items():
             none_video_counts = self._none_counts.get(video, {}) if multiclass else {}
-            for identity, counts in video_counts.items():
+            # an animal can have None labels and none for the selected behavior
+            for identity in video_counts.keys() | none_video_counts.keys():
+                counts = video_counts.get(identity, _NO_LABEL_COUNTS)
                 behavior_frames = counts["unfragmented_frame_counts"][0]
                 behavior_bouts = counts["unfragmented_bout_counts"][0]
 
@@ -3787,6 +3802,8 @@ class CentralWidget(QtWidgets.QWidget):
             return
         labels.replace_document(document, self._pose_est.identity_index_to_display)
         self._show_changed_labels()
+        # BALE and the Bout Visualizer show these labels too
+        self.labels_modified.emit()
         self.status_message.emit(f"Loaded labels another program saved for {video.name}", 5000)
 
     def _refuse_labels_of_another_pose(self, video: str) -> None:

@@ -1501,6 +1501,7 @@ class _PreflightResult(NamedTuple):
     replacement_pose_files: dict[str, Path]
     live_annotation_videos: set[str]
     replacement_identity_counts: dict[str, int]
+    label_versions: dict[str, str]
 
 
 def _preflight_update_inputs(
@@ -1528,7 +1529,9 @@ def _preflight_update_inputs(
 
     Returns:
         The project videos, each video's replacement pose file, the videos with live
-        labels, and each replacement pose file's identity count.
+        labels, each replacement pose file's identity count, and each video's label version
+        from before the checks (format 2). The checks can take minutes, and labels saved
+        meanwhile must be found when the update is applied.
 
     Raises:
         ValueError: If an input is missing or unusable, including labels that cannot be
@@ -1549,6 +1552,7 @@ def _preflight_update_inputs(
     orphan_issues: list[tuple[str, int, list[int | str]]] = []
 
     label_store = _open_label_store(project_dir)
+    label_versions = _record_label_versions(label_store, videos)
     replacement_identity_counts: dict[str, int] = {}
     jobs = [
         (video, project_dir, new_pose_dir, label_store.has_document(video)) for video in videos
@@ -1589,8 +1593,31 @@ def _preflight_update_inputs(
     _validate_live_update_targets(project_dir, videos, live_annotations)
 
     return _PreflightResult(
-        videos, replacement_pose_files, live_annotations, replacement_identity_counts
+        videos,
+        replacement_pose_files,
+        live_annotations,
+        replacement_identity_counts,
+        label_versions,
     )
+
+
+def _require_labels_fit_pose(project: Project, videos: Iterable[str]) -> None:
+    """Refuse labels that can't be remapped, since they don't fit the pose they are on.
+
+    Args:
+        project: The staged project that holds the labels to remap, with their pose files.
+        videos: The videos whose labels are remapped.
+
+    Raises:
+        ValueError: If any video's labels were made against another pose file.
+    """
+    reasons = {video: project.label_mismatch(video) for video in videos}
+    lines = [f"  {video}: {reason}" for video, reason in reasons.items() if reason is not None]
+    if lines:
+        raise ValueError(
+            "The labels of some videos can't be moved to another pose file, and nothing was "
+            "changed:\n" + "\n".join(lines)
+        )
 
 
 def _require_staged_poses_open(
@@ -2373,7 +2400,7 @@ def update_project_pose_in_place(
     new_pose_dir = new_pose_dir.resolve()
     preexisting_window_sizes = _load_preexisting_window_sizes(project_dir)
 
-    videos, replacement_pose_files, live_annotation_videos, identity_counts = (
+    videos, replacement_pose_files, live_annotation_videos, identity_counts, label_versions = (
         _preflight_update_inputs(
             project_dir,
             new_pose_dir,
@@ -2382,7 +2409,6 @@ def update_project_pose_in_place(
         )
     )
     live_store = _open_label_store(project_dir)
-    label_versions = _record_label_versions(live_store, videos)
     backup_path = _create_backup_archive(project_dir, videos)
 
     with tempfile.TemporaryDirectory(prefix="jabs-update-pose-") as temp_root:
@@ -2414,11 +2440,13 @@ def update_project_pose_in_place(
             pose_dir=new_pose_dir,
             validate_project_dir=False,
         )
-        # what the metadata-only preflight cannot see: converter and Pose refusals
-        _require_staged_poses_open(label_dest_project, videos, "replacement", processes)
+        # what the metadata-only preflight cannot see: converter and Pose refusals, and
+        # labels that were made against another pose file than the project's current one
         _require_staged_poses_open(
             label_source_project, sorted(live_annotation_videos), "current", processes
         )
+        _require_labels_fit_pose(label_source_project, sorted(live_annotation_videos))
+        _require_staged_poses_open(label_dest_project, videos, "replacement", processes)
         _inject_consistent_pose_model_metadata(label_dest_project)
 
         total_success, total_skipped = _run_staged_label_remap(

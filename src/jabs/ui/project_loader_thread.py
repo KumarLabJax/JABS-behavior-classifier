@@ -15,14 +15,17 @@ class ProjectLoaderThread(QThread):
     GUI thread remains responsive. After opening the project it converts the
     project's legacy pose files into the conversion cache
     (:meth:`Project.prepare_poses`), so the GUI never converts a pose on first
-    load; a refused file marks its video unusable. It emits signals for
-    conversion progress and when the project is loaded.
+    load; a refused file marks its video unusable. It then counts the labels
+    (:meth:`Project.prepare_label_counts`), which can read every pose file. It emits
+    signals for the progress of both and when the project is loaded.
     """
 
     project_loaded: SignalInstance = Signal()
     load_error: SignalInstance = Signal(Exception)
     # (completed, total) legacy pose files converted
     conversion_progress: SignalInstance = Signal(int, int)
+    # (completed, total) videos whose labels are counted
+    label_count_progress: SignalInstance = Signal(int, int)
 
     def __init__(
         self,
@@ -59,6 +62,11 @@ class ProjectLoaderThread(QThread):
             # converting ahead only moves work out of the first pose load; a pose
             # that cannot be converted is still reported when the video is opened
             logger.exception("Converting legacy pose files ahead of use failed")
+        try:
+            self._project.prepare_label_counts(self.label_count_progress.emit)
+        except Exception:
+            # likewise only work moved out of the GUI's thread
+            logger.exception("Counting labels ahead of use failed")
         self.project_loaded.emit()
 
     @property

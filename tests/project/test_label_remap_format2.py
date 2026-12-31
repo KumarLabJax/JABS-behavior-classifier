@@ -297,6 +297,58 @@ def test_update_pose_preflight_reports_orphan_identities_in_format2_labels(
         update_pose._preflight_update_inputs(project_dir, new_pose_dir)
 
 
+def test_update_pose_finds_labels_first_saved_while_it_checks_the_poses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Checking hundreds of pose files takes minutes, in which someone can start labeling."""
+    project_dir = _make_project(tmp_path / "project")
+    new_pose_dir = _new_pose_dir(tmp_path / "new_pose")
+    old_pose = (project_dir / "video1_pose_est_v8.h5").read_bytes()
+    check = update_pose._check_video_pose_files
+
+    def save_during_check(job):
+        _save_labels(project_dir)
+        return check(job)
+
+    monkeypatch.setattr(update_pose, "_check_video_pose_files", save_during_check)
+
+    with pytest.raises(SystemExit):
+        update_pose.update_project_pose_in_place(
+            project_dir, new_pose_dir, min_iou=0.5, skip_feature_gen=True
+        )
+
+    assert "video1.avi: another program saved its labels" in capsys.readouterr().err
+    assert (project_dir / "video1_pose_est_v8.h5").read_bytes() == old_pose
+    project = Project(project_dir, enable_session_tracker=False)
+    assert project.video_manager.load_video_labels("video1.avi") is not None
+
+
+@pytest.mark.parametrize("command", ["update-pose", "update-labels"])
+def test_labels_of_a_replaced_pose_are_refused_with_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """They can only be remapped from the pose file they were made on."""
+    project_dir = _make_project(tmp_path / "project")
+    _save_labels(project_dir)
+    _write_swapped_pose(project_dir / "video1_pose_est_v8.h5")
+    before = _store(project_dir).label_version("video1.avi")
+    remap = MagicMock()
+    module = update_pose if command == "update-pose" else update_labels
+    monkeypatch.setattr(module, "_run_staged_label_remap", remap)
+
+    with pytest.raises(ValueError, match=r"video1\.avi: .*put that pose file back"):
+        if command == "update-pose":
+            update_pose.update_project_pose_in_place(
+                project_dir, _new_pose_dir(tmp_path / "new"), min_iou=0.5, skip_feature_gen=True
+            )
+        else:
+            target = _make_project(tmp_path / "target")
+            update_labels.update_project_labels_in_place(target, project_dir, min_iou=0.5)
+
+    remap.assert_not_called()
+    assert _store(project_dir).label_version("video1.avi") == before
+
+
 # ---- update-labels -------------------------------------------------------------------
 
 
