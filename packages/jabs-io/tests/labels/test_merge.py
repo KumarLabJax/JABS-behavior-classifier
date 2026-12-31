@@ -949,3 +949,95 @@ def test_sides_for_different_videos_are_not_merged() -> None:
 
     with pytest.raises(ValueError, match="cannot merge labels of video2.mp4"):
         merge3(None, ours, theirs)
+
+
+# ---- what each side brings -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mine", [True, False])
+def test_the_record_of_the_migration_is_kept_from_either_side(mine: bool) -> None:
+    """It names the labeler of the format 1 file, which nothing else does."""
+    record = {"version": 1, "labeler": "carol"}
+    migrated = LabelDocument("video1.mp4", 100, migrated_from=record)
+    migrated.set_label("g", 0, 1, 2, B, ALICE)
+    other = _doc()
+    other.set_label("g", 0, 5, 6, B, BOB)
+    ours, theirs = (migrated, other) if mine else (other, migrated)
+    assert merge3(None, ours, theirs).document.migrated_from == record
+
+
+def test_both_sides_moved_to_a_pose_with_another_number_of_frames() -> None:
+    """Nothing in them can be compared with the base, also if no side names its pose."""
+    base = _base_with_alice()
+    ours, theirs = _doc(num_frames=90), _doc(num_frames=90)
+    ours.set_label("g", 0, 1, 2, B, ALICE)
+    theirs.set_label("g", 0, 80, 89, B, BOB)
+    result = merge3(base, ours, theirs)
+    assert result.conflicts == []
+    assert _runs(result.document) == [(1, 2, B, ALICE), (80, 89, B, BOB)]
+
+
+@pytest.mark.parametrize("mine", [True, False])
+def test_the_result_is_multi_class_if_either_side_is(mine: bool) -> None:
+    """Also if only one side changed anything."""
+    base = _base_with_alice()
+    changed, unchanged = base.copy(), base.copy()
+    changed.set_label("g", 0, 30, 40, B, BOB)
+    unchanged.exclusive = True
+    ours, theirs = (changed, unchanged) if mine else (unchanged, changed)
+    assert merge3(base, ours, theirs).document.exclusive
+
+
+def test_a_behavior_we_deleted_stays_deleted_in_a_binary_project() -> None:
+    """An agent's label of another behavior does not mean that the agent removed it."""
+    base = _base_with_alice()
+    ours, theirs = base.copy(), base.copy()
+    ours.delete_behavior("g")
+    ours.set_label("h", 0, 10, 20, B, AGENT)
+    theirs.set_label("g", 0, 10, 20, NB, BOB)
+    result = merge3(base, ours, theirs)
+    assert _runs(result.document) == []
+    assert _runs(result.document, "h") == [(10, 20, B, AGENT)]
+    [conflict] = result.conflicts
+    assert conflict.describe() == (
+        "'g' identity 0 frames 10-20: ours unlabeled, theirs not behavior by bob"
+    )
+
+
+def test_a_conflict_says_what_each_side_did() -> None:
+    """The dialog and the command line print this line."""
+    base = _base_with_alice()
+    ours, theirs = base.copy(), base.copy()
+    ours.set_label("g", 0, 10, 20, B, AGENT_FOR_BOB, overwrite_human=True)
+    ours.set_label("g", 0, 10, 20, NB, AGENT_FOR_BOB, overwrite_human=True)
+    theirs.clear("g", 0, 10, 20, BOB)
+    [conflict] = merge3(base, ours, theirs).conflicts
+    assert conflict.describe() == (
+        f"'g' identity 0 frames 10-20: ours not behavior by bob via {CLAUDE}, "
+        "theirs cleared by bob"
+    )
+
+
+def test_two_people_label_one_frame_as_two_behaviors() -> None:
+    """Ours is kept, also where both sides' labels of it have the same value."""
+    base = _doc(exclusive=True)
+    base.set_label("b", 0, 0, 9, B, CAROL)
+    ours, theirs = base.copy(), base.copy()
+    ours.set_label("b", 0, 0, 9, B, ALICE)
+    theirs.set_label("a", 0, 0, 9, B, BOB)
+    result = merge3(base, ours, theirs)
+    assert _runs(result.document, "b") == [(0, 9, B, ALICE)]
+    assert _runs(result.document, "a") == []
+
+
+def test_one_persons_two_markers_leave_the_one_that_sorts_first() -> None:
+    """Whoever merges, so that both clones end up with the same file."""
+    base = _doc(exclusive=True)
+    ours, theirs = base.copy(), base.copy()
+    for side, behavior in ((ours, "b"), (theirs, "a")):
+        side.set_label(behavior, 0, 0, 9, B, ALICE)
+        side.clear(behavior, 0, 0, 9, BOB)
+    one, other = _merge_both_ways(base, ours, theirs)
+    assert one == other
+    assert _runs(decode_jsonl(one), "a") == [(0, 9, NONE, BOB)]
+    assert _runs(decode_jsonl(one), "b") == []

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import uuid
+
+import numpy as np
 import pytest
 
 from jabs.io.labels import (
@@ -12,6 +16,7 @@ from jabs.io.labels import (
     EditOp,
     Editor,
     EditResult,
+    LabelDocument,
     LabelEdit,
     LabelRun,
     LabelValue,
@@ -20,6 +25,7 @@ from jabs.io.labels import (
     write_labeler_name,
 )
 from jabs.io.labels import model as model_module
+from jabs.io.labels.model import same_annotation
 
 AGENT = "claude-code/claude-opus-5-5"
 
@@ -432,3 +438,55 @@ def test_same_content_ignores_the_editor() -> None:
 
     assert a.same_content(b)
     assert not a.same_content(c)
+
+
+# ---- what callers pass ------------------------------------------------------------------------
+
+
+def test_editors_sort_by_user_and_then_agent() -> None:
+    """A person comes before the agents that act for them."""
+    editors = [Editor("a"), Editor("a", agent="bot/1"), Editor("a", agent="bot/2"), Editor("b")]
+    mixed = [editors[i] for i in (3, 1, 0, 2)]
+    assert sorted(mixed, key=Editor.sort_key) == editors
+
+
+@pytest.mark.parametrize("name", ["", " x", "a\nb"])
+def test_an_editor_name_given_to_a_command_is_checked(name: str) -> None:
+    """The name of nobody valid would be written on every label."""
+    with pytest.raises(ValueError, match="invalid editor name"):
+        resolve_editor_name(user=name)
+
+
+def test_an_edit_takes_plain_and_numpy_numbers() -> None:
+    """Frames often come from an array; the document and JSON need plain integers."""
+    edit = LabelEdit(EditOp.SET, "g", np.int64(1), np.int32(2), np.int16(3), 1)  # type: ignore[arg-type]
+    assert edit.value is LabelValue.BEHAVIOR
+    assert [type(n) for n in (edit.identity, edit.start, edit.end)] == [int] * 3
+    assert LabelEdit.from_dict(json.loads(json.dumps(edit.to_dict()))) == edit
+    with pytest.raises(ValueError):
+        LabelEdit.from_dict({**edit.to_dict(), "value": True})
+
+
+def test_the_same_annotation_in_two_projects() -> None:
+    """The same id, or an id made for one that had none and the same frames, tag and identity."""
+
+    def note(annotation_id: str, **fields: object) -> TimelineAnnotation:
+        given = {"start": 1, "end": 2, "tag": "Note", "identity": 0, **fields}
+        return TimelineAnnotation(annotation_id, color="#fff", **given)  # type: ignore[arg-type]
+
+    made = str(uuid.uuid5(uuid.NAMESPACE_URL, "x"))
+    random_id = "11111111-1111-4111-8111-111111111111"
+    assert same_annotation(note("a"), note("a", start=0, tag="other")) is True
+    assert same_annotation(note("a"), note(random_id)) is False
+    assert same_annotation(note("a"), note(made, tag="note", description="d")) is True
+    assert same_annotation(note(made), note("a")) is True
+    for field in ({"start": 0}, {"end": 3}, {"tag": "other"}, {"identity": 1}):
+        assert same_annotation(note(made), note("a", **field)) is False
+
+
+def test_a_patch_reads_as_unlabeled_where_it_holds_nothing() -> None:
+    """One entry for each frame of the span."""
+    document = LabelDocument("v.mp4", 10)
+    values, editors = document.capture(0, [(2, 4)]).state("g", 0)
+    assert values.tolist() == [LabelValue.NONE] * 3
+    assert editors == [None] * 3

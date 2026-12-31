@@ -938,3 +938,107 @@ def test_read_labels_accepts_nan_in_a_format_1_file(tmp_path: Path) -> None:
 
     assert [(run.start, run.end) for run in document.runs()] == [(1, 4)]
     assert document.annotations()[0].extras is None
+
+
+# ---- attribution, and the edges of the format --------------------------------------------------
+
+
+def test_every_kind_of_editor_is_saved_and_read_back() -> None:
+    """A legacy label that lost its mark would pass for one a person is known to have set."""
+    blocks = [{"start": 0, "end": 9, "present": True}]
+    entry = {"start": 1, "end": 2, "tag": "note", "color": "#fff"}
+    v1 = {"file": "v.mp4", "num_frames": 100, "labeler": "ann", "annotations": [entry]}
+    document, _report = from_v1({**v1, "labels": {"0": {"g": blocks}}})
+    agent = Editor("bob", agent="bot/1")
+    document.set_label("g", 0, 20, 29, B, agent)
+    document.set_label("g", 0, 25, 29, B, Editor("bob"))
+    document.clear("g", 0, 28, 29, agent, overwrite_human=True)
+
+    read = decode_jsonl(encode_jsonl(document))
+
+    editors = [run.editor for run in read.runs(include_cleared=True)]
+    assert editors == [
+        Editor("ann", legacy=True),
+        agent,
+        Editor("bob", proposed_by="bot/1"),
+        agent,
+    ]
+    assert [a.editor for a in read.annotations()] == [Editor("ann", legacy=True)]
+    assert encode_jsonl(document).count('"legacy":true') == 2
+
+
+@pytest.mark.parametrize("number", ["1e999", "-1e999", "NaN", "Infinity"])
+def test_numbers_json_does_not_have_are_refused(number: str) -> None:
+    """They could be read, but the next save would fail."""
+    line = (
+        '{"annotation":"a","start":0,"end":1,"tag":"t","color":"c","extras":{"x":%s},"editor":"a"}'
+    )
+    with pytest.raises(LabelFormatError, match="line 2"):
+        decode_jsonl(f"{HEADER}\n{line % number}\n")
+
+
+@pytest.mark.parametrize("video", ['""', "5", "null"])
+def test_the_header_needs_a_video(video: str) -> None:
+    """The error names the line, as for every other problem with the file."""
+    with pytest.raises(LabelFormatError, match="line 1.*video"):
+        decode_jsonl(HEADER.replace('"v.mp4"', video))
+
+
+def test_an_error_names_the_line_it_clashes_with() -> None:
+    """A person has to find both after a git merge. The Hub's form has no lines."""
+    run = '{"behavior":"g","identity":0,"start":%d,"end":%d,"present":true,"editor":"a"}'
+    lines = [HEADER, run % (0, 4), run % (5, 9), run % (9, 12)]
+    with pytest.raises(LabelFormatError, match=r"line 4.*9-12 overlaps.*\(line 3\)"):
+        decode_jsonl("\n".join(lines))
+    records = [json.loads(line) for line in lines]
+    with pytest.raises(LabelFormatError, match="another run of the same track$"):
+        LabelDocument.from_dict({**records[0], "runs": records[1:]})
+
+    note = {"annotation": "a", "start": 0, "end": 1, "tag": "t", "color": "c", "editor": "a"}
+    with pytest.raises(LabelFormatError, match=r"duplicate annotation id 'a' \(also line 2\)"):
+        decode_jsonl("\n".join([HEADER, json.dumps(note), json.dumps(note)]))
+    with pytest.raises(LabelFormatError, match="duplicate annotation id 'a'$"):
+        LabelDocument.from_dict({**records[0], "annotations": [note, note]})
+
+
+def test_a_file_saved_with_a_byte_order_mark_is_read(tmp_path: Path) -> None:
+    """Some Windows editors add one."""
+    path = tmp_path / "v.jsonl"
+    path.write_text(f"\ufeff{HEADER}\n", encoding="utf-8")
+    assert read_labels(path).num_frames == 100
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"version": 3, "file": "v.mp4", "num_frames": 5},
+        {"version": 1, "file": "v.mp4"},
+        {"version": 1, "num_frames": 5},
+        [1],
+    ],
+)
+def test_other_json_files_are_not_label_files(tmp_path: Path, content: object) -> None:
+    """A project.json read by mistake must not look like a video without labels."""
+    path = tmp_path / "v.json"
+    path.write_text(json.dumps(content))
+    with pytest.raises(LabelFormatError, match="not a JABS label file"):
+        read_labels(path)
+
+
+def test_write_labels_makes_the_folders_it_needs(tmp_path: Path) -> None:
+    """And writes into one that is there."""
+    path = tmp_path / "jabs" / "labels" / "v.jsonl"
+    document = decode_jsonl(HEADER)
+    for _ in range(2):
+        assert write_labels(path, document) == content_hash(path.read_bytes())
+    assert [p.name for p in path.parent.iterdir()] == ["v.jsonl"]
+
+
+def test_files_are_read_as_binary_projects_unless_told(tmp_path: Path) -> None:
+    """The file does not say, so the caller has to."""
+    path = tmp_path / "v.jsonl"
+    path.write_text(HEADER)
+    assert decode_jsonl(HEADER).exclusive is False
+    assert read_labels(path).exclusive is False
+    assert read_labels(path, exclusive=True).exclusive is True
+    assert LabelDocument.from_dict(json.loads(HEADER)).exclusive is False

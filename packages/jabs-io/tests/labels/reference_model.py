@@ -148,7 +148,7 @@ class Model:
             for frame, cell in track.items()
             if is_label(cell) and accepts(cell[1])
         ]
-        for behavior, identity, frame in selected:
+        for behavior, identity, frame in sorted(selected):
             self.clear(behavior, identity, [frame], editor)
 
     def reassign(self, old: str, new: str) -> None:
@@ -212,6 +212,36 @@ class Model:
                     if self.exclusive:
                         self._drop_markers(identity, frame, keep=behavior)
 
+    # ---- a pose update --------------------------------------------------------------------
+
+    def remap(self, moved: Callable[[int, int], int | None]) -> None:
+        """Move each frame to another identity, by behavior and then by identity.
+
+        Args:
+            moved: Returns the new identity for an identity and frame, or None to drop it.
+        """
+        source, self.cells = self.cells, {}
+        for behavior, identity in sorted(source):
+            for frame, cell in source[behavior, identity].items():
+                to = moved(identity, frame)
+                if to is not None:
+                    self._place(behavior, to, frame, cell)
+        if self.exclusive:
+            _one_marker_per_frame(self)
+
+    def _place(self, behavior: str, identity: int, frame: int, cell: Cell) -> None:
+        """Put a remapped frame in place, unless what is there already is kept over it."""
+        rivals = []
+        if self.exclusive and cell[0] == YES:
+            held = {b: self.get(b, identity, frame) for b in self._others(behavior)}
+            rivals = [b for b, other in held.items() if other is not None and other[0] == YES]
+        there = [self.get(b, identity, frame) for b in (behavior, *rivals)]
+        if any(other is not None and _is_kept(other, cell) for other in there):
+            return
+        for b in rivals:
+            self.put(b, identity, frame, None)
+        self.put(behavior, identity, frame, cell)
+
     # ---- views --------------------------------------------------------------------------
 
     def bouts(self, accepts: Callable[[Editor], bool]) -> list[tuple[str, int, int, int, int]]:
@@ -230,11 +260,24 @@ class Model:
         return sorted(found)
 
 
-def merge3_model(base: Model | None, ours: Model, theirs: Model) -> Model:
+def _is_kept(there: Cell, later: Cell) -> bool:
+    """A label is kept over a marker and a person's over an agent's; otherwise the later wins."""
+    if is_label(there) != is_label(later):
+        return is_label(there)
+    return there[1].agent is None and later[1].agent is not None
+
+
+Conflicts = set[tuple[str | None, str, int, int]]
+"""Each frame in conflict: the behavior kept instead, or None if both sides changed one track,
+then the track's behavior and identity, and the frame."""
+
+
+def merge3_model(base: Model | None, ours: Model, theirs: Model) -> tuple[Model, Conflicts]:
     """Three-way merge of labels, frame by frame, as the ADR describes it."""
     base = base or Model(ours.num_frames)
     merged = Model(ours.num_frames, exclusive=ours.exclusive or theirs.exclusive)
     side: dict[tuple[str, int, int], str] = {}
+    conflicts: Conflicts = set()
     for behavior, identity in sorted({*base.cells, *ours.cells, *theirs.cells}):
         for frame in range(ours.num_frames):
             b, o, t = (m.get(behavior, identity, frame) for m in (base, ours, theirs))
@@ -251,11 +294,15 @@ def merge3_model(base: Model | None, ours: Model, theirs: Model) -> Model:
                 kept, source = (t, "theirs") if by_agent else (o, "ours")
             else:
                 kept, source = _resolve(o, t)
+            both_cleared = o is not None and t is not None and o[0] == t[0] == NONE
+            if b not in (o, t) and o != t and not both_cleared:
+                conflicts.add((None, behavior, identity, frame))
             merged.put(behavior, identity, frame, kept)
             side[behavior, identity, frame] = source
     if merged.exclusive:
-        _one_behavior_per_frame(merged, side)
-    return merged
+        conflicts |= _one_behavior_per_frame(merged, side)
+        _one_marker_per_frame(merged)
+    return merged, conflicts
 
 
 def is_or_marks_person(cell: Cell | None) -> bool:
@@ -281,8 +328,9 @@ def _resolve(ours: Cell | None, theirs: Cell | None) -> tuple[Cell | None, str]:
     return ours, "ours"
 
 
-def _one_behavior_per_frame(merged: Model, side: dict[tuple[str, int, int], str]) -> None:
-    """Keep one BEHAVIOR and one marker for each frame of an identity."""
+def _one_behavior_per_frame(merged: Model, side: dict[tuple[str, int, int], str]) -> Conflicts:
+    """Keep one BEHAVIOR for each frame of an identity, and return what was removed."""
+    removed: Conflicts = set()
     for identity in {identity for _behavior, identity in merged.cells}:
         for frame in range(merged.num_frames):
             held = {
@@ -304,9 +352,22 @@ def _one_behavior_per_frame(merged: Model, side: dict[tuple[str, int, int], str]
                 for b in yes:
                     if b != keep:
                         merged.put(b, identity, frame, None)
+                        removed.add((keep, b, identity, frame))
+    return removed
+
+
+def _one_marker_per_frame(model: Model) -> None:
+    """Keep one marker for each frame of an identity, and none under a BEHAVIOR."""
+    for identity in {identity for _behavior, identity in model.cells}:
+        for frame in range(model.num_frames):
+            held = {
+                b: cell
+                for b in model.behaviors()
+                if (cell := model.get(b, identity, frame)) is not None
+            }
             markers = [b for b, cell in held.items() if cell[0] == NONE]
             keep_marker = None
-            if markers and not yes:
+            if markers and not any(cell[0] == YES for cell in held.values()):
                 keep_marker = min(
                     markers,
                     key=lambda b: (
@@ -318,7 +379,7 @@ def _one_behavior_per_frame(merged: Model, side: dict[tuple[str, int, int], str]
                 )
             for b in markers:
                 if b != keep_marker:
-                    merged.put(b, identity, frame, None)
+                    model.put(b, identity, frame, None)
 
 
 def state(document: LabelDocument) -> dict[Track, dict[int, Cell]]:

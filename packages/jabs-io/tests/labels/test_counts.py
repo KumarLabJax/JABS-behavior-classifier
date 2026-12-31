@@ -304,3 +304,14 @@ def test_count_v1_document_of_an_empty_document() -> None:
     """A document with no label sections has no counts."""
     assert count_v1_document({"labels": None, "unfragmented_labels": None}, "grooming") == {}
     assert count_v1_document({}, "grooming") == {}
+
+
+def test_counts_leave_out_what_the_conversion_drops() -> None:
+    """Otherwise the counts promise labels that training does not get."""
+    blocks = [_block(0, 0), _block(5, 4), _block(9, 3)]
+    v1 = {"labels": {"0": {"g": blocks}, "-1": {"g": blocks}, "mouse": {"g": blocks}}}
+    counts = count_v1_document(v1, "g")
+    assert list(counts) == [0]
+    assert counts[0].unfragmented_frames == (1, 0)
+    assert counts[0].unfragmented_bouts == (1, 0)
+    assert count_v1_document({"labels": {"0": {"a\nb": blocks}}}, "a\nb") == {}

@@ -85,6 +85,21 @@ class EditorTable:
             result[i] = bool(predicate(editor))
         return result
 
+    def rank(self) -> npt.NDArray[np.int64]:
+        """Rank the editors: people before agents, then by (user, agent).
+
+        Returns:
+            The rank of each editor, plus one at the end for ``NEVER_LABELED`` that is
+            higher than all of them.
+        """
+        order = sorted(
+            range(len(self._editors)),
+            key=lambda i: (self._editors[i].is_agent, self._editors[i].sort_key()),
+        )
+        rank = np.full(len(order) + 1, len(order) + 1, dtype=np.int64)
+        rank[order] = np.arange(len(order))
+        return rank
+
 
 def run_bounds(
     *arrays: npt.NDArray[np.generic],

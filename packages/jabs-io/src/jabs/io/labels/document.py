@@ -1006,8 +1006,9 @@ class LabelDocument:
 
         Where two pieces land on the same track and frames: a person's label is kept over
         an agent's, a label over a marker, and otherwise the later piece wins. In an
-        exclusive document the same rule decides between two behaviors on one frame, and
-        the losing label is removed without a marker.
+        exclusive document the same rule decides between two behaviors on one frame, the
+        losing label is removed without a marker, and each frame keeps one marker, as after
+        a merge.
 
         Each annotation becomes zero or more annotations, which keep its editor. When one
         is split into several, each part gets a new, unique id.
@@ -1066,6 +1067,9 @@ class LabelDocument:
                         human_table,
                         written,
                     )
+
+        if self.exclusive:
+            self._keep_one_marker()
 
         annotations: dict[str, TimelineAnnotation] = {}
         for annotation in sorted(self._annotations.values(), key=_annotation_sort_key):
@@ -1177,22 +1181,33 @@ class LabelDocument:
                 other_index[frames] = NEVER_LABELED
                 other._touch()
                 written[other_key][frames] = False
-        # markers on other tracks under a label that is written go too
-        for other_key, other in self._tracks.items():
-            if other_key.identity != key.identity or other_key == key:
-                continue
-            other_values, other_index = other._arrays()
-            markers = (
-                incoming
-                & allowed
-                & (other_values[sl] == _NONE)
-                & (other_index[sl] != NEVER_LABELED)
-            )
-            if markers.any():
-                frames = np.flatnonzero(markers) + start
-                other_index[frames] = NEVER_LABELED
-                other._touch()
         return allowed
+
+    def _keep_one_marker(self) -> None:
+        """Keep at most one marker per identity and frame, and none where a track is BEHAVIOR."""
+        rank = self._editors.rank()
+        for identity in sorted({key.identity for key in self._tracks}):
+            tracks = sorted(
+                (t for k, t in self._tracks.items() if k.identity == identity),
+                key=lambda t: t.key.behavior,
+            )
+            if len(tracks) < 2:
+                continue
+            values = np.stack([t._arrays()[0] for t in tracks])
+            index = np.stack([t._arrays()[1] for t in tracks])
+            markers = (values == _NONE) & (index != NEVER_LABELED)
+            if not markers.any():
+                continue
+            behavior = (values == LabelValue.BEHAVIOR).any(axis=0)
+            count = len(tracks)
+            score = rank[index] * count + np.arange(count)[:, None]
+            score = np.where(markers, score, np.iinfo(np.int64).max)
+            winner = np.argmin(score, axis=0)
+            for i, track in enumerate(tracks):
+                drop = markers[i] & (behavior | (winner != i))
+                if drop.any():
+                    track._arrays()[1][drop] = NEVER_LABELED
+                    track._touch()
 
     def merge_from(self, other: LabelDocument, strategy: MergeStrategy) -> None:
         """Merge another document's labels into this one, for a project merge.
