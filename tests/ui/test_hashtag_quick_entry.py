@@ -184,7 +184,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
             start=5, end=10, tag="existing", color="#112233", description="note #glare"
         )
     )
-    labels = MagicMock()
+    labels = MagicMock(num_frames=100)
     labels.timeline_annotations = timeline_ann
     pose = MagicMock(num_identities=2)
     pose.identity_index_to_display.return_value = "ID-0"
@@ -266,7 +266,7 @@ def test_add_annotation_uses_selection_end_and_guards_missing_pose(
     pose.identity_index_to_display.return_value = "0"
     stub_range = SimpleNamespace(
         _loaded_video=Path("vid.mp4"),
-        _labels=MagicMock(timeline_annotations=TimelineAnnotations()),
+        _labels=MagicMock(timeline_annotations=TimelineAnnotations(), num_frames=100),
         _pose_est=pose,
         _project=MagicMock(),
         _curr_frame_index=99,
@@ -544,6 +544,7 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     labels = SimpleNamespace(
         timeline_annotations=timeline_ann,
         add_annotation=timeline_ann.add_annotation,
+        num_frames=100,
     )
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"

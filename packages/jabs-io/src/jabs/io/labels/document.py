@@ -94,6 +94,10 @@ class LabelDocument:
             that loaded or last saved the document; not part of its content.
         base: An unchanging copy of that stored version, the base for a three-way merge.
             Set by the store; not part of the document's content.
+        outside_annotations: Timeline annotations of a format 1 file that end past the last
+            frame, with their own frames. A format 1 project saves them back as they were;
+            the document itself holds them clipped, or not at all if no frame is left. Set by
+            ``from_v1``; not part of the document's content.
     """
 
     def __init__(
@@ -123,6 +127,7 @@ class LabelDocument:
         self._annotations: dict[str, TimelineAnnotation] = {}
         self.version: str = ABSENT
         self.base: LabelDocument | None = None
+        self.outside_annotations: list[TimelineAnnotation] = []
 
     @classmethod
     def new(cls, video: str, num_frames: int, *, exclusive: bool = False) -> LabelDocument:

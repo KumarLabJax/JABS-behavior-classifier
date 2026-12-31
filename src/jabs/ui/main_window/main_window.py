@@ -303,6 +303,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_project(self, project_path: str) -> None:
         """open a new project directory"""
+        self._central_widget.keep_unsaved_labels()
         # Note: Process pool warming happens on startup and is shared across all projects
         # No need to interrupt or restart warming when opening projects
         self._progress_dialog = create_progress_dialog(self, "Loading Project...", 0)
@@ -844,6 +845,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.continuum_dialog.deleteLater()
         self.continuum_dialog = None
 
+        if self._project is not None:
+            # the save below can find another program's changes, and must not ask to open the
+            # project again in a window that is gone
+            self._project.settings_manager.on_outside_change = None
+        self._central_widget.keep_unsaved_labels()
+
         # drop any queued rescan first so the finished thread does not start one
         self._feature_cache_scan_pending = False
         self._stop_feature_cache_scan()
@@ -936,16 +943,16 @@ class MainWindow(QtWidgets.QMainWindow):
             paragraphs.append("This clears the BALE review queue from the search bar.")
         if (video := self._central_widget.video_with_unsaved_labels) is not None:
             paragraphs.append(
-                f"Your last label changes in {html.escape(video)} could not be saved, and are "
-                "lost if you open the project again now. To keep them, choose Not Now and "
-                "change a label in that video, which saves them all. That replaces any label "
-                "changes the other program made in that video."
+                f"Your last label changes in {html.escape(video)} could not be saved. Opening "
+                "the project again tries to save them first, or keeps them in a file in "
+                "jabs/label-conflicts."
             )
         return "<br><br>".join(paragraphs)
 
     def _open_project_again(self) -> None:
         """Open the current project again, and go back to where the user is in it."""
         central_widget = self._central_widget
+        central_widget.keep_unsaved_labels()
         # noinspection PyProtectedMember
         video = central_widget._loaded_video
         self._return_to = _Place(

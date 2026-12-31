@@ -52,7 +52,7 @@ from jabs.io.project import (
     UnsupportedLabelFormatError,
     migrate_project,
 )
-from jabs.project import Project
+from jabs.project import Project, TimelineAnnotations
 from jabs.project.project_merge import merge_projects
 from jabs.project.video_labels import VideoLabels
 
@@ -1228,3 +1228,106 @@ def test_labels_loaded_after_a_mode_change_follow_the_new_mode(
     labels = switch(ClassifierMode.BINARY)
     labels.get_track_labels("0", BEHAVIOR).label_not_behavior(100, 109)
     assert labels.document.blame(BEHAVIOR, 0, 100).value is LabelValue.NOT_BEHAVIOR
+
+
+# ---- sessions that fell behind ------------------------------------------------------------
+
+
+def test_save_after_the_label_file_was_deleted_writes_all_the_labels(
+    project: Project, project_dir: Path
+) -> None:
+    """The open labels are saved whole, since there is nothing to merge them with."""
+    labels, pose = _labels(project)
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 19)
+    project.save_annotations(labels, pose)
+    _label_file(project_dir).unlink()
+
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(40, 49)
+    saved = project.save_annotations(labels, pose)
+
+    assert not saved.merged
+    assert [run[2:4] for run in _runs(project_dir)] == [(10, 19), (40, 49)]
+    assert not (project_dir / "jabs" / "label-conflicts").exists()
+
+
+@pytest.mark.parametrize("change", ["archive", "rename"])
+def test_a_format_1_session_changes_no_behavior_after_migration(
+    project_dir: Path, change: str
+) -> None:
+    """It no longer sees the labels, so the behavior they belong to must stay as it is."""
+    project = _open(project_dir, new_label_format=1)
+    project.settings_manager.save_behavior(BEHAVIOR, {})
+    _save_baseline(project)
+    migrate_project(project.project_paths)
+
+    with pytest.raises(ProjectMigratedError):
+        if change == "archive":
+            project.archive_behavior(BEHAVIOR)
+        else:
+            project.rename_behavior(BEHAVIOR, "grooming")
+
+    reopened = _open(project_dir)
+    assert reopened.settings_manager.behavior_names == [BEHAVIOR]
+    assert {run[0] for run in _runs(project_dir)} == {BEHAVIOR}
+    assert not list(project.project_paths.archive_dir.glob("*.json.gz"))
+
+
+# ---- timeline annotations past the pose's last frame --------------------------------------
+
+
+def _annotation(start: int, end: int, tag: str) -> TimelineAnnotations.Annotation:
+    """Return a new timeline annotation of the whole video."""
+    return TimelineAnnotations.Annotation(
+        start=start, end=end, tag=tag, color="#FF0000", description=None, identity_index=None
+    )
+
+
+def test_format_1_keeps_annotations_past_the_last_frame(project_dir: Path) -> None:
+    """A video can be longer than its pose. Opening and saving it changes no annotation."""
+    project = _open(project_dir, new_label_format=1)
+    labels, pose = _labels(project)
+    for start, end, tag in ((5, 8, "in"), (100, FRAMES + 5, "across"), (125, 128, "after")):
+        labels.add_annotation(_annotation(start, end, tag))
+    project.save_annotations(labels, pose)
+    path = project_dir / "jabs" / "annotations" / "a.json"
+
+    labels, pose = _labels(_open(project_dir))
+    labels.get_track_labels("0", BEHAVIOR).label_behavior(10, 19)
+    project.save_annotations(labels, pose)
+
+    after = json.loads(path.read_text(encoding="utf-8"))["annotations"]
+    assert {(a["start"], a["end"], a["tag"]) for a in after} == {
+        (5, 8, "in"),
+        (100, FRAMES + 5, "across"),
+        (125, 128, "after"),
+    }
+
+
+def test_format_2_saves_an_annotation_up_to_the_last_frame(
+    project: Project, project_dir: Path
+) -> None:
+    """One that ends past the pose's last frame is saved, up to that frame."""
+    labels, pose = _labels(project)
+    labels.add_annotation(_annotation(0, FRAMES + 9, "all"))
+
+    project.save_annotations(labels, pose)
+
+    [annotation] = read_labels(_label_file(project_dir)).annotations()
+    assert (annotation.start, annotation.end, annotation.editor) == (0, FRAMES - 1, ALICE)
+
+
+def test_migration_clips_annotations_to_the_last_frame(project_dir: Path) -> None:
+    """Format 2 has no frames past the pose's, and the migration says what it changed."""
+    project = _open(project_dir, new_label_format=1)
+    labels, pose = _labels(project)
+    labels.add_annotation(_annotation(100, FRAMES + 5, "across"))
+    labels.add_annotation(_annotation(125, 128, "after"))
+    project.save_annotations(labels, pose)
+
+    result = migrate_project(project.project_paths)
+
+    [annotation] = read_labels(_label_file(project_dir)).annotations()
+    assert (annotation.start, annotation.end) == (100, FRAMES - 1)
+    messages = "\n".join(result.messages())
+    assert "across" in messages
+    assert "after" in messages

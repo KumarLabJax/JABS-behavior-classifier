@@ -1476,6 +1476,51 @@ def test_check_reports_a_file_not_in_canonical_form(project: Path) -> None:
     assert path.read_bytes() == before
 
 
+def test_check_fix_writes_the_file_it_read(project: Path) -> None:
+    """A file whose header names another video never replaces that video's labels."""
+    _seed(project, "b.avi", _person_and_agent)
+    other = _label_file(project, "b.avi").read_bytes()
+    path, canonical = _non_canonical(project)
+    path.write_bytes(path.read_bytes().replace(b'"a.avi"', b'"b.avi"'))
+
+    result = _invoke("check", project, "--fix", "--json")
+
+    assert _json(result) == {"problems": [], "fixed": ["a.jsonl"]}
+    assert _label_file(project, "b.avi").read_bytes() == other
+    assert path.read_text(encoding="utf-8") == canonical
+
+
+def test_check_fix_keeps_labels_saved_meanwhile(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file another program saves while check runs is reported and left alone."""
+    path, _ = _non_canonical(project)
+    load = LocalAnnotationStore.load_labels
+    raced: list[bytes] = []
+
+    def load_then_race(store: LocalAnnotationStore, name: str) -> LabelDocument | None:
+        document = load(store, name)
+        if not raced:
+            raced.append(b"")
+            _seed(
+                project,
+                "a.avi",
+                lambda d: d.set_label("rearing", 0, 50, 60, LabelValue.BEHAVIOR, BOB),
+            )
+            raced[0] = path.read_bytes()
+        return document
+
+    monkeypatch.setattr(LocalAnnotationStore, "load_labels", load_then_race)
+
+    result = _invoke("check", project, "--fix", "--json")
+
+    assert result.exit_code == 1
+    data = json.loads(result.stdout)
+    assert data["fixed"] == []
+    assert "not rewritten" in data["problems"][0]["problem"]
+    assert path.read_bytes() == raced[0]
+
+
 def test_check_fix_rewrites_in_canonical_form(project: Path) -> None:
     """--fix rewrites a valid file in canonical form, after which check passes."""
     path, canonical = _non_canonical(project)

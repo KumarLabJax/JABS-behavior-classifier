@@ -35,7 +35,7 @@ from jabs.core.enums import (
     PredictionType,
 )
 from jabs.core.pose_protocol import PoseLike
-from jabs.io.annotations import PoseConflictError
+from jabs.io.annotations import AnnotationStoreError, PoseConflictError
 from jabs.io.labels import EditResult, LabelDocument, LabelFormatError
 from jabs.io.pose_estimation import PoseOpenError
 from jabs.project import Project, TimelineAnnotations, TrackLabels, VideoLabels
@@ -628,6 +628,7 @@ class CentralWidget(QtWidgets.QWidget):
         Returns:
             None
         """
+        self.keep_unsaved_labels()
         previous_video = self._loaded_video
         previous_pose = self._pose_est
 
@@ -1250,6 +1251,63 @@ class CentralWidget(QtWidgets.QWidget):
         """
         if self._labels_unsaved:
             self._save_labels()
+
+    def keep_unsaved_labels(self) -> None:
+        """Save the open video's unsaved labels before they are let go, or set them aside.
+
+        Does nothing unless the last attempt to save them failed. If they still can't be
+        saved, the user can try again, or have them written to ``jabs/label-conflicts/``.
+        They are written there without asking if a format 1 save would replace labels another
+        program saved. They are only lost if the user chooses to discard them.
+        """
+        if not self._labels_unsaved or self._labels is None or self._project is None:
+            return
+        name = self._labels.filename
+        while True:
+            reason = ""
+            try:
+                self._project.check_not_migrated()
+                if self._project.format_1_labels_replaced(self._labels):
+                    reason = f", because another program changed the labels of {name}"
+                else:
+                    self._save_labels()
+                    return
+            except (OSError, AnnotationStoreError, LabelFormatError) as e:
+                logger.warning("Labels of %s still not saved: %s", name, e)
+                if not MessageDialog.confirm(
+                    self,
+                    title="Labels Not Saved",
+                    message=f"Your last label changes in {name} still can't be saved. Try "
+                    "again, or keep them in a separate file for review?",
+                    details=str(e),
+                    accept_text="Keep in a File",
+                    reject_text="Try Again",
+                ):
+                    continue
+            try:
+                path = self._project.set_aside_labels(self._labels)
+            except OSError as e:
+                logger.error("Unable to set aside the labels of %s", name, exc_info=True)
+                if not MessageDialog.confirm(
+                    self,
+                    title="Labels Not Saved",
+                    message=f"Your last label changes in {name} can't be written to the "
+                    "project folder. Check that it is still where it was opened. Try again, "
+                    "or discard the changes?",
+                    details=str(e),
+                    accept_text="Discard Changes",
+                    reject_text="Try Again",
+                ):
+                    continue
+            else:
+                MessageDialog.information(
+                    self,
+                    title="Labels Not Saved",
+                    message=f"Your label changes were not saved to the project{reason}. They "
+                    f"are in {path.name}, in the project's jabs/label-conflicts folder.",
+                )
+            self._labels_unsaved = False
+            return
 
     @property
     def video_with_unsaved_labels(self) -> str | None:
@@ -3105,6 +3163,18 @@ class CentralWidget(QtWidgets.QWidget):
             start, end = sorted([self._selection_start, self._curr_selection_end])
         else:
             start = end = self._player_widget.current_frame
+        if self._project.label_format != 1:
+            # format 2 has no frames past the pose's, though the video can be longer
+            last_frame = self._labels.num_frames - 1
+            if start > last_frame:
+                MessageDialog.warning(
+                    self,
+                    title="No Pose Data",
+                    message=f"The pose file ends at frame {last_frame}, so an annotation that "
+                    "starts after it can't be saved.",
+                )
+                return
+            end = min(end, last_frame)
 
         dialog = AnnotationEditDialog(
             start,

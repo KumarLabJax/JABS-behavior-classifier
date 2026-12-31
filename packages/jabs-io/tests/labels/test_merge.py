@@ -540,6 +540,40 @@ def test_exclusive_clash_already_on_one_side_keeps_the_first_behavior() -> None:
     assert len(result.conflicts) == 1
 
 
+@pytest.mark.parametrize("agent_is_ours", [True, False], ids=["agent-ours", "person-ours"])
+def test_exclusive_agents_move_does_not_remove_a_persons_label(agent_is_ours: bool) -> None:
+    """An agent relabels frames as another behavior while a person confirms the first one."""
+    base = _doc(exclusive=True)
+    base.set_label("g", 0, 0, 9, B, AGENT)
+    moved = base.copy()
+    moved.set_label("rear", 0, 0, 9, B, AGENT)
+    confirmed = base.copy()
+    confirmed.confirm("g", 0, 0, 9, BOB)
+    ours, theirs = (moved, confirmed) if agent_is_ours else (confirmed, moved)
+
+    result = merge3(base, ours, theirs)
+
+    assert _runs(result.document, "g") == [(0, 9, B, Editor("bob", proposed_by=CLAUDE))]
+    assert _runs(result.document, "rear") == []
+    assert result.conflicts
+    assert result.document.validate() == []
+
+
+def test_exclusive_persons_move_is_kept_as_ours() -> None:
+    """Two people disagree about the behavior: ours wins, as for any other label."""
+    base = _doc(exclusive=True)
+    base.set_label("g", 0, 0, 9, B, AGENT)
+    ours = base.copy()
+    ours.set_label("rear", 0, 0, 9, B, ALICE)
+    theirs = base.copy()
+    theirs.confirm("g", 0, 0, 9, BOB)
+
+    result = merge3(base, ours, theirs)
+
+    assert _runs(result.document, "rear") == [(0, 9, B, ALICE)]
+    assert _runs(result.document, "g") == []
+
+
 def test_exclusive_if_either_side_is() -> None:
     """The multi-class rule applies if either side is exclusive."""
     base = _doc()

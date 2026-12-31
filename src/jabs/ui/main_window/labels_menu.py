@@ -190,6 +190,8 @@ class LabelsMenu:
         project = self._window._project
         if project is None:
             return
+        # the migration converts the label files, so they must have the last changes
+        self._window._central_widget.keep_unsaved_labels()
         # a progress dialog, as JABS shows for other long steps; an override cursor
         # crashed in Qt's cocoa plugin when set from this slot
         progress = create_progress_dialog(self._window, "Migrating labels\u2026", 0)

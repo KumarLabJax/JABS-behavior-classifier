@@ -986,6 +986,42 @@ def test_mode_change_applies_to_the_open_labels(mode_name: str) -> None:
     assert labels.document.exclusive == (mode == ClassifierMode.MULTICLASS)
 
 
+@pytest.mark.parametrize(
+    ("label_format", "selection", "asked_for"),
+    [
+        (2, (10, 20), (10, 20)),
+        (2, (90, 109), (90, 99)),
+        (2, (100, 109), None),
+        (1, (90, 109), (90, 109)),
+    ],
+    ids=["inside", "across", "after", "format-1"],
+)
+def test_annotations_stay_within_the_pose(
+    monkeypatch: pytest.MonkeyPatch,
+    label_format: int,
+    selection: tuple[int, int],
+    asked_for: tuple[int, int] | None,
+) -> None:
+    """A video can be longer than its pose, but format 2 can't store frames past the pose's."""
+    dialog, warning = MagicMock(), MagicMock()
+    dialog.return_value.exec.return_value = 0
+    monkeypatch.setattr(central_widget_module, "AnnotationEditDialog", dialog)
+    monkeypatch.setattr(central_widget_module.MessageDialog, "warning", warning)
+    stub = MagicMock(_labels=VideoLabels("a.avi", 100), _selection_start=selection[0])
+    stub._curr_selection_end = selection[1]
+    stub._pose_est.num_identities = 0
+    stub._project.label_format = label_format
+
+    CentralWidget._on_timeline_annotation_button_clicked(stub)
+
+    if asked_for is None:
+        warning.assert_called_once()
+        dialog.assert_not_called()
+    else:
+        assert dialog.call_args.args == asked_for
+        warning.assert_not_called()
+
+
 def _stale_classifier_stub() -> SimpleNamespace:
     """Stand-in for _load_cached_classifier whose saved classifier must be retrained."""
     error = central_widget_module.ClassifierFeatureVersionError(

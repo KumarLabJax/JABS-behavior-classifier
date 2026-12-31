@@ -26,7 +26,7 @@ import pytest
 from jabs.behavior_search import LabelBehaviorSearchQuery, SearchHit
 from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.core.enums import ClassifierMode, ClassifierType
-from jabs.io.annotations import LabelStoreBusy
+from jabs.io.annotations import LabelStoreBusy, ProjectMigratedError
 from jabs.io.labels import LabelDocument, read_labels
 from jabs.io.pose_estimation.pose import Pose
 from jabs.project import Project, VideoLabels
@@ -688,10 +688,10 @@ def _question() -> str:
     return MessageDialog.confirm.call_args.kwargs["message"]
 
 
-def test_the_question_says_that_unsaved_labels_would_be_lost(
+def test_the_question_says_what_happens_to_unsaved_labels(
     project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """They are only in the window. Saving them could replace another program's labels."""
+    """They are only in the window until a save works."""
     window = open_window()
     central = window._central_widget
     central.controls.set_identity_index(0)
@@ -713,8 +713,8 @@ def test_the_question_says_that_unsaved_labels_would_be_lost(
     MessageDialog.confirm.assert_called_once()
     assert "a.avi" in _question()
     assert "could not be saved" in _question()
-    # the label file is written whole
-    assert "replaces any label changes the other program made in that video" in _question()
+    # saving merges them with labels the other program saved
+    assert "tries to save them first" in _question()
     # nothing was written meanwhile, and the next label edit saves them all, as it says
     assert not (project_dir / "jabs/labels/a.jsonl").exists()
     label(40, 50)
@@ -1109,3 +1109,167 @@ def test_labels_that_could_not_be_saved_are_saved_before_archiving(
         archived = json.load(f)
     bouts = LabelDocument.from_dict(archived["videos"]["a.avi"]).bouts("Walk", 0)
     assert [(bout.start, bout.end) for bout in bouts] == [(40, 50)]
+
+
+def _label_without_saving(
+    window: MainWindow, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[], None]:
+    """Label frames 40-50 of a.avi while saving fails, and return a function that ends that."""
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    store = window._project.annotation_store
+    save = store.save_labels
+    busy = LabelStoreBusy(Path("a.jsonl.lock"))
+    monkeypatch.setattr(store, "save_labels", MagicMock(side_effect=busy))
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+    assert central.video_with_unsaved_labels == "a.avi"
+    return lambda: monkeypatch.setattr(store, "save_labels", save)
+
+
+def test_unsaved_labels_are_saved_before_another_video_opens(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switching videos retries the save, which usually works by then, without asking."""
+    window = open_window()
+    _label_without_saving(window, monkeypatch)()
+
+    window._central_widget.load_video(project_dir / "b.avi")
+
+    assert _saved_bouts(project_dir) == {"Walk": [(40, 50)]}
+    MessageDialog.confirm.assert_not_called()
+    assert window._central_widget.video_with_unsaved_labels is None
+
+
+@pytest.mark.parametrize("leave", ["video", "project", "window"])
+def test_labels_that_still_cannot_be_saved_are_kept_in_a_file(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    leave: str,
+) -> None:
+    """The user can try again, or have them written to jabs/label-conflicts."""
+    window = open_window()
+    _label_without_saving(window, monkeypatch)
+    monkeypatch.setattr(MessageDialog, "confirm", MagicMock(side_effect=[False, True]))
+    monkeypatch.setattr(main_window_module, "ProjectLoaderThread", MagicMock())
+
+    if leave == "video":
+        window._central_widget.load_video(project_dir / "b.avi")
+    elif leave == "project":
+        window.open_project(str(project_dir))
+    else:
+        window.close()
+
+    assert MessageDialog.confirm.call_count == 2, "asked again after trying again"
+    [kept] = (project_dir / "jabs/label-conflicts").glob("a-*.jsonl")
+    assert [(b.start, b.end) for b in read_labels(kept).bouts("Walk", 0)] == [(40, 50)]
+    assert kept.name in MessageDialog.information.call_args.kwargs["message"]
+    assert not (project_dir / "jabs/labels/a.jsonl").exists()
+
+
+def test_labels_that_cannot_be_written_anywhere_are_not_let_go(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the project folder gone, they stay in the window until the user discards them."""
+    window = open_window()
+    save_works = _label_without_saving(window, monkeypatch)
+    moved = project_dir.with_name("moved")
+    project_dir.rename(moved)
+    questions: list[str] = []
+
+    def answer(*_args: object, **kwargs: Any) -> bool:
+        """Keep them in a file, which fails, then bring the folder back and try again."""
+        questions.append(kwargs["accept_text"])
+        if kwargs["accept_text"] == "Discard Changes":
+            moved.rename(project_dir)
+            save_works()
+            return False
+        return True
+
+    monkeypatch.setattr(MessageDialog, "confirm", answer)
+
+    window.open_project(str(project_dir))
+
+    assert questions == ["Keep in a File", "Discard Changes"]
+    assert _saved_bouts(project_dir) == {"Walk": [(40, 50)]}
+
+
+@pytest.mark.parametrize("changed", [True, False], ids=["changed", "unchanged"])
+def test_a_format_1_retry_does_not_replace_another_programs_labels(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    changed: bool,
+) -> None:
+    """A format 1 save writes the whole file, so it is retried only if the file is unchanged."""
+    shutil.rmtree(project_dir / "jabs")
+    project = Project(project_dir, enable_session_tracker=False, new_label_format=1)
+    for behavior in ("Rear", "Walk"):
+        project.settings_manager.save_behavior(behavior, {})
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_behavior("Walk")
+    central.controls.set_identity_index(0)
+    label_file = project_dir / "jabs/annotations/a.json"
+
+    def label(start: int, end: int) -> None:
+        """Label frames as the behavior, as the label button does."""
+        central.controls.toggle_select_button()
+        central._start_selection(True)
+        central._selection_start, central._selection_end = start, end
+        central._label_behavior()
+
+    label(10, 20)
+    store = window._project.annotation_store
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save_document", MagicMock(side_effect=OSError("offline")))
+        label(40, 50)
+    if changed:
+        content = json.loads(label_file.read_text())
+        label_file.write_text(json.dumps({**content, "labeler": "someone else"}))
+    before = label_file.read_bytes()
+
+    central.load_video(project_dir / "b.avi")
+
+    MessageDialog.confirm.assert_not_called()
+    kept = list((project_dir / "jabs").glob("label-conflicts/a-*.jsonl"))
+    if changed:
+        assert label_file.read_bytes() == before
+        bouts = read_labels(kept[0]).bouts("Walk", 0)
+        assert "another program" in MessageDialog.information.call_args.kwargs["message"]
+    else:
+        assert kept == []
+        bouts = read_labels(label_file).bouts("Walk", 0)
+    assert [(bout.start, bout.end) for bout in bouts] == [(10, 20), (40, 50)]
+
+
+def test_closing_the_window_never_asks_to_open_the_project_again(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Saving the labels on the way out can find another program's changes."""
+    window = open_window()
+    _label_without_saving(window, monkeypatch)()
+    _other_session(project_dir).save_behavior("Added", {})
+
+    window.close()
+    for _ in range(5):
+        QApplication.processEvents()
+
+    assert _saved_bouts(project_dir) == {"Walk": [(40, 50)]}
+    MessageDialog.confirm.assert_not_called()
+
+
+def test_a_migrated_project_keeps_its_behaviors_in_an_old_window(
+    open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The archive dialog keeps the behavior and says to open the project again."""
+    window = open_window()
+    error = ProjectMigratedError("Open the project again to keep labeling.")
+    monkeypatch.setattr(window._project, "check_not_migrated", MagicMock(side_effect=error))
+
+    assert not window.menu_handlers._save_labels_to_archive()
+
+    assert "again" in MessageDialog.error.call_args.kwargs["details"]

@@ -997,8 +997,21 @@ def _remap_labels_for_video(
                     )
                     continue
 
+                # the video can be longer than its pose, which has no identity to match there
+                last_frame = source_labels.num_frames - 1
+                if annotation.start > last_frame:
+                    print(
+                        f"WARNING: {video} annotation tag={annotation.tag} "
+                        f"frames={annotation.start}-{annotation.end} starts after the last "
+                        f"frame of the source pose ({last_frame}); skipping annotation.",
+                        file=sys.stderr,
+                    )
+                    continue
                 accepted_runs = blocks.match_annotation(
-                    annotation.tag, src_annotation_identity, annotation.start, annotation.end
+                    annotation.tag,
+                    src_annotation_identity,
+                    annotation.start,
+                    min(annotation.end, last_frame),
                 )
                 split_with_id = annotation.id is not None and len(accepted_runs) > 1
                 for run in accepted_runs:

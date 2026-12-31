@@ -12,6 +12,7 @@ is attributed to the current editor.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import uuid
 from collections.abc import Callable, Iterator
@@ -96,6 +97,10 @@ class VideoLabels:
         """The stored version the labels were loaded or last saved at."""
         return self._document.version
 
+    @version.setter
+    def version(self, version: str) -> None:
+        self._document.version = version
+
     @property
     def document(self) -> LabelDocument:
         """The labels as a document, with the timeline annotations copied in."""
@@ -145,8 +150,14 @@ class VideoLabels:
     def _annotations_from_document(
         document: LabelDocument, id_index_to_display: Callable[[int], str] | None
     ) -> TimelineAnnotations:
-        """Build the interval tree from a document's annotations."""
-        entries = [annotation_to_v1(a) for a in document.annotations()]
+        """Build the interval tree from a document's annotations.
+
+        One from a format 1 file that ends past the last frame keeps its own frames, so that
+        a format 1 project saves it back as it was.
+        """
+        outside = {a.id: a for a in document.outside_annotations}
+        entries = [annotation_to_v1(outside.pop(a.id, a)) for a in document.annotations()]
+        entries.extend(annotation_to_v1(a) for a in outside.values())
         if not entries:
             return TimelineAnnotations()
         return TimelineAnnotations.load(entries, id_index_to_display)
@@ -156,26 +167,30 @@ class VideoLabels:
 
         An annotation without an id gets one. One whose content is unchanged keeps its
         editor; a new or changed one is attributed to :attr:`editor`; one no longer in the
-        tree is deleted. An annotation the tree never held, such as one whose tag the GUI
+        tree is deleted. One that ends past the last frame is copied up to that frame. An annotation the tree never held, such as one whose tag the GUI
         does not accept, is left alone.
         """
         document = self._document
+        outside = {a.id for a in document.outside_annotations}
         seen: set[str] = set()
         for annotation in list(self._annotations.iter_annotations()):
             if annotation.id is None:
                 annotation = self._give_id(annotation)
             seen.add(annotation.id)
-            if annotation.end >= document.num_frames:
-                logger.warning(
-                    "Not saving timeline annotation %s of %s: frames %d-%d are past the end "
-                    "of the video",
-                    annotation.id,
-                    document.video,
-                    annotation.start,
-                    annotation.end,
-                )
+            if annotation.start >= document.num_frames:
+                if annotation.id not in outside:
+                    logger.warning(
+                        "Not saving timeline annotation %s of %s: frames %d-%d are past the "
+                        "last frame with pose data",
+                        annotation.id,
+                        document.video,
+                        annotation.start,
+                        annotation.end,
+                    )
                 continue
             current = _to_document_annotation(annotation)
+            if current.end >= document.num_frames:
+                current = dataclasses.replace(current, end=document.num_frames - 1)
             existing = document.annotation(annotation.id)
             if existing is not None and existing.same_content(current):
                 continue

@@ -7,6 +7,7 @@ JABS-postprocess still read.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -275,12 +276,14 @@ def _convert_annotations(
             report.dropped.append(f"annotation {tag!r} color {color!r} is not a string; dropped")
             continue
         clipped_start, clipped_end = max(start, 0), min(end, num_frames - 1)
-        if clipped_start > clipped_end:
+        outside = clipped_start > clipped_end
+        if outside:
             report.dropped.append(
                 f"annotation {tag!r} {start}-{end} is outside the video; dropped"
             )
-            continue
-        if (clipped_start, clipped_end) != (start, end):
+            if end < 0:
+                continue
+        elif (clipped_start, clipped_end) != (start, end):
             report.clipped.append(
                 f"annotation {tag!r} {start}-{end} clipped to {clipped_start}-{clipped_end}"
             )
@@ -299,19 +302,21 @@ def _convert_annotations(
         annotation_id = _annotation_id(
             entry.get("id"), converted.video, canonical, ordinal, used_ids, tag, report
         )
-        converted._load_annotation(
-            TimelineAnnotation(
-                id=annotation_id,
-                start=int(clipped_start),
-                end=int(clipped_end),
-                tag=tag,
-                color=color,
-                identity=identity,
-                description=description,
-                extras=extras or None,
-                editor=editor,
-            )
+        annotation = TimelineAnnotation(
+            id=annotation_id,
+            start=int(clipped_start),
+            end=int(end),
+            tag=tag,
+            color=color,
+            identity=identity,
+            description=description,
+            extras=extras or None,
+            editor=editor,
         )
+        if end >= num_frames:
+            converted.outside_annotations.append(annotation)
+        if not outside:
+            converted._load_annotation(dataclasses.replace(annotation, end=int(clipped_end)))
 
 
 def _extras(entry: Mapping[str, Any], tag: str, report: MigrationReport) -> dict[str, Any]:

@@ -19,7 +19,7 @@ from unittest import mock
 import pytest
 
 from jabs.core.constants import LABEL_FORMAT_KEY
-from jabs.io.annotations import LabelFileLock
+from jabs.io.annotations import LabelFileLock, LocalAnnotationStore
 from jabs.io.labels import Editor, LabelValue, encode_jsonl, read_labels
 from jabs.io.project import (
     GITATTRIBUTES,
@@ -609,6 +609,64 @@ def test_recover_deletes_a_hash_record_left_behind(paths: ProjectPaths) -> None:
     assert not (paths.jabs_dir / migration.HASH_RECORD).exists()
     assert _tree(paths.labels_dir) == labels
     assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+
+
+def test_recover_keeps_labels_edited_since_format_2_was_recorded(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file converted twice by the migration is not converted again after that."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    # another session saves the video while the migration runs
+    _write_v1(paths, _v1("a.avi", blocks=[(50, 55, True)]))
+    unlink = Path.unlink
+
+    def stop_at_the_record(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path.name == migration.HASH_RECORD:
+            raise _Crash("the process stopped")
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", stop_at_the_record)
+        with pytest.raises(_Crash):
+            recover_migration(paths)
+    assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+    store = LocalAnnotationStore(paths.labels_dir, label_format=2)
+    document = store.load_labels("a.avi")
+    assert document is not None
+    document.set_label("grooming", 0, 80, 90, LabelValue.BEHAVIOR, Editor("bob"))
+    store.save_labels(document)
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.reconverted == []
+    assert [run[2:4] for run in _runs(paths.labels_dir / "a.jsonl")] == [(50, 55), (80, 90)]
+    assert not (paths.jabs_dir / migration.HASH_RECORD).exists()
+
+
+def test_recover_finds_labels_archived_just_before_a_stop(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Labels saved during the migration are converted even if it stops as they are archived."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    _write_v1(paths, _v1("a.avi", blocks=[(50, 55, True)]))
+    replace = os.replace
+
+    def stop_after_archiving(source: Any, target: Any) -> None:
+        replace(source, target)
+        if Path(source) == paths.annotations_dir:
+            raise _Crash("the process stopped")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(migration.os, "replace", stop_after_archiving)
+        with pytest.raises(_Crash):
+            recover_migration(paths)
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.reconverted == ["a.json"]
+    assert [run[2:4] for run in _runs(paths.labels_dir / "a.jsonl")] == [(50, 55)]
 
 
 def test_recover_restores_a_missing_label_format(paths: ProjectPaths) -> None:

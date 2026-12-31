@@ -12,9 +12,10 @@ import click
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
-from jabs.io.annotations import LocalAnnotationStore
+from jabs.io.annotations import AnnotationStoreError, LocalAnnotationStore
 from jabs.io.labels import (
     Editor,
+    LabelDocument,
     LabelFormatError,
     PoseMergeConflict,
     decode_jsonl,
@@ -125,8 +126,11 @@ def check_command(directory: Path, fix: bool, as_json: bool) -> None:
         assert document is not None
         if encode_jsonl(document).encode("utf-8") != data:
             if fix:
-                store.save_labels(document, unconditional=True)
-                fixed.append(name)
+                try:
+                    _rewrite(store, document, path)
+                    fixed.append(name)
+                except (AnnotationStoreError, ValueError) as e:
+                    problems.append({"file": name, "line": None, "problem": f"not rewritten: {e}"})
             else:
                 problems.append({"file": name, "line": None, "problem": "not in canonical form"})
         for problem in document.validate():
@@ -147,6 +151,23 @@ def check_command(directory: Path, fix: bool, as_json: bool) -> None:
     emit(as_json, {"problems": problems, "fixed": fixed}, lines)
     if problems:
         sys.exit(1)
+
+
+def _rewrite(store: LocalAnnotationStore, document: LabelDocument, path: Path) -> None:
+    """Save a label file in canonical form, unless another program saved it meanwhile.
+
+    A document is saved to the file named after its video. The header can name another video,
+    if the video's files were renamed or copied, so it gets the name of the file it is from.
+
+    Raises:
+        ValueError: If the header's video name has no extension to give the new name.
+    """
+    if store.document_path(document.video) != path:
+        video = path.stem + Path(document.video).suffix
+        if store.document_path(video) != path:
+            raise ValueError(f"its header names another video, {document.video!r}")
+        document.rename_video(video)
+    store.save_labels(document)
 
 
 @click.command(name="git-setup")

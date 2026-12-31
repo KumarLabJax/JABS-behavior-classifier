@@ -516,9 +516,11 @@ class MenuHandlers:
         The archive is made from the label files, so it would not have them.
 
         Returns:
-            False if they still can't be saved, which the user is told.
+            False if they still can't be saved, or if another session migrated the project's
+            labels, which the user is told.
         """
         try:
+            self.window._project.check_not_migrated()
             self.window._central_widget.save_unsaved_labels()
         except OSError as e:
             logger.error("Unable to save labels before archiving a behavior", exc_info=e)

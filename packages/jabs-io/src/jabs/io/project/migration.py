@@ -286,10 +286,13 @@ def recover_migration(
                 paths.project_dir,
             )
             return MigrationResult(discarded_staging=True)
-        if (
-            status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE
-            or status.recorded_format == 2
-        ):
+        if status.recorded_format == 2:
+            # every label was converted before format 2 was recorded, and may have been edited
+            # since: only the last files are left to write and delete
+            write_format_2_markers(paths)
+            (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
+            return MigrationResult(migrated=True)
+        if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             logger.warning("Finishing an interrupted migration of %s", paths.project_dir)
             return _finish(paths, session, MigrationResult(), None, exclusive)
         if status.recorded_format == 1:
@@ -422,9 +425,11 @@ def _finish(
             stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             archive = paths.archive_dir / f"annotations-v1-{stamp}-{uuid.uuid4().hex[:8]}"
             paths.archive_dir.mkdir(parents=True, exist_ok=True)
-            os.replace(target, archive)
+            # recorded first: if this stops in between, recovery still looks in the archive for
+            # labels saved during the migration, and skips one that was never made
             record["archives"].append(archive.name)
             _write_record(paths, record)
+            os.replace(target, archive)
             result.archives.append(archive)
             logger.info(
                 "Migration of %s: format 1 labels archived in %s", paths.project_dir, archive

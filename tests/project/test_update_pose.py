@@ -727,6 +727,38 @@ def test_remap_labels_for_video_remaps_timeline_annotations():
     ]
 
 
+@pytest.mark.parametrize("split_blocks", [False, True])
+def test_remap_of_annotations_past_the_last_pose_frame(
+    capsys: pytest.CaptureFixture[str], split_blocks: bool
+) -> None:
+    """A video can be longer than its pose, whose frames are all an identity can be matched on."""
+    boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)
+    source_project, dest_project = MagicMock(), MagicMock()
+    source_project.load_pose_est.return_value = _make_pose([0], {0: boxes})
+    dest_project.load_pose_est.return_value = _make_pose([1], {1: boxes})
+    notes = [
+        {"start": start, "end": end, "tag": tag, "color": "#ff0000", "identity": 0}
+        for start, end, tag in ((7, 14, "across"), (12, 14, "after"))
+    ]
+    source_project.video_manager.load_video_labels.return_value = VideoLabels.load(
+        {"file": "video1.avi", "num_frames": 10, "labels": {}, "annotations": notes}
+    )
+
+    update_pose._remap_labels_for_video(
+        "video1.avi",
+        source_project,
+        dest_project,
+        min_iou=0.5,
+        match_settings=MatchSettings(split_blocks=split_blocks),
+    )
+
+    saved = dest_project.save_annotations.call_args[0][0].timeline_annotations.serialize()
+    assert [(a["start"], a["end"], a["tag"], a["identity"]) for a in saved] == [
+        (7, 9, "across", 1)
+    ]
+    assert "tag=after" in capsys.readouterr().err
+
+
 def test_remap_labels_for_video_skips_unmatched_identity_annotation(capsys):
     """Identity-scoped timeline annotations should warn and be skipped when no match meets IoU."""
     src_boxes = np.array([[[0.0, 0.0], [10.0, 10.0]]] * 10)

@@ -178,8 +178,10 @@ def merge3(
     sides clearing a frame is not a conflict: a person's marker is kept over an agent's,
     and otherwise the one whose (user, agent) sorts first.
 
-    If either side is exclusive, a frame that then is BEHAVIOR on two tracks of one
-    identity is a conflict between the tracks. A person's label is kept over an agent's,
+    If either side is exclusive, an agent that labels a frame as one behavior also removes
+    the identity's other labels there, so a person's label or marker on another track is kept
+    over that removal. A frame that then is BEHAVIOR on two tracks of one identity is a
+    conflict between the tracks. A person's label is kept over an agent's,
     then ours over theirs, then the behavior that sorts first. The other label is removed
     without a marker. Then each frame keeps at most one marker per identity: none where any
     track is BEHAVIOR, and otherwise a person's over an agent's, then the one whose (user,
@@ -315,6 +317,7 @@ def _merge_tracks(
     keys: set[TrackKey] = set(ours._tracks) | set(theirs._tracks)
     if base is not None:
         keys |= set(base._tracks)
+    moved_by_agent = _agent_behavior_frames(ours) if result.exclusive else {}
     for key in sorted(keys, key=lambda k: (k.behavior, k.identity)):
         bv, bi = _arrays(base, key, base_map, n)
         ov, oi = _arrays(ours, key, ours_map, n)
@@ -332,7 +335,11 @@ def _merge_tracks(
                 rank = _editor_rank(table)
                 take_theirs |= both_cleared & (rank[ti] < rank[oi])
             genuine = conflict & ~both_cleared
-            take_theirs |= genuine & person[ti] & agent[oi]
+            ours_by_agent = agent[oi]
+            if key.identity in moved_by_agent:
+                # our agent removed the label by labeling another behavior, which leaves no marker
+                ours_by_agent |= (oi == NEVER_LABELED) & moved_by_agent[key.identity]
+            take_theirs |= genuine & person[ti] & ours_by_agent
             if genuine.any():
                 conflicts.extend(_conflicts(key, genuine, ov, oi, tv, ti, table))
         values = np.where(take_theirs, tv, ov).astype(np.int8)
@@ -340,6 +347,19 @@ def _merge_tracks(
         if np.any(index != NEVER_LABELED):
             track = result._new_track(key.behavior, key.identity)
             track._write(slice(None), values, index)
+
+
+def _agent_behavior_frames(document: LabelDocument) -> dict[int, npt.NDArray[np.bool_]]:
+    """Return, for each identity, the frames an agent labeled as any behavior."""
+    agent = document.editor_table.mask(lambda e: e.is_agent)
+    frames: dict[int, npt.NDArray[np.bool_]] = {}
+    for key, track in document._tracks.items():
+        values, index = track._arrays()
+        labeled = (values == LabelValue.BEHAVIOR) & agent[index]
+        if key.identity in frames:
+            labeled |= frames[key.identity]
+        frames[key.identity] = labeled
+    return frames
 
 
 def _editor_rank(table: EditorTable) -> npt.NDArray[np.int64]:

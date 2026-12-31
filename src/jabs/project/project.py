@@ -49,6 +49,7 @@ from jabs.io.annotations import (
     edit_labels,
 )
 from jabs.io.labels import (
+    ABSENT,
     TRAINING_FILTER,
     AnnotationMergeConflict,
     Editor,
@@ -1348,6 +1349,7 @@ class Project:
         if self.label_format == 1:
             document = self._annotation_document(annotations, pose)
             self._save_annotation_documents({annotations.filename: document})
+            annotations.version = self._annotation_store.label_version(annotations.filename)
             self._settings_manager.keep_labeled_behaviors(annotations.labeled_behaviors())
             return SavedLabels(None, merged=False, conflicts=[])
         saved = self._save_label_document(annotations.document, pose)
@@ -1407,7 +1409,18 @@ class Project:
             try:
                 self._annotation_store.save_labels(document)
             except AnnotationConflict as conflict:
-                document, found = self._merge_after_conflict(document, conflict, pose)
+                if conflict.current is None:
+                    # there is nothing to merge with, so all of these labels are saved again
+                    logger.warning(
+                        "The label file of %s was deleted while its labels were open; saving "
+                        "it again",
+                        document.video,
+                    )
+                    document.version = ABSENT
+                    document.base = None
+                    continue
+                document, found = self._merge_after_conflict(document, conflict.current, pose)
+                document.version = conflict.version
                 merged = True
                 conflicts.extend(found)
                 continue
@@ -1429,22 +1442,24 @@ class Project:
             raise PoseConflictError(document.video, document.pose, pose_hash)
 
     def _merge_after_conflict(
-        self, ours: LabelDocument, conflict: AnnotationConflict, pose: PoseLike | None
+        self, ours: LabelDocument, theirs: LabelDocument, pose: PoseLike | None
     ) -> tuple[LabelDocument, list[MergeConflict | AnnotationMergeConflict | EditorMergeConflict]]:
         """Merge an open document with the labels saved since it was loaded.
 
+        Args:
+            ours: The open document.
+            theirs: The stored labels.
+            pose: The video's pose, or None if it can't be opened.
+
         Returns:
-            The merged document, ready to save against the stored version, and the
-            conflicts the merge resolved.
+            The merged document, based on the stored labels, and the conflicts the merge
+            resolved.
 
         Raises:
             PoseConflictError: If the stored labels were made against another pose. The
                 open document is written to ``jabs/label-conflicts/`` first.
         """
-        theirs = conflict.current
-        if theirs is None:
-            theirs = LabelDocument.new(ours.video, ours.num_frames, exclusive=ours.exclusive)
-        elif theirs.pose is None and pose is not None and pose.data_hash is not None:
+        if theirs.pose is None and pose is not None and pose.data_hash is not None:
             # a hash JABS would have written must not stop the merge
             theirs.pose = pose.data_hash
         result = merge3(ours.base, ours, theirs)
@@ -1469,8 +1484,8 @@ class Project:
             kept_aside = []
             if ours_lost:
                 kept_aside.append(self._write_label_conflict(ours, "this-session"))
-            if theirs_lost and conflict.current is not None:
-                kept_aside.append(self._write_label_conflict(conflict.current, "saved-meanwhile"))
+            if theirs_lost:
+                kept_aside.append(self._write_label_conflict(theirs, "saved-meanwhile"))
             logger.warning(
                 "%d label conflict(s) in %s with labels saved meanwhile; kept a person's over an "
                 "agent's and otherwise this session's. The version that lost is in %s",
@@ -1479,9 +1494,41 @@ class Project:
                 ", ".join(str(path) for path in kept_aside),
             )
         merged = result.document
-        merged.version = conflict.version
-        merged.base = None if conflict.current is None else conflict.current.snapshot()
+        merged.base = theirs.snapshot()
         return merged, found
+
+    def format_1_labels_replaced(self, annotations: VideoLabels) -> bool:
+        """Return whether another program saved a video's labels in a format 1 project.
+
+        A format 1 save writes the whole file without checking that, so it would replace the
+        other program's labels. In format 2 a save merges them, and this is always False.
+
+        Args:
+            annotations: The video's labels, as loaded or last saved in this session.
+
+        Raises:
+            OSError: If the label file can't be read.
+        """
+        return self.label_format == 1 and annotations.version != (
+            self._annotation_store.label_version(annotations.filename)
+        )
+
+    def set_aside_labels(self, annotations: VideoLabels) -> Path:
+        """Write labels that can't be saved to ``jabs/label-conflicts/``, so they aren't lost.
+
+        Args:
+            annotations: The video's labels.
+
+        Returns:
+            The file written, in label format 2 whatever the project's format.
+
+        Raises:
+            OSError: If it can't be written, or if the project folder is gone.
+            ProjectReadOnlyError: If the project was opened read-only.
+        """
+        self._check_writable("save labels")
+        self._check_project_folder()
+        return self._write_label_conflict(annotations.document, "not-saved")
 
     def _write_label_conflict(self, document: LabelDocument, side: str = "this-session") -> Path:
         """Write a version of a video's labels to ``jabs/label-conflicts/`` for review.
@@ -1508,6 +1555,22 @@ class Project:
         document["labeler"] = self.labeler
         return document
 
+    def check_not_migrated(self) -> None:
+        """Raise if another session migrated the project's labels since this one opened it.
+
+        This session then no longer sees the labels, and must not change them, or anything
+        that goes with them.
+
+        Raises:
+            ProjectMigratedError: If the project was opened in label format 1 and is now in
+                format 2.
+        """
+        if self.label_format == 1 and self._paths.labels_dir.exists():
+            raise ProjectMigratedError(
+                "The project's labels were migrated to label format 2 by another session, so "
+                "this change was not saved. Open the project again to keep labeling."
+            )
+
     def _save_annotation_documents(self, documents: Mapping[str, dict]) -> None:
         """Save serialized format 1 documents, keyed by video filename.
 
@@ -1515,11 +1578,8 @@ class Project:
             ProjectMigratedError: If another session migrated the project to label
                 format 2 while this one had it open. Nothing is saved.
         """
-        if documents and self._paths.labels_dir.exists():
-            raise ProjectMigratedError(
-                "The project's labels were migrated to label format 2 by another session, so "
-                "this change was not saved. Open the project again to keep labeling."
-            )
+        if documents:
+            self.check_not_migrated()
         for video, document in documents.items():
             self._annotation_store.save_document(video, document)
         if documents:
@@ -1946,9 +2006,11 @@ class Project:
             behavior: behavior name
 
         Raises:
+            ProjectMigratedError: If another session migrated the project's labels.
             ProjectReadOnlyError: If the project was opened read-only.
         """
         self._check_writable("archive a behavior")
+        self.check_not_migrated()
         safe_behavior = to_safe_name(behavior)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         archive_path = self._paths.archive_dir / f"{safe_behavior}_{ts}.json.gz"
@@ -2941,9 +3003,11 @@ class Project:
                 is from an older feature version.
             KeyError: If any video already has labels named ``new_name``.
             OSError: If a file can't be read or written.
+            ProjectMigratedError: If another session migrated the project's labels.
             ProjectReadOnlyError: If the project was opened read-only.
         """
         self._check_writable("rename a behavior")
+        self.check_not_migrated()
         if new_name in self._settings_manager.behavior_names:
             raise ValueError(f"Behavior {new_name} already exists in project")
 
