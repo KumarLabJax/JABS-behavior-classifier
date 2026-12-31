@@ -1158,7 +1158,9 @@ def merge3(
     that the two sides map to different user IDs is an EditorMergeConflict, resolved to ours.
 
     base=None means an empty document (no labels, no annotations), so two first saves of a
-    never-labeled video merge as two sets of additions.
+    never-labeled video merge as two sets of additions. If both sides have moved to a pose or a
+    frame count other than base's, identity 0 may be a different animal in base, so they are merged
+    as if base were None.
 
     The result is exclusive if either side is. Its pose hash is ours, or theirs if ours has none,
     also when assume_same_pose merges two different hashes. Raises ValueError if the two sides
