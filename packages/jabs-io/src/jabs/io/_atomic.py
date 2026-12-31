@@ -39,6 +39,28 @@ def replace_file(source: Path, destination: Path) -> None:
     source.replace(destination)
 
 
+def delete_file(path: Path) -> None:
+    """Delete a file, if it exists.
+
+    Windows refuses while anything has the file open, so wait briefly and try again, as
+    :func:`replace_file` does.
+
+    Args:
+        path: File to delete.
+
+    Raises:
+        OSError: If the file cannot be deleted.
+    """
+    if _IS_WINDOWS:
+        for delay in _REPLACE_RETRY_DELAYS:
+            try:
+                path.unlink(missing_ok=True)
+                return
+            except PermissionError:
+                time.sleep(delay)
+    path.unlink(missing_ok=True)
+
+
 def write_json(path: Path, data: Any, *, sort_keys: bool = False) -> None:
     """Write JSON to a sibling temporary file, then rename it over ``path``.
 
