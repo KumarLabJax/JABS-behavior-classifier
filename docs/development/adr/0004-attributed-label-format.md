@@ -1260,14 +1260,14 @@ save therefore re-encodes only the track the user just edited and concatenates t
   rename in a video whose pose is unusable, keeps the hash that is there.
 - **The local check-and-replace is locked.** Reading the current hash, comparing it, and the
   `replace` all happen while the writer holds `<stem>.jsonl.lock`, and it removes the lock after the
-  replace. The lock holds a random token, the host, and the pid. The writer puts them in a temporary
-  file in the same directory and then creates the lock from it with `os.link`, which fails if the
-  lock exists. The lock therefore never exists without its contents. Where hard links are not
-  supported, the lock is created with `O_CREAT | O_EXCL`, and one that is still empty counts as
-  held. An empty lock has no token, so a waiting writer goes by its modification time instead. Both
-  are atomic on local filesystems and on NFSv3 and later. On a filesystem where neither is, two
-  simultaneous writers can still lose one of the writes. Such filesystems are not supported for
-  concurrent editing.
+  replace. The lock holds a random token, the host, the pid, and an id of the machine or container
+  that the pid belongs to. The writer puts them in a temporary file in the same directory and then
+  creates the lock from it with `os.link`, which fails if the lock exists. The lock therefore never
+  exists without its contents. Where hard links are not supported, the lock is created with `O_CREAT
+  | O_EXCL`, and one that is still empty counts as held. An empty lock has no token, so a waiting
+  writer goes by its modification time instead. Both are atomic on local filesystems and on NFSv3
+  and later. On a filesystem where neither is, two simultaneous writers can still lose one of the
+  writes. Such filesystems are not supported for concurrent editing.
 - **A busy lock is not a conflict.** A writer that cannot take the lock within one second raises
   `LabelStoreBusy`, and nothing is merged. The GUI keeps the edit in memory and shows *Labels not
   saved*. A timer in the GUI's own thread tries again, without waiting for the lock, and each
@@ -1280,9 +1280,11 @@ save therefore re-encodes only the track the user just edited and concatenates t
   Bout Visualizer that changes several videos saves each in turn, and lists any it could not save.
   CLI commands retry for up to a minute and then fail.
 - **Stale locks.** A save holds the lock for well under a second. A lock is stale if its process is
-  gone (same host), or if a waiting writer has seen the same token in it, or the same empty file,
-  for 30 seconds by its own monotonic clock. Clocks on different hosts are never compared. That time
-  is counted across retries, so both the GUI and the CLI wait long enough to notice.
+  gone, or if a waiting writer has seen the same token in it, or the same empty file, for 30 seconds
+  by its own monotonic clock. Whether the process is gone is only looked up on the same machine and
+  in the same container, which can share a host name with others. Clocks on different hosts are
+  never compared. That time is counted across retries, so both the GUI and the CLI wait long enough
+  to notice.
 - **Breaking a stale lock.** The writer first creates `<stem>.jsonl.lock.reclaim`, in the same way
   as the lock. It then reads the lock again, deletes it only if it is still the one judged
   stale, deletes the reclaim file, and competes for the lock like any other writer. Only one writer
