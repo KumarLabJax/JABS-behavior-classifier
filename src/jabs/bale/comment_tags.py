@@ -1,20 +1,19 @@
 """Timeline comment & `#hashtag` metadata helpers for `jabs.bale`.
 
-Reads optional `annotations` lists from `jabs/annotations/*.json` without
-altering on-disk annotation files, normalizing `#tags`, descriptions, frame
-spans, colors, and animal identities for unified BALE filtering, tallying, and
-inspector display.
+Reads the timeline annotations of the project's label documents, in either label
+format, without altering them, normalizing `#tags`, descriptions, frame spans, colors,
+and animal identities for unified BALE filtering, tallying, and inspector display.
 """
 
 from __future__ import annotations
 
 import logging
-import numbers
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from jabs.io.labels import LabelDocument
 from jabs.project.timeline_annotations import extract_hashtags
 
 from .bout_extractor import resolve_project_video_name
@@ -105,51 +104,33 @@ def _dedupe_ordered(items: Sequence[str]) -> tuple[str, ...]:
 
 
 def extract_comment_annotations_from_doc(
-    doc: dict[str, Any] | None,
+    doc: LabelDocument | None,
 ) -> list[VideoCommentAnnotation]:
-    """Extract normalized user comment & ``#hashtag`` annotations from an annotation document.
+    """Extract normalized user comment & ``#hashtag`` annotations from a label document.
 
     Args:
-        doc: Parsed JSON annotation document dictionary, or ``None``.
+        doc: A video's label document, or ``None``.
 
     Returns:
         Sorted list of normalized :class:`VideoCommentAnnotation` items excluding system tags.
     """
-    if not isinstance(doc, dict):
-        return []
-    raw_list = doc.get("annotations")
-    if not isinstance(raw_list, list) or not raw_list:
+    if doc is None:
         return []
 
     parsed: list[VideoCommentAnnotation] = []
-    for entry in raw_list:
-        if not isinstance(entry, dict):
-            continue
-        raw_start = entry.get("start")
-        raw_end = entry.get("end")
-        if isinstance(raw_start, bool) or isinstance(raw_end, bool):
-            continue
-        if not isinstance(raw_start, numbers.Integral) or not isinstance(
-            raw_end, numbers.Integral
-        ):
-            continue
-        start = int(raw_start)
-        end = int(raw_end)
-        if start > end:
-            continue
+    for entry in doc.annotations():
+        start = entry.start
+        end = entry.end
 
-        raw_tag = entry.get("tag")
-        if isinstance(raw_tag, str) and raw_tag.strip().lstrip("#").strip().lower() in (
-            _SYSTEM_ANNOTATION_TAGS
-        ):
+        raw_tag = entry.tag
+        if raw_tag.strip().lstrip("#").strip().lower() in _SYSTEM_ANNOTATION_TAGS:
             continue
         tag = normalize_comment_tag(raw_tag)
 
-        raw_desc = entry.get("description")
-        description = str(raw_desc).strip() if isinstance(raw_desc, str) else ""
+        description = entry.description.strip() if entry.description is not None else ""
 
         explicit_tags: list[str] = []
-        raw_ht_list = entry.get("hashtags")
+        raw_ht_list = entry.extras.get("hashtags") if entry.extras is not None else None
         if isinstance(raw_ht_list, list):
             for raw_ht in raw_ht_list:
                 ht = normalize_comment_tag(raw_ht)
@@ -182,19 +163,8 @@ def extract_comment_annotations_from_doc(
         if not hashtags:
             continue
 
-        raw_col = entry.get("color")
-        color = (
-            str(raw_col)
-            if isinstance(raw_col, str) and _HEX_COLOR_RE.match(raw_col.strip())
-            else DEFAULT_TAG_COLOR
-        ).upper()
-
-        raw_id = entry.get("identity")
-        identity = (
-            int(raw_id)
-            if isinstance(raw_id, numbers.Integral) and not isinstance(raw_id, bool)
-            else None
-        )
+        raw_col = entry.color
+        color = (raw_col if _HEX_COLOR_RE.match(raw_col.strip()) else DEFAULT_TAG_COLOR).upper()
 
         parsed.append(
             VideoCommentAnnotation(
@@ -203,7 +173,7 @@ def extract_comment_annotations_from_doc(
                 tag=tag,
                 hashtags=hashtags,
                 description=description,
-                identity=identity,
+                identity=entry.identity,
                 color=color,
             )
         )
@@ -212,26 +182,27 @@ def extract_comment_annotations_from_doc(
     return parsed
 
 
-def load_project_annotation_docs(project: Project) -> dict[str, dict[str, Any]]:
-    """Read raw annotation JSON documents keyed by canonical non-excluded video name.
+def load_project_annotation_docs(project: Project) -> dict[str, LabelDocument]:
+    """Read the label documents of every non-excluded video, keyed by its video name.
+
+    Every document the project's label store holds is read, in either label format.
 
     Args:
         project: Active JABS project instance.
 
     Returns:
-        Mapping from canonical non-excluded video filename to parsed annotation JSON dict.
+        Mapping from canonical non-excluded video filename to its label document.
     """
     sm = project.settings_manager
     store = project.annotation_store
 
-    docs: dict[str, dict[str, Any]] = {}
+    docs: dict[str, LabelDocument] = {}
     for doc_name in store.document_filenames():
         cand_name = resolve_project_video_name(project, doc_name)
         if sm.is_video_excluded(cand_name):
             continue
-        loaded = store.load_document(doc_name)
-        doc = loaded.content if loaded is not None else None
-        if not doc:
+        doc = store.load_labels(doc_name)
+        if doc is None:
             continue
         video_name = resolve_project_video_name(project, doc_name, doc=doc)
         if sm.is_video_excluded(video_name):
@@ -243,13 +214,14 @@ def load_project_annotation_docs(project: Project) -> dict[str, dict[str, Any]]:
 def load_project_comment_annotations(
     project: Project,
     *,
-    docs: Mapping[str, dict[str, Any]] | None = None,
+    docs: Mapping[str, LabelDocument] | None = None,
 ) -> dict[str, list[VideoCommentAnnotation]]:
     """Load non-empty comment & ``#hashtag`` annotations keyed by canonical project video name.
 
     Args:
         project: Active JABS project instance.
-        docs: Optional preloaded mapping of ``video_name -> annotation_doc`` to avoid extra I/O.
+        docs: Optional preloaded mapping of ``video_name -> label document`` to avoid
+            extra I/O.
 
     Returns:
         Mapping from non-excluded video name to its sorted list of parsed comment annotations.

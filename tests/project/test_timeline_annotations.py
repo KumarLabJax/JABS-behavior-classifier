@@ -3,6 +3,7 @@ from uuid import UUID
 import pytest
 from intervaltree import Interval
 
+from jabs.io.labels import TimelineAnnotation, from_v1
 from jabs.project.timeline_annotations import (
     MAX_TAG_LEN,
     TimelineAnnotations,
@@ -912,15 +913,24 @@ def test_load_preserves_explicit_hashtags_list_in_extras_on_roundtrip() -> None:
 def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
     """iter_searchable_annotations() deduplicates tags, explicit hashtags, and filters malformed records."""
     doc = {
+        "file": "video.mp4",
+        "num_frames": 100,
         "annotations": [
             "not-a-dict",
-            {"start": 20, "end": 10, "tag": "reversed"},
-            {"start": True, "end": 5, "tag": "bool_start"},
-            {"start": 1, "end": 2, "tag": "bad tag!", "description": "#orphan"},
+            {"start": 20, "end": 10, "tag": "reversed", "color": "#000000"},
+            {"start": True, "end": 5, "tag": "bool_start", "color": "#000000"},
+            {
+                "start": 1,
+                "end": 2,
+                "tag": "bad tag!",
+                "color": "#000000",
+                "description": "#orphan",
+            },
             {
                 "start": 5,
                 "end": 10,
                 "tag": "Shake",
+                "color": "#000000",
                 "description": "#shake mouse is #Sick",
                 "identity": "2",
             },
@@ -928,6 +938,7 @@ def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
                 "start": 15,
                 "end": 15,
                 "tag": "40",
+                "color": "#000000",
                 "description": "Mouse #2 explicit numeric tag",
                 "identity": "unparseable",
             },
@@ -935,12 +946,14 @@ def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
                 "start": 20,
                 "end": 30,
                 "tag": "note",
+                "color": "#000000",
                 "hashtags": ["s7_cross_study_extreme", "#Shake", "bad tag!"],
                 "description": "Cross study clip #shake",
             },
-        ]
+        ],
     }
-    records = list(iter_searchable_annotations(doc))
+    document, _report = from_v1(doc)
+    records = list(iter_searchable_annotations(document.annotations()))
     assert len(records) == 3
 
     first, second, third = records
@@ -961,3 +974,17 @@ def test_iter_searchable_annotations_validates_and_normalizes_entries() -> None:
     assert third.identity is None
     assert third.display_tags == ("note", "s7_cross_study_extreme", "shake")
     assert third.normalized_tags == ("note", "s7_cross_study_extreme", "shake")
+
+
+def test_iter_searchable_annotations_skips_tags_jabs_does_not_accept() -> None:
+    """A tag format 2 can hold but JABS would not accept, such as one with a space, is skipped."""
+    annotations = [
+        TimelineAnnotation(id="a", start=0, end=4, tag="bad tag!", color="#000000"),
+        TimelineAnnotation(id="b", start=5, end=9, tag="ok", color="#000000", identity=3),
+    ]
+
+    records = list(iter_searchable_annotations(annotations))
+
+    assert [(r.start, r.end, r.identity, r.display_tags) for r in records] == [
+        (5, 9, "3", ("ok",))
+    ]

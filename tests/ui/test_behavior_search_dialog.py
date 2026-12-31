@@ -18,6 +18,9 @@ from jabs.behavior_search import (
 if TYPE_CHECKING:
     from jabs.project import Project
 from jabs.core.enums import ClassifierMode
+from jabs.io.labels import LabelDocument
+
+from ._fakes import label_document_from_stub
 
 try:
     from PySide6 import QtWidgets
@@ -54,7 +57,9 @@ def _make_stub_project(annotations_by_video: dict[str, dict[str, object] | None]
     videos = list(annotations_by_video.keys())
     video_manager = SimpleNamespace(
         videos=videos,
-        load_annotations=lambda video: annotations_by_video.get(video),
+        load_label_document=lambda video: label_document_from_stub(
+            video, annotations_by_video.get(video)
+        ),
     )
     settings: dict[str, object] = {"behavior": {"Grooming": {}}}
     settings_manager = SimpleNamespace(
@@ -258,10 +263,12 @@ def test_dialog_close_while_slow_loader_still_blocked_drains_safely() -> None:
     entered_load = threading.Event()
     release_load = threading.Event()
 
-    def slow_load(video: str) -> dict[str, object]:
+    def slow_load(video: str) -> LabelDocument | None:
         entered_load.set()
         release_load.wait(timeout=2.0)
-        return {"annotations": [{"start": 0, "end": 5, "tag": "shake"}]}
+        return label_document_from_stub(
+            video, {"annotations": [{"start": 0, "end": 5, "tag": "shake"}]}
+        )
 
     project = cast(
         "Project",
@@ -270,7 +277,7 @@ def test_dialog_close_while_slow_loader_still_blocked_drains_safely() -> None:
             settings_manager=SimpleNamespace(project_settings={"behavior": {}}),
             video_manager=SimpleNamespace(
                 videos=["vid_1.mp4", "vid_2.mp4"],
-                load_annotations=slow_load,
+                load_label_document=slow_load,
             ),
         ),
     )

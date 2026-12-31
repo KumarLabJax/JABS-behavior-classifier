@@ -8,39 +8,32 @@ import pytest
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.io.labels import Editor, LabelDocument, LabelFormatError, LabelValue
 from jabs.project.project_pruning import VideoPaths, get_videos_to_prune
 
-EMPTY_COUNTS: dict = {}
-LABELED_COUNTS = {
-    0: {
-        "fragmented_frame_counts": (10, 0),
-        "fragmented_bout_counts": (1, 0),
-        "unfragmented_frame_counts": (10, 0),
-        "unfragmented_bout_counts": (1, 0),
-    }
-}
-ZERO_COUNTS = {
-    0: {
-        "fragmented_frame_counts": (0, 0),
-        "fragmented_bout_counts": (0, 0),
-        "unfragmented_frame_counts": (0, 0),
-        "unfragmented_bout_counts": (0, 0),
-    }
-}
+ALICE = Editor("alice")
+
+
+def _labeled(video: str, *behaviors: str) -> LabelDocument:
+    """Return a video's labels, with a bout of each behavior."""
+    document = LabelDocument.new(video, 100)
+    for behavior in behaviors:
+        document.set_label(behavior, 0, 10, 19, LabelValue.BEHAVIOR, ALICE)
+    return document
 
 
 def _make_project(
     mode: ClassifierMode,
     behavior_names: list[str],
-    counts: dict[tuple[str, str], dict],
+    documents: list[LabelDocument],
     videos: list[str],
 ) -> MagicMock:
-    """Build a Project-like mock whose label counts come from ``counts``.
+    """Build a Project-like mock whose videos have the given labels.
 
     Args:
         mode: classifier mode reported by the settings manager.
         behavior_names: behaviors defined in the project (excludes the None track).
-        counts: mapping of ``(video, behavior)`` to the dict ``load_counts`` returns.
+        documents: the labels of the videos that have a label file.
         videos: video names in the project.
 
     Returns:
@@ -54,9 +47,7 @@ def _make_project(
     project.video_manager.video_path.side_effect = lambda v: Path(v)
     project.video_manager.get_cached_pose_path.side_effect = lambda v: Path(f"{v}_pose.h5")
     project.annotation_store.document_path.side_effect = lambda v: Path(f"{v}.json")
-    project.load_counts.side_effect = lambda video, behavior: counts.get(
-        (video, behavior), EMPTY_COUNTS
-    )
+    project.load_label_document.side_effect = {d.video: d for d in documents}.get
     return project
 
 
@@ -69,20 +60,38 @@ def test_binary_prunes_unlabeled_video() -> None:
     project = _make_project(
         ClassifierMode.BINARY,
         ["Walk"],
-        {("a.avi", "Walk"): LABELED_COUNTS},
+        [_labeled("a.avi", "Walk")],
         ["a.avi", "b.avi"],
     )
 
     assert _pruned_names(get_videos_to_prune(project)) == ["b.avi"]
 
 
-def test_zero_counts_are_unlabeled() -> None:
-    """Counts that are all zero do not count as labels."""
-    project = _make_project(
-        ClassifierMode.BINARY, ["Walk"], {("a.avi", "Walk"): ZERO_COUNTS}, ["a.avi"]
-    )
+def test_cleared_labels_do_not_keep_a_video() -> None:
+    """A record of who removed a label is not a label."""
+    document = _labeled("a.avi", "Walk")
+    document.clear("Walk", 0, 0, 99, ALICE)
+    project = _make_project(ClassifierMode.BINARY, ["Walk"], [document], ["a.avi"])
 
     assert _pruned_names(get_videos_to_prune(project)) == ["a.avi"]
+
+
+def test_labels_of_a_behavior_the_project_lacks_keep_a_video() -> None:
+    """They can be someone's work under a misspelled name."""
+    project = _make_project(
+        ClassifierMode.BINARY, ["Walk"], [_labeled("a.avi", "Wlak")], ["a.avi", "b.avi"]
+    )
+
+    assert _pruned_names(get_videos_to_prune(project)) == ["b.avi"]
+
+
+@pytest.mark.parametrize("behavior", [None, "Walk"])
+def test_a_video_whose_labels_cannot_be_read_is_kept(behavior: str | None) -> None:
+    """Pruning deletes the label file, so it has to be known to hold nothing."""
+    project = _make_project(ClassifierMode.BINARY, ["Walk"], [], ["a.avi"])
+    project.load_label_document.side_effect = LabelFormatError("not valid JSON")
+
+    assert get_videos_to_prune(project, behavior) == []
 
 
 def test_binary_mode_ignores_none_track() -> None:
@@ -90,7 +99,7 @@ def test_binary_mode_ignores_none_track() -> None:
     project = _make_project(
         ClassifierMode.BINARY,
         ["Walk"],
-        {("a.avi", MULTICLASS_NONE_BEHAVIOR): LABELED_COUNTS},
+        [_labeled("a.avi", MULTICLASS_NONE_BEHAVIOR)],
         ["a.avi"],
     )
 
@@ -102,7 +111,7 @@ def test_multiclass_keeps_video_with_only_none_labels() -> None:
     project = _make_project(
         ClassifierMode.MULTICLASS,
         ["Walk", "Run"],
-        {("none_only.avi", MULTICLASS_NONE_BEHAVIOR): LABELED_COUNTS},
+        [_labeled("none_only.avi", MULTICLASS_NONE_BEHAVIOR)],
         ["none_only.avi", "empty.avi"],
     )
 
@@ -114,7 +123,7 @@ def test_multiclass_keeps_video_with_only_behavior_labels() -> None:
     project = _make_project(
         ClassifierMode.MULTICLASS,
         ["Walk", "Run"],
-        {("run.avi", "Run"): LABELED_COUNTS},
+        [_labeled("run.avi", "Run")],
         ["run.avi", "empty.avi"],
     )
 
@@ -123,7 +132,7 @@ def test_multiclass_keeps_video_with_only_behavior_labels() -> None:
 
 def test_multiclass_prunes_video_with_no_labels_on_any_track() -> None:
     """Multi-class videos with no labels on any track are pruned."""
-    project = _make_project(ClassifierMode.MULTICLASS, ["Walk"], {}, ["a.avi"])
+    project = _make_project(ClassifierMode.MULTICLASS, ["Walk"], [], ["a.avi"])
 
     assert _pruned_names(get_videos_to_prune(project)) == ["a.avi"]
 
@@ -133,7 +142,7 @@ def test_multiclass_without_behaviors_still_checks_none_track() -> None:
     project = _make_project(
         ClassifierMode.MULTICLASS,
         [],
-        {("a.avi", MULTICLASS_NONE_BEHAVIOR): LABELED_COUNTS},
+        [_labeled("a.avi", MULTICLASS_NONE_BEHAVIOR)],
         ["a.avi"],
     )
 
@@ -145,10 +154,7 @@ def test_specific_behavior_only_checks_that_behavior() -> None:
     project = _make_project(
         ClassifierMode.MULTICLASS,
         ["Walk", "Run"],
-        {
-            ("walk.avi", "Walk"): LABELED_COUNTS,
-            ("none_only.avi", MULTICLASS_NONE_BEHAVIOR): LABELED_COUNTS,
-        },
+        [_labeled("walk.avi", "Walk"), _labeled("none_only.avi", MULTICLASS_NONE_BEHAVIOR)],
         ["walk.avi", "none_only.avi"],
     )
 
@@ -158,7 +164,7 @@ def test_specific_behavior_only_checks_that_behavior() -> None:
 @pytest.mark.parametrize("mode", [ClassifierMode.BINARY, ClassifierMode.MULTICLASS])
 def test_video_paths_are_populated(mode: ClassifierMode) -> None:
     """Pruned entries carry the video, pose, and annotation paths."""
-    project = _make_project(mode, ["Walk"], {}, ["a.avi"])
+    project = _make_project(mode, ["Walk"], [], ["a.avi"])
 
     (result,) = get_videos_to_prune(project)
 

@@ -245,6 +245,7 @@ Commands:
   export-classifier      Convert a classifier pickle from an earlier JABS release to a portable file.
   export-training        Export training data for a JABS project directory.
   export-video           Export a copy of a video with the JABS pose overlay drawn on every frame.
+  labels                 Read, change, migrate and check a JABS project's labels.
   link-nwb-video         DEPRECATED: use jabs-pose-file link-nwb-video.
   merge                  Merge one JABS project into another.
   merge-behavior-tables  Merge the behavior tables of many videos into one table per behavior.
@@ -270,6 +271,38 @@ To get help for a specific command, run:
 ```bash
 jabs-cli <command> --help
 ```
+
+## jabs-cli labels
+
+Read, change, migrate and check a project's labels. The commands that change labels need a project in label format 2 (see [Who Made Each Label](labeling.md#who-made-each-label)).
+
+```text
+jabs-cli labels list <project> [--video V] [--behavior B] [--editor NAME] [--agent NAME] [--runs] [--json]
+jabs-cli labels blame <project> <video> --behavior B --identity I [--frames START-END]
+jabs-cli labels summary <project>
+jabs-cli labels export <project> --format {v1,jsonl,csv} --out PATH
+jabs-cli labels set <project> --video V --identity I --behavior B --start S --end E [--value not-behavior]
+jabs-cli labels clear <project> --video V --identity I --behavior B --start S --end E
+jabs-cli labels apply <project> --edits edits.jsonl
+jabs-cli labels remove <project> --by-agent NAME | --by-editor NAME | --ai-only
+jabs-cli labels confirm <project> --video V [--proposals-of NAME]
+jabs-cli labels reassign <project> --from OLD --to NEW
+jabs-cli labels migrate <project> [--assume-editor NAME]
+jabs-cli labels check <project> [--fix]
+jabs-cli labels git-setup [<repository>]
+```
+
+Every command that changes labels takes `--editor` (by default `JABS_EDITOR`, the Labeler name set in the GUI, then your user name) and `--agent` (by default `JABS_AGENT`). An AI assistant running these commands should name itself with `--agent`, such as `--agent claude-code/claude-opus-5-5`; its labels are then proposals that a person can accept or remove. When a command sees that it runs in an assistant's shell (Claude Code sets `CLAUDECODE=1`, for example) and no agent is named, it refuses to change labels unless given `--as-human`. An assistant's change skips frames a person labeled unless given `--overwrite-human`, and says how many it skipped. `labels reassign` changes whose name is on a person's labels, so an assistant can only run it with `--overwrite-human`. `labels set` and `labels apply` refuse a behavior the project does not have.
+
+`labels export --format v1` leaves out a video whose labels were made against another pose file, because a format 1 file can't say so. `labels export`, `labels remove` and `labels reassign` go on after a video they can't handle, name it, and exit with status 1.
+
+`apply` reads a JSON list or JSON Lines file of edits, each with a `video` key, such as `{"video": "v.mp4", "op": "set", "behavior": "grooming", "identity": 0, "start": 10, "end": 20, "value": "behavior"}`. Every edit is checked before anything is saved.
+
+`export --format v1` writes format 1 files for tools that still read that format, such as JABS-postprocess.
+
+To track a project's labels in git, run `jabs-cli labels git-setup` once in each clone. It registers a merge driver that merges label files frame by frame, so two people's work on the same video merges without conflicts unless they changed the same frames.
+
+`export-training`, `cross-validation` and `evaluate` leave out AI labels no person has confirmed. Their `--agents {include,exclude,only}`, `--only-editor`, `--exclude-editor` and `--exclude-legacy` options choose which labels to use, and they print how many labels came from each source.
 
 ## jabs-cli classifier-info
 
@@ -570,6 +603,8 @@ jabs-cli update-pose /path/to/project /path/to/updated_pose_dir --min-iou-thresh
 
 If instead you want to import labels from another JABS project while keeping the target's pose untouched, see [`jabs-cli update-labels`](#jabs-cli-update-labels).
 
+In a project in label format 2 (see [Who Made Each Label](labeling.md#who-made-each-label)), every remapped frame keeps who labeled it, and the labels record the new pose file's hash. The notes the command adds to the timeline, such as `behavior-remap-failed`, are attributed to the agent `jabs-cli/update-pose` acting for the person who ran it. If another program saves a video's labels while the command runs, that video keeps those labels and its old pose file, the command says so, and it exits with an error after updating the other videos.
+
 ### Identity matching for label remapping
 
 `update-pose` and `update-labels` move each block of labels (a contiguous run of behavior or not-behavior frames for one identity) to the identity in the other pose file that overlaps it best over the block's frames. Two scores are computed for every candidate identity:
@@ -623,6 +658,8 @@ jabs-cli update-labels /path/to/target_project /path/to/source_project --min-iou
 ```
 
 If instead you want to replace the target's pose while keeping its labels, see [`jabs-cli update-pose`](#jabs-cli-update-pose).
+
+A source project in label format 2 cannot be copied into a target in label format 1, which cannot record who made each label: migrate the target first with `jabs-cli labels migrate`. Labels from a format 1 source arrive in a format 2 target as legacy labels.
 
 ## jabs-cli merge
 

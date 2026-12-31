@@ -48,6 +48,7 @@ from jabs.feature_extraction.per_frame_cache import (
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
+from jabs.io.labels import Bout, LabelDocument, LabelFilter, LabelValue
 from jabs.project.project import (
     LEGACY_CLASSIFIER_SUFFIX,
     MULTICLASS_CLASSIFIER_FILENAME,
@@ -107,6 +108,7 @@ _PROGRESS_EMIT_STEP = 40
 _KNOWN_VIDEO_EXTS: frozenset[str] = VIDEO_FILE_EXTENSIONS
 _KNOWN_SIDE_EXTS: frozenset[str] = _KNOWN_VIDEO_EXTS | {
     ".json",
+    ".jsonl",
     ".h5",
     ".hdf5",
     ".parquet",
@@ -250,18 +252,27 @@ def _get_video_name_lookup(project: Project) -> tuple[set[str], dict[str, str]]:
 def resolve_project_video_name(
     project: Project,
     stem_or_name: str,
-    doc: dict[str, object] | None = None,
+    doc: LabelDocument | None = None,
     *,
-    anno_doc: dict[str, object] | None = None,
+    anno_doc: LabelDocument | None = None,
 ) -> str:
-    """Resolve the exact video filename (`.mp4` or `.avi`) for `stem_or_name`."""
+    """Resolve the exact video filename (`.mp4` or `.avi`) for `stem_or_name`.
+
+    Args:
+        project: The project whose videos the name is matched against.
+        stem_or_name: A video filename, a stem, or a label or prediction filename.
+        doc: The video's label document, if loaded: the video it names is preferred.
+        anno_doc: Another name for ``doc``.
+
+    Returns:
+        The project's video filename, or a best guess when no project video matches.
+    """
     eff_doc = doc if doc is not None else anno_doc
     exact_names, stem_map = _get_video_name_lookup(project)
 
     if eff_doc is not None:
-        doc_file = eff_doc.get("file")
-        if isinstance(doc_file, str) and doc_file.strip():
-            doc_clean = doc_file.strip()
+        doc_clean = eff_doc.video.strip()
+        if doc_clean:
             doc_base = Path(doc_clean).name
             if doc_clean in exact_names:
                 return doc_clean
@@ -876,6 +887,22 @@ def compute_fast_bout_quantiles(
     return np.concatenate([stats_7.astype(np.float32, copy=False), meta]), valid_fraction
 
 
+def mostly_accepted(document: LabelDocument, bout: Bout, label_filter: LabelFilter) -> bool:
+    """Return whether a filter accepts at least half of a bout's frames.
+
+    A bout joins neighboring frames with one label, whoever set them, so a few frames an
+    agent added to a person's bout must not keep the models from learning from it.
+    """
+    if all(map(label_filter.accepts, bout.editors)):
+        return True
+    accepted = sum(
+        min(run.end, bout.end) - max(run.start, bout.start) + 1
+        for run in document.runs(bout.behavior, bout.identity, label_filter=label_filter)
+        if run.value is bout.value and run.start <= bout.end and run.end >= bout.start
+    )
+    return 2 * accepted >= bout.end - bout.start + 1
+
+
 def collect_labeled_bout_records(
     project: Project,
     behavior: str | None = None,
@@ -884,8 +911,18 @@ def collect_labeled_bout_records(
     include_negative: bool = True,
     include_all_multiclass: bool = False,
     min_bout_frames: int = 2,
+    label_filter: LabelFilter | None = None,
 ) -> list[BoutRecord]:
-    """Scan `jabs/annotations/*.json` and return `BoutRecord` items for human-labeled bouts."""
+    """Return a `BoutRecord` for every labeled bout in the project's label documents.
+
+    Every label document the project's label store holds is read, in either label
+    format, except those of excluded videos and those made for another pose file than the one
+    in the project, which training leaves out too. A bout is a span of frames with one label
+    value, whoever labeled them. With a ``label_filter``, only labels whose editor it
+    accepts are read. Without one, a bout most of whose frames training leaves out is marked
+    as not to be learned from.
+    """
+    training_filter = project.training_label_filter
     store = project.annotation_store
     is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
     behavior_names = list(project.settings_manager.behavior_names)
@@ -897,23 +934,17 @@ def collect_labeled_bout_records(
     bout_id = 0
 
     for doc_name in store.document_filenames():
-        loaded = store.load_document(doc_name)
-        doc = loaded.content if loaded is not None else None
-        if not doc:
+        document = store.load_labels(doc_name)
+        if document is None:
             continue
-        video_name = resolve_project_video_name(project, doc_name, doc)
+        video_name = resolve_project_video_name(project, doc_name, document)
         if project.settings_manager.is_video_excluded(video_name):
             continue
+        if project.label_mismatch(video_name) is not None:
+            # made for another pose file: its features would be those of other animals
+            continue
 
-        unfrag = doc.get("unfragmented_labels") or doc.get("labels") or {}
-        for id_str, beh_map in sorted(
-            unfrag.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0
-        ):
-            try:
-                identity = int(id_str)
-            except ValueError:
-                continue
-
+        for identity in document.identities():
             if is_multiclass:
                 target_behaviors = (
                     [*behavior_names, MULTICLASS_NONE_BEHAVIOR]
@@ -921,10 +952,10 @@ def collect_labeled_bout_records(
                     else [behavior, MULTICLASS_NONE_BEHAVIOR]
                 )
                 for beh_key in target_behaviors:
-                    for blk in beh_map.get(beh_key, []):
-                        if not blk.get("present", False):
+                    for bout in document.bouts(beh_key, identity, label_filter=label_filter):
+                        if bout.value is not LabelValue.BEHAVIOR:
                             continue
-                        s, e = int(blk["start"]), int(blk["end"])
+                        s, e = bout.start, bout.end
                         dur = e - s + 1
                         if dur < min_bout_frames:
                             continue
@@ -947,19 +978,20 @@ def collect_labeled_bout_records(
                                 start_frame=s,
                                 end_frame=e,
                                 duration_frames=dur,
+                                trains_models=mostly_accepted(document, bout, training_filter),
                             )
                         )
                         bout_id += 1
             else:
-                if not behavior or behavior not in beh_map:
+                if not behavior:
                     continue
-                for blk in beh_map.get(behavior, []):
-                    is_pos = bool(blk.get("present", False))
+                for bout in document.bouts(behavior, identity, label_filter=label_filter):
+                    is_pos = bout.value is LabelValue.BEHAVIOR
                     if is_pos and not include_positive:
                         continue
                     if not is_pos and not include_negative:
                         continue
-                    s, e = int(blk["start"]), int(blk["end"])
+                    s, e = bout.start, bout.end
                     dur = e - s + 1
                     if dur < min_bout_frames:
                         continue
@@ -975,6 +1007,7 @@ def collect_labeled_bout_records(
                             start_frame=s,
                             end_frame=e,
                             duration_frames=dur,
+                            trains_models=mostly_accepted(document, bout, training_filter),
                         )
                     )
                     bout_id += 1

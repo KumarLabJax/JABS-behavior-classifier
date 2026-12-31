@@ -25,8 +25,28 @@ from jabs.behavior_search.behavior_search_util import (
 from jabs.core.enums import ClassifierMode
 from jabs.core.types.prediction import BehaviorPrediction, ClassifierMetadata
 from jabs.io import save
+from jabs.io.labels import LabelDocument, from_v1
 from jabs.io.project import ProjectPaths
 from jabs.project.prediction_manager import MULTICLASS_PREDICTION_KEY, PredictionManager
+
+_TEST_NUM_FRAMES = 1000
+
+
+def _label_document(video: str, doc: dict[str, Any] | None) -> LabelDocument | None:
+    """Read a format 1 test document as JABS does, filling in the fields the tests leave out.
+
+    The documents only give what each test is about, so ``file``, ``num_frames`` and the
+    annotations' ``color`` are added here.
+    """
+    if doc is None:
+        return None
+    content = {"file": video, "num_frames": _TEST_NUM_FRAMES, **doc}
+    if "annotations" in doc:
+        content["annotations"] = [
+            {"color": "#000000", **entry} if isinstance(entry, dict) else entry
+            for entry in doc["annotations"]
+        ]
+    return from_v1(content)[0]
 
 
 def _make_project(
@@ -42,8 +62,8 @@ def _make_project(
     # VideoManager mock
     video_manager = MagicMock()
     video_manager.videos = videos or []
-    video_manager.load_annotations.side_effect = (
-        lambda video: annotations.get(video, None) if annotations else None
+    video_manager.load_label_document.side_effect = lambda video: _label_document(
+        video, annotations.get(video) if annotations else None
     )
 
     # PredictionManager mock
@@ -758,18 +778,19 @@ def test_search_results_sort_identities_numerically() -> None:
 
 
 def test_search_results_sort_falls_back_to_string_identities() -> None:
-    """A non-numeric identity makes every identity sort as a string instead."""
-    annotations = {
-        "video1": {
-            "labels": {
-                "10": {"foo": [{"start": 0, "end": 5, "present": True}]},
-                "2": {"foo": [{"start": 0, "end": 5, "present": True}]},
-                "mouse": {"foo": [{"start": 0, "end": 5, "present": True}]},
-            }
-        }
-    }
-    project = _make_project(videos=["video1"], annotations=annotations)
-    query = LabelBehaviorSearchQuery(behavior_label="foo", positive=True)
+    """A non-numeric identity makes every identity sort as a string instead.
+
+    Labels and annotations only have numeric identities, so the hits come from a
+    custom bout list, the one source of an identity that is not a number.
+    """
+    project = _make_project(videos=["video1"])
+    query = CustomBoutListSearchQuery(
+        hits=tuple(
+            SearchHit(file="video1", identity=identity, behavior="foo", start_frame=0, end_frame=5)
+            for identity in ("mouse", "2", "10")
+        ),
+        preserve_rank_order=False,
+    )
 
     hits = search_behaviors(project, query)
 
@@ -963,7 +984,7 @@ def test_video_filter_does_not_read_the_other_videos(two_video_project: MagicMoc
     for query in (_LABEL_QUERY, _ANNOTATION_QUERY, _PREDICTION_QUERY):
         search_behaviors(two_video_project, query, videos=["b.mp4"])
 
-    annotation_reads = two_video_project.video_manager.load_annotations.call_args_list
+    annotation_reads = two_video_project.video_manager.load_label_document.call_args_list
     assert [call.args for call in annotation_reads] == [("b.mp4",), ("b.mp4",)]
     prediction_reads = two_video_project.prediction_manager.load_predictions.call_args_list
     assert [call.args for call in prediction_reads] == [("b.mp4", "foo")]

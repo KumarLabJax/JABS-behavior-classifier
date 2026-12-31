@@ -425,12 +425,19 @@ def test_a_pose_that_fails_to_open_is_reported_without_crashing(monkeypatch):
     stub._project_load_error_callback.assert_not_called()
 
 
-def test_conversion_progress_updates_the_loading_dialog():
-    """Conversion progress turns the loading dialog into a determinate bar."""
-    dialog = MagicMock()
+def _loading_window(dialog: MagicMock | None) -> SimpleNamespace:
+    """Return a stand-in window that is loading a project."""
     stub = SimpleNamespace(_progress_dialog=dialog)
+    stub._show_load_progress = lambda *args: MainWindow._show_load_progress(stub, *args)
+    return stub
 
-    MainWindow._pose_conversion_progress(stub, 1, 3)
+
+@pytest.mark.parametrize("step", ["_pose_conversion_progress", "_label_count_progress"])
+def test_load_progress_updates_the_loading_dialog(step: str):
+    """Converting poses and counting labels turn the loading dialog into a determinate bar."""
+    dialog = MagicMock()
+
+    getattr(MainWindow, step)(_loading_window(dialog), 1, 3)
 
     dialog.setMaximum.assert_called_with(3)
     dialog.setValue.assert_called_with(1)
@@ -439,7 +446,7 @@ def test_conversion_progress_updates_the_loading_dialog():
 
 def test_conversion_progress_without_a_dialog_is_ignored():
     """A late progress signal after the dialog closed does nothing."""
-    MainWindow._pose_conversion_progress(SimpleNamespace(_progress_dialog=None), 1, 1)
+    MainWindow._pose_conversion_progress(_loading_window(None), 1, 1)
 
 
 @pytest.mark.parametrize("digit", range(10))

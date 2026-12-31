@@ -8,6 +8,9 @@ from unittest.mock import MagicMock
 import pytest
 
 from jabs.project import TimelineAnnotations
+from jabs.project.project import SavedLabels
+
+from ._fakes import labels_holding
 
 try:
     from PySide6.QtWidgets import QApplication, QDialog
@@ -38,8 +41,10 @@ def qapp() -> QApplication:
 
 def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespace:
     """Create a minimal CentralWidget stub backed by a real TimelineAnnotations tree."""
-    project = SimpleNamespace(save_annotations=MagicMock())
-    labels = SimpleNamespace(timeline_annotations=annotations)
+    project = SimpleNamespace(
+        save_annotations=MagicMock(return_value=SavedLabels(None, merged=False, conflicts=[]))
+    )
+    labels = labels_holding(annotations)
     pose_est = SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}")
     stub = SimpleNamespace(
         _project=project,
@@ -51,6 +56,7 @@ def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespa
         _record_annotation_tags=MagicMock(),
     )
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
     return stub
 
 
@@ -473,3 +479,22 @@ def test_legacy_edit_delete_and_id_to_legacy_collision_with_mixed_siblings(
     assert set(by_id) == {"uuid-1", "uuid-2"}
     assert by_id["uuid-2"]["tag"] == "shake"
     assert by_id["uuid-2"]["description"] == "coexist-ok"
+
+
+def test_an_annotation_with_spaces_around_its_id_can_be_edited_and_deleted() -> None:
+    """Another tool can write such an id, and it is kept as it is."""
+    annotations = TimelineAnnotations.load(
+        [{"id": " a ", "start": 10, "end": 12, "tag": "shake", "color": "#111111", "by": "x"}]
+    )
+    stub = _make_central_widget_stub(annotations)
+    key = {"id": " a ", "start": 10, "end": 12, "tag": "shake", "identity": None}
+    updated = {"tag": "shake", "color": "#FF0000", "description": "", "identity_scoped": False}
+
+    CentralWidget.on_annotation_edited(stub, key, updated)
+
+    [entry] = annotations.serialize()
+    assert (entry["id"], entry["color"], entry["by"]) == (" a ", "#FF0000", "x")
+
+    CentralWidget.on_annotation_deleted(stub, key)
+
+    assert len(annotations) == 0

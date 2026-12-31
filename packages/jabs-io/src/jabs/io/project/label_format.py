@@ -1,6 +1,6 @@
 """Which label format a project uses, and whether a migration between formats was interrupted.
 
-ADR 0004 (proposed) adds label format 2, ``jabs/labels/<video>.jsonl``, beside format 1,
+ADR 0004 adds label format 2, ``jabs/labels/<video>.jsonl``, beside format 1,
 ``jabs/annotations/<video>.json``. ``project.json``'s ``label_format`` records the format,
 and its absence means 1. Migrating a project stages the new labels in
 ``jabs/labels.staging/``, renames that to ``jabs/labels/``, and only then records format
@@ -11,9 +11,9 @@ and its absence means 1. Migrating a project stages the new labels in
 - ``jabs/labels/`` without ``label_format`` 2: the new labels are in place, and recovery
   finishes the migration.
 
-ADR 0004 recovers an interrupted migration when the project is next opened for writing,
-but this release cannot: it reads only format 1, and does not migrate. This module only
-reports, and reads nothing but directory entries.
+Recovering an interrupted migration happens when the project is next opened for writing
+(see :mod:`jabs.io.project.migration`). This module only reports, and reads nothing but
+directory entries.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from .paths import ProjectPaths
 DEFAULT_LABEL_FORMAT = 1
 """The format of a project whose ``project.json`` records none."""
 
-READABLE_LABEL_FORMATS = frozenset({1})
+READABLE_LABEL_FORMATS = frozenset({1, 2})
 """The label formats this release reads."""
 
 
@@ -72,7 +72,13 @@ class LabelFormatStatus:
 
     @property
     def readable(self) -> bool:
-        """Whether this release can read the labels."""
+        """Whether this release can read the labels.
+
+        A migration interrupted after the new labels were moved into place has to be
+        finished before they are read.
+        """
+        if self.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
+            return False
         return _is_format_number(self.label_format) and self.label_format in READABLE_LABEL_FORMATS
 
     def describe(self) -> str | None:
@@ -85,7 +91,7 @@ class LabelFormatStatus:
         if self.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             return (
                 "A migration to label format 2 was interrupted after the new labels were "
-                "moved into jabs/labels/. This version of JABS cannot finish it or read them."
+                "moved into jabs/labels/. It has to be finished before the labels can be read."
             )
         if not _is_format_number(self.label_format):
             return f"project.json records an unknown label format: {self.label_format!r}."

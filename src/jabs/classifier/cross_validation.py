@@ -54,6 +54,7 @@ class CVFeatures(TypedDict):
     labels: NotRequired[np.ndarray]
     labels_by_behavior: NotRequired[dict[str, np.ndarray]]
     excluded_rows: NotRequired[npt.NDArray[np.bool_]]
+    bout_counts: NotRequired[dict[str, tuple[int, int]]]
 
 
 def included_row_mask(features: CVFeatures) -> npt.NDArray[np.bool_] | None:

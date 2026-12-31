@@ -109,8 +109,13 @@ def project_with_data(tmp_path_factory: pytest.TempPathFactory):
 
         shutil.copy(pose_source, pose_path)
 
-    # set up a project directory with annotations
-    Project(_EXISTING_PROJ_PATH, enable_video_check=False, enable_session_tracker=False)
+    # set up a format 1 project directory, then place a format 1 label file in it
+    Project(
+        _EXISTING_PROJ_PATH,
+        enable_video_check=False,
+        enable_session_tracker=False,
+        new_label_format=1,
+    )
 
     # Create a mock pose_est object with required methods
     mock_pose_est = MagicMock()
@@ -1050,14 +1055,15 @@ def _make_project_with_mock_vm(tmp_path: Path, videos_and_labels: dict) -> Proje
         enable_video_check=False,
         enable_session_tracker=False,
         validate_project_dir=False,
+        new_label_format=1,
     )
     mock_vm = MagicMock()
     mock_vm.videos = list(videos_and_labels.keys())
     mock_vm.video_path.side_effect = lambda v: tmp_path / v
     mock_vm.load_video_labels.side_effect = lambda v, pose=None: videos_and_labels[v]
-    mock_vm.load_annotations.side_effect = lambda v: (
-        None if videos_and_labels[v] is None else videos_and_labels[v].as_dict(None)
-    )
+    for video, labels in videos_and_labels.items():
+        if labels is not None:
+            project.annotation_store.save_document(video, labels.as_dict(None))
     project._video_manager = mock_vm
     project.load_pose_est = MagicMock(return_value=MagicMock())
     project.save_annotations = MagicMock()
@@ -1184,11 +1190,13 @@ def _prediction_test_classifier():
 
 
 def _bare_project(tmp_path: Path) -> Project:
+    """Return an empty format 1 project: the tests using it store format 1 documents."""
     return Project(
         tmp_path,
         enable_video_check=False,
         enable_session_tracker=False,
         validate_project_dir=False,
+        new_label_format=1,
     )
 
 
@@ -2028,7 +2036,7 @@ def _project_for_archive(
     mock_vm.videos = [video]
     mock_vm.video_path.side_effect = lambda v: tmp_path / v
     mock_vm.load_video_labels.side_effect = lambda v, pose=None: labels
-    mock_vm.load_annotations.side_effect = lambda v: labels.as_dict(None)
+    project.annotation_store.save_document(video, labels.as_dict(None))
     project._video_manager = mock_vm
     project.load_pose_est = MagicMock(return_value=pose)
     project.save_annotations = MagicMock()

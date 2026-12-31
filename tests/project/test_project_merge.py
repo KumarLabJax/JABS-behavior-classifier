@@ -13,6 +13,7 @@ import h5py
 import pytest
 
 from jabs.core.utils import hash_file
+from jabs.io.annotations import LabelStoreBusy
 from jabs.io.internal.pose_file import PoseFile, PoseFileError, read_pose_file, write_pose_file
 from jabs.io.internal.pose_file.convert import convert_legacy
 from jabs.io.pose_estimation import Pose
@@ -57,6 +58,7 @@ def mock_projects_with_labels(tmp_path):
     """Fixture to create two mock projects with video labels for testing merging."""
     dest = MagicMock()
     src = MagicMock()
+    dest.label_format = src.label_format = 1
 
     dest.project_paths.project_dir = tmp_path / "dest"
     src.project_paths.project_dir = tmp_path / "src"
@@ -178,6 +180,7 @@ def test_merge_projects_copies_unique_video_and_pose_to_split_dirs(tmp_path):
     """Unique source videos should be copied into the destination's configured video and pose dirs."""
     dest = MagicMock()
     src = MagicMock()
+    dest.label_format = src.label_format = 1
 
     dest.project_paths.project_dir = tmp_path / "dest"
     dest.project_paths.video_dir = dest.project_paths.project_dir / "videos"
@@ -219,6 +222,7 @@ def test_merge_projects_unique_labeled_video_falls_back_to_direct_pose_path(tmp_
     """Unique labeled videos should recover from stale destination inventory via direct pose path."""
     dest = MagicMock()
     src = MagicMock()
+    dest.label_format = src.label_format = 1
 
     dest.project_paths.project_dir = tmp_path / "dest"
     dest.project_paths.video_dir = dest.project_paths.project_dir / "videos"
@@ -275,12 +279,12 @@ def test_merge_projects_unique_labeled_video_falls_back_to_direct_pose_path(tmp_
 
 
 def _real_project(project_dir: Path, videos: dict[str, Path]) -> "Project":
-    """Create a project whose videos are stubs beside copies of the given pose files."""
+    """Create a format 1 project whose videos are stubs beside copies of the given pose files."""
     project_dir.mkdir(parents=True, exist_ok=True)
     for video, pose in videos.items():
         (project_dir / video).touch()
         shutil.copyfile(pose, project_dir / f"{Path(video).stem}_pose_est_v8.h5")
-    return Project(project_dir, enable_session_tracker=False)
+    return Project(project_dir, enable_session_tracker=False, new_label_format=1)
 
 
 def _labels_document(project: "Project", video: str) -> dict:
@@ -405,11 +409,11 @@ def test_merge_of_an_unusable_video_with_another_frame_count_in_each_project(
 
 
 def _unified_project(project_dir: Path, video: str, pose: PoseFile, created: str) -> "Project":
-    """Create a project with one stub video and a unified pose file written at ``created``."""
+    """Create a format 1 project with one stub video and a pose file written at ``created``."""
     project_dir.mkdir(parents=True, exist_ok=True)
     (project_dir / video).touch()
     write_pose_file(pose, project_dir / f"{Path(video).stem}_pose.h5", created=created)
-    return Project(project_dir, enable_session_tracker=False)
+    return Project(project_dir, enable_session_tracker=False, new_label_format=1)
 
 
 @pytest.fixture
@@ -800,3 +804,28 @@ def test_merge_leaves_out_behavior_settings_jabs_cannot_use(
     assert merged["balance_labels"] is dest.get_project_defaults()["balance_labels"]
     assert "balance_labels must be true or false" in caplog.text
     assert _foo_blocks(_labels_document(dest, "a.avi")) == [(10, 20, True)]
+
+
+def test_merge_goes_on_after_a_video_that_cannot_be_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The others are merged, and the caller learns which one was not and why."""
+    for video in ("a.avi", "b.avi"):
+        _write_labels(tmp_path / "src", video, [(10, 20, True)])
+    poses = {"a.avi": USABLE_POSE, "b.avi": USABLE_POSE}
+    src, dest = (_real_project(tmp_path / p, poses) for p in ("src", "dest"))
+    save = dest.save_annotations
+
+    def busy(labels: VideoLabels, pose: object) -> object:
+        if labels.filename == "a.avi":
+            raise LabelStoreBusy(Path("a.jsonl.lock"))
+        return save(labels, pose)
+
+    monkeypatch.setattr(dest, "save_annotations", busy)
+    monkeypatch.setattr("jabs.project.project_merge.BUSY_TIMEOUT", 0.3)
+
+    not_merged = merge_projects(dest, src, MergeStrategy.DESTINATION_WINS)
+
+    assert list(not_merged) == ["a.avi"]
+    assert "Another program is saving" in not_merged["a.avi"]
+    assert _foo_blocks(_labels_document(dest, "b.avi")) == [(10, 20, True)]

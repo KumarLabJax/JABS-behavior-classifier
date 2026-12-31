@@ -21,6 +21,8 @@ from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import FINAL_TRAIN_SEED
 from jabs.core.enums import ClassifierMode, PredictionType
 from jabs.core.utils import to_safe_name
+from jabs.io.annotations import AnnotationStoreError
+from jabs.io.labels import LabelFormatError
 from jabs.overlay_drawing import pose_has_landmarks
 from jabs.utils import check_for_update
 
@@ -39,7 +41,7 @@ from ..dialogs import (
 from ..dialogs.progress_dialog import create_progress_dialog
 from ..export_training_thread import ExportTrainingDataThread
 from ..player_widget import PlayerWidget
-from ..save_or_report import save_or_report
+from ..save_or_report import report_damaged_labels, report_label_store_error, save_or_report
 from ..settings_dialog import (
     JabsSettingsDialog,
     PostprocessingSettingsDialog,
@@ -389,6 +391,10 @@ class MenuHandlers:
             )
             return
 
+        # the export reads the label files, so they must have the last changes
+        central_widget = self.window._central_widget
+        if not save_or_report(self.window, central_widget.save_unsaved_labels):
+            return
         classifier_mode = self.window._project.settings_manager.classifier_mode
         self._export_thread = ExportTrainingDataThread(
             project=self.window._project,
@@ -515,9 +521,11 @@ class MenuHandlers:
         The archive is made from the label files, so it would not have them.
 
         Returns:
-            False if they still can't be saved, which the user is told.
+            False if they still can't be saved, or if another session migrated the project's
+            labels, which the user is told.
         """
         try:
+            self.window._project.check_not_migrated()
             self.window._central_widget.save_unsaved_labels()
         except OSError as e:
             logger.error("Unable to save labels before archiving a behavior", exc_info=e)
@@ -530,6 +538,12 @@ class MenuHandlers:
                 details=str(e),
             )
             return False
+        except AnnotationStoreError as e:
+            report_label_store_error(self.window, e)
+            return False
+        except LabelFormatError as e:
+            report_damaged_labels(self.window, e)
+            return False
         return True
 
     def archive_behavior_callback(self, behavior: str) -> None:
@@ -538,11 +552,27 @@ class MenuHandlers:
         Args:
             behavior: Name of the archived behavior
         """
-        self.window._project.archive_behavior(behavior)
+        try:
+            self.window._project.archive_behavior(behavior, busy_timeout=0)
+        except (AnnotationStoreError, LabelFormatError, OSError) as e:
+            logger.error("Unable to archive %s", behavior, exc_info=e)
+            MessageDialog.error(
+                self.window,
+                title="Unable to Archive",
+                message=f"{behavior} was not archived completely, and is still in the project. "
+                "Some of its labels may already have moved to the project's jabs/archive "
+                "folder. Open Archive Behavior again to finish.",
+                details=str(e),
+            )
+            return
         self.window._central_widget.remove_behavior(behavior)
 
     def show_project_pruning_dialog(self) -> None:
         """Open dialog to prune videos without labels from the project."""
+        # a video whose only labels are not saved yet would look unlabeled
+        central_widget = self.window._central_widget
+        if not save_or_report(self.window, central_widget.save_unsaved_labels):
+            return
         prune_dialog = ProjectPruningDialog(self.window._project, parent=self.window)
         if prune_dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             # Get the videos to delete from the dialog

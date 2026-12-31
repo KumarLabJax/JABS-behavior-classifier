@@ -350,15 +350,17 @@ def compute_confusion_and_outliers(
         )
 
     class_names = [r.class_name for r in records]
-    sources = [r.source for r in records]
+    # a labeled bout no model may learn from is scored as a predicted one is
+    is_reference = [r.is_reference for r in records]
+    sources = ["labeled" if reference else "predicted" for reference in is_reference]
 
     # 1. Within-class 5-metric consensus outlier detection + OOD scores
     outlier_scores, outlier_votes, lof_scores, iso_scores, ood_scores = (
         compute_within_class_consensus_outliers(X_bout, class_names, sources)
     )
 
-    labeled_indices = [i for i, r in enumerate(records) if r.source == "labeled"]
-    pred_indices = [i for i, r in enumerate(records) if r.source == "predicted"]
+    labeled_indices = [i for i, reference in enumerate(is_reference) if reference]
+    pred_indices = [i for i, reference in enumerate(is_reference) if not reference]
 
     unique_labeled_classes = sorted({records[i].class_name for i in labeled_indices})
     cls_to_int = {c: idx for idx, c in enumerate(unique_labeled_classes)}
@@ -606,6 +608,9 @@ def compute_confusion_and_outliers(
         rec = records[p_idx]
         if not np.isnan(rec.mean_pred_prob):
             oof_mean_probs[p_idx] = float(rec.mean_pred_prob)
+        elif rec.source == "labeled" and has_bout_oof[p_idx] and rec.class_name in cls_to_int:
+            # a label no model learned from: how likely the models find it
+            oof_mean_probs[p_idx] = float(oof_probs[p_idx, cls_to_int[rec.class_name]])
 
     # 3. k-NN Disagreement in Classifier-Weighted (sqrt(w_d)) Space against Labeled Reference Cloud
     knn_disagreement = np.zeros(n_bouts, dtype=np.float32)
@@ -631,7 +636,7 @@ def compute_confusion_and_outliers(
         for idx, rec in enumerate(records):
             row_neigh = neigh_pos[idx]
             # If this bout is in labeled_indices, drop self-match (first neighbor)
-            if rec.source == "labeled":
+            if is_reference[idx]:
                 actual_global_idx = [
                     labeled_indices[p] for p in row_neigh if labeled_indices[p] != idx
                 ][:k_eff]

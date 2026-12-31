@@ -50,8 +50,8 @@ def project(tmp_path) -> Project:
         (tmp_path / video).touch()
         shutil.copy(_DATA_DIR / _POSE_FILE, tmp_path / video.replace(".avi", "_pose_est_v3.h5"))
 
-    # first open creates the jabs directory so annotations can be placed in it
-    Project(tmp_path, enable_video_check=False, enable_session_tracker=False)
+    # first open creates a format 1 project, so a format 1 label file can be placed in it
+    Project(tmp_path, enable_video_check=False, enable_session_tracker=False, new_label_format=1)
     _write_annotations(tmp_path, _VIDEOS[0], identities=[0], behavior="Walking")
     return Project(tmp_path, enable_video_check=False, enable_session_tracker=False)
 

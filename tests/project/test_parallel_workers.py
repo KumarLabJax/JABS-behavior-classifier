@@ -20,7 +20,7 @@ from jabs.project.parallel_workers import (
     MulticlassFeatureResult,
     VideoScanJobSpec,
     VideoScanResult,
-    _load_video_labels,
+    _load_label_document,
     _warn_on_frame_count_mismatch,
     collect_binary_labeled_features,
     collect_multiclass_labeled_features,
@@ -78,7 +78,9 @@ def test_collect_labeled_features_multiclass_filters_and_aligns(
     monkeypatch.setattr(
         "jabs.project.parallel_workers.get_fps_and_nframes", lambda *_: (30, pose.num_frames)
     )
-    monkeypatch.setattr("jabs.project.parallel_workers._load_video_labels", lambda *_: labels)
+    monkeypatch.setattr(
+        "jabs.project.parallel_workers._load_label_document", lambda *_: labels.document
+    )
     monkeypatch.setattr("jabs.project.parallel_workers.fe.IdentityFeatures", _FakeIdentityFeatures)
 
     result = collect_multiclass_labeled_features(
@@ -92,6 +94,8 @@ def test_collect_labeled_features_multiclass_filters_and_aligns(
             "behavior_settings": {"window_size": 3},
             "behavior_names": ["Walk", "Run"],
             "cache_format": CacheFormat.HDF5.value,
+            "label_filter": {},
+            "exclusive": False,
         }
     )
 
@@ -162,7 +166,9 @@ def test_collected_features_do_not_depend_on_the_cache(
     monkeypatch.setattr(
         "jabs.project.parallel_workers.get_fps_and_nframes", lambda *_: (30, n_frames)
     )
-    monkeypatch.setattr("jabs.project.parallel_workers._load_video_labels", lambda *_: labels)
+    monkeypatch.setattr(
+        "jabs.project.parallel_workers._load_label_document", lambda *_: labels.document
+    )
     job = {
         "video": "sample.avi",
         "video_path": tmp_path / "sample.avi",
@@ -174,6 +180,8 @@ def test_collected_features_do_not_depend_on_the_cache(
         "behavior_name": "Walk",
         "behavior_names": ["Walk"],
         "cache_format": cache_format.value,
+        "label_filter": {},
+        "exclusive": False,
     }
 
     computed = collect(job)
@@ -196,7 +204,9 @@ def test_collect_labeled_features_multiclass_requires_behavior_names(
     monkeypatch.setattr(
         "jabs.project.parallel_workers.get_fps_and_nframes", lambda *_: (30, pose.num_frames)
     )
-    monkeypatch.setattr("jabs.project.parallel_workers._load_video_labels", lambda *_: labels)
+    monkeypatch.setattr(
+        "jabs.project.parallel_workers._load_label_document", lambda *_: labels.document
+    )
 
     with pytest.raises(ValueError, match="behavior_names is required"):
         collect_multiclass_labeled_features(
@@ -210,6 +220,8 @@ def test_collect_labeled_features_multiclass_requires_behavior_names(
                 "behavior_settings": {"window_size": 3},
                 "behavior_names": None,
                 "cache_format": CacheFormat.HDF5.value,
+                "label_filter": {},
+                "exclusive": False,
             }
         )
 
@@ -594,12 +606,12 @@ def test_load_video_labels_reads_the_document_from_a_path(tmp_path: Path) -> Non
         },
     )
 
-    labels = _load_video_labels(path, _MockPose(np.ones(10, dtype=bool)))
+    labels = _load_label_document(path, False)
 
     assert labels is not None
-    assert labels.filename == "video1.avi"
+    assert labels.video == "video1.avi"
 
 
 def test_load_video_labels_returns_none_for_an_unlabeled_video(tmp_path: Path) -> None:
     """A video with no annotation file contributes no labels to training."""
-    assert _load_video_labels(tmp_path / "absent.json", _MockPose(np.ones(10, dtype=bool))) is None
+    assert _load_label_document(tmp_path / "absent.json", False) is None

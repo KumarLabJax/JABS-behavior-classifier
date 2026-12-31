@@ -8,7 +8,6 @@ and :func:`search_behaviors_page` returns part of a long list of hits.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 import threading
@@ -23,6 +22,7 @@ import numpy.typing as npt
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils import contiguous_true_runs
+from jabs.io.labels import LabelValue
 from jabs.project import TrackLabels
 from jabs.project.timeline_annotations import (
     SearchableTimelineAnnotation,
@@ -113,18 +113,18 @@ def collect_project_timeline_annotation_tags(
         if cancel_event is not None and cancel_event.is_set():
             return []
         try:
-            anno_dict = video_manager.load_annotations(video)
-        except (OSError, json.JSONDecodeError, ValueError):
+            document = video_manager.load_label_document(video)
+        except (OSError, ValueError):
             logger.warning(
                 "Skipping unreadable annotations for %s while collecting project tags",
                 video,
                 exc_info=True,
             )
             continue
-        if anno_dict is None:
+        if document is None:
             continue
         annotations = sorted(
-            iter_searchable_annotations(anno_dict),
+            iter_searchable_annotations(document.annotations()),
             key=lambda a: (
                 a.start,
                 a.end,
@@ -572,29 +572,24 @@ def _iter_label_hits(
     for video in sorted(video_manager.videos):
         if not scope.includes_video(video):
             continue
-        anno_dict = video_manager.load_annotations(video)
-        if anno_dict is None:
+        document = video_manager.load_label_document(video)
+        if document is None:
             continue
-        labels = (
-            anno_dict["unfragmented_labels"]
-            if "unfragmented_labels" in anno_dict
-            else anno_dict.get("labels", {})
-        )
-        for identity, identified_labels in labels.items():
+        for identity in document.identities():
             if not scope.includes_identity(identity):
                 continue
-            for behavior, blocks in identified_labels.items():
-                for block in blocks:
-                    if _label_matches_query(
-                        label_query, behavior, block["present"], multiclass=multiclass
-                    ):
-                        yield SearchHit(
-                            file=video,
-                            identity=str(identity),
-                            behavior=behavior,
-                            start_frame=block["start"],
-                            end_frame=block["end"],
-                        )
+            for bout in document.bouts(identity=identity):
+                present = bout.value is LabelValue.BEHAVIOR
+                if _label_matches_query(
+                    label_query, bout.behavior, present, multiclass=multiclass
+                ):
+                    yield SearchHit(
+                        file=video,
+                        identity=str(identity),
+                        behavior=bout.behavior,
+                        start_frame=bout.start,
+                        end_frame=bout.end,
+                    )
 
 
 def _label_matches_query(
@@ -805,18 +800,18 @@ def _iter_timeline_annotation_hits(
         if not scope.includes_video(video):
             continue
         try:
-            anno_dict = video_manager.load_annotations(video)
-        except (OSError, json.JSONDecodeError, ValueError):
+            document = video_manager.load_label_document(video)
+        except (OSError, ValueError):
             logger.warning(
                 "Skipping unreadable annotations for %s while searching timeline annotations",
                 video,
                 exc_info=True,
             )
             continue
-        if anno_dict is None:
+        if document is None:
             continue
 
-        for annotation in iter_searchable_annotations(anno_dict):
+        for annotation in iter_searchable_annotations(document.annotations()):
             if not scope.includes_identity(annotation.identity):
                 continue
 

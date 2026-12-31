@@ -37,6 +37,7 @@ from jabs.bale import (
     apply_batch_bout_edits,
     apply_bout_edit,
     clear_bout_extractor_cache,
+    collect_labeled_bout_records,
     collect_multiclass_counts_by_behavior,
     collect_video_panel_spans,
     compute_fast_bout_quantiles,
@@ -66,6 +67,7 @@ from jabs.bale.comment_tags import (
     extract_comment_annotations_from_doc,
     format_comment_summary,
 )
+from jabs.bale.prediction_extractor import _load_annotated_frame_masks
 from jabs.bale.video_screener import VideoFocalEvent, _load_video_annotation_details
 from jabs.behavior_search import CustomBoutListSearchQuery, SearchHit, search_behaviors
 from jabs.classifier import MultiClassClassifier
@@ -85,8 +87,23 @@ from jabs.io.internal.pose_file import (
     write_pose_file,
 )
 from jabs.io.internal.pose_file.skeletons import JABS_MOUSE12, jabs_mouse12
+from jabs.io.labels import TRAINING_FILTER, from_v1
 from jabs.io.pose_estimation import open_pose_file
 from jabs.project import Project, TrackLabels, VideoLabels
+
+
+def _count_labels_like_project(project: MagicMock) -> None:
+    """Give a stand-in project the label counts a format 1 ``Project`` reads from its store."""
+    project.label_format = 1
+    project._annotation_store = project.annotation_store
+    project.training_label_filter = TRAINING_FILTER
+    project.load_counts.side_effect = lambda video, behavior, label_filter=None: (
+        Project.load_counts(project, video, behavior, label_filter)
+    )
+    project.counts.side_effect = lambda behavior, label_filter=None: {
+        video: project.load_counts(video, behavior, label_filter)
+        for video in project.video_manager.videos
+    }
 
 
 def _write_synthetic_parquet_cache(
@@ -276,6 +293,7 @@ def _build_synthetic_explorer_project(tmp_path: Path) -> tuple[MagicMock, Path]:
 
     # Build a lightweight mock Project wrapping proj_dir
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -559,7 +577,7 @@ def test_avi_video_extension_resolution_and_multiclass_all_predictions(tmp_path:
     # Replace cage_00.mp4 in video_manager with cage_00.avi
     avi_videos = ["cage_00.avi", *project.video_manager.videos[1:]]
     project.video_manager.videos = avi_videos
-    assert resolve_project_video_name(project, "cage_00", {}) == "cage_00.avi"
+    assert resolve_project_video_name(project, "cage_00") == "cage_00.avi"
 
     # Multi-class prediction extraction with behavior=None extracts BOTH G.1 and G.2 bouts
     project.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -633,6 +651,7 @@ def test_multi_animal_and_non_contiguous_identity_parity(tmp_path: Path) -> None
     ]
     bouts_id2 = [{"start": 90, "end": 140, "present": False}]
     anno_doc = {
+        "file": "cage_00.mp4",
         "num_frames": 600,
         "labels": {"1": {"Grooming": bouts_id1}, "2": {"Grooming": bouts_id2}},
         "unfragmented_labels": {"1": {"Grooming": bouts_id1}, "2": {"Grooming": bouts_id2}},
@@ -731,6 +750,7 @@ def _make_mc_prediction_project(tmp_path: Path):
         )
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.dir = proj_dir
     proj.annotation_dir = proj_dir / "jabs" / "annotations"
     proj.feature_dir = proj_dir / "jabs" / "features"
@@ -1372,6 +1392,7 @@ def test_prediction_synthesis_when_h5_missing_multiclass_exclusivity(tmp_path: P
     pose_mock.identity_mask.return_value = np.ones(n_frames, dtype=bool)
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.dir = proj_dir
     proj.project_paths.project_dir = proj_dir
     proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -1776,6 +1797,7 @@ def test_video_screener_binary_high_frames_bouts_zero_and_50k_buckets(tmp_path: 
     pred_store[v_zero_clean] = ({0: r6}, {0: p6}, {0: r6.copy()})
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -1788,6 +1810,7 @@ def test_video_screener_binary_high_frames_bouts_zero_and_50k_buckets(tmp_path: 
     project.prediction_manager.load_predictions.side_effect = lambda v, _b: pred_store.get(
         v, ({}, {}, {})
     )
+    _count_labels_like_project(project)
 
     rep = summarize_project_videos(project, "Grooming", include_all_multiclass=False)
     assert len(rep.records) == 6
@@ -1921,6 +1944,7 @@ def test_video_screener_multiclass_chiral_asymmetry_and_single_class_scope(tmp_p
         return ({0: cls_arr}, {0: pm}, {0: cls_arr.copy()}, class_names)
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2020,6 +2044,7 @@ def test_video_screener_gap_interpolation_and_e3b_shoulder_separation(tmp_path: 
         return ({0: r}, {0: pr}, {0: po})
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2080,6 +2105,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
     with open(anno_dir / f"{Path(v_disagree_lowpose).stem}.json", "w") as f:
         json.dump(
             {
+                "file": v_disagree_lowpose,
                 "num_frames": 200,
                 "labels": {"0": {"Grooming": [{"start": 10, "end": 80, "present": True}]}},
                 "unfragmented_labels": {
@@ -2091,6 +2117,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
     with open(anno_dir / f"{Path(v_flicker).stem}.json", "w") as f:
         json.dump(
             {
+                "file": v_flicker,
                 "num_frames": 200,
                 "labels": {"0": {"Grooming": [{"start": 0, "end": 199, "present": True}]}},
                 "unfragmented_labels": {
@@ -2130,6 +2157,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
         return ({0: raw_dis}, {0: prob_dis}, {0: raw_dis.copy()})
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2174,6 +2202,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
 
     # Multi-class with non-zero "None" class index + NaN rows
     mc_proj = MagicMock()
+    mc_proj.label_mismatch.return_value = None
     mc_proj.dir = proj_dir
     mc_proj.project_paths.project_dir = proj_dir
     mc_proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2700,6 +2729,7 @@ def test_pr608_review_hdf5_feature_cache_frame_valid_static_objects_and_invalida
     (anno_dir / f"{stem}.json").write_text(json.dumps(anno_doc))
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -3038,7 +3068,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
             "cage_202_a.mp4": {0: {"fragmented_frame_counts": (25, 0)}},
         },
     }
-    mc_proj.counts.side_effect = lambda beh: mc_counts[beh]
+    mc_proj.counts.side_effect = lambda beh, _label_filter=None: mc_counts[beh]
     g_cnt, j_met, _adr_met, _ = count_dual_class_cv_groups(mc_proj, "Turn_Left")
     assert g_cnt == 2 and j_met is True
 
@@ -3271,6 +3301,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
     assert dom_groups == {"grp_A", "grp_B"}
 
     scr_proj = MagicMock()
+    scr_proj.label_mismatch.return_value = None
     scr_proj.project_paths.project_dir = tmp_path / "scr_grp_proj"
     scr_proj.annotation_store = LocalAnnotationStore(
         Path(tmp_path / "scr_grp_proj") / "jabs" / "annotations"
@@ -3376,8 +3407,8 @@ def test_pr608_round4_stale_and_missing_cache_counts_and_mc_video_refresh(
             "v2.mp4": {0: {"fragmented_frame_counts": (25, 0)}},
         },
     }
-    mc_proj.counts.side_effect = lambda beh: counts_map[beh]
-    mc_proj.load_counts.side_effect = lambda vid, beh: counts_map[beh].get(vid, {})
+    mc_proj.counts.side_effect = lambda beh, _label_filter=None: counts_map[beh]
+    mc_proj.load_counts.side_effect = lambda vid, beh, label_filter: counts_map[beh].get(vid, {})
 
     cached = collect_multiclass_counts_by_behavior(mc_proj)
     mc_proj.counts.reset_mock()
@@ -3387,7 +3418,9 @@ def test_pr608_round4_stale_and_missing_cache_counts_and_mc_video_refresh(
     counts_map["Turn_Left"]["v0.mp4"] = {0: {"fragmented_frame_counts": (0, 0)}}
     assert refresh_multiclass_video_counts(mc_proj, cached, {"v0.mp4"}) is True
     assert mc_proj.counts.call_count == 0
-    assert {call.args[0] for call in mc_proj.load_counts.call_args_list} == {"v0.mp4"}
+    assert {(call.args[0], call.args[2]) for call in mc_proj.load_counts.call_args_list} == {
+        ("v0.mp4", mc_proj.training_label_filter)
+    }
 
     g_cnt, j_met, _adr_met, _ = summarize_multiclass_counts_by_behavior(
         mc_proj, "Turn_Left", cached
@@ -3413,6 +3446,7 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
     track.label_not_behavior(60, 90)
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.project_paths.project_dir = tmp_path / "no_annotations_written"
     project.annotation_store = LocalAnnotationStore(
         Path(tmp_path / "no_annotations_written") / "jabs" / "annotations"
@@ -3432,6 +3466,111 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
     assert entry["num_frames"] == n_frames
     assert entry["pos_spans"] == [(10, 40)]
     assert entry["neg_spans"] == [(60, 90)]
+
+
+_BOTH_FORMATS_DOCS: list[dict[str, Any]] = [
+    {
+        "version": 1,
+        "file": "cage_00.top.mp4",
+        "num_frames": 300,
+        "unfragmented_labels": {
+            "0": {
+                "Grooming": [
+                    {"start": 10, "end": 30, "present": True},
+                    {"start": 40, "end": 60, "present": False},
+                ],
+                "Rearing": [{"start": 100, "end": 120, "present": True}],
+            },
+            "2": {"Grooming": [{"start": 200, "end": 250, "present": True}]},
+        },
+        "annotations": [
+            {
+                "start": 15,
+                "end": 25,
+                "tag": "note",
+                "color": "#B91C1C",
+                "description": "check #shake",
+                "identity": 0,
+                "hashtags": ["s1_huddle"],
+            }
+        ],
+    },
+    {
+        "version": 1,
+        "file": "cage_01.top.mp4",
+        "num_frames": 300,
+        "unfragmented_labels": {"1": {"Grooming": [{"start": 5, "end": 9, "present": False}]}},
+    },
+]
+
+
+def _label_reader_project(tmp_path: Path, label_format: int) -> MagicMock:
+    """Build a stand-in binary project holding `_BOTH_FORMATS_DOCS` in one label format."""
+    proj_dir = tmp_path / f"format_{label_format}"
+    label_dir = proj_dir / "jabs" / ("annotations" if label_format == 1 else "labels")
+    label_dir.mkdir(parents=True)
+    store = LocalAnnotationStore(label_dir, label_format=label_format)
+    for doc in _BOTH_FORMATS_DOCS:
+        if label_format == 1:
+            (label_dir / f"{Path(doc['file']).stem}.json").write_text(json.dumps(doc))
+        else:
+            store.save_labels(from_v1(doc)[0], unconditional=True)
+    project = MagicMock()
+    project.label_mismatch.return_value = None
+    project.project_paths.project_dir = proj_dir
+    project.annotation_store = store
+    project.settings_manager.classifier_mode = ClassifierMode.BINARY
+    project.settings_manager.behavior_names = ["Grooming", "Rearing"]
+    project.settings_manager.is_video_excluded.return_value = False
+    project.video_manager.videos = ["cage_00.top.mp4", "cage_01.top.mp4"]
+    return project
+
+
+def test_bale_label_readers_agree_across_label_formats(tmp_path: Path) -> None:
+    """BALE reads the same bouts, spans and comments from format 1 and format 2 label files."""
+    results = []
+    for label_format in (1, 2):
+        clear_bout_extractor_cache()
+        project = _label_reader_project(tmp_path, label_format)
+        records = collect_labeled_bout_records(project, "Grooming")
+        results.append(
+            (
+                [
+                    (r.video, r.identity, r.start_frame, r.end_frame, r.is_positive)
+                    for r in records
+                ],
+                load_project_comment_annotations(project),
+                _load_annotated_frame_masks(project, None, "Grooming", False),
+                _load_video_annotation_details(project, "Grooming", False, False),
+            )
+        )
+    clear_bout_extractor_cache()
+
+    assert results[0] == results[1]
+    bouts, comments, masks, details = results[1]
+    assert bouts == [
+        ("cage_00.top.mp4", 0, 10, 30, True),
+        ("cage_00.top.mp4", 0, 40, 60, False),
+        ("cage_00.top.mp4", 2, 200, 250, True),
+        ("cage_01.top.mp4", 1, 5, 9, False),
+    ]
+    (comment,) = comments["cage_00.top.mp4"]
+    assert (comment.tag, comment.hashtags, comment.identity) == (
+        "s1_huddle",
+        ("s1_huddle", "shake"),
+        0,
+    )
+    assert masks == {
+        ("cage_00.top.mp4", 0): [(10, 30), (40, 60)],
+        ("cage_00.top.mp4", 2): [(200, 250)],
+        ("cage_01.top.mp4", 1): [(5, 9)],
+    }
+    assert details["cage_00.top.mp4"][0] == {
+        "pos_spans": [(10, 30)],
+        "neg_spans": [(40, 60)],
+        "num_frames": 300,
+    }
+    assert details["cage_01.top.mp4"][1]["neg_spans"] == [(5, 9)]
 
 
 def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
@@ -3494,7 +3633,8 @@ def test_comment_tags_extraction_and_video_filtering(tmp_path: Path) -> None:
             },
         ]
     }
-    parsed = extract_comment_annotations_from_doc(doc)
+    document, _report = from_v1({"file": "cage_00.mp4", "num_frames": 600, **doc})
+    parsed = extract_comment_annotations_from_doc(document)
     assert len(parsed) == 5
     assert parsed[0].hashtags == ("s1_huddle_sleep_fp",)
     assert parsed[0].identity == 1
@@ -4104,6 +4244,7 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
         (anno_dir / fname).write_text(json.dumps(doc))
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.project_paths.project_dir = proj_dir
     proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -4112,6 +4253,7 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
     proj.settings_manager.cv_grouping_regex = None
     proj.settings_manager.is_video_excluded.return_value = False
     proj.video_manager.videos = ["v0.mp4", "v1.mp4"]
+    _count_labels_like_project(proj)
 
     rep = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
     assert rep.cv_groups_count == 1
@@ -4165,6 +4307,7 @@ def test_video_screener_multiclass_track_needs_two_classes_above_threshold(
     (anno_dir / "v0.json").write_text(json.dumps(doc))
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.project_paths.project_dir = proj_dir
     proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -4173,6 +4316,7 @@ def test_video_screener_multiclass_track_needs_two_classes_above_threshold(
     proj.settings_manager.cv_grouping_regex = None
     proj.settings_manager.is_video_excluded.return_value = False
     proj.video_manager.videos = ["v0.mp4"]
+    _count_labels_like_project(proj)
 
     rep = summarize_project_videos(proj, "Turn_Left", include_all_multiclass=False)
 
@@ -4211,19 +4355,17 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
         }
         (mc_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
 
-    mc_store = LocalAnnotationStore(mc_anno)
     mc_proj = MagicMock()
+    mc_proj.label_mismatch.return_value = None
     mc_proj.project_paths.project_dir = mc_dir
-    mc_proj.annotation_store = LocalAnnotationStore(Path(mc_dir) / "jabs" / "annotations")
+    mc_proj.annotation_store = LocalAnnotationStore(mc_anno)
     mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
     mc_proj.settings_manager.behavior_names = ["Turn_Left", "Turn_Right"]
     mc_proj.settings_manager.cv_grouping_strategy = None
     mc_proj.settings_manager.cv_grouping_regex = None
     mc_proj.settings_manager.is_video_excluded.return_value = False
     mc_proj.video_manager.videos = mc_videos
-    mc_proj._annotation_store = mc_store
-    mc_proj.load_counts.side_effect = lambda v, b: Project.load_counts(mc_proj, v, b)
-    mc_proj.counts.side_effect = lambda b: {v: mc_proj.load_counts(v, b) for v in mc_videos}
+    _count_labels_like_project(mc_proj)
 
     mc_rep = summarize_project_videos(mc_proj, "Turn_Left", include_all_multiclass=False)
     mc_expected_groups, mc_expected_jabs, mc_expected_dual, _ = (
@@ -4293,19 +4435,17 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
         }
         (bin_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
 
-    bin_store = LocalAnnotationStore(bin_anno)
     bin_proj = MagicMock()
+    bin_proj.label_mismatch.return_value = None
     bin_proj.project_paths.project_dir = bin_dir
-    bin_proj.annotation_store = LocalAnnotationStore(Path(bin_dir) / "jabs" / "annotations")
+    bin_proj.annotation_store = LocalAnnotationStore(bin_anno)
     bin_proj.settings_manager.classifier_mode = ClassifierMode.BINARY
     bin_proj.settings_manager.behavior_names = ["Grooming"]
     bin_proj.settings_manager.cv_grouping_strategy = None
     bin_proj.settings_manager.cv_grouping_regex = None
     bin_proj.settings_manager.is_video_excluded.return_value = False
     bin_proj.video_manager.videos = bin_videos
-    bin_proj._annotation_store = bin_store
-    bin_proj.load_counts.side_effect = lambda v, b: Project.load_counts(bin_proj, v, b)
-    bin_proj.counts.side_effect = lambda b: {v: bin_proj.load_counts(v, b) for v in bin_videos}
+    _count_labels_like_project(bin_proj)
 
     bin_rep = summarize_project_videos(bin_proj, "Grooming")
     exp_groups, exp_jabs, exp_dual, _ = count_dual_class_cv_groups(bin_proj, "Grooming")

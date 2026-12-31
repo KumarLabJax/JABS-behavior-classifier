@@ -399,7 +399,10 @@ def run_initialize_project(
         # confirming each video and its pose file agree on frame count, so it fails
         # fast on an inconsistent project before any features are generated.
         project = jabs.project.Project(
-            project_dir, enable_video_check=True, enable_session_tracker=False
+            project_dir,
+            enable_video_check=True,
+            enable_session_tracker=False,
+            new_label_format=2,
         )
         distance_unit = project.feature_manager.distance_unit
         _apply_project_metadata(project, metadata)

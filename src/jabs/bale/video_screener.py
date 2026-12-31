@@ -1,7 +1,7 @@
 """Whole-video screening and 50k-style outlier detection for `jabs.bale`.
 
 Scans every non-excluded video in a JABS project using only compact prediction HDF5s
-(`jabs/predictions/*.h5`) and annotation JSONs (`jabs/annotations/*.json`) — zero Parquet I/O —
+(`jabs/predictions/*.h5`) and the project's label documents — zero Parquet I/O —
 to compute whole-video behavior frames, `% time`, bout counts, longest bout duration,
 zero-behavior status, low-confidence `Behavior` (`E3a`), low-confidence `Not-Behavior`
 near-misses (`E3b`), postprocessing fragility (`E4`), and multi-class chiral asymmetry (`E1`).
@@ -27,7 +27,7 @@ from jabs.classifier.classifier_utils import LABEL_THRESHOLD as _DUAL_CLASS_FRAM
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
 from jabs.core.utils import contiguous_true_runs, dilate_mask, runs_to_mask
-from jabs.project.project import count_behavior_label_blocks
+from jabs.io.labels import LabelDocument, LabelValue
 from jabs.project.track_labels import TrackLabels
 
 from .bout_extractor import (
@@ -344,6 +344,10 @@ def _load_video_annotation_details(
             "neg_spans": [(s, e), ...],
             "num_frames": int,
         }`
+
+    The cross-validation counts written to ``mc_counts_out`` and ``binary_cv_counts_out``
+    are the fragmented frame counts ``Project.counts`` gives for the project's training
+    label filter, so they match the counts that enable training.
     """
     sm = project.settings_manager
     behavior_names = list(sm.behavior_names)
@@ -352,43 +356,46 @@ def _load_video_annotation_details(
 
     details: dict[str, dict[int, dict[str, Any]]] = {}
 
-    def _accumulate_fragmented_cv_counts(video_name: str, label_dict: Any) -> None:
-        """Record CV-eligible counts from fragmented `doc['labels']` matching `Project.load_counts`."""
-        if not isinstance(label_dict, dict):
-            return
-        for id_str, beh_map in label_dict.items():
-            try:
-                ident = int(id_str)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(beh_map, dict):
-                continue
-            if is_multiclass:
-                if mc_counts_out is None:
+    def _accumulate_fragmented_cv_counts() -> None:
+        """Record CV-eligible fragmented frame counts per track from `Project.counts`."""
+        if is_multiclass:
+            if mc_counts_out is None:
+                return
+            cv_behaviors = all_mc_behaviors
+        else:
+            if binary_cv_counts_out is None or not eff_beh:
+                return
+            cv_behaviors = [eff_beh]
+        label_filter = project.training_label_filter
+        for b_key in cv_behaviors:
+            for video_name, by_identity in project.counts(b_key, label_filter).items():
+                if sm.is_video_excluded(video_name):
                     continue
-                for b_key in all_mc_behaviors:
-                    (pos_f, neg_f), _ = count_behavior_label_blocks(beh_map, b_key)
-                    if pos_f > 0 or neg_f > 0:
-                        mc_counts_out.setdefault(b_key, {}).setdefault(video_name, {})[ident] = {
-                            "fragmented_frame_counts": (int(pos_f), int(neg_f))
-                        }
-            elif binary_cv_counts_out is not None and eff_beh:
-                (pos_f, neg_f), _ = count_behavior_label_blocks(beh_map, eff_beh)
-                if pos_f > 0 or neg_f > 0:
-                    binary_cv_counts_out[(video_name, ident)] = (int(pos_f), int(neg_f))
+                for ident, counts in by_identity.items():
+                    pos_f, neg_f = (int(n) for n in counts["fragmented_frame_counts"])
+                    if pos_f <= 0 and neg_f <= 0:
+                        continue
+                    if is_multiclass:
+                        by_video = mc_counts_out.setdefault(b_key, {}).setdefault(video_name, {})
+                        by_video[int(ident)] = {"fragmented_frame_counts": (pos_f, neg_f)}
+                    else:
+                        binary_cv_counts_out[(video_name, int(ident))] = (pos_f, neg_f)
 
-    def _merge_label_dict(video_name: str, label_dict: Any, num_frames: int) -> None:
-        """Merge positive and negative spans from `label_dict` into `details`."""
-        if not isinstance(label_dict, dict):
-            return
+    def _behavior_spans(
+        document: LabelDocument, behavior_name: str, ident: int
+    ) -> list[tuple[int, int]]:
+        """Return the spans of one track's behavior bouts."""
+        return [
+            (bout.start, bout.end)
+            for bout in document.bouts(behavior_name, ident)
+            if bout.value is LabelValue.BEHAVIOR
+        ]
+
+    def _merge_document(video_name: str, document: LabelDocument) -> None:
+        """Merge the positive and negative bout spans of `document` into `details`."""
+        num_frames = document.num_frames
         vid_map = details.setdefault(video_name, {})
-        for id_str, beh_map in label_dict.items():
-            try:
-                ident = int(id_str)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(beh_map, dict):
-                continue
+        for ident in document.identities():
             entry = vid_map.setdefault(
                 ident,
                 {"pos_spans": [], "neg_spans": [], "num_frames": max(0, int(num_frames))},
@@ -402,43 +409,25 @@ def _load_video_annotation_details(
                     else [eff_beh]
                 )
                 for b_key in pos_keys:
-                    for blk in beh_map.get(b_key, []) or []:
-                        if isinstance(blk, dict) and blk.get("present", False):
-                            s, e = int(blk["start"]), int(blk["end"])
-                            if e >= s:
-                                entry["pos_spans"].append((s, e))
+                    entry["pos_spans"].extend(_behavior_spans(document, b_key, ident))
                 # Explicit "None" or other classes serve as negative frames for single-target view
                 neg_keys = [MULTICLASS_NONE_BEHAVIOR]
                 if not include_all_multiclass and eff_beh:
                     neg_keys.extend(b for b in behavior_names if b != eff_beh)
                 for n_key in neg_keys:
-                    for blk in beh_map.get(n_key, []) or []:
-                        if isinstance(blk, dict) and blk.get("present", False):
-                            s, e = int(blk["start"]), int(blk["end"])
-                            if e >= s:
-                                entry["neg_spans"].append((s, e))
-            else:
-                if eff_beh and eff_beh in beh_map:
-                    for blk in beh_map.get(eff_beh, []) or []:
-                        if not isinstance(blk, dict):
-                            continue
-                        s, e = int(blk["start"]), int(blk["end"])
-                        if e < s:
-                            continue
-                        if blk.get("present", False):
-                            entry["pos_spans"].append((s, e))
-                        else:
-                            entry["neg_spans"].append((s, e))
+                    entry["neg_spans"].extend(_behavior_spans(document, n_key, ident))
+            elif eff_beh:
+                for bout in document.bouts(eff_beh, ident):
+                    if bout.value is LabelValue.BEHAVIOR:
+                        entry["pos_spans"].append((bout.start, bout.end))
+                    else:
+                        entry["neg_spans"].append((bout.start, bout.end))
 
     anno_docs = load_project_annotation_docs(project)
     seen_json_videos: set[str] = set()
     for video_name, doc in sorted(anno_docs.items()):
         seen_json_videos.add(video_name)
-        n_frames = int(doc.get("num_frames") or 0)
-        lbl_dict = doc.get("unfragmented_labels") or doc.get("labels") or {}
-        _merge_label_dict(video_name, lbl_dict, n_frames)
-        # CV threshold readiness must use fragmented `doc["labels"]`, matching Project.load_counts.
-        _accumulate_fragmented_cv_counts(video_name, doc.get("labels") or {})
+        _merge_document(video_name, doc)
     if comment_out is not None:
         comment_out.update(load_project_comment_annotations(project, docs=anno_docs))
 
@@ -459,28 +448,15 @@ def _load_video_annotation_details(
             except (OSError, KeyError, ValueError, RuntimeError):
                 logger.warning("Failed to load live labels for video %s", v_name, exc_info=True)
                 continue
-            if vl is None or not hasattr(vl, "iter_identity_behavior_labels"):
+            live_document = getattr(vl, "document", None)
+            if not isinstance(live_document, LabelDocument) or not live_document.identities():
                 continue
-            live_dict: dict[str, dict[str, list[dict[str, Any]]]] = {}
-            # Frame count comes from the VideoLabels, which is what the JSON path
-            # reads too. TrackLabels exposes no frame count, so asking the tracks
-            # for one always yielded 0 and left every live-labeled video with
-            # num_frames == 0.
-            n_frames = int(getattr(vl, "num_frames", 0) or 0)
-            try:
-                for id_str, beh_key, tl in vl.iter_identity_behavior_labels():
-                    blocks = tl.get_blocks()
-                    if blocks:
-                        live_dict.setdefault(str(id_str), {})[str(beh_key)] = blocks
-            except (AttributeError, ValueError, RuntimeError):
-                logger.warning(
-                    "Failed to iterate identity behavior labels for %s", v_name, exc_info=True
-                )
-                continue
-            if live_dict:
-                _merge_label_dict(v_name, live_dict, n_frames)
-                if v_name not in seen_json_videos:
-                    _accumulate_fragmented_cv_counts(v_name, live_dict)
+            # The frame count comes from the document, which is what the JSON path
+            # reads too, so a track labeled only near the start of a video does not
+            # make the video look that short.
+            _merge_document(v_name, live_document)
+
+    _accumulate_fragmented_cv_counts()
 
     # Deduplicate & sort spans cleanly
     for vid_map in details.values():
@@ -892,7 +868,7 @@ def summarize_project_videos(
 ) -> VideoScreenerReport:
     """Compute whole-video behavior counts and 50k-style outlier metrics for every project video.
 
-    Reads only `jabs/annotations/*.json` and `jabs/predictions/*.h5` (zero Parquet I/O).
+    Reads only the project's label documents and `jabs/predictions/*.h5` (zero Parquet I/O).
     Every non-excluded project video appears in `report.records`, including videos with
     zero behavior frames / zero bouts.
     """

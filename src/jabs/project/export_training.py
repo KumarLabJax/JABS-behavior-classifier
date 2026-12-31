@@ -153,6 +153,7 @@ def export_training_data(
         training_seed=training_seed,
         feature_version=jabs.feature_extraction.FEATURE_VERSION,
         app_version=jabs.version.version_str(),
+        label_provenance=features.get("label_provenance"),
     )
 
     # return output path, so if it was generated automatically the caller
@@ -214,6 +215,7 @@ def export_training_data_multiclass(
         training_seed=training_seed,
         feature_version=jabs.feature_extraction.FEATURE_VERSION,
         app_version=jabs.version.version_str(),
+        label_provenance=features.get("label_provenance"),
     )
 
     return out_file

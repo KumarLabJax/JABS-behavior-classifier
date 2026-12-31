@@ -19,6 +19,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from jabs.classifier import Classifier
 from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.core.utils import to_safe_name
+from jabs.io.labels import is_valid_behavior_name
 from jabs.project.prediction_manager import (
     MULTICLASS_PREDICTION_KEY,
     uses_multiclass_prediction_name,
@@ -50,6 +51,8 @@ def _multiclass_name_not_allowed(name: str) -> str:
         f"({_MULTICLASS_PREDICTION_NAME!r})."
     )
 
+
+_INVALID_NAME = "A behavior name can't be blank or hold a character such as a tab."
 
 logger = logging.getLogger(__name__)
 
@@ -708,6 +711,13 @@ class MainControlWidget(QtWidgets.QWidget):
                 message=f"{_multiclass_name_not_allowed(text)} Please choose another name.",
             )
             return
+        if ok and not is_valid_behavior_name(text):
+            MessageDialog.warning(
+                self,
+                title="Behavior Name Not Allowed",
+                message=f"{_INVALID_NAME} Please choose another name.",
+            )
+            return
         if ok and text not in self._behaviors:
             self._behaviors.append(text)
             self._behaviors.sort()
@@ -751,6 +761,8 @@ class MainControlWidget(QtWidgets.QWidget):
                 text = dialog.textValue().strip()
                 if not text:
                     dialog.setLabelText(f"The behavior name can't be blank. {prompt}")
+                elif not is_valid_behavior_name(text):
+                    dialog.setLabelText(f"{_INVALID_NAME} {prompt}")
                 elif uses_multiclass_prediction_name(text):
                     dialog.setLabelText(f"{_multiclass_name_not_allowed(text)} {prompt}")
                 else:

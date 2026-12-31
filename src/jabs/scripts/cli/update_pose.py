@@ -14,10 +14,16 @@ back to the live project and swap in the updated pose files.
 
 Before the live project is modified, the script creates a timestamped backup
 zip under ``<project>/.backup`` containing every live file the update may
-overwrite or delete: pose files, annotations, ``jabs/project.json``, and
+overwrite or delete: pose files, labels, ``jabs/project.json``, and
 predictions. If a failure occurs after the final live apply begins, the script
 prints the backup path plus cleanup and manual restore instructions instead of
 restoring automatically.
+
+In a project whose labels record who made them (label format 2), every frame
+keeps its editor and agent, and the labels record the new pose. Labels another
+program saves while the update runs are never overwritten: that video's labels
+and pose file are left as they are, and the command reports it and exits with
+an error.
 
 Labels are processed block by block and written directly to the destination
 label track. Each block goes to the destination identity it overlaps best: by
@@ -43,6 +49,7 @@ Example:
 from __future__ import annotations
 
 import contextlib
+import functools
 import io
 import json
 import os
@@ -50,12 +57,15 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from multiprocessing import Pool
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, TypeAlias
 
 import click
 import numpy as np
@@ -63,9 +73,27 @@ import numpy as np
 from jabs.core.enums import PoseCapability
 from jabs.core.types import ProjectSettings
 from jabs.core.utils import copy_file_atomic, find_video_files
-from jabs.io.annotations import annotation_filename
+from jabs.io.annotations import (
+    BUSY_TIMEOUT,
+    AnnotationConflict,
+    AnnotationStore,
+    LabelStoreBusy,
+    LocalAnnotationStore,
+    annotation_filename,
+)
 from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.internal.pose_file import convert as pose_convert
+from jabs.io.labels import (
+    ABSENT,
+    Bout,
+    Editor,
+    LabelDocument,
+    LabelFormatError,
+    LabelValue,
+    RemapCollision,
+    TimelineAnnotation,
+    is_valid_behavior_name,
+)
 from jabs.io.pose_estimation import (
     PoseOpenError,
     get_pose_path,
@@ -77,7 +105,14 @@ from jabs.io.pose_estimation import (
 )
 from jabs.io.pose_estimation.conversion_cache import converted_path
 from jabs.io.pose_estimation.pose import Pose
-from jabs.io.project import load_project_settings, read_project_file, save_project_file
+from jabs.io.project import (
+    ProjectPaths,
+    UnsupportedLabelFormatError,
+    load_project_settings,
+    open_label_store,
+    read_project_file,
+    save_project_file,
+)
 from jabs.project import Project
 from jabs.project.parallel_workers import PoseConversionJobSpec, convert_pose
 from jabs.project.timeline_annotations import (
@@ -101,6 +136,18 @@ from .label_remap_matching import (
     RunMatch,
 )
 from .label_remap_options import identity_match_options, match_settings_from_options
+
+if TYPE_CHECKING:
+    from jabs.core.pose_protocol import PoseLike
+
+UPDATE_POSE_AGENT: Final = "jabs-cli/update-pose"
+"""The agent the timeline annotations update-pose adds are attributed to (label format 2).
+
+They are made by the tool, so they are attributed as an agent acting for the person who
+ran the command.
+"""
+
+_LABELS_SAVED_MEANWHILE = "another program saved its labels while the update ran"
 
 
 def _project_videos(project_dir: Path) -> list[str]:
@@ -129,6 +176,225 @@ def _pose_files_for_video(video: str, pose_dir: Path) -> list[Path]:
         *pose_dir.glob(f"{video_base}_pose_est_v*.h5"),
     ]
     return sorted(path for path in candidates if path.is_file() and is_pose_file(path))
+
+
+def _open_label_store(project_dir: Path) -> LocalAnnotationStore:
+    """Open the store of a project directory's labels, without opening the project.
+
+    Opening a ``Project`` scans every pose file and saves settings, which neither a
+    preflight check nor a staging step may do. The store is the one ``Project`` uses:
+    ``jabs/annotations`` in label format 1 and ``jabs/labels`` in format 2, as
+    ``project.json`` records.
+
+    Args:
+        project_dir: The project directory.
+
+    Returns:
+        The store.
+
+    Raises:
+        ValueError: If ``project.json`` is not valid JSON, or the labels are in a format
+            this release cannot read, which includes a migration to format 2 that was
+            interrupted after the new labels were moved in.
+    """
+    try:
+        return open_label_store(ProjectPaths(project_dir))
+    except UnsupportedLabelFormatError as e:
+        raise ValueError(f"The labels of {project_dir} cannot be read: {e}") from e
+
+
+def _load_labels(store: AnnotationStore, video: str, role: str) -> LabelDocument | None:
+    """Read a video's labels for a preflight check, in either label format.
+
+    Args:
+        store: The label store.
+        video: The video.
+        role: Whose labels they are (``"live"``, ``"source"``), for messages.
+
+    Returns:
+        The labels, or None if the video has none.
+
+    Raises:
+        ValueError: If the stored labels are invalid, or some of them would be lost because
+            JABS can't use their behavior name.
+    """
+    try:
+        document = store.load_labels(video)
+    except LabelFormatError as exc:
+        raise ValueError(f"{video} {role} labels cannot be read: {exc}") from exc
+    behaviors = sorted(
+        {
+            behavior
+            for by_identity in ({} if document is None else document.unconverted_labels).values()
+            for by_behavior in by_identity.values()
+            for behavior in by_behavior
+            if not is_valid_behavior_name(behavior)
+        }
+    )
+    if behaviors:
+        raise ValueError(
+            f"{video} {role} labels name behaviors with a character JABS can't use: "
+            f"{', '.join(map(repr, behaviors))}. Rename them with jabs-cli rename-behavior. If "
+            f"a behavior is not in the project, rename or remove it in {Path(video).stem}.json, "
+            "in the project's annotations folder."
+        )
+    return document
+
+
+def _record_label_versions(store: AnnotationStore, videos: Iterable[str]) -> dict[str, str]:
+    """Record the stored version of each video's labels when an update starts.
+
+    Saving the updated labels is then a compare-and-swap against these versions, so labels
+    another program saves while the update runs are never overwritten. Only label format
+    2 has versions a save can be checked against; a format 1 update replaces the labels as
+    it always has, so nothing is recorded.
+
+    Args:
+        store: The live project's label store.
+        videos: The videos the update may write labels for.
+
+    Returns:
+        Each video's version, ``ABSENT`` for one without labels; empty in format 1.
+    """
+    if store.label_format == 1:
+        return {}
+    return {video: store.label_version(video) for video in videos}
+
+
+def _copy_labels(
+    source: AnnotationStore,
+    destination: LocalAnnotationStore,
+    videos: Iterable[str],
+    label_versions: Mapping[str, str],
+) -> None:
+    """Copy videos' labels into a staging project's empty store, in the same label format.
+
+    Args:
+        source: The store to copy from.
+        destination: The staging project's store.
+        videos: The videos whose labels are copied; those without labels are skipped.
+        label_versions: The version of each video's labels recorded when the update started
+            (format 2). Labels that changed since were not the ones checked, so they stop
+            the update.
+
+    Raises:
+        RuntimeError: If a video's labels changed since their version was recorded.
+    """
+    for video in videos:
+        if source.label_format == 1:
+            stored = source.load_document(video)
+            if stored is not None:
+                destination.save_document(video, stored.content)
+            continue
+        document = source.load_labels(video)
+        expected = label_versions.get(video)
+        found = ABSENT if document is None else document.version
+        if expected is not None and found != expected:
+            raise RuntimeError(
+                f"The project was not changed, because another program saved the labels of "
+                f"{video} while the update was being prepared. Run the update again."
+            )
+        if document is None:
+            continue
+        # a new file in the staging project, made from the stored labels
+        document.version = ABSENT
+        document.base = None
+        destination.annotations_dir.mkdir(parents=True, exist_ok=True)
+        destination.save_labels(document)
+
+
+def _save_unless_changed(store: AnnotationStore, document: LabelDocument) -> str | None:
+    """Save a video's labels unless someone saved it since ``document.version``.
+
+    A busy lock is waited out for up to ``BUSY_TIMEOUT`` seconds, as other CLI commands do.
+
+    Args:
+        store: The live project's label store (format 2).
+        document: The labels, whose ``version`` is the one they may replace.
+
+    Returns:
+        None if the labels were saved, otherwise why they were not.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT
+    while True:
+        try:
+            store.save_labels(document)
+        except AnnotationConflict:
+            return _LABELS_SAVED_MEANWHILE
+        except LabelStoreBusy:
+            if time.monotonic() >= deadline:
+                return "another program held its label file's lock for too long"
+            time.sleep(0.25)
+            continue
+        return None
+
+
+def _write_staged_labels(
+    staged: AnnotationStore,
+    live: LocalAnnotationStore,
+    videos: Iterable[str],
+    label_versions: Mapping[str, str],
+) -> dict[str, str]:
+    """Write videos' staged labels into the live project.
+
+    In label format 1 a staged document replaces the live one, as it always has. In format
+    2 each save is a compare-and-swap against the version recorded when the update
+    started, so labels another program saved meanwhile are never overwritten; that video
+    is reported instead, with its labels as the other program saved them.
+
+    Args:
+        staged: The staging project's label store.
+        live: The live project's label store, in the same label format.
+        videos: The videos to write; those without staged labels are skipped.
+        label_versions: Each video's version when the update started (format 2). A video
+            missing from it must still have no labels.
+
+    Returns:
+        Each video whose labels were not written, with the reason.
+    """
+    not_written: dict[str, str] = {}
+    for video in videos:
+        if live.label_format == 1:
+            stored = staged.load_document(video)
+            if stored is not None:
+                live.save_document(video, stored.content)
+            continue
+        document = staged.load_labels(video)
+        if document is None:
+            continue
+        document.version = label_versions.get(video, ABSENT)
+        document.base = None
+        live.annotations_dir.mkdir(parents=True, exist_ok=True)
+        reason = _save_unless_changed(live, document)
+        if reason is not None:
+            not_written[video] = reason
+    return not_written
+
+
+def _report_labels_not_updated(
+    not_updated: Mapping[str, str], backup_path: Path, *, command: str, pose_kept: bool
+) -> None:
+    """Print which videos' labels an update left alone, and what to do about them.
+
+    Args:
+        not_updated: Each video whose labels were not written, with the reason.
+        backup_path: The update's backup archive.
+        command: The command to run again, such as ``"update-pose"``.
+        pose_kept: Whether those videos' pose files were left in place too.
+    """
+    print(
+        "ERROR: The labels of these videos were not updated, so that nothing another "
+        "program saved was overwritten:",
+        file=sys.stderr,
+    )
+    for video in sorted(not_updated):
+        print(f"  {video}: {not_updated[video]}", file=sys.stderr)
+    kept = "Their labels" + (" and pose files" if pose_kept else "")
+    print(
+        f"{kept} were left as they are. Run {command} again to update them.",
+        file=sys.stderr,
+    )
+    print(f"Backup archive preserved at: {backup_path}", file=sys.stderr)
 
 
 def _require_writable_directory(path: Path, description: str) -> None:
@@ -186,6 +452,105 @@ def _warn_on_label_overlap(
     print(message, file=sys.stderr)
 
 
+def _warn_on_remap_collision(
+    video: str, collision: RemapCollision, src_identity: int | None
+) -> None:
+    """Warn that a remapped piece landed on labels another piece put on the same track.
+
+    The format 2 counterpart of `_warn_on_label_overlap`: the document resolves the
+    overlap itself, keeping a person's label over an agent's.
+
+    Args:
+        video: The video.
+        collision: The collision the remap reported.
+        src_identity: The source identity of the piece, if known.
+    """
+    source = "?" if src_identity is None else src_identity
+    message = (
+        f"WARNING: {video} behavior={collision.behavior} src_id={source} -> "
+        f"dst_id={collision.identity} frames={collision.start}-{collision.end} overlaps "
+        f"existing destination labels ({collision.identical_frames} identical, "
+        f"{collision.conflicting_frames} conflicting frame(s)); identity mapping collision."
+    )
+    if collision.conflicting_frames:
+        message += (
+            " Conflicting frames will be overwritten, except where an agent's label would "
+            "replace a person's."
+        )
+    print(message, file=sys.stderr)
+
+
+class _LabelsAnnotationSink:
+    """Adds the remap's own timeline annotations to format 1 labels as they are found.
+
+    Args:
+        labels: The labels being built.
+    """
+
+    def __init__(self, labels: VideoLabels) -> None:
+        self._labels = labels
+
+    def add(self, start: int, end: int, tag: str, color: str, description: str) -> None:
+        """Add a video-level annotation unless one with the same frames and tag exists."""
+        annotations = self._labels.timeline_annotations
+        if annotations.annotation_exists(start=start, end=end, tag=tag, identity_index=None):
+            return
+        annotations.add_annotation(
+            TimelineAnnotations.Annotation(
+                start=start,
+                end=end,
+                tag=tag,
+                color=color,
+                description=description,
+                identity_index=None,
+            )
+        )
+
+
+class _DocumentAnnotationSink:
+    """Collects the remap's own timeline annotations, to add to a document afterward.
+
+    They wait until the remap is done because it replaces the document's annotations with
+    the remapped ones.
+    """
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[int, int, str, str, str]] = []
+
+    def add(self, start: int, end: int, tag: str, color: str, description: str) -> None:
+        """Queue a video-level annotation."""
+        self._pending.append((start, end, tag, color, description))
+
+    def apply(self, document: LabelDocument, editor: Editor) -> None:
+        """Add the queued annotations, skipping any whose frames and tag are already there.
+
+        Args:
+            document: The remapped document.
+            editor: Who the annotations are attributed to.
+        """
+        taken = {
+            (a.start, a.end, a.tag.lower()) for a in document.annotations() if a.identity is None
+        }
+        for start, end, tag, color, description in self._pending:
+            if (start, end, tag.lower()) in taken:
+                continue
+            taken.add((start, end, tag.lower()))
+            document.upsert_annotation(
+                TimelineAnnotation(
+                    id=new_annotation_id(),
+                    start=start,
+                    end=end,
+                    tag=tag,
+                    color=color,
+                    description=description,
+                ),
+                editor,
+            )
+
+
+_AnnotationSink: TypeAlias = _LabelsAnnotationSink | _DocumentAnnotationSink
+
+
 def _threshold_text(match: IdentityMatch) -> str:
     """Describe the threshold a match was held to, e.g. ``mask IoU ≥ 0.50``."""
     name = "mask IoU" if match.metric is MatchMetric.SEGMENTATION else "bbox IoU"
@@ -223,30 +588,20 @@ def _warn_on_metric_disagreement(context: str, match: IdentityMatch) -> bool:
 
 
 def _annotate_disagreement(
-    dest_labels: VideoLabels,
+    annotations: _AnnotationSink,
     start: int,
     end: int,
     match: IdentityMatch,
     failure_description_phrase: str,
 ) -> None:
     """Add a timeline annotation marking a block whose two match scores disagreed."""
-    tag = "remap-metric-disagreement"
-    if dest_labels.timeline_annotations.annotation_exists(
-        start=start, end=end, tag=tag, identity_index=None
-    ):
-        return
-    dest_labels.timeline_annotations.add_annotation(
-        TimelineAnnotations.Annotation(
-            start=start,
-            end=end,
-            tag=tag,
-            color="#CC44CC",
-            description=(
-                f"segmentation and bounding boxes disagreed during {failure_description_phrase}: "
-                f"{match.describe()}; {_match_outcome(match)}"
-            ),
-            identity_index=None,
-        )
+    annotations.add(
+        start,
+        end,
+        "remap-metric-disagreement",
+        "#CC44CC",
+        f"segmentation and bounding boxes disagreed during {failure_description_phrase}: "
+        f"{match.describe()}; {_match_outcome(match)}",
     )
 
 
@@ -289,7 +644,7 @@ def _report_split(context: str, start: int, end: int, runs: list[RunMatch]) -> b
 
 
 def _annotate_split(
-    dest_labels: VideoLabels, start: int, end: int, runs: list[RunMatch], context: str
+    annotations: _AnnotationSink, start: int, end: int, runs: list[RunMatch], context: str
 ) -> None:
     """Add a timeline annotation marking a block that was split across identities.
 
@@ -297,20 +652,13 @@ def _annotate_split(
     reviewed separately from clean identity handoffs.
     """
     tag = "remap-ambiguous-split" if _is_ambiguous_split(runs) else "remap-split"
-    if dest_labels.timeline_annotations.annotation_exists(
-        start=start, end=end, tag=tag, identity_index=None
-    ):
-        return
     parts = ", ".join(f"{r.start}-{r.end} -> {r.match.identity}" for r in runs)
-    dest_labels.timeline_annotations.add_annotation(
-        TimelineAnnotations.Annotation(
-            start=start,
-            end=end,
-            tag=tag,
-            color="#22AAAA",
-            description=f"label block split across identities: {context}: {parts}",
-            identity_index=None,
-        )
+    annotations.add(
+        start,
+        end,
+        tag,
+        "#22AAAA",
+        f"label block split across identities: {context}: {parts}",
     )
 
 
@@ -328,6 +676,185 @@ def _add_timeline_annotation(
         dest_labels.add_annotation(annotation)
 
 
+@dataclass
+class _BlockMatcher:
+    """Matches one video's label blocks and annotations to destination identities.
+
+    Shared by both label formats, so a block is matched, reported and counted the same way
+    whichever format holds it.
+
+    Attributes:
+        video: The video, for messages.
+        matcher: Matches source identities to destination identities.
+        annotations: Where the remap's own timeline annotations go.
+        verbose: Whether to print successful block matches.
+        annotate_failures: Whether to add timeline annotations for failed, split and
+            disputed block matches.
+        failure_description_phrase: Names the operation in those annotations.
+        success: Label parts assigned so far.
+        skipped: Label parts skipped so far.
+    """
+
+    video: str
+    matcher: IdentityMatcher
+    annotations: _AnnotationSink
+    verbose: bool
+    annotate_failures: bool
+    failure_description_phrase: str
+    success: int = 0
+    skipped: int = 0
+
+    def remap_block(
+        self,
+        behavior: str,
+        src_identity: int,
+        start: int,
+        end: int,
+        present: bool,
+        place: Callable[[int, int, int], None],
+    ) -> None:
+        """Match one label block, report what happened, and place each accepted part.
+
+        Args:
+            behavior: The block's behavior.
+            src_identity: The block's source identity.
+            start: First frame of the block.
+            end: Last frame of the block, inclusive.
+            present: True for a behavior block, False for not-behavior.
+            place: Called with ``(start, end, destination identity)`` for each accepted
+                part, before the part is reported as matched.
+        """
+        runs = self.matcher.match_runs(src_identity, start, end)
+        block_context = f"{self.video} behavior={behavior} src_id={src_identity}"
+        if _report_split(block_context, start, end, runs) and self.annotate_failures:
+            _annotate_split(self.annotations, start, end, runs, block_context)
+
+        for run in runs:
+            run_start, run_end, match = run.start, run.end, run.match
+            if (
+                _warn_on_metric_disagreement(
+                    f"{block_context} frames={run_start}-{run_end}", match
+                )
+                and self.annotate_failures
+            ):
+                _annotate_disagreement(
+                    self.annotations, run_start, run_end, match, self.failure_description_phrase
+                )
+
+            if not match.accepted:
+                print(
+                    f"WARNING: {block_context} frames={run_start}-{run_end} "
+                    f"no match meeting {_threshold_text(match)} ({match.describe()}). "
+                    "Skipping block.",
+                    file=sys.stderr,
+                )
+                self.skipped += 1
+                if self.annotate_failures:
+                    self.annotations.add(
+                        run_start,
+                        run_end,
+                        "behavior-remap-failed" if present else "not-behavior-remap-failed",
+                        "#FF8800" if present else "#8888FF",
+                        f"label remap failed during {self.failure_description_phrase}: "
+                        f"behavior={behavior}, present={present}, "
+                        f"src_id={src_identity}, {match.describe()}",
+                    )
+                continue
+
+            place(run_start, run_end, match.identity)
+            if self.verbose:
+                print(
+                    f"MATCH: {block_context} -> dst_id={match.identity} "
+                    f"frames={run_start}-{run_end} by {match.metric.value} ({match.describe()})"
+                )
+            self.success += 1
+
+    def match_quietly(self, src_identity: int, start: int, end: int) -> list[tuple[int, int, int]]:
+        """Match a span the way a block is matched, without reporting or counting it.
+
+        Used for the cleared spans of a format 2 document: they mark removed labels, not
+        labels, so they follow their animal without a message of their own.
+
+        Returns:
+            The accepted parts, as ``(start, end, destination identity)``.
+        """
+        return [
+            (run.start, run.end, run.match.identity)
+            for run in self.matcher.match_runs(src_identity, start, end)
+            if run.match.accepted
+        ]
+
+    def match_annotation(
+        self, tag: str, src_identity: int, start: int, end: int
+    ) -> list[RunMatch]:
+        """Match an identity-scoped timeline annotation, reporting what happened.
+
+        Args:
+            tag: The annotation's tag.
+            src_identity: The annotation's source identity.
+            start: First frame of the annotation.
+            end: Last frame of the annotation, inclusive.
+
+        Returns:
+            The accepted parts.
+        """
+        runs = self.matcher.match_runs(src_identity, start, end)
+        _report_split(f"{self.video} annotation tag={tag} src_id={src_identity}", start, end, runs)
+        accepted: list[RunMatch] = []
+        for run in runs:
+            match = run.match
+            context = (
+                f"{self.video} annotation tag={tag} src_id={src_identity} "
+                f"frames={run.start}-{run.end}"
+            )
+            if _warn_on_metric_disagreement(context, match) and self.annotate_failures:
+                _annotate_disagreement(
+                    self.annotations, run.start, run.end, match, self.failure_description_phrase
+                )
+            if not match.accepted:
+                print(
+                    f"WARNING: {context} no match meeting {_threshold_text(match)} "
+                    f"({match.describe()}). Skipping annotation.",
+                    file=sys.stderr,
+                )
+                continue
+            accepted.append(run)
+        return accepted
+
+
+def _place_block_v1(
+    dest_labels: VideoLabels,
+    video: str,
+    behavior: str,
+    src_identity: int,
+    present: bool,
+    start: int,
+    end: int,
+    dst_identity: int,
+) -> None:
+    """Write one accepted part of a block to format 1 labels, warning on any overlap."""
+    dst_track_labels = dest_labels.get_track_labels(str(dst_identity), behavior)
+    _warn_on_label_overlap(
+        video, behavior, src_identity, dst_identity, start, end, present, dst_track_labels
+    )
+    if present:
+        dst_track_labels.label_behavior(start, end)
+    else:
+        dst_track_labels.label_not_behavior(start, end)
+
+
+def _warn_orphan_blocks(
+    video: str, src_identity: int, behavior: str, count: int, num_identities: int
+) -> None:
+    """Warn that a source identity's blocks of one behavior are skipped: its pose lacks it."""
+    print(
+        f"WARNING: {video} src_id={src_identity} not present in source pose "
+        f"(only {num_identities} identities); skipping "
+        f"{count} block(s) for behavior={behavior}.",
+        file=sys.stderr,
+    )
+
+
 def _remap_labels_for_video(
     video: str,
     label_source_project: Project,
@@ -339,7 +866,8 @@ def _remap_labels_for_video(
     *,
     failure_description_phrase: str = "pose update",
     match_settings: MatchSettings | None = None,
-):
+    tool_agent: str = UPDATE_POSE_AGENT,
+) -> tuple[int, int]:
     """Remap labels for a single video.
 
     Source labels are read as contiguous blocks per source identity and
@@ -354,6 +882,9 @@ def _remap_labels_for_video(
     track is updated immediately after each successful match, so later overlapping
     writes for the same destination identity and behavior replace earlier frame
     values. Overlaps are warned before the write occurs.
+
+    When the destination keeps its labels in format 2, `_remap_document` remaps them
+    instead, keeping every frame's editor.
 
     Args:
         video: Video filename to remap.
@@ -370,13 +901,15 @@ def _remap_labels_for_video(
             share the same tag names; this only affects the description text.
         match_settings: Matching options other than the bbox threshold, which comes
             from ``min_iou``. Defaults to `MatchSettings` defaults.
+        tool_agent: The agent the remap's own timeline annotations are attributed to in
+            label format 2, acting for the destination project's editor.
 
     Returns:
         Tuple of ``(success_count, skipped_count)``, counting each part of a split
         block separately.
     """
     # an unlabeled video's pose is not opened: it may be the unusable file being replaced
-    if label_source_project.video_manager.load_annotations(video) is None:
+    if not label_source_project.annotation_store.has_document(video):
         print(f"INFO: No labels in source for {video}; skipping.")
         return 0, 0
 
@@ -407,12 +940,41 @@ def _remap_labels_for_video(
     settings = replace(match_settings or MatchSettings(), min_bbox_iou=min_iou)
     matcher = IdentityMatcher(source_pose, dest_pose, settings)
 
+    if label_dest_project.label_format == 2:
+        tool_annotations = _DocumentAnnotationSink()
+        return _remap_document(
+            video,
+            label_source_project,
+            label_dest_project,
+            source_pose,
+            dest_pose,
+            _BlockMatcher(
+                video,
+                matcher,
+                tool_annotations,
+                verbose,
+                annotate_failures,
+                failure_description_phrase,
+            ),
+            tool_annotations,
+            drop_timeline_annotations=drop_timeline_annotations,
+            tool_agent=tool_agent,
+        )
+
     source_labels = label_source_project.video_manager.load_video_labels(video, pose=source_pose)
     if source_labels is None:
         print(f"INFO: No labels in source for {video}; skipping.")
         return 0, 0
 
     dest_labels = VideoLabels(video, dest_pose.num_frames)
+    blocks = _BlockMatcher(
+        video,
+        matcher,
+        _LabelsAnnotationSink(dest_labels),
+        verbose,
+        annotate_failures,
+        failure_description_phrase,
+    )
 
     if not drop_timeline_annotations:
         ordered_annotations = sorted(
@@ -454,34 +1016,24 @@ def _remap_labels_for_video(
                     )
                     continue
 
-                runs = matcher.match_runs(
-                    src_annotation_identity, annotation.start, annotation.end
-                )
-                _report_split(
-                    f"{video} annotation tag={annotation.tag} src_id={src_annotation_identity}",
-                    annotation.start,
-                    annotation.end,
-                    runs,
-                )
-                accepted_runs = sum(1 for run in runs if run.match.accepted)
-                split_with_id = annotation.id is not None and accepted_runs > 1
-                for run in runs:
-                    match = run.match
-                    context = (
-                        f"{video} annotation tag={annotation.tag} "
-                        f"src_id={src_annotation_identity} frames={run.start}-{run.end}"
+                # the video can be longer than its pose, which has no identity to match there
+                last_frame = source_labels.num_frames - 1
+                if annotation.start > last_frame:
+                    print(
+                        f"WARNING: {video} annotation tag={annotation.tag} "
+                        f"frames={annotation.start}-{annotation.end} starts after the last "
+                        f"frame of the source pose ({last_frame}); skipping annotation.",
+                        file=sys.stderr,
                     )
-                    if _warn_on_metric_disagreement(context, match) and annotate_failures:
-                        _annotate_disagreement(
-                            dest_labels, run.start, run.end, match, failure_description_phrase
-                        )
-                    if not match.accepted:
-                        print(
-                            f"WARNING: {context} no match meeting {_threshold_text(match)} "
-                            f"({match.describe()}). Skipping annotation.",
-                            file=sys.stderr,
-                        )
-                        continue
+                    continue
+                accepted_runs = blocks.match_annotation(
+                    annotation.tag,
+                    src_annotation_identity,
+                    annotation.start,
+                    min(annotation.end, last_frame),
+                )
+                split_with_id = annotation.id is not None and len(accepted_runs) > 1
+                for run in accepted_runs:
                     run_id = new_annotation_id() if split_with_id else annotation.id
                     _add_timeline_annotation(
                         dest_labels,
@@ -491,15 +1043,14 @@ def _remap_labels_for_video(
                             tag=annotation.tag,
                             color=annotation.color,
                             description=annotation.description,
-                            identity_index=match.identity,
-                            display_identity=dest_pose.identity_index_to_display(match.identity),
+                            identity_index=run.match.identity,
+                            display_identity=dest_pose.identity_index_to_display(
+                                run.match.identity
+                            ),
                             id=run_id,
                             extras=annotation.extras,
                         ),
                     )
-
-    success_count = 0
-    skipped_count = 0
 
     for src_identity_str, behavior, track_labels in source_labels.iter_identity_behavior_labels():
         try:
@@ -520,96 +1071,171 @@ def _remap_labels_for_video(
         # because the root cause is in the source project.
         if src_identity >= source_pose.num_identities:
             orphan_block_count = sum(1 for _ in track_labels.get_blocks())
-            print(
-                f"WARNING: {video} src_id={src_identity} not present in source pose "
-                f"(only {source_pose.num_identities} identities); skipping "
-                f"{orphan_block_count} block(s) for behavior={behavior}.",
-                file=sys.stderr,
+            _warn_orphan_blocks(
+                video, src_identity, behavior, orphan_block_count, source_pose.num_identities
             )
-            skipped_count += orphan_block_count
+            blocks.skipped += orphan_block_count
             continue
 
         for block in track_labels.get_blocks():
             present = block["present"]
-            runs = matcher.match_runs(src_identity, block["start"], block["end"])
-            block_context = f"{video} behavior={behavior} src_id={src_identity}"
-            if (
-                _report_split(block_context, block["start"], block["end"], runs)
-                and annotate_failures
-            ):
-                _annotate_split(dest_labels, block["start"], block["end"], runs, block_context)
-
-            for run in runs:
-                start, end, match = run.start, run.end, run.match
-                dst_identity = match.identity
-
-                if (
-                    _warn_on_metric_disagreement(f"{block_context} frames={start}-{end}", match)
-                    and annotate_failures
-                ):
-                    _annotate_disagreement(
-                        dest_labels, start, end, match, failure_description_phrase
-                    )
-
-                if not match.accepted:
-                    print(
-                        f"WARNING: {block_context} frames={start}-{end} "
-                        f"no match meeting {_threshold_text(match)} ({match.describe()}). "
-                        "Skipping block.",
-                        file=sys.stderr,
-                    )
-                    skipped_count += 1
-
-                    tag = "behavior-remap-failed" if present else "not-behavior-remap-failed"
-                    if (
-                        annotate_failures
-                        and not dest_labels.timeline_annotations.annotation_exists(
-                            start=start, end=end, tag=tag, identity_index=None
-                        )
-                    ):
-                        dest_labels.timeline_annotations.add_annotation(
-                            TimelineAnnotations.Annotation(
-                                start=start,
-                                end=end,
-                                tag=tag,
-                                color="#FF8800" if present else "#8888FF",
-                                description=(
-                                    f"label remap failed during {failure_description_phrase}: "
-                                    f"behavior={behavior}, present={present}, "
-                                    f"src_id={src_identity}, {match.describe()}"
-                                ),
-                                identity_index=None,
-                            )
-                        )
-                    continue
-
-                dst_track_labels = dest_labels.get_track_labels(str(dst_identity), behavior)
-                _warn_on_label_overlap(
-                    video,
-                    behavior,
-                    src_identity,
-                    dst_identity,
-                    start,
-                    end,
-                    present,
-                    dst_track_labels,
-                )
-                if present:
-                    dst_track_labels.label_behavior(start, end)
-                else:
-                    dst_track_labels.label_not_behavior(start, end)
-                if verbose:
-                    print(
-                        f"MATCH: {block_context} -> dst_id={dst_identity} frames={start}-{end} "
-                        f"by {match.metric.value} ({match.describe()})"
-                    )
-                success_count += 1
+            blocks.remap_block(
+                behavior,
+                src_identity,
+                block["start"],
+                block["end"],
+                present,
+                functools.partial(
+                    _place_block_v1, dest_labels, video, behavior, src_identity, present
+                ),
+            )
 
     label_dest_project.save_annotations(dest_labels, dest_pose)
     print(
         f"Saved staged label remap for {video} -> {label_dest_project.project_paths.annotations_dir}"
     )
-    return success_count, skipped_count
+    return blocks.success, blocks.skipped
+
+
+def _remap_document(
+    video: str,
+    label_source_project: Project,
+    label_dest_project: Project,
+    source_pose: PoseLike,
+    dest_pose: PoseLike,
+    blocks: _BlockMatcher,
+    tool_annotations: _DocumentAnnotationSink,
+    *,
+    drop_timeline_annotations: bool,
+    tool_agent: str,
+) -> tuple[int, int]:
+    """Remap one video's labels into a destination project in label format 2.
+
+    The source labels are read as a document, in either format (format 1 labels arrive as
+    legacy labels), and remapped with ``LabelDocument.remap_identities``: each bout is
+    matched as a format 1 block is, and the runs inside it keep their editors and agents.
+    Cleared spans are matched the same way, without messages. The remap's own timeline
+    annotations are attributed to ``tool_agent`` acting for the destination project's
+    editor, and the labels record the destination pose.
+
+    Args:
+        video: The video.
+        label_source_project: Project providing the current labels.
+        label_dest_project: Staging project that receives the remapped labels.
+        source_pose: The pose the labels were made against.
+        dest_pose: The pose the labels are remapped to.
+        blocks: Matches and reports blocks, adding its own annotations to
+            ``tool_annotations``.
+        tool_annotations: The remap's own timeline annotations, added after the remap.
+        drop_timeline_annotations: Whether to discard the source timeline annotations.
+        tool_agent: The agent the remap's own timeline annotations are attributed to.
+
+    Returns:
+        Tuple of ``(success_count, skipped_count)``.
+    """
+    document = label_source_project.load_label_document(video)
+    if document is None:
+        print(f"INFO: No labels in source for {video}; skipping.")
+        return 0, 0
+    if document.pose is not None and document.pose != source_pose.data_hash:
+        print(
+            f"WARNING: {video} labels were made against a different pose file than the "
+            "project's; skipping.",
+            file=sys.stderr,
+        )
+        return 0, 0
+    if document.num_frames != source_pose.num_frames:
+        print(
+            f"WARNING: {video} labels cover {document.num_frames} frames but its pose has "
+            f"{source_pose.num_frames}; skipping.",
+            file=sys.stderr,
+        )
+        return 0, 0
+
+    num_identities = source_pose.num_identities
+    # the --tolerate-orphan-identities guard, as in format 1: one warning per pair
+    orphan_blocks = Counter(
+        (bout.identity, bout.behavior)
+        for bout in document.bouts()
+        if bout.identity >= num_identities
+    )
+    for (identity, behavior), count in sorted(orphan_blocks.items()):
+        _warn_orphan_blocks(video, identity, behavior, count, num_identities)
+        blocks.skipped += count
+
+    # the source identity of each placed piece, to name it if it collides
+    piece_sources: dict[tuple[str, int, int, int], int] = {}
+
+    def remap_bout(bout: Bout) -> list[tuple[int, int, int]]:
+        """Return the accepted parts of a bout, or of a cleared span."""
+        if bout.identity >= num_identities:
+            return []
+        if bout.value == LabelValue.NONE:
+            return blocks.match_quietly(bout.identity, bout.start, bout.end)
+        pieces: list[tuple[int, int, int]] = []
+
+        def place(start: int, end: int, dst_identity: int) -> None:
+            pieces.append((start, end, dst_identity))
+            piece_sources[(bout.behavior, dst_identity, start, end)] = bout.identity
+
+        blocks.remap_block(
+            bout.behavior,
+            bout.identity,
+            bout.start,
+            bout.end,
+            bout.value == LabelValue.BEHAVIOR,
+            place,
+        )
+        return pieces
+
+    def remap_annotation(annotation: TimelineAnnotation) -> list[TimelineAnnotation]:
+        """Return what a timeline annotation becomes: itself, its parts, or nothing."""
+        if drop_timeline_annotations:
+            return []
+        if annotation.identity is None:
+            raw_identity = (annotation.extras or {}).get("raw_identity")
+            if raw_identity is not None:
+                print(
+                    f"WARNING: {video} annotation tag={annotation.tag} "
+                    f"frames={annotation.start}-{annotation.end} has invalid "
+                    f"identity {raw_identity!r}; skipping annotation.",
+                    file=sys.stderr,
+                )
+                return []
+            # video-level annotations are copied as-is
+            return [annotation]
+        if annotation.identity >= num_identities:
+            print(
+                f"WARNING: {video} annotation tag={annotation.tag} "
+                f"src_id={annotation.identity} not present in source pose "
+                f"(only {num_identities} identities); skipping annotation.",
+                file=sys.stderr,
+            )
+            return []
+        runs = blocks.match_annotation(
+            annotation.tag, annotation.identity, annotation.start, annotation.end
+        )
+        return [
+            replace(annotation, start=run.start, end=run.end, identity=run.match.identity)
+            for run in runs
+        ]
+
+    collisions = document.remap_identities(remap_bout, remap_annotation)
+    for collision in collisions:
+        source_identity = piece_sources.get(
+            (collision.behavior, collision.identity, collision.start, collision.end)
+        )
+        _warn_on_remap_collision(video, collision, source_identity)
+
+    tool_annotations.apply(document, Editor(label_dest_project.editor.user, agent=tool_agent))
+    # a remap is the one change that replaces the pose the labels record
+    document.pose = dest_pose.data_hash
+    # it is a new file in the staging project
+    document.version = ABSENT
+    document.base = None
+    label_dest_project.save_label_document(document, dest_pose)
+    print(f"Saved staged label remap for {video} -> {label_dest_project.annotation_dir}")
+    return blocks.success, blocks.skipped
 
 
 def _validate_pose_file(
@@ -658,67 +1284,39 @@ def _validate_pose_file(
     return metadata.source_format, int(metadata.num_identities)
 
 
-def _orphan_identities_in_annotation(
-    annotation_path: Path,
-    num_identities: int,
-) -> list[int]:
-    """Return identity indices referenced in the annotation file that are orphaned.
+def _orphan_identities(document: LabelDocument, num_identities: int) -> list[int | str]:
+    """Return the identities a video's labels name that its pose does not have.
 
-    An identity index is orphaned when it is ``>= num_identities`` — i.e. the
-    pose file does not have a corresponding row of pose data for it.
-
-    Inspects the per-identity label tracks (from ``unfragmented_labels`` when
-    present, else ``labels`` — mirroring :meth:`VideoLabels.load`, so whichever
-    section the remap loop will actually iterate is the one that gets scanned)
-    and identity-scoped timeline annotations (the optional ``identity`` field
-    on each entry of ``annotations``). Non-integer or null identity values are
-    ignored — they refer to video-level annotations or are otherwise out of
-    scope for this check.
+    An identity index is orphaned when it is ``>= num_identities``: the pose file has no
+    row of pose data for it. The identities of label tracks that hold labels are checked,
+    and those of identity-scoped timeline annotations. So is an identity of format 1 labels
+    that is not an index at all, such as ``-1``. An annotation identity that is not
+    an index (kept from a format 1 file as ``raw_identity``) is out of scope here.
 
     Args:
-        annotation_path: Path to a JABS annotation JSON file. Returns an empty
-            list if the file does not exist or cannot be parsed.
-        num_identities: The corresponding pose file's ``num_identities``. Any
-            identity index ``>= num_identities`` is reported as orphaned.
+        document: The video's labels, in either label format.
+        num_identities: The pose file's ``num_identities``.
 
     Returns:
-        Sorted, deduplicated list of orphan identity indices.
+        Sorted, deduplicated list of orphan identity indices, then the ones that are no index.
     """
-    try:
-        with annotation_path.open() as f:
-            data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
-
-    orphans: set[int] = set()
-
-    label_key = "unfragmented_labels" if "unfragmented_labels" in data else "labels"
-    for identity_key in data.get(label_key, {}):
-        try:
-            identity_index = int(identity_key)
-        except (TypeError, ValueError):
-            continue
-        if identity_index >= num_identities:
-            orphans.add(identity_index)
-
-    for annotation in data.get("annotations", []):
-        if not isinstance(annotation, dict):
-            continue
-        identity = annotation.get("identity")
-        if identity is None:
-            continue
-        try:
-            identity_index = parse_nonneg_identity(identity)
-        except (TypeError, ValueError):
-            continue
-        if identity_index >= num_identities:
-            orphans.add(identity_index)
-
-    return sorted(orphans)
+    orphans = {identity for identity in document.identities() if identity >= num_identities}
+    orphans.update(
+        annotation.identity
+        for annotation in document.annotations()
+        if annotation.identity is not None and annotation.identity >= num_identities
+    )
+    invalid = {
+        identity
+        for by_identity in document.unconverted_labels.values()
+        for identity in by_identity
+        if not (identity.isdecimal() and int(identity) < num_identities)
+    }
+    return [*sorted(orphans), *sorted(invalid - set(map(str, orphans)))]
 
 
 def _handle_orphan_identities(
-    issues: list[tuple[str, int, list[int]]],
+    issues: list[tuple[str, int, list[int | str]]],
     *,
     source_label: str = "source",
     tolerate: bool = False,
@@ -774,8 +1372,8 @@ def _handle_orphan_identities(
 
     lines.append("")
     lines.append(
-        f"Clean up the {source_label} annotation files (drop the orphan identity "
-        "entries from the affected .json files) and re-run, or pass "
+        f"Clean up the {source_label} labels (remove the labels of the orphan "
+        "identities from the affected videos) and re-run, or pass "
         "--tolerate-orphan-identities to skip the affected entries instead."
     )
     raise ValueError("\n".join(lines))
@@ -794,8 +1392,8 @@ def _validate_live_update_targets(
     Args:
         project_dir: Live project directory.
         videos: Video filenames that may need pose-file writability checks.
-        live_annotation_videos: Subset of ``videos`` that have existing annotation files
-            in the live project. These are checked for writability.
+        live_annotation_videos: Subset of ``videos`` that have labels in the live
+            project. Their label files are checked for writability.
         require_writable_pose_files: When ``True`` (default), require that live pose files
             for every video are writable. Disable when the operation does not replace
             pose files (e.g. ``update-labels``).
@@ -803,13 +1401,13 @@ def _validate_live_update_targets(
             Each is checked for writability if it exists.
     """
     jabs_dir = project_dir / "jabs"
-    annotations_dir = jabs_dir / "annotations"
+    label_store = _open_label_store(project_dir)
     backup_dir = project_dir / ".backup"
 
     _require_writable_directory(project_dir, "live project directory")
     _require_writable_directory(jabs_dir, "live jabs directory")
-    if annotations_dir.exists():
-        _require_writable_directory(annotations_dir, "live annotations directory")
+    if label_store.annotations_dir.exists():
+        _require_writable_directory(label_store.annotations_dir, "live annotations directory")
 
     if backup_dir.exists():
         _require_writable_directory(backup_dir, "backup directory")
@@ -822,8 +1420,7 @@ def _validate_live_update_targets(
                 _require_writable_existing_path(live_pose_path, "live pose file")
 
     for video in live_annotation_videos:
-        annotation_path = annotations_dir / Path(video).with_suffix(".json")
-        _require_writable_existing_path(annotation_path, "live annotation file")
+        _require_writable_existing_path(label_store.document_path(video), "live annotation file")
 
     for derived_dir_name in derived_dir_names:
         derived_dir = jabs_dir / derived_dir_name
@@ -848,18 +1445,14 @@ class _VideoPoseCheck(NamedTuple):
     replacement_num_identities: int
 
 
-def _annotation_path(project_dir: Path, video: str) -> Path:
-    """Return the live annotation file of a video."""
-    return project_dir / "jabs" / "annotations" / Path(video).with_suffix(".json")
-
-
-def _check_video_pose_files(job: tuple[str, Path, Path]) -> _VideoPoseCheck:
+def _check_video_pose_files(job: tuple[str, Path, Path, bool]) -> _VideoPoseCheck:
     """Validate one video's live and replacement pose files (picklable worker function).
 
     Args:
-        job: ``(video, project_dir, new_pose_dir)``.
+        job: ``(video, project_dir, new_pose_dir, has_labels)``, where ``has_labels``
+            says whether the video has labels in the live project.
 
-    The live pose file is checked only when the video has annotations: it is the
+    The live pose file is checked only when the video has labels: it is the
     source of the label remap. An unlabeled video's live pose is replaced unread, so
     an unusable one (which replacing is the remedy for) does not block the update.
 
@@ -872,12 +1465,12 @@ def _check_video_pose_files(job: tuple[str, Path, Path]) -> _VideoPoseCheck:
             is missing, unreadable, lacks bounding boxes, or does not match the video's
             frame count.
     """
-    video, project_dir, new_pose_dir = job
+    video, project_dir, new_pose_dir, has_labels = job
     video_path = project_dir / video
     live_pose_path = get_pose_path(video_path)
     replacement_pose_path = get_pose_path(video_path, new_pose_dir)
     live_num_identities = None
-    if _annotation_path(project_dir, video).exists():
+    if has_labels:
         _, live_num_identities = _validate_pose_file(
             video,
             video_path,
@@ -908,6 +1501,7 @@ class _PreflightResult(NamedTuple):
     replacement_pose_files: dict[str, Path]
     live_annotation_videos: set[str]
     replacement_identity_counts: dict[str, int]
+    label_versions: dict[str, str]
 
 
 def _preflight_update_inputs(
@@ -927,7 +1521,7 @@ def _preflight_update_inputs(
         project_dir: Live project directory.
         new_pose_dir: Directory containing replacement pose files.
         tolerate_orphan_identities: When ``True``, orphan identity references in
-            the live project's annotation files are warned about and remap
+            the live project's labels are warned about and remap
             continues, with the affected ``(identity, behavior)`` pairs skipped
             during remap. When ``False`` (default), the orphan check raises
             before any backup or mutation.
@@ -935,7 +1529,13 @@ def _preflight_update_inputs(
 
     Returns:
         The project videos, each video's replacement pose file, the videos with live
-        annotation files, and each replacement pose file's identity count.
+        labels, each replacement pose file's identity count, and each video's label version
+        from before the checks (format 2). The checks can take minutes, and labels saved
+        meanwhile must be found when the update is applied.
+
+    Raises:
+        ValueError: If an input is missing or unusable, including labels that cannot be
+            read, in either label format.
     """
     if not Project.is_valid_project_directory(project_dir):
         raise ValueError(f"{project_dir} is not a valid JABS project directory")
@@ -949,10 +1549,14 @@ def _preflight_update_inputs(
     replacement_pose_files: dict[str, Path] = {}
     live_annotations: set[str] = set()
     replacement_source_format: str | None = None
-    orphan_issues: list[tuple[str, int, list[int]]] = []
+    orphan_issues: list[tuple[str, int, list[int | str]]] = []
 
+    label_store = _open_label_store(project_dir)
+    label_versions = _record_label_versions(label_store, videos)
     replacement_identity_counts: dict[str, int] = {}
-    jobs = [(video, project_dir, new_pose_dir) for video in videos]
+    jobs = [
+        (video, project_dir, new_pose_dir, label_store.has_document(video)) for video in videos
+    ]
     with contextlib.ExitStack() as stack:
         if processes > 1 and len(jobs) > 1:
             pool = stack.enter_context(Pool(min(processes, len(jobs))))
@@ -973,10 +1577,12 @@ def _preflight_update_inputs(
                     f"replacement pose format {replacement_source_format} used by other videos"
                 )
             replacement_pose_files[video] = replacement_pose_path
-            annotation_path = _annotation_path(project_dir, video)
-            if live_num_identities is not None and annotation_path.exists():
+            if live_num_identities is None:
+                continue
+            document = _load_labels(label_store, video, "live")
+            if document is not None:
                 live_annotations.add(video)
-                orphans = _orphan_identities_in_annotation(annotation_path, live_num_identities)
+                orphans = _orphan_identities(document, live_num_identities)
                 if orphans:
                     orphan_issues.append((video, live_num_identities, orphans))
 
@@ -987,8 +1593,31 @@ def _preflight_update_inputs(
     _validate_live_update_targets(project_dir, videos, live_annotations)
 
     return _PreflightResult(
-        videos, replacement_pose_files, live_annotations, replacement_identity_counts
+        videos,
+        replacement_pose_files,
+        live_annotations,
+        replacement_identity_counts,
+        label_versions,
     )
+
+
+def _require_labels_fit_pose(project: Project, videos: Iterable[str]) -> None:
+    """Refuse labels that can't be remapped, since they don't fit the pose they are on.
+
+    Args:
+        project: The staged project that holds the labels to remap, with their pose files.
+        videos: The videos whose labels are remapped.
+
+    Raises:
+        ValueError: If any video's labels were made against another pose file.
+    """
+    reasons = {video: project.label_mismatch(video) for video in videos}
+    lines = [f"  {video}: {reason}" for video, reason in reasons.items() if reason is not None]
+    if lines:
+        raise ValueError(
+            "The labels of some videos can't be moved to another pose file, and nothing was "
+            "changed:\n" + "\n".join(lines)
+        )
 
 
 def _require_staged_poses_open(
@@ -1113,6 +1742,10 @@ def _create_backup_archive(
             (e.g. ``update-labels``).
         prefix: Filename prefix for the generated archive. The full name is
             ``{prefix}_{YYYYMMDD_HHMMSS}.zip``.
+
+    The labels backed up are those of the project's label format: ``jabs/annotations``
+    in format 1, ``jabs/labels`` in format 2. Lock files of writers in progress are left
+    out, since restoring one would block saves.
     """
     backup_dir = project_dir / ".backup"
     backup_dir.mkdir(exist_ok=True)
@@ -1127,9 +1760,13 @@ def _create_backup_archive(
     if project_file.exists():
         files_to_backup.add(project_file)
 
-    annotations_dir = project_dir / "jabs" / "annotations"
-    if annotations_dir.exists():
-        files_to_backup.update(path for path in annotations_dir.rglob("*") if path.is_file())
+    label_dir = _open_label_store(project_dir).annotations_dir
+    if label_dir.exists():
+        files_to_backup.update(
+            path
+            for path in label_dir.rglob("*")
+            if path.is_file() and not path.name.endswith((".lock", ".reclaim"))
+        )
 
     predictions_dir = project_dir / "jabs" / "predictions"
     if predictions_dir.exists():
@@ -1142,19 +1779,40 @@ def _create_backup_archive(
     return backup_path
 
 
-def _seed_stage_project(stage_root: Path, project_dir: Path, copy_annotations: bool) -> None:
-    """Create a minimal staging project root seeded from the live project."""
+def _seed_stage_project(
+    stage_root: Path,
+    project_dir: Path,
+    copy_annotations: bool,
+    *,
+    videos: Iterable[str] = (),
+    label_versions: Mapping[str, str] | None = None,
+) -> None:
+    """Create a minimal staging project root seeded from a project.
+
+    The stage gets the project's ``project.json``, so it keeps its labels in the same
+    label format, and its label directory.
+
+    Args:
+        stage_root: The staging project directory.
+        project_dir: The project to seed it from.
+        copy_annotations: Whether to copy the labels of ``videos`` into the stage, through
+            both projects' label stores.
+        videos: The videos whose labels are copied.
+        label_versions: The version of each video's labels recorded when the update started
+            (format 2), which the copied labels must still have.
+
+    Raises:
+        RuntimeError: If a video's labels changed since their version was recorded.
+    """
     stage_jabs_dir = stage_root / "jabs"
-    stage_annotations_dir = stage_jabs_dir / "annotations"
     stage_jabs_dir.mkdir(parents=True, exist_ok=True)
-    stage_annotations_dir.mkdir(parents=True, exist_ok=True)
 
     shutil.copy2(project_dir / "jabs" / "project.json", stage_jabs_dir / "project.json")
+    stage_store = _open_label_store(stage_root)
+    stage_store.annotations_dir.mkdir(parents=True, exist_ok=True)
 
     if copy_annotations:
-        live_annotations_dir = project_dir / "jabs" / "annotations"
-        if live_annotations_dir.exists():
-            shutil.copytree(live_annotations_dir, stage_annotations_dir, dirs_exist_ok=True)
+        _copy_labels(_open_label_store(project_dir), stage_store, videos, label_versions or {})
 
 
 def _refresh_project_identity_counts(
@@ -1281,7 +1939,8 @@ def _restore_cleanup_paths(
     project_dir: Path,
     videos: list[str],
     replacement_pose_files: dict[str, Path] | None,
-    staged_annotations_dir: Path,
+    staged_store: AnnotationStore,
+    live_store: AnnotationStore,
 ) -> list[Path]:
     """Return live-project files that may have been created during the failed apply step.
 
@@ -1291,17 +1950,17 @@ def _restore_cleanup_paths(
         replacement_pose_files: Per-video replacement pose paths whose basenames may have
             been freshly written into ``project_dir``. Pass ``None`` (or omit entries) for
             operations that do not write new pose files (e.g. ``update-labels``).
-        staged_annotations_dir: Directory containing staged annotation JSON files that
-            may have been copied into the live annotations directory.
+        staged_store: The staging project's label store. A video with staged labels may
+            have had them written into the live project.
+        live_store: The live project's label store.
     """
     cleanup_paths: set[Path] = set()
     for video in videos:
         if replacement_pose_files is not None and video in replacement_pose_files:
             cleanup_paths.add(project_dir / replacement_pose_files[video].name)
 
-        staged_annotation = staged_annotations_dir / Path(video).with_suffix(".json")
-        if staged_annotation.exists():
-            cleanup_paths.add(project_dir / "jabs" / "annotations" / staged_annotation.name)
+        if staged_store.has_document(video):
+            cleanup_paths.add(live_store.document_path(video))
 
     return sorted(cleanup_paths)
 
@@ -1362,30 +2021,43 @@ def _apply_live_update(
     live_annotation_videos: set[str],
     backup_path: Path,
     base_settings: dict[str, Any],
-) -> None:
+    *,
+    live_store: LocalAnnotationStore | None = None,
+    label_versions: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Apply staged pose-update output back to the live project.
+
+    The staged labels are written through the live project's label store. In label
+    format 2 a video whose labels another program saved while the update ran (since
+    ``label_versions`` was recorded) is left alone, labels and pose file both, so its
+    labels still match its pose; it is returned for the caller to report.
 
     Args:
         project_dir: Live project directory.
         label_dest_project: Staged project that holds the output.
         videos: Videos to update.
         replacement_pose_files: Replacement pose file of each video.
-        live_annotation_videos: Videos that have annotations in the live project.
+        live_annotation_videos: Videos that have labels in the live project.
         backup_path: Backup archive of the live project.
         base_settings: Content of ``project.json`` when it was staged. Changes another
             program has saved to the live file since then are kept.
+        live_store: The live project's label store; opened from ``project_dir`` if None.
+        label_versions: Each video's label version when the update started (format 2).
+
+    Returns:
+        Each video that was not updated, with the reason; empty when all were.
 
     Raises:
-        RuntimeError: If annotations are missing from the output, or if a behavior was
+        RuntimeError: If labels are missing from the output, or if a behavior was
             renamed or removed since the project was staged. Nothing is changed.
     """
-    live_annotations_dir = project_dir / "jabs" / "annotations"
-    staged_annotations_dir = label_dest_project.project_paths.annotations_dir
+    if live_store is None:
+        live_store = _open_label_store(project_dir)
+    label_versions = label_versions or {}
+    staged_store = label_dest_project.annotation_store
 
     missing_annotations = sorted(
-        video
-        for video in live_annotation_videos
-        if not (staged_annotations_dir / Path(video).with_suffix(".json")).exists()
+        video for video in live_annotation_videos if not staged_store.has_document(video)
     )
     if missing_annotations:
         raise RuntimeError(
@@ -1397,29 +2069,39 @@ def _apply_live_update(
         project_dir,
         videos,
         replacement_pose_files,
-        staged_annotations_dir,
+        staged_store,
+        live_store,
     )
 
     try:
-        for video in videos:
-            staged_annotation = staged_annotations_dir / Path(video).with_suffix(".json")
-            if staged_annotation.exists():
-                copy_file_atomic(
-                    staged_annotation,
-                    live_annotations_dir / Path(video).with_suffix(".json"),
-                )
+        not_updated = _write_staged_labels(staged_store, live_store, videos, label_versions)
+        if live_store.label_format == 2:
+            # labels saved during the run for a video that had none are on the old pose
+            for video in videos:
+                if (
+                    video not in not_updated
+                    and not staged_store.has_document(video)
+                    and live_store.label_version(video) != label_versions.get(video, ABSENT)
+                ):
+                    not_updated[video] = _LABELS_SAVED_MEANWHILE
 
         save_project_file(
             project_dir / "jabs" / "project.json",
-            read_project_file(label_dest_project.project_paths.project_file),
+            _keep_video_settings(
+                read_project_file(label_dest_project.project_paths.project_file),
+                base_settings,
+                not_updated,
+            ),
             base=base_settings,
         )
 
-        for video in videos:
+        # a video whose labels were not updated keeps its pose, which its labels match
+        updated = [video for video in videos if video not in not_updated]
+        for video in updated:
             for live_pose_path in _pose_files_for_video(video, project_dir):
                 live_pose_path.unlink()
 
-        for video in videos:
+        for video in updated:
             replacement_pose_path = replacement_pose_files[video]
             copy_file_atomic(replacement_pose_path, project_dir / replacement_pose_path.name)
 
@@ -1434,6 +2116,33 @@ def _apply_live_update(
         )
         _print_manual_restore(project_dir, backup_path, cleanup_paths)
         raise SystemExit(1) from exc
+    return not_updated
+
+
+def _keep_video_settings(
+    staged: dict[str, Any], base: Mapping[str, Any], videos: Iterable[str]
+) -> dict[str, Any]:
+    """Return staged settings that leave some videos' ``video_files`` entries as they were.
+
+    Args:
+        staged: The staged ``project.json`` content.
+        base: Its content when it was staged.
+        videos: The videos whose entries keep their staged-from values.
+
+    Returns:
+        The staged content, changed for those videos only.
+    """
+    videos = list(videos)
+    if not videos:
+        return staged
+    staged_files = dict(staged.get("video_files", {}))
+    base_files = base.get("video_files", {})
+    for video in videos:
+        if video in base_files:
+            staged_files[video] = base_files[video]
+        else:
+            staged_files.pop(video, None)
+    return {**staged, "video_files": staged_files}
 
 
 def _regenerate_features_after_update(
@@ -1489,6 +2198,7 @@ class _RemapWorkerContext:
     drop_timeline_annotations: bool
     failure_description_phrase: str
     match_settings: MatchSettings | None
+    tool_agent: str = UPDATE_POSE_AGENT
 
 
 @dataclass(frozen=True)
@@ -1531,6 +2241,7 @@ def _remap_video_worker(video: str) -> _RemapWorkerResult:
             drop_timeline_annotations=context.drop_timeline_annotations,
             failure_description_phrase=context.failure_description_phrase,
             match_settings=context.match_settings,
+            tool_agent=context.tool_agent,
         )
     return _RemapWorkerResult(success, skipped, stdout.getvalue(), stderr.getvalue())
 
@@ -1547,6 +2258,7 @@ def _run_staged_label_remap(
     failure_description_phrase: str = "pose update",
     match_settings: MatchSettings | None = None,
     processes: int = 1,
+    tool_agent: str = UPDATE_POSE_AGENT,
 ) -> tuple[int, int]:
     """Run the existing per-video label-remap semantics from source to destination.
 
@@ -1574,6 +2286,8 @@ def _run_staged_label_remap(
         match_settings: Matching options other than the bbox threshold (``min_iou``).
         processes: Number of worker processes; 1 remaps the videos one at a time in
             this process.
+        tool_agent: The agent the remap's own timeline annotations are attributed to in
+            label format 2.
     """
     total_success = 0
     total_skipped = 0
@@ -1581,6 +2295,8 @@ def _run_staged_label_remap(
     iteration_videos = videos if videos is not None else label_source_project.video_manager.videos
 
     parallel = processes > 1 and len(iteration_videos) > 1
+    # two videos share a label file, in either label format, when their names differ
+    # only by extension, so the format 1 name is enough to find them
     annotation_names = [annotation_filename(video) for video in iteration_videos]
     if parallel and len(set(annotation_names)) < len(annotation_names):
         # e.g. a.avi and a.mp4 both save to a.json; in parallel the last worker to
@@ -1606,6 +2322,7 @@ def _run_staged_label_remap(
             drop_timeline_annotations,
             failure_description_phrase,
             match_settings,
+            tool_agent,
         )
         with Pool(
             min(processes, len(iteration_videos)),
@@ -1630,6 +2347,7 @@ def _run_staged_label_remap(
             drop_timeline_annotations=drop_timeline_annotations,
             failure_description_phrase=failure_description_phrase,
             match_settings=match_settings,
+            tool_agent=tool_agent,
         )
         total_success += success
         total_skipped += skipped
@@ -1662,7 +2380,7 @@ def update_project_pose_in_place(
             instead of copying or remapping them.
         skip_feature_gen: Whether to skip feature generation after pose update.
         tolerate_orphan_identities: When ``True``, warn about orphan identity
-            references in the live project's annotations and skip the affected
+            references in the live project's labels and skip the affected
             ``(identity, behavior)`` pairs during remap instead of aborting at
             preflight.
         match_settings: Matching options other than the bbox threshold (``min_iou``).
@@ -1672,12 +2390,17 @@ def update_project_pose_in_place(
     Returns:
         Tuple of ``(total_success, total_skipped, backup_path, feature_regen_status)`` for
         the completed update.
+
+    Raises:
+        SystemExit: If, in label format 2, another program saved the labels of some
+            videos while the update ran. Those videos are left as they are, the others
+            are updated, and what happened is printed first.
     """
     project_dir = project_dir.resolve()
     new_pose_dir = new_pose_dir.resolve()
     preexisting_window_sizes = _load_preexisting_window_sizes(project_dir)
 
-    videos, replacement_pose_files, live_annotation_videos, identity_counts = (
+    videos, replacement_pose_files, live_annotation_videos, identity_counts, label_versions = (
         _preflight_update_inputs(
             project_dir,
             new_pose_dir,
@@ -1685,6 +2408,7 @@ def update_project_pose_in_place(
             processes=processes,
         )
     )
+    live_store = _open_label_store(project_dir)
     backup_path = _create_backup_archive(project_dir, videos)
 
     with tempfile.TemporaryDirectory(prefix="jabs-update-pose-") as temp_root:
@@ -1692,7 +2416,13 @@ def update_project_pose_in_place(
         source_stage = temp_root_path / "source_stage"
         dest_stage = temp_root_path / "dest_stage"
 
-        _seed_stage_project(source_stage, project_dir, copy_annotations=True)
+        _seed_stage_project(
+            source_stage,
+            project_dir,
+            copy_annotations=True,
+            videos=sorted(live_annotation_videos),
+            label_versions=label_versions,
+        )
         _seed_stage_project(dest_stage, project_dir, copy_annotations=False)
         base_settings = read_project_file(dest_stage / "jabs" / "project.json")
 
@@ -1710,11 +2440,13 @@ def update_project_pose_in_place(
             pose_dir=new_pose_dir,
             validate_project_dir=False,
         )
-        # what the metadata-only preflight cannot see: converter and Pose refusals
-        _require_staged_poses_open(label_dest_project, videos, "replacement", processes)
+        # what the metadata-only preflight cannot see: converter and Pose refusals, and
+        # labels that were made against another pose file than the project's current one
         _require_staged_poses_open(
             label_source_project, sorted(live_annotation_videos), "current", processes
         )
+        _require_labels_fit_pose(label_source_project, sorted(live_annotation_videos))
+        _require_staged_poses_open(label_dest_project, videos, "replacement", processes)
         _inject_consistent_pose_model_metadata(label_dest_project)
 
         total_success, total_skipped = _run_staged_label_remap(
@@ -1729,7 +2461,7 @@ def update_project_pose_in_place(
             videos=videos,
         )
         _refresh_project_identity_counts(label_dest_project, identity_counts)
-        _apply_live_update(
+        not_updated = _apply_live_update(
             project_dir,
             label_dest_project,
             videos,
@@ -1737,8 +2469,12 @@ def update_project_pose_in_place(
             live_annotation_videos,
             backup_path,
             base_settings,
+            live_store=live_store,
+            label_versions=label_versions,
         )
 
+    if not_updated:
+        _report_labels_not_updated(not_updated, backup_path, command="update-pose", pose_kept=True)
     feature_regen_status = _regenerate_features_after_update(
         project_dir,
         preexisting_window_sizes,
@@ -1746,6 +2482,8 @@ def update_project_pose_in_place(
         skip_feature_gen,
         processes=processes,
     )
+    if not_updated:
+        raise SystemExit(1)
 
     return total_success, total_skipped, backup_path, feature_regen_status
 

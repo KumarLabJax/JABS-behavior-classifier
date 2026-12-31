@@ -28,9 +28,17 @@ from jabs.continuum.filters import (
 from jabs.continuum.models import ALL_BEHAVIORS_KEY, ContinuumCohort
 from jabs.continuum.ordering import select_continuum_samples, select_review_page
 from jabs.core.enums import ClassifierMode
+from jabs.io.labels import TRAINING_FILTER, LabelDocument, from_v1
 from jabs.io.pose_estimation import open_pose_file
 from jabs.project import Project
 from jabs.project.track_labels import TrackLabels
+
+
+def _label_documents(docs: dict[str, dict[str, object]]) -> dict[str, LabelDocument]:
+    """Read format 1 test documents, keyed by video, as JABS does."""
+    return {
+        video: from_v1({"file": video, "num_frames": 100, **doc})[0] for video, doc in docs.items()
+    }
 
 
 def _make_diagnosed_cohort() -> ContinuumCohort:
@@ -292,12 +300,16 @@ def test_collect_bookmarked_bout_records_and_bookmarks_bundle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """collect_bookmarked_bout_records preserves labels and infers classes on unlabeled clips."""
-    docs = {
-        "v_lab.mp4": {
-            "unfragmented_labels": {"0": {"Startle": [{"start": 10, "end": 18, "present": True}]}}
-        },
-        "v_unlab.mp4": {"unfragmented_labels": {"1": {}}},
-    }
+    docs = _label_documents(
+        {
+            "v_lab.mp4": {
+                "unfragmented_labels": {
+                    "0": {"Startle": [{"start": 10, "end": 18, "present": True}]}
+                }
+            },
+            "v_unlab.mp4": {"unfragmented_labels": {"1": {}}},
+        }
+    )
     anns = {
         "v_lab.mp4": [
             VideoCommentAnnotation(
@@ -355,6 +367,10 @@ def test_collect_bookmarked_bout_records_and_bookmarks_bundle(
         settings_manager = _SmStub()
         prediction_manager = _PmStub()
         video_manager = _VmStub()
+        training_label_filter = TRAINING_FILTER
+
+        def label_mismatch(self, _video: str) -> None:
+            return None
 
     proj = cast(Project, _ProjStub())
     monkeypatch.setattr("jabs.continuum.cohort.load_project_annotation_docs", lambda _p: docs)
@@ -405,25 +421,26 @@ def test_collect_bookmarked_bout_records_and_bookmarks_bundle(
 def test_bookmark_mc_none_present_false_labels_fallback_and_binary_unpredicted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bookmarks honor MC None/present=False, empty unfragmented fallback, and Binary negative fallback."""
-    mc_docs = {
-        "v_none.mp4": {
-            "unfragmented_labels": {
-                "0": {
-                    "Startle": [{"start": 10, "end": 18, "present": False}],
-                    "None": [{"start": 10, "end": 18, "present": True}],
-                }
-            }
-        },
-        "v_fallback.mp4": {
-            "unfragmented_labels": {},
-            "labels": {
-                "0": {
-                    "BodyTwitch": [{"start": 20, "end": 28, "present": True}],
+    """Bookmarks honor MC None/present=False, pre-unfragmented labels, and Binary fallback."""
+    mc_docs = _label_documents(
+        {
+            "v_none.mp4": {
+                "unfragmented_labels": {
+                    "0": {
+                        "Startle": [{"start": 10, "end": 18, "present": False}],
+                        "None": [{"start": 10, "end": 18, "present": True}],
+                    }
                 }
             },
-        },
-    }
+            "v_fallback.mp4": {
+                "labels": {
+                    "0": {
+                        "BodyTwitch": [{"start": 20, "end": 28, "present": True}],
+                    }
+                },
+            },
+        }
+    )
     mc_anns = {
         "v_none.mp4": [
             VideoCommentAnnotation(
@@ -465,6 +482,10 @@ def test_bookmark_mc_none_present_false_labels_fallback_and_binary_unpredicted(
         settings_manager = _McSm()
         prediction_manager = _EmptyPm()
         video_manager = _McVm()
+        training_label_filter = TRAINING_FILTER
+
+        def label_mismatch(self, _video: str) -> None:
+            return None
 
     monkeypatch.setattr("jabs.continuum.cohort.load_project_annotation_docs", lambda _p: mc_docs)
     monkeypatch.setattr(
@@ -492,8 +513,12 @@ def test_bookmark_mc_none_present_false_labels_fallback_and_binary_unpredicted(
         settings_manager = _BinSm()
         prediction_manager = _EmptyPm()
         video_manager = _BinVm()
+        training_label_filter = TRAINING_FILTER
 
-    bin_docs = {"v_unpred.mp4": {"unfragmented_labels": {"0": {}}}}
+        def label_mismatch(self, _video: str) -> None:
+            return None
+
+    bin_docs = _label_documents({"v_unpred.mp4": {"unfragmented_labels": {"0": {}}}})
     bin_anns = {
         "v_unpred.mp4": [
             VideoCommentAnnotation(
@@ -545,13 +570,15 @@ def test_bookmarks_skip_identityless_and_use_binary_class_confidence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Identity-less bookmarks are skipped; binary bookmarks derive polarity and P(beh) cleanly."""
-    docs = {
-        "v_bin.mp4": {
-            "unfragmented_labels": {
-                "0": {"HTR": [{"start": 10, "end": 22, "present": True}]},
+    docs = _label_documents(
+        {
+            "v_bin.mp4": {
+                "unfragmented_labels": {
+                    "0": {"HTR": [{"start": 10, "end": 22, "present": True}]},
+                }
             }
         }
-    }
+    )
     anns = {
         "v_bin.mp4": [
             VideoCommentAnnotation(
@@ -611,6 +638,10 @@ def test_bookmarks_skip_identityless_and_use_binary_class_confidence(
         settings_manager = _BinSm()
         prediction_manager = _BinPm()
         video_manager = _BinVm()
+        training_label_filter = TRAINING_FILTER
+
+        def label_mismatch(self, _video: str) -> None:
+            return None
 
     monkeypatch.setattr("jabs.continuum.cohort.load_project_annotation_docs", lambda _p: docs)
     monkeypatch.setattr(

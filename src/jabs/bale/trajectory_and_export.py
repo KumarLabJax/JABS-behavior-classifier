@@ -43,6 +43,8 @@ class _AnnotationPoseProxy:
     num_frames: int
     _identity_mask: npt.NDArray[np.bool_] | None
     external_identities: list[str] | None = None
+    # the pose's coordinate hash, which format 2 labels record; None if it could not be read
+    data_hash: str | None = None
 
     def identity_mask(self, identity: int) -> npt.NDArray[np.bool_]:
         """Return boolean frame validity mask for `identity`."""
@@ -85,6 +87,11 @@ def load_pose_cached(project: Project, video: str) -> Any:
             _POSE_LRU_CACHE.move_to_end(cache_key)
             return pose
     pose = project.load_pose_est(project.video_manager.video_path(video))
+    # data_hash reads the pose file on first use, so read it before the file is closed
+    try:
+        _ = pose.data_hash
+    except Exception:
+        logger.warning("Could not hash the pose of %s", video, exc_info=True)
     close_fn = getattr(pose, "close", None)
     if callable(close_fn):
         try:
@@ -130,10 +137,15 @@ def load_annotation_pose_proxy(project: Project, video: str) -> Any:
                 if n_copy > 0:
                     ident_mask[ident, :n_copy] = arr[:n_copy]
 
+    try:
+        data_hash = pose.data_hash
+    except Exception:
+        data_hash = None
     proxy = _AnnotationPoseProxy(
         num_frames=n_frames,
         _identity_mask=ident_mask,
         external_identities=ext_ids,
+        data_hash=data_hash if isinstance(data_hash, str) else None,
     )
     with _POSE_CACHE_LOCK:
         _POSE_META_CACHE[cache_key] = proxy

@@ -679,7 +679,7 @@ def _fake_project(
         spec = videos[video]
         labels = mock.Mock()
         labels.get_track_labels.side_effect = lambda ident, _beh: mock.Mock(
-            get_labels=lambda: np.asarray(spec["truth"][int(ident)])
+            get_labels=lambda label_filter=None: np.asarray(spec["truth"][int(ident)])
         )
         return labels
 

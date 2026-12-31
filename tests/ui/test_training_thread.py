@@ -49,7 +49,7 @@ def test_training_thread_binary_path(monkeypatch, tmp_path) -> None:
         "jabs.ui.training_thread.generate_markdown_report", lambda *_args, **_kwargs: "report"
     )
 
-    thread = TrainingThread(classifier, project, "Walk", (3, 4), k=1)
+    thread = TrainingThread(classifier, project, "Walk", k=1)
     reports: list[str] = []
     errors: list[Exception] = []
     completions: list[int] = []
@@ -103,7 +103,7 @@ def test_training_thread_multiclass_path(monkeypatch, tmp_path) -> None:
         "jabs.ui.training_thread.generate_markdown_report", lambda *_args, **_kwargs: "report"
     )
 
-    thread = TrainingThread(classifier, project, "Walk", (0, 0), k=5)
+    thread = TrainingThread(classifier, project, "Walk", k=5)
     reports: list[str] = []
     errors: list[Exception] = []
     completions: list[int] = []
@@ -177,7 +177,7 @@ def test_training_thread_forwards_postprocessing_setting(monkeypatch, tmp_path) 
     )
 
     errors: list[Exception] = []
-    thread = TrainingThread(FakeTrainingClassifier(), project, "Walk", (3, 4), k=1)
+    thread = TrainingThread(FakeTrainingClassifier(), project, "Walk", k=1)
     thread.error_callback.connect(errors.append)
 
     thread.run()
@@ -201,7 +201,7 @@ def test_training_thread_omits_postprocessing_when_disabled(monkeypatch, tmp_pat
         lambda data: report_data.append(data) or "report",
     )
 
-    thread = TrainingThread(FakeTrainingClassifier(), project, "Walk", (3, 4), k=1)
+    thread = TrainingThread(FakeTrainingClassifier(), project, "Walk", k=1)
     thread.run()
 
     assert captured["evaluate_postprocessing"] is False
@@ -226,7 +226,7 @@ def test_training_thread_skips_postprocessing_in_multiclass_mode(monkeypatch, tm
     captured = _capture_cv_kwargs(monkeypatch)
 
     errors: list[Exception] = []
-    thread = TrainingThread(FakeTrainingClassifier(), project, "Walk", (3, 4), k=1)
+    thread = TrainingThread(FakeTrainingClassifier(), project, "Walk", k=1)
     thread.error_callback.connect(errors.append)
 
     thread.run()
@@ -268,7 +268,7 @@ def test_training_thread_trains_when_no_cross_validation_folds_run(
         "jabs.ui.training_thread.generate_markdown_report", lambda *_args, **_kwargs: "report"
     )
 
-    thread = TrainingThread(classifier, project, "Walk", (3, 4), k=k)
+    thread = TrainingThread(classifier, project, "Walk", k=k)
     errors: list[Exception] = []
     completions: list[int] = []
     warnings: list[str] = []
@@ -309,7 +309,7 @@ def test_training_thread_records_cv_warning_in_the_report(monkeypatch, tmp_path)
         "jabs.ui.training_thread.generate_markdown_report", lambda *_args, **_kwargs: "report"
     )
 
-    thread = TrainingThread(Classifier(), project, "Walk", (3, 4), k=1)
+    thread = TrainingThread(Classifier(), project, "Walk", k=1)
     errors: list[Exception] = []
     thread.error_callback.connect(errors.append)
     thread.run()
@@ -340,7 +340,7 @@ def test_training_thread_emits_granular_final_phase_status_and_progress(
         "jabs.ui.training_thread.generate_markdown_report", lambda *_args, **_kwargs: "report"
     )
 
-    thread = TrainingThread(classifier, project, "Walk", (3, 4), k=1)
+    thread = TrainingThread(classifier, project, "Walk", k=1)
     statuses: list[str] = []
     progress_steps: list[int] = []
     thread.current_status.connect(statuses.append)

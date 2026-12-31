@@ -32,13 +32,22 @@ def test_absent_label_format_means_format_1(tmp_path: Path) -> None:
     status.raise_if_unreadable()
 
 
-def test_recorded_format_2_is_not_readable(tmp_path: Path) -> None:
-    """Format 2 is recorded, but this release cannot read it."""
+def test_recorded_format_2_is_readable(tmp_path: Path) -> None:
+    """Format 2 is recorded, and this release reads it."""
     status = _status(tmp_path, {LABEL_FORMAT_KEY: 2})
 
     assert status.label_format == 2
+    assert status.readable
+    status.raise_if_unreadable()
+
+
+def test_recorded_format_3_is_not_readable(tmp_path: Path) -> None:
+    """A format newer than this release is refused, never read as format 1."""
+    status = _status(tmp_path, {LABEL_FORMAT_KEY: 3})
+
+    assert status.label_format == 3
     assert not status.readable
-    with pytest.raises(UnsupportedLabelFormatError, match="format 2"):
+    with pytest.raises(UnsupportedLabelFormatError, match="format 3"):
         status.raise_if_unreadable()
 
 

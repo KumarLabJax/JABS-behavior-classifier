@@ -124,10 +124,8 @@ class BinaryTrainingStrategy(TrainingStrategy):
         classifier: Classifier,
         project: Project,
         behavior: str,
-        bout_counts: tuple[int, int],
     ) -> None:
         super().__init__(classifier, project, behavior)
-        self._bout_counts = bout_counts
         # Training runs in a background thread while the Prediction Postprocessing
         # dialog stays usable, so the setting and stage configuration are captured once
         # here. Cross-validation evaluates this copy and the report describes this copy,
@@ -207,6 +205,7 @@ class BinaryTrainingStrategy(TrainingStrategy):
             "training_data": training_data,
             "training_labels": training_labels,
             "feature_names": feature_names,
+            "label_provenance": features.get("label_provenance"),
         }
 
     def prepare_final_training(self) -> None:
@@ -239,15 +238,14 @@ class BinaryTrainingStrategy(TrainingStrategy):
     ) -> TrainingReportData:
         """Build the binary-mode training report with frame and bout counts.
 
-        Frame counts reflect only the videos trained on; rows from excluded
-        videos are filtered out. (Bout counts arrive pre-filtered via
-        ``self._bout_counts``.)
+        Frame and bout counts reflect only the labels trained on; rows from excluded
+        videos are filtered out.
         """
         mask = included_row_mask(features)
         labels = features["labels"] if mask is None else features["labels"][mask]
         behavior_count = int(np.sum(labels == 1))
         not_behavior_count = int(np.sum(labels == 0))
-        behavior_bouts, not_behavior_bouts = self._bout_counts
+        behavior_bouts, not_behavior_bouts = features["bout_counts"][self._behavior]
         return TrainingReportData(
             behavior_name=self._behavior,
             classifier_type=self._classifier.classifier_name,
@@ -335,6 +333,7 @@ class MultiClassTrainingStrategy(TrainingStrategy):
             "labels_by_behavior": labels_by_behavior,
             "settings": self._settings,
             "feature_names": feature_names,
+            "label_provenance": features.get("label_provenance"),
         }
 
     def prepare_final_training(self) -> None:
@@ -387,15 +386,7 @@ class MultiClassTrainingStrategy(TrainingStrategy):
             name: int(np.sum(merged_labels == class_idx))
             for class_idx, name in enumerate(class_names)
         }
-        class_bout_counts: dict[str, int] = {}
-        for class_name in class_names:
-            bouts = 0
-            for video, video_counts in self._project.counts(class_name).items():
-                if not self._project.is_trainable(video):
-                    continue
-                for identity_counts in video_counts.values():
-                    bouts += identity_counts["unfragmented_bout_counts"][0]
-            class_bout_counts[class_name] = bouts
+        class_bout_counts = {name: features["bout_counts"][name][0] for name in class_names}
 
         return TrainingReportData(
             behavior_name=self._behavior,

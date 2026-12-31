@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -320,6 +321,25 @@ def test_a_new_behavior_that_is_not_saved_is_not_added(monkeypatch: pytest.Monke
 
     assert controls.behaviors == ["Groom", "Rear", "Walk"]
     assert changes == ["Rear"]
+
+
+@pytest.mark.parametrize("name", ["a\tb", ""])
+def test_a_behavior_name_label_files_cannot_hold_is_not_added(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A pasted tab does not show, and labels of such a behavior could not be saved."""
+    controls = MainControlWidget()
+    controls._behaviors = ["Walk"]
+    monkeypatch.setattr(
+        main_control_widget_module.QtWidgets.QInputDialog, "getText", lambda *_args: (name, True)
+    )
+    warning = MagicMock()
+    monkeypatch.setattr(main_control_widget_module.MessageDialog, "warning", warning)
+
+    controls._new_label()
+
+    assert controls.behaviors == ["Walk"]
+    assert "tab" in warning.call_args.kwargs["message"]
 
 
 def test_a_first_behavior_that_is_not_saved_is_asked_for_again(

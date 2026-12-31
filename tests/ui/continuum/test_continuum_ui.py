@@ -1947,14 +1947,22 @@ def test_relabel_controller_caches_multiclass_cv_counts() -> None:
             return False
 
     class _CountingProj:
+        training_label_filter = object()
+
         settings_manager = _CountingSm()
 
-        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+        def counts(
+            self, _beh: str, _label_filter: object = None
+        ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
             calls["counts"] += 1
+            assert _label_filter is self.training_label_filter
             return {"v1.mp4": {0: {"fragmented_frame_counts": (20, 0)}}}
 
-        def load_counts(self, _vid: str, _beh: str) -> dict[int, dict[str, tuple[int, int]]]:
-            calls["load_counts"] += 1
+        def load_counts(
+            self, _vid: str, _beh: str, label_filter: object = None
+        ) -> dict[int, dict[str, tuple[int, int]]]:
+            if label_filter is self.training_label_filter:
+                calls["load_counts"] += 1
             return {0: {"fragmented_frame_counts": (25, 0)}}
 
     ctrl = RelabelController(cast(Project, _CountingProj()))
@@ -2048,17 +2056,23 @@ def test_relabel_controller_binary_cv_counts_cache_refresh_and_invalidation() ->
             return state["excluded"]
 
     class _BinProj:
+        training_label_filter = object()
+
         settings_manager = _BinSm()
 
-        def counts(self, _beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+        def counts(
+            self, _beh: str, _label_filter: object = None
+        ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
             calls["counts"] += 1
+            assert _label_filter is self.training_label_filter
             return {
                 "v1.mp4": {0: {"fragmented_frame_counts": (10, 5)}},
                 "v2.mp4": {0: {"fragmented_frame_counts": (8, 4)}},
             }
 
-        def load_counts(self, _vid: str, _beh: str) -> object:
-            calls["load_counts"] += 1
+        def load_counts(self, _vid: str, _beh: str, label_filter: object = None) -> object:
+            if label_filter is self.training_label_filter:
+                calls["load_counts"] += 1
             if state["mode"] == "error":
                 raise OSError("disk read failed")
             if state["mode"] == "bad_type":
@@ -2201,10 +2215,14 @@ def test_relabel_controller_invalidates_on_exclusion_and_behavior_change() -> No
             return vid in cast(set[str], state["excluded"])
 
     class _Proj:
+        training_label_filter = None
+
         settings_manager = _Sm()
         video_manager = SimpleNamespace(videos=["v1.mp4", "v2.mp4"])
 
-        def counts(self, beh: str) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
+        def counts(
+            self, beh: str, _label_filter: object = None
+        ) -> dict[str, dict[int, dict[str, tuple[int, int]]]]:
             """Return synthetic fragmented counts per behavior."""
             calls["counts"] += 1
             if beh == "Run":

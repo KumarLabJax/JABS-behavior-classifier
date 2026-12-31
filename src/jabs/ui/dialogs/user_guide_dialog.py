@@ -192,6 +192,7 @@ class UserGuideDialog(QDialog):
                 "Applying Labels": "labeling.md#applying-labels",
                 "Timeline Annotations": "labeling.md#timeline-annotations",
                 "Identity Gaps": "labeling.md#identity-gaps",
+                "Who Made Each Label": "labeling.md#who-made-each-label",
                 "Keyboard Shortcuts": "labeling.md#keyboard-shortcuts",
             },
             "Search": "behavior-search.md",

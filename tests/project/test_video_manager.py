@@ -6,11 +6,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from jabs.io.annotations import (
-    UNVERSIONED,
-    AnnotationDocument,
     AnnotationStore,
     LocalAnnotationStore,
 )
+from jabs.io.labels import LabelDocument
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
 from jabs.project.video_labels import VideoLabels
@@ -116,14 +115,13 @@ def test_load_video_labels(video_manager, project_paths):
 
 def test_load_video_labels_reads_through_the_annotation_store(video_manager):
     """Labels come from the store, not from a direct read of the annotations dir."""
-    document = {"labels": {}, "num_frames": 1000, "file": "video1.avi"}
     store = MagicMock(spec=AnnotationStore)
-    store.load_document.return_value = AnnotationDocument(document, UNVERSIONED)
+    store.load_labels.return_value = LabelDocument.new("video1.avi", 1000)
     video_manager._annotation_store = store
 
     labels = video_manager.load_video_labels("video1.avi", pose=MagicMock())
 
-    store.load_document.assert_called_once_with("video1.avi")
+    store.load_labels.assert_called_once_with("video1.avi")
     assert labels is not None
     assert labels.filename == "video1.avi"
 
@@ -131,7 +129,7 @@ def test_load_video_labels_reads_through_the_annotation_store(video_manager):
 def test_load_video_labels_returns_none_when_the_store_has_no_document(video_manager, monkeypatch):
     """An unlabeled video yields no VideoLabels, and no pose file is opened."""
     store = MagicMock(spec=AnnotationStore)
-    store.load_document.return_value = None
+    store.load_labels.return_value = None
     video_manager._annotation_store = store
     open_pose_file = MagicMock()
     monkeypatch.setattr("jabs.project.video_manager.open_pose_file", open_pose_file)
@@ -140,25 +138,24 @@ def test_load_video_labels_returns_none_when_the_store_has_no_document(video_man
     open_pose_file.assert_not_called()
 
 
-def test_load_annotations_reads_through_the_annotation_store(video_manager):
-    """The raw-document read path is served by the store as well."""
-    document = {"labels": {}, "num_frames": 1000, "file": "video1.avi"}
+def test_load_label_document_reads_through_the_annotation_store(video_manager):
+    """The document read path is served by the store as well."""
     store = MagicMock(spec=AnnotationStore)
-    store.load_document.return_value = AnnotationDocument(document, UNVERSIONED)
+    store.load_labels.return_value = LabelDocument.new("video1.avi", 1000)
     video_manager._annotation_store = store
 
-    assert video_manager.load_annotations("video1.avi") == document
-    store.load_document.assert_called_once_with("video1.avi")
+    assert video_manager.load_label_document("video1.avi").video == "video1.avi"
+    store.load_labels.assert_called_once_with("video1.avi")
 
 
-def test_load_annotations_rejects_a_video_outside_the_project(video_manager):
+def test_load_label_document_rejects_a_video_outside_the_project(video_manager):
     """An unknown video is still rejected before the store is consulted."""
     store = MagicMock(spec=AnnotationStore)
     video_manager._annotation_store = store
 
     with pytest.raises(ValueError, match="not in project"):
-        video_manager.load_annotations("not_in_project.avi")
-    store.load_document.assert_not_called()
+        video_manager.load_label_document("not_in_project.avi")
+    store.load_labels.assert_not_called()
 
 
 def test_annotations_path_comes_from_the_annotation_store(video_manager, project_paths):

@@ -8,6 +8,7 @@ spot to extend the fakes as more UI thread tests are added.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -23,6 +24,8 @@ from jabs.core.enums import (
     CrossValidationGroupingStrategy,
     ProjectDistanceUnit,
 )
+from jabs.io.labels import Editor, LabelDocument, TimelineAnnotation
+from jabs.project import TimelineAnnotations, VideoLabels
 
 # ---------------------------------------------------------------------------
 # Classifier fakes
@@ -173,6 +176,8 @@ class FakeTrainingProject:
         self.binary_calls = 0
         self.multiclass_calls = 0
         self.save_classifier = MagicMock()
+        # every label counts toward training
+        self.training_label_filter = None
 
     def is_trainable(self, video: str) -> bool:
         """Every video of the fake project is usable and included in training."""
@@ -194,7 +199,8 @@ class FakeTrainingProject:
             should_terminate_callable()
         if progress_callable is not None:
             progress_callable()
-        return self._binary_features, {0: {"video": "video.avi", "identity": 0}}
+        features = {"bout_counts": {behavior: (3, 4)}, **self._binary_features}
+        return features, {0: {"video": "video.avi", "identity": 0}}
 
     def get_multiclass_labeled_features(
         self,
@@ -209,12 +215,9 @@ class FakeTrainingProject:
             should_terminate_callable()
         if progress_callable is not None:
             progress_callable()
-        return self._multiclass_features, {}
-
-    @staticmethod
-    def counts(_behavior: str) -> dict:
-        """Return a single-video, single-identity bout-count entry."""
-        return {"video.avi": {0: {"unfragmented_bout_counts": (1, 0)}}}
+        # one bout of every class
+        features = {"bout_counts": defaultdict(lambda: (1, 0)), **self._multiclass_features}
+        return features, {}
 
 
 class FakeClassifyingProject:
@@ -297,3 +300,43 @@ def make_fake_identity_features() -> type:
             }
 
     return FakeIdentityFeatures
+
+
+def labels_holding(annotations: TimelineAnnotations) -> VideoLabels:
+    """Return a video's labels whose timeline annotations are the given instance."""
+    labels = VideoLabels("vid.mp4", 1000, editor=Editor("tester"))
+    labels._annotations = annotations
+    return labels
+
+
+def label_document_from_stub(
+    video: str, data: dict | None, num_frames: int = 1000
+) -> LabelDocument | None:
+    """Return a label document holding the timeline annotations of a stub dict, or None.
+
+    Stub projects in the UI tests describe a video's annotations as
+    ``{"annotations": [{"start": ..., "end": ..., "tag": ..., ...}]}``; this gives them
+    the color and id a saved annotation always has.
+
+    Args:
+        video: The video the labels belong to.
+        data: The stub dict, or None for a video without labels.
+        num_frames: The number of frames in the video.
+    """
+    if data is None:
+        return None
+    document = LabelDocument.new(video, num_frames)
+    for i, entry in enumerate(data.get("annotations", [])):
+        document.upsert_annotation(
+            TimelineAnnotation(
+                id=f"annotation-{i}",
+                start=entry["start"],
+                end=entry["end"],
+                tag=entry["tag"],
+                color=entry.get("color", "#FF0000"),
+                identity=entry.get("identity"),
+                description=entry.get("description"),
+            ),
+            Editor("tester"),
+        )
+    return document

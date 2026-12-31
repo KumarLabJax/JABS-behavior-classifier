@@ -19,7 +19,8 @@ Layout::
       check/probabilities              the original model's output for those rows
       training/ (group)                what the model was trained on; an attribute is
                                        left out when it is not known
-        attrs: seed, labeled_frames, n_videos, n_identities, training_file_hash
+        attrs: seed, labeled_frames, n_videos, n_identities, training_file_hash,
+               label_provenance (JSON)
       library_versions/ (group)
         attrs: <package>=<version>     libraries that trained the model
 
@@ -76,6 +77,10 @@ class TrainingSummary:
         n_videos: Videos the labels came from.
         n_identities: Animals the labels came from, counted separately in each video.
         training_file_hash: Hash of the exported training file it was trained from.
+        label_provenance: Which labels it was trained on, as JSON: the label filter, and
+            the labeled frames and bouts by source (people, confirmed AI proposals,
+            unconfirmed AI labels, legacy) in all and as used. See
+            ``jabs.io.labels.LabelProvenance``.
     """
 
     seed: int | None = None
@@ -83,6 +88,7 @@ class TrainingSummary:
     n_videos: int | None = None
     n_identities: int | None = None
     training_file_hash: str | None = None
+    label_provenance: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

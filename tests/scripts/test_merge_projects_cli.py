@@ -109,7 +109,9 @@ def test_merge_invoked_with_selected_strategy(
             "jabs.scripts.cli.merge_projects.Project",
             side_effect=[dest_project, source_project],
         ) as mock_project,
-        mock.patch("jabs.scripts.cli.merge_projects.merge_projects") as mock_merge,
+        mock.patch(
+            "jabs.scripts.cli.merge_projects.merge_projects", return_value={}
+        ) as mock_merge,
     ):
         result = CliRunner().invoke(
             cli,
@@ -123,3 +125,29 @@ def test_merge_invoked_with_selected_strategy(
         source_project,
         strategy,
     )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "message"),
+    [
+        ({"return_value": {"a.avi": "it is busy"}}, "a.avi: it is busy"),
+        ({"side_effect": ValueError("Migrate the destination first")}, "Migrate the destination"),
+    ],
+    ids=["one-video", "refused"],
+)
+def test_merge_exits_1_if_anything_was_not_merged(
+    tmp_path: Path, outcome: dict[str, object], message: str
+) -> None:
+    """The user is told in a message, not a traceback."""
+    dest = _make_project_dir(tmp_path / "dest")
+    source = _make_project_dir(tmp_path / "source")
+    module = "jabs.scripts.cli.merge_projects"
+
+    with mock.patch(f"{module}.Project"), mock.patch(f"{module}.merge_projects", **outcome):
+        result = CliRunner().invoke(
+            cli, ["merge", str(dest), str(source), "--merge-strategy", "destination-wins"]
+        )
+
+    assert result.exit_code == 1
+    assert message in result.output
+    assert isinstance(result.exception, SystemExit)

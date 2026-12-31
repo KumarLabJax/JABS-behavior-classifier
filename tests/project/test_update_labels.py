@@ -11,6 +11,7 @@ from click.testing import CliRunner
 import jabs.scripts.cli.update_labels as update_labels
 import jabs.scripts.cli.update_pose as update_pose
 from jabs.core.enums import PoseCapability
+from jabs.io.annotations import LocalAnnotationStore
 from jabs.io.pose_estimation import conversion_cache
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
@@ -44,7 +45,9 @@ def _make_valid_project_dir(
     (project_dir / video_name).touch()
     (project_dir / f"{Path(video_name).stem}_pose_est_v{pose_version}.h5").touch()
     if write_annotation:
-        (annotations_dir / f"{Path(video_name).stem}.json").write_text("{}")
+        (annotations_dir / f"{Path(video_name).stem}.json").write_text(
+            json.dumps({"file": video_name, "num_frames": 10, "labels": {}})
+        )
     return project_dir
 
 
@@ -196,7 +199,10 @@ def test_preflight_raises_on_orphan_source_identities(tmp_path, monkeypatch):
             {
                 "file": "video1.avi",
                 "num_frames": 10,
-                "unfragmented_labels": {"0": {"Grooming": []}, "2": {"Grooming": []}},
+                "unfragmented_labels": {
+                    "0": {"Grooming": [{"start": 1, "end": 2, "present": True}]},
+                    "2": {"Grooming": [{"start": 3, "end": 4, "present": True}]},
+                },
                 "labels": {},
             }
         )
@@ -218,7 +224,10 @@ def test_preflight_tolerates_orphan_source_identities_when_flag_set(tmp_path, mo
             {
                 "file": "video1.avi",
                 "num_frames": 10,
-                "unfragmented_labels": {"0": {"Grooming": []}, "2": {"Grooming": []}},
+                "unfragmented_labels": {
+                    "0": {"Grooming": [{"start": 1, "end": 2, "present": True}]},
+                    "2": {"Grooming": [{"start": 3, "end": 4, "present": True}]},
+                },
                 "labels": {},
             }
         )
@@ -441,7 +450,7 @@ def test_apply_live_label_update_replaces_annotations_and_clears_predictions(tmp
     live_cache_dir.mkdir(parents=True)
 
     live_annotation = live_annotations_dir / "video1.json"
-    live_annotation.write_text("live-annotation")
+    live_annotation.write_text('{"live": 1}')
     live_project_file = project_dir / "jabs" / "project.json"
     live_project_file.write_text('{"behavior": {"Walk": {}, "Rear": {}}}')
     pose_file = project_dir / "video1_pose_est_v8.h5"
@@ -453,15 +462,13 @@ def test_apply_live_label_update_replaces_annotations_and_clears_predictions(tmp
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
     staged_annotation = staged_annotations_dir / "video1.json"
-    staged_annotation.write_text("staged-annotation")
+    staged_annotation.write_text('{"staged": 1}')
     staged_project_file = stage_root / "jabs" / "project.json"
     staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=staged_annotations_dir,
-            project_file=staged_project_file,
-        )
+        annotation_store=LocalAnnotationStore(staged_annotations_dir),
+        project_paths=SimpleNamespace(project_file=staged_project_file),
     )
 
     update_labels._apply_live_label_update(
@@ -472,7 +479,7 @@ def test_apply_live_label_update_replaces_annotations_and_clears_predictions(tmp
         {"behavior": {"Walk": {}}},
     )
 
-    assert live_annotation.read_text() == "staged-annotation"
+    assert json.loads(live_annotation.read_text()) == {"staged": 1}
     assert json.loads(live_project_file.read_text()) == {
         "behavior": {"Walk": {}, "Rear": {}},
         "staged": 1,
@@ -504,15 +511,13 @@ def test_apply_live_label_update_failure_prints_cleanup_instructions(
     stage_root = tmp_path / "stage"
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
-    (staged_annotations_dir / "video1.json").write_text("staged-annotation")
+    (staged_annotations_dir / "video1.json").write_text('{"staged": 1}')
     staged_project_file = stage_root / "jabs" / "project.json"
     staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=staged_annotations_dir,
-            project_file=staged_project_file,
-        )
+        annotation_store=LocalAnnotationStore(staged_annotations_dir),
+        project_paths=SimpleNamespace(project_file=staged_project_file),
     )
 
     def fail_rmtree(_path):
@@ -546,15 +551,13 @@ def test_apply_live_label_update_no_op_when_predictions_dir_absent(tmp_path, mon
     stage_root = tmp_path / "stage"
     staged_annotations_dir = stage_root / "jabs" / "annotations"
     staged_annotations_dir.mkdir(parents=True)
-    (staged_annotations_dir / "video1.json").write_text("staged-annotation")
+    (staged_annotations_dir / "video1.json").write_text('{"staged": 1}')
     staged_project_file = stage_root / "jabs" / "project.json"
     staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=staged_annotations_dir,
-            project_file=staged_project_file,
-        )
+        annotation_store=LocalAnnotationStore(staged_annotations_dir),
+        project_paths=SimpleNamespace(project_file=staged_project_file),
     )
 
     def fail_rmtree(_path):  # pragma: no cover - asserted not to be called
@@ -583,10 +586,8 @@ def test_apply_live_label_update_raises_when_staged_annotation_missing(tmp_path)
     staged_project_file.write_text('{"behavior": {"Walk": {}}, "staged": 1}')
 
     label_dest_project = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=staged_annotations_dir,
-            project_file=staged_project_file,
-        )
+        annotation_store=LocalAnnotationStore(staged_annotations_dir),
+        project_paths=SimpleNamespace(project_file=staged_project_file),
     )
 
     with pytest.raises(RuntimeError, match="did not produce annotations"):
@@ -752,8 +753,17 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         update_labels,
+        "_require_staged_poses_open",
+        lambda _project, videos, _role, processes: sequence.append(
+            f"open {', '.join(videos)} with {processes}"
+        ),
+    )
+    monkeypatch.setattr(
+        update_labels,
         "Project",
-        lambda *args, **kwargs: SimpleNamespace(project_paths=SimpleNamespace()),
+        lambda *args, **kwargs: SimpleNamespace(
+            project_paths=SimpleNamespace(), label_mismatch=lambda _video: None
+        ),
     )
     captured_remap: dict[str, object] = {}
 
@@ -774,6 +784,7 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
             target_dir,
             source_dir,
             min_iou=0.5,
+            processes=7,
         )
     )
 
@@ -785,6 +796,8 @@ def test_update_project_labels_in_place_invokes_pipeline(tmp_path, monkeypatch):
     assert sequence.index("preflight") < sequence.index("backup")
     assert sequence.index("backup") < sequence.index("apply")
     assert sequence.index("seed") < sequence.index("remap")
+    # in parallel, before anything opens the poses one at a time
+    assert sequence.index("open video1.avi with 7") < sequence.index("remap")
     assert sequence.index("remap") < sequence.index("apply")
     # The preflighted videos and the update-labels description phrase reach the remap.
     assert captured_remap["videos"] == ["video1.avi"]
@@ -829,10 +842,8 @@ def test_applying_labels_stops_if_a_behavior_was_removed(tmp_path):
         tmp_path / "stage", behaviors={"Walk": {}, "Rear": {}}, write_annotation=True
     )
     staged = SimpleNamespace(
-        project_paths=SimpleNamespace(
-            annotations_dir=stage / "jabs" / "annotations",
-            project_file=stage / "jabs" / "project.json",
-        )
+        annotation_store=LocalAnnotationStore(stage / "jabs" / "annotations"),
+        project_paths=SimpleNamespace(project_file=stage / "jabs" / "project.json"),
     )
 
     with pytest.raises(RuntimeError, match="renamed or removed behaviors.*: Walk"):

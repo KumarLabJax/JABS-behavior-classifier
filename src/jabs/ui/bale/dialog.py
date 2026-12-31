@@ -1838,6 +1838,7 @@ class BaleDialog(QtWidgets.QDialog):
         self._reselect_bout_key_on_finish: tuple[str, int, int, int] | None = None
         self._pending_recalc_count: int = 0
         self._external_labels_dirty: bool = False
+        self._labels_changed_while_analyzing = False
         self._video_labels_dirty: bool = False
         self._ignoring_self_label_signal: bool = False
         self._ignoring_self_seek_signal: bool = False
@@ -3173,6 +3174,10 @@ class BaleDialog(QtWidgets.QDialog):
             sig = self._central_widget.labels_modified
             sig.connect(self._on_external_jabs_labels_modified)
             self._central_widget_connections.append((sig, self._on_external_jabs_labels_modified))
+        if hasattr(self._central_widget, "outside_labels_loaded"):
+            sig = self._central_widget.outside_labels_loaded
+            sig.connect(self._on_outside_labels_loaded)
+            self._central_widget_connections.append((sig, self._on_outside_labels_loaded))
         if hasattr(self._central_widget, "search_hit_loaded"):
             sig = self._central_widget.search_hit_loaded
             sig.connect(self._on_external_search_hit_loaded)
@@ -3556,6 +3561,27 @@ class BaleDialog(QtWidgets.QDialog):
             )
         if source_tag == "external":
             self.status_summary_label.setText("Synced label from JABS and advanced to next bout.")
+
+    def _on_outside_labels_loaded(self, video_name: str) -> None:
+        """Offer to rescore after another program changed the main window's video.
+
+        The bouts stay as they are until then. Unlike the user's own edits, these labels
+        review no bout and mark no video as Seen.
+        """
+        if self._is_closing:
+            return
+        self._external_labels_dirty = True
+        self._labels_changed_while_analyzing = self._active_worker is not None
+        self._video_labels_dirty = True
+        self._video_report_key = None
+        self._update_recalc_button_badge()
+        self._refresh_cv_badge_from_project({video_name})
+        if self._mode == "videos":
+            self.refresh_video_summary(force=True)
+            return
+        self.status_summary_label.setText(
+            f"Another program changed the labels of {video_name} — click ↻ (R) to rescore."
+        )
 
     def _on_external_jabs_labels_modified(self) -> None:
         if self._ignoring_self_label_signal or self._is_closing:
@@ -4864,7 +4890,9 @@ class BaleDialog(QtWidgets.QDialog):
         self._undo_stack = BaleUndoStack(max_depth=UNDO_HISTORY_DEPTH, verify_expected_spans=True)
         self._update_undo_button()
         self._pending_recalc_count = 0
-        self._external_labels_dirty = False
+        # the analysis can have read the labels before another program saved them
+        self._external_labels_dirty = self._labels_changed_while_analyzing
+        self._labels_changed_while_analyzing = False
         self._repr_matrix_cache = None
         self._last_card_bout_idx = None
 
@@ -5104,7 +5132,9 @@ class BaleDialog(QtWidgets.QDialog):
                         updated_from_project = True
                         continue
                     try:
-                        vid_counts = load_counts_fn(vid, self._report.behavior)
+                        vid_counts = load_counts_fn(
+                            vid, self._report.behavior, self._project.training_label_filter
+                        )
                     except Exception:
                         logger.warning(
                             "Failed to reload fragmented label counts for %s",
@@ -10468,6 +10498,46 @@ class BaleDialog(QtWidgets.QDialog):
         self._populate_table(redraw_scatter_on_change=False)
         self._draw_scatter()
 
+    def _on_undo_failed(
+        self, ui_snap: dict[str, Any], saved_videos: set[str], error: Exception
+    ) -> None:
+        """Show what an undo that stopped part way did, and keep the rest to undo later.
+
+        Args:
+            ui_snap: The table's record of the edit.
+            saved_videos: The videos whose labels were undone.
+            error: What stopped it, which can be someone else's change to a later video.
+        """
+        logger.error("BALE undo failed", exc_info=error)
+        if ui_snap.get("is_batch") and saved_videos:
+            all_items: list[dict[str, Any]] = list(ui_snap.get("items", []))
+            done_items = [it for it in all_items if it["rec_before"].video in saved_videos]
+            pending_items = [it for it in all_items if it["rec_before"].video not in saved_videos]
+            if pending_items:
+                updated_snap = dict(ui_snap)
+                updated_snap["items"] = pending_items
+                updated_snap["touched_videos"] = sorted(
+                    {it["rec_before"].video for it in pending_items}
+                )
+                self._ui_undo_history[-1] = updated_snap
+            else:
+                self._ui_undo_history.pop()
+            if done_items:
+                self._video_report_key = None
+                self._video_labels_dirty = True
+                self._apply_batch_ui_undo_items(
+                    done_items,
+                    disk_mutated=True,
+                    touched_videos=sorted(saved_videos),
+                )
+        self._update_undo_button()
+        undone = f" Undone in {', '.join(sorted(saved_videos))} only." if saved_videos else ""
+        MessageDialog.error(
+            self,
+            title="Undo Failed",
+            message=f"Could not undo edit on disk: {error}{undone}",
+        )
+
     def _on_undo_clicked(self) -> None:
         self._cancel_pending_auto_advance()
         if not self._ui_undo_history:
@@ -10487,7 +10557,10 @@ class BaleDialog(QtWidgets.QDialog):
                 snap = self._undo_stack.undo(
                     self._project, on_video_labels_saved=_track_saved_undo
                 )
-            except UndoConflictError as exc:
+            except Exception as exc:
+                if not isinstance(exc, UndoConflictError) or saved_videos:
+                    self._on_undo_failed(ui_snap, saved_videos, exc)
+                    return
                 logger.warning("BALE undo blocked by external label edit: %s", exc)
                 self._ui_undo_history.clear()
                 self._undo_stack = BaleUndoStack(
@@ -10501,38 +10574,6 @@ class BaleDialog(QtWidgets.QDialog):
                         f"{exc} BALE's undo history was cleared so newer edits are not "
                         "overwritten. Click ↻ (R) to reload labels."
                     ),
-                )
-                return
-            except Exception as exc:
-                logger.exception("BALE undo failed")
-                if ui_snap.get("is_batch") and saved_videos:
-                    all_items: list[dict[str, Any]] = list(ui_snap.get("items", []))
-                    done_items = [it for it in all_items if it["rec_before"].video in saved_videos]
-                    pending_items = [
-                        it for it in all_items if it["rec_before"].video not in saved_videos
-                    ]
-                    if pending_items:
-                        updated_snap = dict(ui_snap)
-                        updated_snap["items"] = pending_items
-                        updated_snap["touched_videos"] = sorted(
-                            {it["rec_before"].video for it in pending_items}
-                        )
-                        self._ui_undo_history[-1] = updated_snap
-                    else:
-                        self._ui_undo_history.pop()
-                    if done_items:
-                        self._video_report_key = None
-                        self._video_labels_dirty = True
-                        self._apply_batch_ui_undo_items(
-                            done_items,
-                            disk_mutated=True,
-                            touched_videos=sorted(saved_videos),
-                        )
-                self._update_undo_button()
-                MessageDialog.error(
-                    self,
-                    title="Undo Failed",
-                    message=f"Could not undo edit on disk: {exc}",
                 )
                 return
             finally:

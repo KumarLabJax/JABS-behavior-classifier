@@ -13,6 +13,7 @@ from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import CrossValidationGroupingStrategy, ProjectDistanceUnit
 from jabs.project.unusable_report import UnusableNotice
+from jabs.project.video_labels import VideoLabels
 
 try:
     from PySide6 import QtCore
@@ -41,6 +42,7 @@ def _stub_widget(excluded: set[str], unusable: frozenset[str] = frozenset()) -> 
     """Minimal stand-in exposing what _included_counts reads from self."""
     return SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             settings_manager=SimpleNamespace(is_video_excluded=lambda v: v in excluded),
             is_trainable=lambda v: v not in excluded and v not in unusable,
         )
@@ -68,17 +70,6 @@ def test_included_counts_drops_unusable_videos():
     assert set(result.keys()) == {"a.avi"}
 
 
-def test_included_project_bout_totals_excludes_unusable_videos():
-    """Bout totals for the training report leave out unusable videos."""
-    counts = {
-        "a.avi": {0: {"unfragmented_bout_counts": (3, 2)}},
-        "b.avi": {0: {"unfragmented_bout_counts": (10, 10)}},  # unusable
-    }
-    stub = _stub_widget(set(), frozenset({"b.avi"}))
-    stub._counts = counts
-    assert CentralWidget._included_project_bout_totals(stub) == (3, 2)
-
-
 def test_included_counts_no_exclusions_returns_all():
     """With nothing excluded, all videos are retained."""
     counts = {"a.avi": {0: {}}, "b.avi": {0: {}}}
@@ -95,12 +86,13 @@ def _train_button_stub(all_kfold: bool, kfold_value: int) -> SimpleNamespace:
     """Stand-in for a binary project whose videos all fall in one filename-pattern group."""
     return SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             settings_manager=SimpleNamespace(
                 classifier_mode=ClassifierMode.BINARY,
                 cv_grouping_strategy=CrossValidationGroupingStrategy.FILENAME_PATTERN,
                 cv_grouping_regex=r"cage_(\d+)",
                 is_video_excluded=lambda video: False,
-            )
+            ),
         ),
         _counts={
             "cage_1_day1.avi": {0: {"fragmented_frame_counts": (30, 30)}},
@@ -146,29 +138,6 @@ def test_train_disabled_for_one_group_when_all_kfold_is_checked():
     CentralWidget.set_train_button_enabled_state(stub)
 
     assert stub._controls.train_button_enabled is False
-
-
-def _bout_stub_widget(counts: dict, excluded: set[str]) -> SimpleNamespace:
-    """Stand-in exposing what _included_project_bout_totals reads from self."""
-    stub = _stub_widget(excluded)
-    stub._counts = counts
-    return stub
-
-
-def test_included_project_bout_totals_excludes_excluded_videos():
-    """Bout totals for the report sum only non-excluded videos."""
-    counts = {
-        "a.avi": {0: {"unfragmented_bout_counts": (3, 2)}},
-        "b.avi": {0: {"unfragmented_bout_counts": (10, 10)}},  # excluded
-    }
-    stub = _bout_stub_widget(counts, {"b.avi"})
-    assert CentralWidget._included_project_bout_totals(stub) == (3, 2)
-
-
-def test_included_project_bout_totals_handles_none_counts():
-    """No counts yet -> zero totals (no crash)."""
-    stub = _bout_stub_widget(None, set())
-    assert CentralWidget._included_project_bout_totals(stub) == (0, 0)
 
 
 def test_frame_count_mismatch_message_none_when_equal():
@@ -261,7 +230,8 @@ def _completion_stub(targets, loaded_video_name):
         request_video_selection=SimpleNamespace(emit=MagicMock()),
         _set_prediction_vis=MagicMock(),
         _project=SimpleNamespace(
-            settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY)
+            training_label_filter=None,
+            settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY),
         ),
         _predictions={"original": 1},
         _probabilities={},
@@ -338,6 +308,7 @@ def _feature_check_stub(
         _classifier=classifier,
         _controls=SimpleNamespace(current_behavior=current_behavior, behaviors=list(behaviors)),
         _project=SimpleNamespace(
+            training_label_filter=None,
             settings_manager=SimpleNamespace(
                 classifier_mode=mode,
                 get_behavior=lambda _behavior: behavior_settings or {"window_size": window_size},
@@ -465,6 +436,7 @@ def _gating_stub(confirmed: bool, missing=("a.avi",), cm_units=False) -> SimpleN
         _training_behaviors=MagicMock(return_value=["Walking"]),
         _confirm_on_demand_features=MagicMock(return_value=confirmed),
         _confirm_training_features=MagicMock(return_value=confirmed),
+        save_unsaved_labels=MagicMock(),
         _project=project,
         _classify_thread=None,
         _training_report_markdown="stale report",
@@ -610,7 +582,6 @@ def _train_stub() -> SimpleNamespace:
     stub._controls = SimpleNamespace(
         current_behavior="Walking", behaviors=["Walking"], all_kfold=False, kfold_value=1
     )
-    stub._included_project_bout_totals = MagicMock(return_value=(5, 5))
     return stub
 
 
@@ -700,6 +671,7 @@ def _behavior_change_stub(mode, prediction_manager) -> SimpleNamespace:
     """Stand-in exposing what _on_behavior_changed() reads from self."""
     return SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             session_tracker=SimpleNamespace(behavior_selected=MagicMock()),
             settings_manager=SimpleNamespace(classifier_mode=mode, save_project_file=MagicMock()),
             prediction_manager=prediction_manager,
@@ -946,6 +918,7 @@ def test_mode_display_update_restores_the_search_highlights() -> None:
     stub = SimpleNamespace(
         _project=MagicMock(),
         _loaded_video=Path("a.avi"),
+        _labels=None,
         _controls=MagicMock(select_button_is_checked=False),
         _player_widget=MagicMock(),
         _jabs_timeline=calls.timeline,
@@ -965,6 +938,56 @@ def test_mode_display_update_restores_the_search_highlights() -> None:
     ]
 
 
+@pytest.mark.parametrize("mode_name", ["BINARY", "MULTICLASS"])
+def test_mode_change_applies_to_the_open_labels(mode_name: str) -> None:
+    """Whether "not behavior" can be labeled follows the new mode without a reload."""
+    mode = ClassifierMode[mode_name]
+    labels = VideoLabels("a.avi", 100)
+    labels.document.exclusive = mode == ClassifierMode.BINARY
+    stub = MagicMock(_labels=labels)
+    stub._project.settings_manager.classifier_mode = mode
+
+    CentralWidget.update_classifier_mode_display(stub)
+
+    assert labels.document.exclusive == (mode == ClassifierMode.MULTICLASS)
+
+
+@pytest.mark.parametrize(
+    ("label_format", "selection", "asked_for"),
+    [
+        (2, (10, 20), (10, 20)),
+        (2, (90, 109), (90, 99)),
+        (2, (100, 109), None),
+        (1, (90, 109), (90, 109)),
+    ],
+    ids=["inside", "across", "after", "format-1"],
+)
+def test_annotations_stay_within_the_pose(
+    monkeypatch: pytest.MonkeyPatch,
+    label_format: int,
+    selection: tuple[int, int],
+    asked_for: tuple[int, int] | None,
+) -> None:
+    """A video can be longer than its pose, but format 2 can't store frames past the pose's."""
+    dialog, warning = MagicMock(), MagicMock()
+    dialog.return_value.exec.return_value = 0
+    monkeypatch.setattr(central_widget_module, "AnnotationEditDialog", dialog)
+    monkeypatch.setattr(central_widget_module.MessageDialog, "warning", warning)
+    stub = MagicMock(_labels=VideoLabels("a.avi", 100), _selection_start=selection[0])
+    stub._curr_selection_end = selection[1]
+    stub._pose_est.num_identities = 0
+    stub._project.label_format = label_format
+
+    CentralWidget._on_timeline_annotation_button_clicked(stub)
+
+    if asked_for is None:
+        warning.assert_called_once()
+        dialog.assert_not_called()
+    else:
+        assert dialog.call_args.args == asked_for
+        warning.assert_not_called()
+
+
 def _stale_classifier_stub() -> SimpleNamespace:
     """Stand-in for _load_cached_classifier whose saved classifier must be retrained."""
     error = central_widget_module.ClassifierFeatureVersionError(
@@ -972,6 +995,7 @@ def _stale_classifier_stub() -> SimpleNamespace:
     )
     stub = SimpleNamespace(
         _project=SimpleNamespace(
+            training_label_filter=None,
             load_classifier=MagicMock(side_effect=error),
             settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY),
         ),

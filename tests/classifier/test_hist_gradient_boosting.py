@@ -1,6 +1,7 @@
 """Tests for built-in HistGradientBoostingClassifier support in JABS."""
 
 import logging
+from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -577,10 +578,7 @@ class TestHistGradientBoostingCLIIntegration:
         )
         fake_project.get_project_defaults.return_value = dict(settings)
         fake_project.get_labeled_features.return_value = (features, group_mapping)
-        fake_project.counts.return_value = {
-            "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 3)}},
-            "vid_1.avi": {0: {"unfragmented_bout_counts": (1, 2)}},
-        }
+        features["bout_counts"] = defaultdict(lambda: (3, 5))
         fake_project.feature_manager.distance_unit = ProjectDistanceUnit.CM
 
         project_cls = mock.MagicMock(return_value=fake_project)
@@ -662,10 +660,7 @@ class TestHistGradientBoostingCLIIntegration:
         )
         fake_project.get_project_defaults.return_value = dict(settings)
         fake_project.get_multiclass_labeled_features.return_value = (features, group_mapping)
-        fake_project.counts.return_value = {
-            "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 0)}},
-            "vid_1.avi": {0: {"unfragmented_bout_counts": (3, 0)}},
-        }
+        features["bout_counts"] = defaultdict(lambda: (5, 0))
         fake_project.feature_manager.distance_unit = ProjectDistanceUnit.CM
 
         project_cls = mock.MagicMock(return_value=fake_project)
@@ -751,10 +746,7 @@ class TestHistGradientBoostingCLIIntegration:
         )
         fake_project.get_project_defaults.return_value = dict(settings)
         fake_project.get_labeled_features.return_value = (features, group_mapping)
-        fake_project.counts.return_value = {
-            "vid_0.avi": {0: {"unfragmented_bout_counts": (2, 3)}},
-            "vid_1.avi": {0: {"unfragmented_bout_counts": (1, 2)}},
-        }
+        features["bout_counts"] = defaultdict(lambda: (3, 5))
         fake_project.feature_manager.distance_unit = ProjectDistanceUnit.CM
 
         project_cls = mock.MagicMock(return_value=fake_project)

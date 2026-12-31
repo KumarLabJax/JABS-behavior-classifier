@@ -77,16 +77,18 @@ class ProjectPaths:
 
     @property
     def labels_dir(self) -> Path:
-        """Get the path where a project in label format 2 keeps its labels.
-
-        Label format 2 is proposed by ADR 0004. Nothing creates this directory yet.
-        """
+        """Get the path where a project in label format 2 (ADR 0004) keeps its labels."""
         return self._jabs_dir / "labels"
 
     @property
     def labels_staging_dir(self) -> Path:
         """Get the path where ADR 0004's migration stages labels before moving them in."""
         return self._jabs_dir / "labels.staging"
+
+    @property
+    def label_conflicts_dir(self) -> Path:
+        """Get the path where versions of labels that conflicted on saving are kept for review."""
+        return self._jabs_dir / "label-conflicts"
 
     @property
     def feature_dir(self) -> Path:
@@ -197,7 +199,7 @@ class ProjectPaths:
                 "(both video and pose files are required but were not found)"
             )
 
-    def create_directories(self, validate: bool = True) -> None:
+    def create_directories(self, validate: bool = True, label_format: int = 1) -> None:
         """Create all necessary directories for the project.
 
         If the jabs directory does not exist, it will be created. Optionally,
@@ -207,6 +209,9 @@ class ProjectPaths:
         Args:
             validate (bool): Whether to validate the project directory before creating
                 the jabs directory. Defaults to True.
+            label_format: The project's label format. Only that format's label
+                directory is created: in format 2, ``jabs/annotations`` is a file that
+                keeps older releases from opening the project.
 
         Raises:
             ValueError: If ``validate`` is True and :meth:`validate` fails.
@@ -214,7 +219,10 @@ class ProjectPaths:
         if validate:
             self.validate()
 
-        self._annotations_dir.mkdir(parents=True, exist_ok=True)
+        if label_format == 1:
+            self._annotations_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            self.labels_dir.mkdir(parents=True, exist_ok=True)
         self._feature_dir.mkdir(parents=True, exist_ok=True)
         self._prediction_dir.mkdir(parents=True, exist_ok=True)
         self._classifier_dir.mkdir(parents=True, exist_ok=True)

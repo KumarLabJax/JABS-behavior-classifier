@@ -11,7 +11,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from jabs.behavior_search.behavior_search_util import collect_project_timeline_annotation_tags
+from jabs.io.labels import LabelDocument
+from jabs.project.project import SavedLabels
 from jabs.project.timeline_annotations import TimelineAnnotations, extract_hashtags
+
+from ._fakes import label_document_from_stub, labels_holding
 
 try:
     from PySide6.QtCore import QEvent, Qt
@@ -180,11 +184,12 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
             start=5, end=10, tag="existing", color="#112233", description="note #glare"
         )
     )
-    labels = MagicMock()
+    labels = MagicMock(num_frames=100)
     labels.timeline_annotations = timeline_ann
     pose = MagicMock(num_identities=2)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
+    project.save_annotations.return_value = SavedLabels(None, merged=False, conflicts=[])
 
     stub = SimpleNamespace(
         _loaded_video=Path("vid.mp4"),
@@ -205,6 +210,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
     stub._labels_unsaved = False
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
     scan = MagicMock()
     stub._project_tags_gather_thread = scan
 
@@ -261,7 +267,7 @@ def test_add_annotation_uses_selection_end_and_guards_missing_pose(
     pose.identity_index_to_display.return_value = "0"
     stub_range = SimpleNamespace(
         _loaded_video=Path("vid.mp4"),
-        _labels=MagicMock(timeline_annotations=TimelineAnnotations()),
+        _labels=MagicMock(timeline_annotations=TimelineAnnotations(), num_frames=100),
         _pose_est=pose,
         _project=MagicMock(),
         _curr_frame_index=99,
@@ -394,6 +400,7 @@ class _TagCacheHostWidget(QWidget):
         self._player_widget = MagicMock()
         self._search_bar_widget = MagicMock()
         self._jabs_timeline = MagicMock()
+        self._label_poll_timer = MagicMock()
         self._set_identities = MagicMock()
         self._update_select_button_state = MagicMock()
         self._update_timeline_search_results = MagicMock()
@@ -481,13 +488,15 @@ def test_collect_project_tags_skips_corrupt_video_and_a_failed_scan_is_dropped(
 ) -> None:
     """Corrupt JSON on one video does not abort healthy tags; a scan that fails is let go."""
 
-    def _load(video: str) -> dict[str, object] | None:
+    def _load(video: str) -> LabelDocument | None:
         if video == "bad.mp4":
             raise ValueError("corrupt annotation entry")
-        return {"annotations": [{"start": 0, "end": 1, "tag": "HealthyTag"}]}
+        return label_document_from_stub(
+            video, {"annotations": [{"start": 0, "end": 1, "tag": "HealthyTag"}]}
+        )
 
     proj = SimpleNamespace(
-        video_manager=SimpleNamespace(videos=["bad.mp4", "good.mp4"], load_annotations=_load)
+        video_manager=SimpleNamespace(videos=["bad.mp4", "good.mp4"], load_label_document=_load)
     )
     assert collect_project_timeline_annotation_tags(proj) == ["HealthyTag"]
 
@@ -534,13 +543,11 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
 
     monkeypatch.setattr(central_widget_mod, "AnnotationEditDialog", _FakeDialog)
     timeline_ann = TimelineAnnotations()
-    labels = SimpleNamespace(
-        timeline_annotations=timeline_ann,
-        add_annotation=timeline_ann.add_annotation,
-    )
+    labels = labels_holding(timeline_ann)
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
+    project.save_annotations.return_value = SavedLabels(None, merged=False, conflicts=[])
     project.save_annotations.side_effect = OSError("disk full")
     report = MagicMock()
     monkeypatch.setattr(central_widget_mod, "report_save_error", report)
@@ -564,6 +571,7 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
     stub._labels_unsaved = False
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget._on_timeline_annotation_button_clicked(stub)
@@ -592,10 +600,11 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
             }
         ]
     )
-    labels = SimpleNamespace(timeline_annotations=timeline_ann)
+    labels = labels_holding(timeline_ann)
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
+    project.save_annotations.return_value = SavedLabels(None, merged=False, conflicts=[])
     project.save_annotations.side_effect = OSError("disk full")
     report = MagicMock()
     monkeypatch.setattr(central_widget_mod, "report_save_error", report)
@@ -613,6 +622,7 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
     stub._labels_unsaved = False
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget.on_annotation_edited(

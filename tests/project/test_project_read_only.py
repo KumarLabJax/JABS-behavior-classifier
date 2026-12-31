@@ -44,27 +44,23 @@ def user_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return cache
 
 
-@pytest.fixture(scope="module")
-def template_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """A project opened once for writing, with labels on both of its videos.
+def _build_template(root: Path, conversions: Path, label_format: int) -> Path:
+    """Build a project in ``label_format`` with labels on both of its videos.
 
     ``video1`` has a unified pose file and ``video2`` a legacy one, which a read-only
-    open must not convert into the project's cache. Built once, since converting the
-    pose files takes seconds; tests use a copy (see :func:`project_dir`).
+    open must not convert into the project's cache.
     """
-    tmp_path = tmp_path_factory.mktemp("template")
-    root = tmp_path / "project"
     root.mkdir()
-    legacy = tmp_path / "src" / "video1_pose_est_v6.h5"
-    legacy.parent.mkdir()
+    legacy = conversions.parent / "src" / "video1_pose_est_v6.h5"
+    legacy.parent.mkdir(exist_ok=True)
     shutil.copyfile(DATA_DIR / "sample_pose_est_v6.h5", legacy)
-    converted = ensure_converted(legacy, hash_file(legacy), tmp_path / "conversions")
+    converted = ensure_converted(legacy, hash_file(legacy), conversions)
     shutil.copyfile(converted, root / "video1_pose.h5")
     shutil.copyfile(DATA_DIR / "sample_pose_est_v3.h5", root / "video2_pose_est_v3.h5")
     for video in ("video1.avi", "video2.avi"):
         (root / video).touch()
 
-    project = Project(root, enable_session_tracker=False)
+    project = Project(root, enable_session_tracker=False, new_label_format=label_format)
     project.settings_manager.save_behavior(BEHAVIOR, {})
     for video in ("video1.avi", "video2.avi"):
         pose = project.load_pose_est(project.video_manager.video_path(video))
@@ -77,10 +73,34 @@ def template_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return root
 
 
+@pytest.fixture(scope="module")
+def template_project(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A format 2 project opened once for writing, with labels on both of its videos.
+
+    Built once, since converting the pose files takes seconds; tests use a copy (see
+    :func:`project_dir`).
+    """
+    tmp_path = tmp_path_factory.mktemp("template")
+    return _build_template(tmp_path / "project", tmp_path / "conversions", label_format=2)
+
+
+@pytest.fixture(scope="module")
+def format_1_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """The same project in label format 1, for the tests of an interrupted migration."""
+    tmp_path = tmp_path_factory.mktemp("format_1_template")
+    return _build_template(tmp_path / "project", tmp_path / "conversions", label_format=1)
+
+
 @pytest.fixture
 def project_dir(template_project: Path, tmp_path: Path) -> Path:
     """A copy of the template project; files keep their modification times."""
     return Path(shutil.copytree(template_project, tmp_path / "project"))
+
+
+@pytest.fixture
+def format_1_project_dir(format_1_template: Path, tmp_path: Path) -> Path:
+    """A copy of the format 1 template project; files keep their modification times."""
+    return Path(shutil.copytree(format_1_template, tmp_path / "project"))
 
 
 def _read_everything(project: Project) -> None:
@@ -222,40 +242,40 @@ def _set_label_format(project_dir: Path, value: int) -> None:
 
 
 def test_read_only_open_refuses_labels_it_cannot_read(project_dir: Path) -> None:
-    """A project in label format 2 is refused rather than opened as unlabeled."""
-    _set_label_format(project_dir, 2)
+    """A project in a label format newer than this release is refused, not opened as unlabeled."""
+    _set_label_format(project_dir, 3)
 
-    with pytest.raises(UnsupportedLabelFormatError, match="format 2"):
+    with pytest.raises(UnsupportedLabelFormatError, match="format 3"):
         Project(project_dir, read_only=True)
 
 
 def test_read_only_open_reports_an_interrupted_migration_without_recovering_it(
-    project_dir: Path,
+    format_1_project_dir: Path,
 ) -> None:
     """New labels already moved into jabs/labels/ are reported and left as they are."""
-    (project_dir / "jabs" / "labels").mkdir()
-    before = _snapshot(project_dir)
+    (format_1_project_dir / "jabs" / "labels").mkdir()
+    before = _snapshot(format_1_project_dir)
 
     with pytest.raises(UnsupportedLabelFormatError, match="interrupted"):
-        Project(project_dir, read_only=True)
+        Project(format_1_project_dir, read_only=True)
 
-    assert _snapshot(project_dir) == before
+    assert _snapshot(format_1_project_dir) == before
 
 
 def test_read_only_open_warns_of_a_staged_migration_and_keeps_it(
-    project_dir: Path, caplog: pytest.LogCaptureFixture
+    format_1_project_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A migration that stopped while staging is still format 1: it opens, with a warning."""
-    (project_dir / "jabs" / "labels.staging").mkdir()
-    before = _snapshot(project_dir)
+    (format_1_project_dir / "jabs" / "labels.staging").mkdir()
+    before = _snapshot(format_1_project_dir)
 
     with caplog.at_level(logging.WARNING):
-        project = Project(project_dir, read_only=True)
+        project = Project(format_1_project_dir, read_only=True)
 
     assert project.label_format_status.readable
     assert "labels.staging" in caplog.text
     assert project.counts(BEHAVIOR)["video1.avi"]
-    assert _snapshot(project_dir) == before
+    assert _snapshot(format_1_project_dir) == before
 
 
 def test_read_only_open_uses_the_projects_pose_conversion(
@@ -275,32 +295,52 @@ def test_read_only_open_uses_the_projects_pose_conversion(
     assert not (user_cache / "converted").exists()
 
 
-def test_writable_open_warns_of_an_interrupted_migration(
-    project_dir: Path, caplog: pytest.LogCaptureFixture
+def test_writable_open_discards_an_interrupted_migrations_staging(
+    format_1_project_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A writable open, which this release cannot recover from, warns of the migration."""
-    (project_dir / "jabs" / "labels.staging").mkdir()
+    """A writable open recovers a migration that stopped while staging: it is discarded."""
+    (format_1_project_dir / "jabs" / "labels.staging").mkdir()
 
     with caplog.at_level(logging.WARNING):
-        Project(project_dir, enable_session_tracker=False)
+        project = Project(format_1_project_dir, enable_session_tracker=False)
 
-    assert "labels.staging" in caplog.text
+    assert not (format_1_project_dir / "jabs" / "labels.staging").exists()
+    assert project.label_format == 1
+    assert "staged labels" in caplog.text
 
 
-@pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])
-@pytest.mark.parametrize("state", ["format-2", "labels-in-place"])
-def test_any_open_refuses_labels_it_cannot_read_and_writes_nothing(
-    project_dir: Path, read_only: bool, state: str
+def test_writable_open_finishes_a_migration_with_its_labels_in_place(
+    format_1_project_dir: Path,
 ) -> None:
-    """Neither kind of open goes on with the format 1 labels, and neither writes anything."""
-    if state == "format-2":
-        _set_label_format(project_dir, 2)
+    """A writable open finishes a migration that stopped after moving the new labels in."""
+    (format_1_project_dir / "jabs" / "labels").mkdir()
+
+    project = Project(format_1_project_dir, enable_session_tracker=False)
+
+    assert project.label_format == 2
+    assert (format_1_project_dir / "jabs" / "annotations").is_file()
+
+
+@pytest.mark.parametrize(
+    ("state", "read_only"),
+    [("format-3", True), ("format-3", False), ("labels-in-place", True)],
+    ids=["format-3-read-only", "format-3-writable", "labels-in-place-read-only"],
+)
+def test_any_open_refuses_labels_it_cannot_read_and_writes_nothing(
+    format_1_project_dir: Path, read_only: bool, state: str
+) -> None:
+    """An open that can't read the labels does not go on with the format 1 labels, and writes nothing.
+
+    A read-only open never recovers an interrupted migration, so it refuses one too.
+    """
+    if state == "format-3":
+        _set_label_format(format_1_project_dir, 3)
     else:
-        (project_dir / "jabs" / "labels").mkdir()
-    shutil.rmtree(project_dir / "jabs" / "session")
-    before = _snapshot(project_dir)
+        (format_1_project_dir / "jabs" / "labels").mkdir()
+    shutil.rmtree(format_1_project_dir / "jabs" / "session")
+    before = _snapshot(format_1_project_dir)
 
     with pytest.raises(UnsupportedLabelFormatError):
-        Project(project_dir, enable_session_tracker=True, read_only=read_only)
+        Project(format_1_project_dir, enable_session_tracker=True, read_only=read_only)
 
-    assert _snapshot(project_dir) == before
+    assert _snapshot(format_1_project_dir) == before
