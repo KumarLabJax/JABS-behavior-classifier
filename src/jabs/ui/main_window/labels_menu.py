@@ -27,6 +27,7 @@ from jabs.io.labels import (
     LabelDocument,
     LabelEdit,
     LabelFilter,
+    TimelineAnnotation,
     read_labeler_name,
     resolve_editor_name,
     write_labeler_name,
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
     from .main_window import MainWindow
 
 logger = logging.getLogger(__name__)
+
+_AI_PROPOSALS = LabelFilter(agents=AgentPolicy.ONLY)
 
 
 class LabelsMenu:
@@ -130,20 +133,36 @@ class LabelsMenu:
         central.labels_modified.emit()
 
     def _change_open_video(
-        self, change: Callable[[LabelDocument], EditResult], description: str
+        self, change: Callable[[LabelDocument], EditResult], description: str, annotations: int
     ) -> None:
-        """Change the open video's labels, save them, and show the result."""
+        """Change the open video's labels, save them, and show the result.
+
+        Args:
+            change: Changes the labels.
+            description: What the user chose, for the status bar.
+            annotations: How many timeline annotations it changes.
+        """
         central = self._window._central_widget
         result = central.change_open_labels(change)
         if result is None:
             return
         self._window.display_status_message(
-            f"{description}: {result.frames_changed} frame(s) changed", 5000
+            f"{description}: {result.frames_changed} frame(s) and {annotations} timeline "
+            "annotation(s) changed",
+            5000,
         )
 
+    def _proposed_annotations(self) -> list[TimelineAnnotation]:
+        """Return the open video's timeline annotations that no person has confirmed."""
+        labels = self._window._central_widget.labels
+        if labels is None:
+            return []
+        return labels.document.annotations(label_filter=_AI_PROPOSALS)
+
     def _accept(self) -> None:
-        """Confirm every AI label in the open video as the labeler's."""
+        """Confirm every AI label and timeline annotation in the open video as the labeler's."""
         editor = self._window._project.editor
+        annotations = self._proposed_annotations()
 
         def change(document: LabelDocument) -> EditResult:
             edits = [
@@ -151,24 +170,31 @@ class LabelsMenu:
                 for run in document.runs()
                 if run.editor.is_agent
             ]
+            for annotation in annotations:
+                document.confirm_annotation(annotation.id, editor)
             return document.apply(edits, editor) if edits else EditResult()
 
-        self._change_open_video(change, "Accepted AI proposals")
+        self._change_open_video(change, "Accepted AI proposals", len(annotations))
 
     def _remove(self) -> None:
-        """Remove every unconfirmed AI label in the open video, after asking."""
+        """Remove the open video's unconfirmed AI labels and annotations, after asking."""
+        annotations = len(self._proposed_annotations())
         if not MessageDialog.confirm(
             self._window,
             title="Remove AI Proposals",
-            message="Remove every AI label in this video that no person has confirmed?",
-            details="The frames are marked as cleared by you. Labels people made, including "
-            "AI proposals someone confirmed, are kept.",
+            message="Remove every AI label and AI timeline annotation in this video that no "
+            "person has confirmed?",
+            details="The labels' frames are marked as cleared by you. The video has "
+            f"{annotations} such timeline annotation(s), including notes JABS tools made, "
+            "which are deleted without a record. What people made, and AI proposals someone "
+            "confirmed, are kept.",
         ):
             return
         editor = self._window._project.editor
-        selection = LabelFilter(agents=AgentPolicy.ONLY)
         self._change_open_video(
-            lambda document: document.remove_where(selection, editor), "Removed AI proposals"
+            lambda document: document.remove_where(_AI_PROPOSALS, editor),
+            "Removed AI proposals",
+            annotations,
         )
 
     def _migrate(self) -> None:
@@ -213,9 +239,21 @@ class LabelsMenu:
             result = migrate_project(project.project_paths, progress=report)
         except (MigrationError, OSError) as e:
             logger.error("Unable to migrate labels", exc_info=True)
-            MessageDialog.error(
-                self._window, "Migration Failed", message="Not migrated.", details=str(e)
+            if not project.project_paths.labels_dir.exists():
+                MessageDialog.error(
+                    self._window, "Migration Failed", message="Not migrated.", details=str(e)
+                )
+                return
+            # past the point of no return: this session can't save labels any more, and
+            # opening the project finishes the migration
+            MessageDialog.warning(
+                self._window,
+                "Migration Not Finished",
+                message="The labels are converted, but the last steps of the migration failed. "
+                "JABS opens the project again now, which finishes them.",
+                details=str(e),
             )
+            self._window.open_project(str(project.project_paths.project_dir))
             return
         finally:
             progress.close()

@@ -1245,9 +1245,7 @@ class CentralWidget(QtWidgets.QWidget):
 
     def _show_merged_labels(self, conflicts: int) -> None:
         """Show labels another program saved, after a save merged them with these."""
-        self._set_label_track()
-        self._jabs_timeline.set_timeline_annotations(self._labels.timeline_annotations)
-        self._update_label_counts()
+        self._show_changed_labels()
         message = "Merged labels saved by another program"
         if conflicts:
             message += f" ({conflicts} conflict(s); see jabs/label-conflicts)"
@@ -3106,7 +3104,12 @@ class CentralWidget(QtWidgets.QWidget):
         self._project_annotation_tags = merge_unique_tags(self._project_annotation_tags, new_tags)
 
     def stop_background_workers(self) -> None:
-        """Cancel and wait for any background tag-gathering thread owned by this widget."""
+        """Stop the label timer, and cancel and wait for any tag-gathering thread.
+
+        A closed window still exists until Qt deletes it. Its timer would go on saving and
+        loading labels, and could show a dialog.
+        """
+        self._label_poll_timer.stop()
         self._stop_project_annotation_tags_worker(wait_ms=2000)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
@@ -3692,9 +3695,11 @@ class CentralWidget(QtWidgets.QWidget):
             document,
             None if self._pose_est is None else self._pose_est.identity_index_to_display,
         )
-        if not save_or_report(self, self._save_labels):
-            return None
+        saved = save_or_report(self, self._save_labels)
+        # a failed save keeps the change in this window, so it is shown either way
         self._show_changed_labels()
+        if not saved:
+            return None
         self.labels_modified.emit()
         return result
 

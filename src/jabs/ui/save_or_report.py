@@ -6,6 +6,7 @@ from collections.abc import Callable
 from PySide6.QtWidgets import QWidget
 
 from jabs.io.annotations import AnnotationStoreError, LabelStoreBusy, PoseConflictError
+from jabs.io.labels import LabelFormatError
 
 from .dialogs import MessageDialog
 
@@ -50,7 +51,31 @@ def save_or_report(parent: QWidget, save: Callable[[], None]) -> bool:
     except AnnotationStoreError as e:
         report_label_store_error(parent, e)
         return False
+    except LabelFormatError as e:
+        report_damaged_labels(parent, e)
+        return False
     return True
+
+
+def report_damaged_labels(parent: QWidget, error: LabelFormatError) -> None:
+    """Show that labels were not saved because the video's label file is damaged.
+
+    Someone else changed the file, or a save would not read it: a git merge that left
+    conflict markers in it, for example.
+
+    Args:
+        parent: Widget to show the dialog over.
+        error: The error the save raised, which names the file and the line.
+    """
+    logger.warning("Labels not saved: %s", error)
+    MessageDialog.error(
+        parent,
+        title="Labels Not Saved",
+        message="Labels not saved: the video's label file was changed and can't be read. Your "
+        "change is kept in this window. Repair the file or put back an earlier version, and "
+        "your next change saves them all.",
+        details=str(error),
+    )
 
 
 def report_label_store_error(parent: QWidget, error: AnnotationStoreError) -> None:

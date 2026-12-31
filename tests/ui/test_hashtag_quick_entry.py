@@ -400,6 +400,7 @@ class _TagCacheHostWidget(QWidget):
         self._player_widget = MagicMock()
         self._search_bar_widget = MagicMock()
         self._jabs_timeline = MagicMock()
+        self._label_poll_timer = MagicMock()
         self._set_identities = MagicMock()
         self._update_select_button_state = MagicMock()
         self._update_timeline_search_results = MagicMock()

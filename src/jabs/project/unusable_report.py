@@ -68,7 +68,7 @@ def unusable_videos_notice(
 
 
 def mismatched_labels_notice(mismatched: Mapping[str, str]) -> UnusableNotice | None:
-    """Summarize the videos whose labels were not made against their pose file.
+    """Summarize the videos whose labels can't be used, though their pose file can.
 
     Args:
         mismatched: The videos, mapped to why their labels can't be used.
@@ -79,8 +79,8 @@ def mismatched_labels_notice(mismatched: Mapping[str, str]) -> UnusableNotice | 
     if not mismatched:
         return None
     message = (
-        f"The labels of {_videos(len(mismatched))} were not made against the pose file in the "
-        "project. They are left out of training, and don't count toward enabling it."
+        f"The labels of {_videos(len(mismatched))} can't be used. They are left out of "
+        "training, and don't count toward enabling it."
     )
     lines = [f"{video}: {reason}" for video, reason in sorted(mismatched.items())]
     return UnusableNotice(message, "\n".join(lines))

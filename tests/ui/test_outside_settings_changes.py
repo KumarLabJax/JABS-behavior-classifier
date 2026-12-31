@@ -29,6 +29,7 @@ from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.io.annotations import LabelStoreBusy, LocalAnnotationStore, ProjectMigratedError
 from jabs.io.labels import (
     Editor,
+    EditResult,
     LabelDocument,
     LabelValue,
     TimelineAnnotation,
@@ -46,6 +47,7 @@ try:
     from jabs.ui.dialogs import ArchiveBehaviorDialog, MessageDialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
     from jabs.ui.main_window import central_widget as central_widget_module
+    from jabs.ui.main_window import labels_menu as labels_menu_module
     from jabs.ui.main_window import main_window as main_window_module
     from jabs.ui.main_window import menu_handlers as menu_handlers_module
     from jabs.ui.main_window.main_window import MainWindow
@@ -1524,3 +1526,138 @@ def test_including_ai_labels_marks_open_reports_as_out_of_date(
     window._labels_menu._toggle_ai_labels(True)
 
     modified.assert_called_once()
+
+
+def test_a_closed_window_stops_checking_the_label_file(
+    open_window: Callable[[], MainWindow],
+) -> None:
+    """Qt deletes a closed window later, and until then its timer could show a dialog."""
+    window = open_window()
+    timer = window._central_widget._label_poll_timer
+    assert timer.isActive()
+
+    window.close()
+
+    assert not timer.isActive()
+
+
+def test_the_player_shows_annotations_a_save_merged_in(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The merge replaces the open annotations, which the video overlay draws too."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    shown = MagicMock()
+    monkeypatch.setattr(central._player_widget, "set_timeline_annotations", shown)
+    document = LabelDocument("a.avi", _FRAMES)
+    document.upsert_annotation(TimelineAnnotation("n", 5, 8, "note", "#FF0000"), Editor("bob"))
+    LocalAnnotationStore(project_dir / "jabs/labels", label_format=2).save_labels(document)
+
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+
+    shown.assert_called_with(central._labels.timeline_annotations)
+    [annotation] = central._labels.timeline_annotations.iter_annotations()
+    assert annotation.id == "n"
+
+
+def test_the_user_is_told_that_a_damaged_label_file_stops_saves(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """A git merge can leave conflict markers in the file of the open video."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    label_file = project_dir / "jabs/labels/a.jsonl"
+
+    def label(start: int, end: int) -> None:
+        central.controls.toggle_select_button()
+        central._start_selection(True)
+        central._selection_start, central._selection_end = start, end
+        central._label_behavior()
+
+    label(10, 20)
+    good = label_file.read_bytes()
+    label_file.write_bytes(b"<<<<<<< ours\n" + good)
+    label(40, 50)
+
+    MessageDialog.error.assert_called_once()
+    assert MessageDialog.error.call_args.kwargs["title"] == "Labels Not Saved"
+    assert "a.jsonl" in MessageDialog.error.call_args.kwargs["details"]
+    assert central.video_with_unsaved_labels == "a.avi"
+
+    label_file.write_bytes(good)
+    label(60, 70)
+    assert _saved_bouts(project_dir) == {"Walk": [(10, 20), (40, 50), (60, 70)]}
+
+
+def test_a_damaged_label_file_stops_archiving_with_a_reason(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The archive is made from the label files, so the open video's have to be saved first."""
+    window = open_window()
+    MessageDialog.confirm.return_value = True  # closing the window keeps the labels in a file
+    _label_without_saving(window, monkeypatch)()
+    label_file = project_dir / "jabs/labels/a.jsonl"
+    label_file.write_bytes(b"<<<<<<< ours\n")
+    MessageDialog.error.reset_mock()
+
+    assert not window.menu_handlers._save_labels_to_archive()
+
+    assert "a.jsonl" in MessageDialog.error.call_args.kwargs["details"]
+
+
+def test_a_change_to_all_labels_is_shown_when_it_cannot_be_saved(
+    open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user is told that the change is kept in the window, so the window shows it."""
+    window = open_window()
+    MessageDialog.confirm.return_value = True  # closing the window keeps the labels in a file
+    central = window._central_widget
+    failed = MagicMock(side_effect=LabelStoreBusy(Path("a.jsonl.lock")))
+    monkeypatch.setattr(central._project, "save_annotations", failed)
+    shown = MagicMock()
+    monkeypatch.setattr(central._player_widget, "set_timeline_annotations", shown)
+    modified = MagicMock()
+    central.labels_modified.connect(modified)
+
+    def annotate(document: LabelDocument) -> EditResult:
+        document.upsert_annotation(TimelineAnnotation("n", 5, 8, "x", "#FF0000"), Editor("bob"))
+        return EditResult()
+
+    assert central.change_open_labels(annotate) is None
+
+    shown.assert_called_once_with(central._labels.timeline_annotations)
+    assert [a.id for a in central._labels.timeline_annotations.iter_annotations()] == ["n"]
+    modified.assert_not_called()
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_a_migration_that_fails_late_is_finished_by_opening_the_project(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    in_place: bool,
+) -> None:
+    """Once the new labels are in place, this window could not save labels any more."""
+    window = open_window()
+    labels_dir = window._project.project_paths.labels_dir
+    if not in_place:
+        shutil.rmtree(labels_dir)
+    failed = MagicMock(side_effect=PermissionError("in use"))
+    monkeypatch.setattr(labels_menu_module, "migrate_project", failed)
+    monkeypatch.setattr(labels_menu_module, "create_progress_dialog", MagicMock())
+    reopen = MagicMock()
+    monkeypatch.setattr(window, "open_project", reopen)
+
+    window._labels_menu.migrate_and_reopen()
+
+    if in_place:
+        reopen.assert_called_once_with(str(project_dir))
+        assert "Migration Not Finished" in MessageDialog.warning.call_args.args
+    else:
+        reopen.assert_not_called()
+        assert MessageDialog.error.call_args.kwargs["message"] == "Not migrated."

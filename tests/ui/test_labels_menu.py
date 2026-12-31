@@ -74,7 +74,9 @@ def _menu(labels: VideoLabels) -> tuple[SimpleNamespace, SimpleNamespace, list[t
     window = SimpleNamespace(
         _project=project, _central_widget=central, display_status_message=MagicMock()
     )
+    central.labels = labels
     menu = SimpleNamespace(_window=window)
+    menu._proposed_annotations = lambda: LabelsMenu._proposed_annotations(menu)
     menu._change_open_video = lambda *args: LabelsMenu._change_open_video(menu, *args)
     return menu, central, saved
 
@@ -83,10 +85,16 @@ def test_remove_ai_proposals_deletes_the_agents_annotations(
     labels: VideoLabels, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The agent's labels and annotations go, and a person's keep their editor."""
-    monkeypatch.setattr(MessageDialog, "confirm", lambda *_args, **_kwargs: True)
+    confirm = MagicMock(return_value=True)
+    monkeypatch.setattr(MessageDialog, "confirm", confirm)
     menu, central, saved = _menu(labels)
 
     LabelsMenu._remove(menu)
+
+    assert "timeline annotation" in confirm.call_args.kwargs["message"]
+    assert "1 such timeline annotation(s)" in confirm.call_args.kwargs["details"]
+    [message, _time] = menu._window.display_status_message.call_args.args
+    assert "11 frame(s) and 1 timeline annotation(s)" in message
 
     [(runs, annotations)] = saved
     assert [(run.start, run.end, run.editor) for run in runs] == [(40, 50, BOB)]
@@ -96,12 +104,16 @@ def test_remove_ai_proposals_deletes_the_agents_annotations(
 
 
 def test_accept_ai_proposals_confirms_the_agents_labels(labels: VideoLabels) -> None:
-    """Accepting makes the agent's labels the user's, and names the agent as the proposer."""
+    """Accepting makes the agent's labels and annotations the user's, naming the proposer."""
     menu, _central, saved = _menu(labels)
 
     LabelsMenu._accept(menu)
 
-    [(runs, _annotations)] = saved
+    [(runs, annotations)] = saved
+    assert annotations == {
+        "from-agent": Editor("alice", proposed_by=AGENT.agent),
+        "from-bob": BOB,
+    }
     assert [(run.start, run.end, run.editor) for run in runs] == [
         (10, 20, Editor("alice", proposed_by=AGENT.agent)),
         (40, 50, BOB),

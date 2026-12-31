@@ -59,6 +59,7 @@ from jabs.io.labels import (
     EditorMergeConflict,
     LabelDocument,
     LabelFilter,
+    LabelFormatError,
     LabelProvenance,
     LabelRun,
     LabelValue,
@@ -827,7 +828,7 @@ class Project:
             logger.warning("%s", notice.as_text())
 
     def mismatched_labels_notice(self) -> UnusableNotice | None:
-        """Summarize the videos whose labels don't fit their pose file, for the user.
+        """Summarize the videos whose labels can't be read or don't fit their pose file.
 
         Knows the videos whose labels were counted, as :meth:`counts` does for all of them.
 
@@ -3054,7 +3055,8 @@ class Project:
             "fragmented" leaves out frames where the identity is missing from the pose,
             so a bout the identity drops out of is split. A format 2 video whose pose is
             unusable, or is not the one the labels were made against, has fragmented
-            counts of zero, since training leaves the video out.
+            counts of zero, since training leaves the video out. One whose label file can't
+            be read has no counts.
         """
         video = Path(video).name
         if self.label_format == 1:
@@ -3069,9 +3071,13 @@ class Project:
         return {identity: c.as_dict() for identity, c in counts.items()}
 
     def _label_counts_v2(self, video: str, label_filter: LabelFilter | None) -> CountsByBehavior:
-        """Return a format 2 video's counts for every behavior, from the cache when current."""
-        document = self.load_label_document(video)
-        if document is None:
+        """Return a format 2 video's counts for every behavior, from the cache when current.
+
+        The window asks for the counts of every video and behavior after each edit, so the
+        labels are only read when the cache doesn't have the counts of the file as it is now.
+        """
+        version = self._annotation_store.label_version(video)
+        if version == ABSENT:
             return {}
         pose_path = (
             self._video_manager.get_cached_pose_path(video) if self.is_usable(video) else None
@@ -3083,10 +3089,18 @@ class Project:
             except OSError:
                 token = None
         if token is not None:
-            cached = self._label_counts_cache.get(video, document.version, token, label_filter)
+            cached = self._label_counts_cache.get(video, version, token, label_filter)
             if cached is not None:
                 self._note_mismatch(video, self._label_counts_cache.mismatch(video))
                 return cached
+        try:
+            document = self.load_label_document(video)
+        except LabelFormatError as e:
+            # the other videos' counts don't depend on it; training refuses to start, naming it
+            self._note_mismatch(video, f"its label file can't be read: {e}")
+            return {}
+        if document is None:
+            return {}
         pose = None if token is None else self._counted_pose(video, token)
         mismatch = (
             None if pose is None else pose_mismatch(document, pose.data_hash, pose.num_frames)

@@ -1,6 +1,6 @@
 """Which label format a project uses, and whether a migration between formats was interrupted.
 
-ADR 0004 (proposed) adds label format 2, ``jabs/labels/<video>.jsonl``, beside format 1,
+ADR 0004 adds label format 2, ``jabs/labels/<video>.jsonl``, beside format 1,
 ``jabs/annotations/<video>.json``. ``project.json``'s ``label_format`` records the format,
 and its absence means 1. Migrating a project stages the new labels in
 ``jabs/labels.staging/``, renames that to ``jabs/labels/``, and only then records format

@@ -22,6 +22,7 @@ from jabs.core.constants import FINAL_TRAIN_SEED
 from jabs.core.enums import ClassifierMode, PredictionType
 from jabs.core.utils import to_safe_name
 from jabs.io.annotations import AnnotationStoreError
+from jabs.io.labels import LabelFormatError
 from jabs.overlay_drawing import pose_has_landmarks
 from jabs.utils import check_for_update
 
@@ -40,7 +41,7 @@ from ..dialogs import (
 from ..dialogs.progress_dialog import create_progress_dialog
 from ..export_training_thread import ExportTrainingDataThread
 from ..player_widget import PlayerWidget
-from ..save_or_report import report_label_store_error, save_or_report
+from ..save_or_report import report_damaged_labels, report_label_store_error, save_or_report
 from ..settings_dialog import (
     JabsSettingsDialog,
     PostprocessingSettingsDialog,
@@ -539,6 +540,9 @@ class MenuHandlers:
             return False
         except AnnotationStoreError as e:
             report_label_store_error(self.window, e)
+            return False
+        except LabelFormatError as e:
+            report_damaged_labels(self.window, e)
             return False
         return True
 

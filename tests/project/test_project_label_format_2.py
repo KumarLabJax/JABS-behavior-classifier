@@ -643,6 +643,42 @@ def test_counts_when_the_labels_and_pose_differ_in_length(
     assert any("a.avi" in record.getMessage() for record in caplog.records)
 
 
+def test_cached_counts_do_not_read_the_labels(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window asks for every video's counts after each edit, for each behavior."""
+    _save_baseline(project)
+    before = project.counts(BEHAVIOR)
+    assert before["a.avi"]
+    load = MagicMock(side_effect=project.load_label_document)
+    monkeypatch.setattr(project, "load_label_document", load)
+
+    assert project.counts(BEHAVIOR) == before
+    load.assert_not_called()
+
+    _other_writer_sets(project_dir, BOB, 0, 10, 19, LabelValue.BEHAVIOR)
+    assert project.counts(BEHAVIOR)["a.avi"].keys() == {0, 2}
+    load.assert_called_once_with("a.avi")
+
+
+def test_a_damaged_label_file_does_not_stop_counting_the_others(
+    project: Project, project_dir: Path
+) -> None:
+    """A project with one can still be opened, and the user is told which file it is."""
+    _save_baseline(project, "b.avi")
+    _label_file(project_dir).write_text("<<<<<<< ours\n", encoding="utf-8")
+
+    counts = _open(project_dir).counts(BEHAVIOR)
+    assert counts["a.avi"] == {}
+    assert counts["b.avi"]
+
+    project.counts(BEHAVIOR)
+    notice = project.mismatched_labels_notice()
+    assert notice is not None
+    assert "a.avi: its label file can't be read" in notice.details
+    assert "a.jsonl" in notice.details
+
+
 def test_labels_of_another_pose_do_not_enable_training(
     project: Project, project_dir: Path
 ) -> None:
