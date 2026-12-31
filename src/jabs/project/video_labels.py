@@ -167,8 +167,9 @@ class VideoLabels:
 
         An annotation without an id gets one. One whose content is unchanged keeps its
         editor; a new or changed one is attributed to :attr:`editor`; one no longer in the
-        tree is deleted. One that ends past the last frame is copied up to that frame. An annotation the tree never held, such as one whose tag the GUI
-        does not accept, is left alone.
+        tree is deleted. One that ends past the last frame is copied up to that frame. An
+        annotation the tree never held, such as one whose tag the GUI does not accept, is
+        left alone.
         """
         document = self._document
         outside = {a.id for a in document.outside_annotations}
@@ -188,9 +189,7 @@ class VideoLabels:
                         annotation.end,
                     )
                 continue
-            current = _to_document_annotation(annotation)
-            if current.end >= document.num_frames:
-                current = dataclasses.replace(current, end=document.num_frames - 1)
+            current = self._fitted(annotation)
             existing = document.annotation(annotation.id)
             if existing is not None and existing.same_content(current):
                 continue
@@ -198,6 +197,11 @@ class VideoLabels:
         for annotation_id in self._tree_ids - seen:
             document.delete_annotation(annotation_id, self.editor)
         self._tree_ids = seen
+
+    def _fitted(self, annotation: TimelineAnnotations.Annotation) -> TimelineAnnotation:
+        """Return an annotation as the document holds it: up to the last frame."""
+        fitted = _to_document_annotation(annotation)
+        return dataclasses.replace(fitted, end=min(fitted.end, self.num_frames - 1))
 
     def _give_id(
         self, annotation: TimelineAnnotations.Annotation
@@ -238,6 +242,23 @@ class VideoLabels:
     def add_annotation(self, annotation: TimelineAnnotations.Annotation) -> None:
         """Add a timeline annotation."""
         self._annotations.add_annotation(annotation)
+
+    def annotations_restorer(self) -> Callable[[], None]:
+        """Return a function that puts the timeline annotations back as they are now.
+
+        For taking back a change that could not be saved. An attempt to save copies the
+        change into the document as this editor's, so changing the annotations back one by
+        one would credit them to this editor too.
+        """
+        document, tree, tree_ids = self._document, self._annotations.copy(), set(self._tree_ids)
+        stored = dict(document._annotations)
+
+        def restore() -> None:
+            document._annotations = stored
+            self._annotations.replace_with(tree)
+            self._tree_ids = tree_ids
+
+        return restore
 
     def get_track_labels(self, identity: str, behavior: str) -> TrackLabels:
         """Return the labels of one behavior for one identity.
@@ -385,7 +406,7 @@ class VideoLabels:
     # ---- transforms ---------------------------------------------------------------------
 
     def merge(self, other: VideoLabels, strategy: MergeStrategy) -> None:
-        """Merge another video's labels into these, keeping each frame's editor.
+        """Merge another video's labels into these, keeping who made each one.
 
         Labels are merged by the strategy; timeline annotations are merged with the
         destination winning on a matching id or key. Videos with different frame counts
@@ -404,6 +425,20 @@ class VideoLabels:
                 raise ValueError("Cannot merge VideoLabels with different sizes")
             self._document.merge_from(other_document, strategy)
         self._annotations.merge(other._annotations)
+        # copied with who made them: one only in the tree is credited to this editor
+        for annotation in self._annotations.iter_annotations():
+            if annotation.id is None or self._document.annotation(annotation.id) is not None:
+                continue
+            source = other_document.annotation(annotation.id)
+            if source is not None and annotation.start < self.num_frames:
+                self._document._load_annotation(
+                    dataclasses.replace(self._fitted(annotation), editor=source.editor)
+                )
+                # as LabelDocument.merge_from does: this document's Hub user ID wins
+                name = source.editor.user
+                if name in other_document.editor_ids:
+                    user_id = other_document.editor_ids[name]
+                    self._document._editor_ids.setdefault(name, user_id)
 
     def rename_behavior(self, old_name: str, new_name: str) -> None:
         """Rename a behavior on every identity, keeping each frame's editor.

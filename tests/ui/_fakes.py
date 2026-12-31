@@ -25,6 +25,7 @@ from jabs.core.enums import (
     ProjectDistanceUnit,
 )
 from jabs.io.labels import Editor, LabelDocument, TimelineAnnotation
+from jabs.project import TimelineAnnotations, VideoLabels
 
 # ---------------------------------------------------------------------------
 # Classifier fakes
@@ -299,6 +300,13 @@ def make_fake_identity_features() -> type:
             }
 
     return FakeIdentityFeatures
+
+
+def labels_holding(annotations: TimelineAnnotations) -> VideoLabels:
+    """Return a video's labels whose timeline annotations are the given instance."""
+    labels = VideoLabels("vid.mp4", 1000, editor=Editor("tester"))
+    labels._annotations = annotations
+    return labels
 
 
 def label_document_from_stub(

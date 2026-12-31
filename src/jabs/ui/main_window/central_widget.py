@@ -3203,26 +3203,9 @@ class CentralWidget(QtWidgets.QWidget):
                 start=start,
                 end=end,
             )
+            take_back = self._labels.annotations_restorer()
             self._labels.add_annotation(annotation)
-            unsaved = self._labels_unsaved
-            try:
-                self._save_labels()
-            except Exception as e:
-                # the annotation is taken out again below
-                self._labels_unsaved = unsaved
-                if isinstance(e, OSError):
-                    report_save_error(self, e)
-                if annotation.id is not None:
-                    self._labels.timeline_annotations.remove_annotation_by_id(annotation.id)
-                else:
-                    self._labels.timeline_annotations.remove_annotation_by_key(
-                        start=start,
-                        end=end,
-                        tag=tag,
-                        identity_index=selected_identity,
-                        legacy_only=True,
-                    )
-                raise
+            self._save_annotation_change(take_back)
             self._record_annotation_tags(annotation)
             if self._controls.select_button_is_checked:
                 self._start_selection(False)
@@ -3230,6 +3213,32 @@ class CentralWidget(QtWidgets.QWidget):
                 self._labels.timeline_annotations if self._labels is not None else None
             )
             self._player_widget.update()
+
+    def _save_annotation_change(self, take_back: Callable[[], None]) -> None:
+        """Save a timeline annotation just added or edited, or take the change back.
+
+        Args:
+            take_back: Puts the annotations back as they were before the change.
+
+        Raises:
+            Exception: Whatever stopped the save, after telling the user.
+        """
+        unsaved = self._labels_unsaved
+        try:
+            self._save_labels()
+        except Exception as e:
+            self._labels_unsaved = unsaved
+            take_back()
+            if isinstance(e, OSError):
+                report_save_error(self, e)
+            elif isinstance(e, AnnotationStoreError | LabelFormatError):
+                MessageDialog.error(
+                    self,
+                    title="Annotation Not Saved",
+                    message="The annotation was not saved, and is as it was before.",
+                    details=str(e),
+                )
+            raise
 
     def on_annotation_edited(self, key: dict, updated: dict) -> None:
         """Handle the event when an existing annotation is edited.
@@ -3315,6 +3324,7 @@ class CentralWidget(QtWidgets.QWidget):
             MessageDialog.warning(self, title="Duplicate annotation", message=message)
             return
 
+        take_back = self._labels.annotations_restorer()
         if preserved_id is not None:
             self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
         else:
@@ -3328,38 +3338,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._labels.timeline_annotations.add_annotation(new_data)
 
         # make sure the changes are saved before updating session caches or UI
-        unsaved = self._labels_unsaved
-        try:
-            self._save_labels()
-        except Exception as e:
-            # the edit is taken back below
-            self._labels_unsaved = unsaved
-            if isinstance(e, OSError):
-                report_save_error(self, e)
-            if preserved_id is not None:
-                self._labels.timeline_annotations.remove_annotation_by_id(preserved_id)
-            else:
-                self._labels.timeline_annotations.remove_annotation_by_key(
-                    start=start,
-                    end=end,
-                    tag=new_tag,
-                    identity_index=new_identity,
-                    legacy_only=True,
-                )
-            if existing_data:
-                restore = TimelineAnnotations.Annotation(
-                    start=start,
-                    end=end,
-                    tag=existing_data.get("tag", tag),
-                    color=existing_data.get("color", updated["color"]),
-                    description=existing_data.get("description"),
-                    identity_index=existing_data.get("identity", old_identity),
-                    display_identity=existing_data.get("display_identity"),
-                    id=preserved_id,
-                    extras=existing_data.get("extras"),
-                )
-                self._labels.timeline_annotations.add_annotation(restore)
-            raise
+        self._save_annotation_change(take_back)
         self._record_annotation_tags(new_data)
 
         # refresh timeline and video player to show updated annotation

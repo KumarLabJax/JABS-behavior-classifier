@@ -189,3 +189,18 @@ def test_undo_in_a_format_1_project_compares_only_values(tmp_path: Path) -> None
     assert _runs(project) == before
     undo_stack.redo(project)
     assert _runs(project) == edited
+
+
+@pytest.mark.parametrize("edit", [_flip_first, _relabel_both], ids=["single", "batch"])
+def test_an_edit_of_an_unlabeled_video_is_the_labelers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: Callable[[Project, BaleUndoStack], None],
+) -> None:
+    """The name JABS shows labels it, not the one the computer's environment names."""
+    monkeypatch.setenv("JABS_EDITOR", "labstation")
+    project = _new_project(tmp_path, label_format=2)
+
+    edit(project, BaleUndoStack())
+
+    assert {run.editor for run in _runs(project)} == {ALICE}

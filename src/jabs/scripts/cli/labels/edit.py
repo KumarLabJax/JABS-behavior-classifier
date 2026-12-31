@@ -474,9 +474,16 @@ def reassign_command(
     """Rename a person on every label and annotation, for one person known by two names.
 
     Each label keeps its agent and its other attribution, so this cannot turn an agent's
-    label into a person's.
+    label into a person's. An agent needs --overwrite-human, since the labels are a
+    person's.
     """
     editor = resolve_editor(editor_name, agent_name, as_human)
+    if editor.is_agent and not overwrite_human:
+        raise click.UsageError(
+            "reassign changes who labels a person made are credited to, which an agent may do "
+            "only with --overwrite-human. If a person directed this change, pass --as-human "
+            "instead of --agent."
+        )
     try:
         Editor(new)
     except ValueError as e:

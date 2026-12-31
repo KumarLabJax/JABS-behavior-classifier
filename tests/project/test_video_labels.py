@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.io.labels import Editor, TimelineAnnotation
 from jabs.project import TimelineAnnotations, VideoLabels
 from jabs.project.project_merge import MergeStrategy
 from jabs.project.video_labels import SERIALIZED_VERSION
@@ -373,3 +374,31 @@ def test_video_labels_merge_failure_leaves_timeline_annotations_unchanged() -> N
         dest.merge(src, MergeStrategy.BEHAVIOR_WINS)
 
     assert [entry["tag"] for entry in dest.timeline_annotations.serialize()] == ["dest"]
+
+
+@pytest.mark.parametrize(
+    ("source_frames", "source_has_labels"),
+    [(100, True), (100, False), (120, False)],
+    ids=["labels", "annotations-only", "another-length"],
+)
+def test_merge_keeps_who_made_each_annotation(source_frames: int, source_has_labels: bool) -> None:
+    """Whoever runs a merge does not become the author of what it copies."""
+    alice, bob = Editor("alice"), Editor("bob")
+    agent = Editor("bob", agent="claude-code/claude-opus-5-5")
+    destination = VideoLabels("v.avi", 100, editor=alice)
+    destination.get_track_labels("0", "walk").label_behavior(10, 15)
+    source = VideoLabels("v.avi", source_frames, editor=bob)
+    if source_has_labels:
+        source.get_track_labels("0", "walk").label_behavior(30, 35)
+    for annotation_id, end, editor in (("by-bob", 8, bob), ("by-agent", source_frames - 1, agent)):
+        source.document.upsert_annotation(
+            TimelineAnnotation(annotation_id, 5, end, "note", "#FF0000"), editor
+        )
+    source.replace_document(source._document)
+    source.document.set_editor_id("bob", "0b6c2f9e-5f0e-4a7c-9a39-2f1b4c8f2d11")
+
+    destination.merge(source, MergeStrategy.DESTINATION_WINS)
+
+    assert destination.document.editor_ids == source.document.editor_ids
+    merged = {a.id: (a.end, a.editor) for a in destination.document.annotations()}
+    assert merged == {"by-bob": (8, bob), "by-agent": (99, agent)}

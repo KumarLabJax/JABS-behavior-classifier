@@ -563,7 +563,7 @@ def _restore_snapshot_state(
     pose = load_annotation_pose_proxy(project, video)
     video_labels = vm.load_video_labels(video, pose)
     if video_labels is None:
-        video_labels = VideoLabels(video, pose.num_frames)
+        video_labels = VideoLabels(video, pose.num_frames, editor=project.editor)
     _apply_snapshot_on_video_labels(
         project,
         video_labels,
@@ -603,7 +603,7 @@ def _restore_batch_snapshot_state(
         pose = load_annotation_pose_proxy(project, video)
         video_labels = vm.load_video_labels(video, pose)
         if video_labels is None:
-            video_labels = VideoLabels(video, pose.num_frames)
+            video_labels = VideoLabels(video, pose.num_frames, editor=project.editor)
         ordered_snaps = reversed(vid_snaps) if use_before else vid_snaps
         vid_diffs: list[_DeferredSessionDiff] = []
         for snap in ordered_snaps:
@@ -1738,7 +1738,7 @@ def apply_bout_edit(
     pose = pose_est if pose_est is not None else load_annotation_pose_proxy(project, video)
     video_labels = vm.load_video_labels(video, pose)
     if video_labels is None:
-        video_labels = VideoLabels(video, pose.num_frames)
+        video_labels = VideoLabels(video, pose.num_frames, editor=project.editor)
 
     ident_str = str(identity)
     tracked_behaviors = _tracked_behaviors_for_edit(sm, is_multiclass, behavior, target_behavior)
@@ -1982,7 +1982,7 @@ def apply_batch_bout_edits(
         )
         video_labels = vm.load_video_labels(video, pose)
         if video_labels is None:
-            video_labels = VideoLabels(video, pose.num_frames)
+            video_labels = VideoLabels(video, pose.num_frames, editor=project.editor)
         max_f = max(0, video_labels.num_frames - 1)
         vid_snapshots: list[BoutEditSnapshot] = []
 

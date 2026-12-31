@@ -15,7 +15,7 @@ from jabs.io.labels import LabelDocument
 from jabs.project.project import SavedLabels
 from jabs.project.timeline_annotations import TimelineAnnotations, extract_hashtags
 
-from ._fakes import label_document_from_stub
+from ._fakes import label_document_from_stub, labels_holding
 
 try:
     from PySide6.QtCore import QEvent, Qt
@@ -210,6 +210,7 @@ def test_add_annotation_defaults_to_player_current_frame_and_saves_once(
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
     stub._labels_unsaved = False
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
     scan = MagicMock()
     stub._project_tags_gather_thread = scan
 
@@ -541,11 +542,7 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
 
     monkeypatch.setattr(central_widget_mod, "AnnotationEditDialog", _FakeDialog)
     timeline_ann = TimelineAnnotations()
-    labels = SimpleNamespace(
-        timeline_annotations=timeline_ann,
-        add_annotation=timeline_ann.add_annotation,
-        num_frames=100,
-    )
+    labels = labels_holding(timeline_ann)
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
@@ -573,6 +570,7 @@ def test_add_annotation_save_failure_rolls_back_cache_and_selection(
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
     stub._labels_unsaved = False
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget._on_timeline_annotation_button_clicked(stub)
@@ -601,7 +599,7 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
             }
         ]
     )
-    labels = SimpleNamespace(timeline_annotations=timeline_ann)
+    labels = labels_holding(timeline_ann)
     pose = MagicMock(num_identities=1)
     pose.identity_index_to_display.return_value = "ID-0"
     project = MagicMock()
@@ -623,6 +621,7 @@ def test_edit_annotation_save_failure_restores_previous_entry_and_cache(
     stub._record_annotation_tags = lambda ann: CentralWidget._record_annotation_tags(stub, ann)
     stub._labels_unsaved = False
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
 
     with pytest.raises(OSError, match="disk full"):
         CentralWidget.on_annotation_edited(

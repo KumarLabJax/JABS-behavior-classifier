@@ -1256,6 +1256,21 @@ def test_reassign_renames_a_person_and_keeps_agents(project: Path) -> None:
     assert [a.editor for a in document.annotations()] == [Editor("gbeane")]
 
 
+def test_reassign_by_an_agent_needs_overwrite_human(project: Path) -> None:
+    """An agent can't move a person's labels to another name unless told it may."""
+    _seed(project, "a.avi", _alice_grooming)
+    before = _label_file(project, "a.avi").read_bytes()
+    command = ("reassign", project, "--from", "alice", "--to", "bob", "--agent", AGENT)
+
+    refused = _invoke(*command)
+
+    assert refused.exit_code == 2
+    assert "--overwrite-human" in refused.output
+    assert _label_file(project, "a.avi").read_bytes() == before
+    assert _invoke(*command, "--overwrite-human").exit_code == 0
+    assert {run.editor for run in _runs(project, "a.avi")} == {BOB}
+
+
 def test_reassign_refuses_an_invalid_name(project: Path) -> None:
     """--to must be a valid editor name."""
     _seed(project, "a.avi", _alice_grooming)

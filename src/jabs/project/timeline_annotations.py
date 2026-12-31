@@ -751,6 +751,19 @@ class TimelineAnnotations:
             )
         )
 
+    def copy(self) -> TimelineAnnotations:
+        """Return a copy that adding and removing annotations here does not change."""
+        result = TimelineAnnotations()
+        result._tree = self._tree.copy()
+        return result
+
+    def replace_with(self, other: TimelineAnnotations) -> None:
+        """Hold another instance's annotations instead of these.
+
+        Widgets that show this instance go on showing it.
+        """
+        self._tree = other._tree.copy()
+
     def merge(self, other: TimelineAnnotations) -> None:
         """Merge annotations from ``other`` into this instance, destination wins.
 

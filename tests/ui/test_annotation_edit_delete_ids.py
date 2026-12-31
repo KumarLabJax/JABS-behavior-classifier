@@ -10,6 +10,8 @@ import pytest
 from jabs.project import TimelineAnnotations
 from jabs.project.project import SavedLabels
 
+from ._fakes import labels_holding
+
 try:
     from PySide6.QtWidgets import QApplication, QDialog
 
@@ -42,7 +44,7 @@ def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespa
     project = SimpleNamespace(
         save_annotations=MagicMock(return_value=SavedLabels(None, merged=False, conflicts=[]))
     )
-    labels = SimpleNamespace(timeline_annotations=annotations)
+    labels = labels_holding(annotations)
     pose_est = SimpleNamespace(identity_index_to_display=lambda idx: f"ID-{idx}")
     stub = SimpleNamespace(
         _project=project,
@@ -54,6 +56,7 @@ def _make_central_widget_stub(annotations: TimelineAnnotations) -> SimpleNamespa
         _record_annotation_tags=MagicMock(),
     )
     stub._save_labels = lambda: CentralWidget._save_labels(stub)
+    stub._save_annotation_change = lambda undo: CentralWidget._save_annotation_change(stub, undo)
     return stub
 
 

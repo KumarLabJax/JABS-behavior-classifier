@@ -27,7 +27,13 @@ from jabs.behavior_search import LabelBehaviorSearchQuery, SearchHit
 from jabs.classifier import Classifier, MultiClassClassifier
 from jabs.core.enums import ClassifierMode, ClassifierType
 from jabs.io.annotations import LabelStoreBusy, LocalAnnotationStore, ProjectMigratedError
-from jabs.io.labels import Editor, LabelDocument, LabelValue, read_labels
+from jabs.io.labels import (
+    Editor,
+    LabelDocument,
+    LabelValue,
+    TimelineAnnotation,
+    read_labels,
+)
 from jabs.io.pose_estimation.pose import Pose
 from jabs.project import Project, VideoLabels
 from jabs.project.project_paths import ProjectPaths
@@ -39,6 +45,7 @@ try:
 
     from jabs.ui.dialogs import ArchiveBehaviorDialog, MessageDialog
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
+    from jabs.ui.main_window import central_widget as central_widget_module
     from jabs.ui.main_window import main_window as main_window_module
     from jabs.ui.main_window.main_window import MainWindow
 
@@ -1287,3 +1294,47 @@ def test_opening_a_project_names_the_labels_that_do_not_fit_their_pose(
 
     [call] = [c for c in MessageDialog.warning.call_args_list if "Labels Not Used" in c.args]
     assert "b.avi" in call.kwargs["details"]
+
+
+@pytest.mark.parametrize("change", ["add", "edit"])
+def test_an_annotation_change_that_cannot_be_saved_is_taken_back(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    """The next save has the annotations as they were, and as whoever's they were."""
+    agent = Editor("bob", agent="claude-code/claude-opus-5-5")
+    document = LabelDocument("a.avi", _FRAMES)
+    document.upsert_annotation(TimelineAnnotation("n", 5, 8, "note", "#FF0000"), agent)
+    LocalAnnotationStore(project_dir / "jabs/labels", label_format=2).save_labels(document)
+    window = open_window()
+    central = window._central_widget
+    before = central._labels.document.annotations()
+    updated = {"tag": "mine", "color": "#00FF00", "description": "", "identity_scoped": False}
+    dialog = MagicMock()
+    dialog.return_value.exec.return_value = QDialog.DialogCode.Accepted
+    dialog.return_value.get_annotation.return_value = updated
+    monkeypatch.setattr(central_widget_module, "AnnotationEditDialog", dialog)
+
+    with monkeypatch.context() as patch:
+        busy = LabelStoreBusy(Path("a.jsonl.lock"))
+        patch.setattr(window._project.annotation_store, "save_labels", MagicMock(side_effect=busy))
+        with pytest.raises(LabelStoreBusy):
+            if change == "add":
+                central._on_timeline_annotation_button_clicked()
+            else:
+                key = {"id": "n", "start": 5, "end": 8, "tag": "note", "identity": None}
+                central.on_annotation_edited(key, updated)
+    MessageDialog.error.assert_called_once()
+    assert MessageDialog.error.call_args.kwargs["title"] == "Annotation Not Saved"
+
+    central.controls.set_identity_index(0)
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+
+    saved = read_labels(project_dir / "jabs/labels/a.jsonl").annotations()
+    assert saved == before
+    assert [a.editor for a in saved] == [agent]
