@@ -464,6 +464,38 @@ def test_onset_12h_follows_real_movement_near_pose_gaps(
     assert max(drift) < 0.3 * body_len
 
 
+@pytest.mark.parametrize(
+    ("glitches", "last_tracked"),
+    [
+        ({15: 3.0, 16: 3.5}, 29),
+        ({15: 3.5, 16: 3.0}, 29),
+        ({15: 1.5, 16: 3.0}, 29),
+        ({15: 3.0, 16: -3.0}, 29),
+        ({15: 3.0, 16: 3.5}, 16),
+        ({15: 3.5, 16: 3.0}, 16),
+        ({15: 3.0}, 16),
+    ],
+)
+def test_onset_12h_ignores_glitch_frames_at_different_places(
+    glitches: dict[int, float], last_tracked: int
+) -> None:
+    """Two bad frames in a row are ignored even if they are far from each other."""
+    n_frames, body_len = 30, 80.0
+    centers = [(300.0 + glitches.get(i, 0.0) * body_len, 300.0) for i in range(n_frames)]
+    pts, mask = _make_pose_frames(n_frames, [0.0] * n_frames, centers, body_len=body_len)
+    mask[last_tracked + 1 :] = False
+    txs = compute_egocentric_transforms(
+        _StubPose(pts, mask),
+        0,
+        list(range(n_frames)),
+        bout_start_frame=10,
+        bout_end_frame=n_frames - 1,
+        alignment_mode="onset_12h",
+        crop_size_px=CROP_BODY_LENGTH_MULT * body_len,
+    )
+    assert {(t.center_x, t.center_y) for t in txs} == {(300.0, 300.0)}
+
+
 def test_onset_12h_follows_mouse_seen_briefly_between_long_gaps() -> None:
     """A mouse that had time to walk somewhere else is followed, even if seen for two frames."""
     n_frames, body_len = 60, 80.0

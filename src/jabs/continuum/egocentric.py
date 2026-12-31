@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 import numbers
@@ -416,8 +415,9 @@ def _find_glitches(
     """Flag tracked frames where the center jumps away from the mouse for a frame or two.
 
     The frames are split into runs at pose gaps and at jumps, which are moves farther than the
-    speed in the surrounding frames and the elapsed time explain. A run of a frame or two
-    beside a jump is a glitch if it is a detour from the frames before and after it.
+    speed in the surrounding frames and the elapsed time explain. Runs that add up to a frame
+    or two beside a jump are a glitch if each frame is a detour from the frames before and
+    after them.
     """
     glitch = np.zeros(len(frames), dtype=bool)
     if len(frames) < 2:
@@ -435,19 +435,28 @@ def _find_glitches(
 
     n_frames = len(frames)
     edges = [0, *(np.flatnonzero(jump | (elapsed > 1)) + 1).tolist(), n_frames]
-    for start, end in itertools.pairwise(edges):
-        if end - start > _MAX_GLITCH_FRAMES:
-            continue
+    # Bad frames in a row can be far from each other, so neighboring runs are also tried together.
+    spans = [
+        (start, end)
+        for i, start in enumerate(edges[:-1])
+        for end in edges[i + 1 : i + 1 + _MAX_GLITCH_FRAMES]
+        if end - start <= _MAX_GLITCH_FRAMES
+    ]
+    for start, end in spans:
         # Step ``i`` leads from tracked frame ``i`` to ``i + 1``.
-        if start > 0 and end < n_frames:
-            direct = math.dist(centers[start - 1], centers[end])
-            detour = distance[start - 1] + distance[end - 1] - direct
-            glitch[start:end] = (jump[start - 1] or jump[end - 1]) and (
-                detour > _JUMP_BODY_LENGTHS * body_length_px
-            )
-        elif start > 0 or end < n_frames:
-            step = start - 1 if start > 0 else end - 1
-            glitch[start:end] = excess[step] > _ONE_SIDED_JUMP_BODY_LENGTHS
+        steps = [i for i in (start - 1, end - 1) if 0 <= i < n_frames - 1]
+        neighbors = [centers[i] for i in (start - 1, end) if 0 <= i < n_frames]
+        away = [np.hypot(*(centers[start:end] - c).T) for c in neighbors]
+        if len(neighbors) == 2:
+            detour = away[0] + away[1] - math.dist(*neighbors)
+            limit = _JUMP_BODY_LENGTHS
+        elif len(neighbors) == 1:
+            detour = away[0]
+            limit = _ONE_SIDED_JUMP_BODY_LENGTHS
+        else:
+            continue
+        if max(excess[steps]) > limit and detour.min() > limit * body_length_px:
+            glitch[start:end] = True
     return glitch if not glitch.all() else np.zeros(n_frames, dtype=bool)
 
 
