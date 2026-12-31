@@ -2,12 +2,15 @@
 
 All of them derive from :class:`AnnotationStoreError`, a ``RuntimeError``, because code that
 reads or writes labels treats an ``OSError`` as a disk failure.
+
+One whose arguments are not only its message needs a ``__reduce__``. Without it, raising it in a
+worker process breaks the whole process pool.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from jabs.io.labels.errors import AnnotationStoreError
 
@@ -32,6 +35,10 @@ class AnnotationConflict(AnnotationStoreError):
         self.current = current
         self.version = version
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Return how to make this error again in another process."""
+        return type(self), (self.video, self.current, self.version)
+
 
 class LabelStoreBusy(AnnotationStoreError):
     """Raised when another writer holds a label file's lock for too long.
@@ -55,6 +62,10 @@ class LabelStoreBusy(AnnotationStoreError):
         self.lock_path = lock_path
         self.reclaim_path = reclaim_path
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Return how to make this error again in another process."""
+        return type(self), (self.lock_path, self.reclaim_path)
+
 
 class PoseConflictError(AnnotationStoreError):
     """Raised when labels name a pose other than the one they would be saved or used with.
@@ -76,6 +87,10 @@ class PoseConflictError(AnnotationStoreError):
         self.video = video
         self.labels_pose = labels_pose
         self.pose = pose
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Return how to make this error again in another process."""
+        return type(self), (self.video, self.labels_pose, self.pose, str(self))
 
 
 class ProjectMigratedError(AnnotationStoreError):

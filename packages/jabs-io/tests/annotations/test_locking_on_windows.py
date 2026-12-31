@@ -18,7 +18,7 @@ import pytest
 from jabs.io import _atomic
 from jabs.io.annotations import LabelStoreBusy, LocalAnnotationStore, locking
 from jabs.io.annotations.locking import LabelFileLock, create_exclusive
-from jabs.io.labels import Editor, LabelDocument, LabelValue
+from jabs.io.labels import Editor, LabelDocument, LabelValue, read_labels
 
 
 @pytest.fixture
@@ -189,12 +189,12 @@ def test_a_temporary_file_that_stays_does_not_cost_the_lock(
     assert not lock.path.exists()
 
 
-def _refuse_reads(monkeypatch: pytest.MonkeyPatch, lock: Path, times: int) -> Callable[[], int]:
-    """Make reading a lock fail a number of times, and return a function that counts them."""
+def _refuse_reads(monkeypatch: pytest.MonkeyPatch, file: Path, times: int) -> Callable[[], int]:
+    """Make reading a file fail a number of times, and return a function that counts them."""
     read_bytes, refused = Path.read_bytes, []
 
     def read(path: Path) -> bytes:
-        if path == lock and len(refused) < times:
+        if path == file and len(refused) < times:
             refused.append(path)
             raise PermissionError(errno.EACCES, "in use", str(path))
         return read_bytes(path)
@@ -275,3 +275,155 @@ def test_a_label_file_someone_is_reading_is_deleted_a_moment_later(
     assert store.delete_document("v.mp4") is True
     assert refused and not store.has_document("v.mp4")
     assert store.delete_document("v.mp4") is False
+
+
+@pytest.mark.usefixtures("windows")
+def test_labels_someone_is_replacing_are_read_a_moment_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such as another window saving them. A refused read is not a disk failure."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2)
+    store.save_labels(_document())
+    path = store.document_path("v.mp4")
+
+    for read in (
+        lambda: store.load_labels("v.mp4"),
+        lambda: store.label_version("v.mp4"),
+        lambda: store.save_labels(store.load_labels("v.mp4")),
+        lambda: read_labels(path),
+    ):
+        with monkeypatch.context() as patch:
+            refused = _refuse_reads(patch, path, 2)
+            assert read() is not None
+            assert refused() == 2
+
+
+def _refuse_deletes(
+    monkeypatch: pytest.MonkeyPatch, suffix: str, error: int = errno.EACCES
+) -> None:
+    """Make deleting every file with a suffix fail."""
+    unlink = Path.unlink
+
+    def fail(path: Path, missing_ok: bool = False) -> None:
+        if path.suffix == suffix:
+            raise OSError(error, "in use by another process", str(path))
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail)
+
+
+def _leave_a_stale_lock(store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Leave the lock of a program that crashed, which every writer calls stale."""
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.0)
+    lock = store.lock_path("v.mp4")
+    lock.parent.mkdir(exist_ok=True)
+    lock.write_text('{"token": "crashed"}')
+    return lock
+
+
+@pytest.mark.usefixtures("windows")
+def test_a_stale_lock_that_is_in_use_is_busy_until_it_can_be_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every waiting program reads it, so one of them can have it open."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, lock_timeout=0.05)
+    lock = _leave_a_stale_lock(store, monkeypatch)
+
+    with monkeypatch.context() as patch:
+        _refuse_deletes(patch, ".lock")
+        with pytest.raises(LabelStoreBusy):
+            store.save_labels(_document())
+    assert [path.name for path in lock.parent.iterdir()] == [lock.name]
+
+    store.save_labels(_document())
+    assert [path.name for path in lock.parent.iterdir()] == ["v.jsonl"]
+
+
+@pytest.mark.usefixtures("windows")
+def test_a_reclaim_file_that_is_in_use_is_deleted_the_next_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Left behind, it would keep every later stale lock of the video from being broken."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, lock_timeout=0.05)
+    lock = _leave_a_stale_lock(store, monkeypatch)
+
+    with monkeypatch.context() as patch, caplog.at_level(logging.WARNING):
+        _refuse_deletes(patch, ".reclaim")
+        store.save_labels(_document())
+    assert "Unable to delete" in caplog.text
+    assert lock.with_name(lock.name + ".reclaim").exists()
+
+    _leave_a_stale_lock(store, monkeypatch)
+    document = store.load_labels("v.mp4")
+    document.set_label("groom", 1, 0, 5, LabelValue.BEHAVIOR, Editor("ann"))
+    store.save_labels(document)
+    assert [path.name for path in lock.parent.iterdir()] == ["v.jsonl"]
+
+
+@pytest.mark.usefixtures("windows")
+def test_a_reclaim_file_of_another_program_is_not_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user deleted ours meanwhile, and another program is deciding now."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, lock_timeout=0.05)
+    lock = _leave_a_stale_lock(store, monkeypatch)
+    with monkeypatch.context() as patch:
+        _refuse_deletes(patch, ".reclaim")
+        store.save_labels(_document())
+    reclaim = lock.with_name(lock.name + ".reclaim")
+    reclaim.write_text('{"token": "another"}')
+    _leave_a_stale_lock(store, monkeypatch)
+
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock, timeout=0.05).acquire()
+
+    assert reclaim.exists() and lock.exists()
+
+
+@pytest.mark.usefixtures("windows")
+def test_a_renewal_that_worked_does_not_fail_over_its_reclaim_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A migration would stop halfway for nothing. The next renewal deletes the file."""
+    with LabelFileLock(tmp_path / "v.jsonl.lock") as lock:
+        with monkeypatch.context() as patch:
+            _refuse_deletes(patch, ".reclaim")
+            assert lock.renew()
+        assert lock.reclaim_path.exists()
+        assert lock.renew()
+        assert not lock.reclaim_path.exists()
+        assert lock.owned()
+
+
+@pytest.mark.usefixtures("windows")
+def test_a_lock_its_owner_cannot_read_is_still_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nobody breaks a lock before seeing it for a while, so it can't be anyone else's yet."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, lock_timeout=0.05)
+    document = _document()
+    _refuse_reads(monkeypatch, store.lock_path("v.mp4"), 10**6)
+
+    version = store.save_labels(document)
+
+    assert version == document.version == store.label_version("v.mp4")
+    assert not store.lock_path("v.mp4").exists()
+
+
+@pytest.mark.usefixtures("windows")
+@pytest.mark.parametrize("clock", ["monotonic", "time"])
+def test_a_lock_held_for_long_and_not_readable_may_be_someone_elses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock: str
+) -> None:
+    """Some systems stop one of the clocks while the computer sleeps, so either one counts."""
+    lock = LabelFileLock(tmp_path / "v.jsonl.lock")
+    lock.acquire()
+    _refuse_reads(monkeypatch, lock.path, 10**6)
+    assert lock.owned()
+
+    now = getattr(time, clock)
+    monkeypatch.setattr(time, clock, lambda: now() + locking.STALE_AFTER)
+
+    assert not lock.owned()
+    lock.release()
+    assert lock.path.exists()
