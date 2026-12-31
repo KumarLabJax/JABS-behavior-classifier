@@ -357,12 +357,16 @@ def _read_record(paths: ProjectPaths) -> dict[str, Any]:
     """Read the hash record, or return an empty one that says the migration was complete."""
     path = paths.jabs_dir / HASH_RECORD
     try:
-        with path.open(encoding="utf-8") as f:
-            record = json.load(f)
+        record = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {"files": {}, "archives": [], "complete": True}
+    except ValueError:
+        record = None
     if not isinstance(record, dict):
-        raise MigrationError(f"{path} is damaged")
+        raise MigrationError(
+            f"{path} is damaged. If you delete it, the migration is finished without any labels "
+            f"that an older version of JABS saved while it ran; they stay in {paths.archive_dir}."
+        )
     record.setdefault("files", {})
     record.setdefault("archives", [])
     return record

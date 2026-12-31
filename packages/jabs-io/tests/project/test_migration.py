@@ -1010,3 +1010,68 @@ def test_a_file_left_by_a_crash_is_named(paths: ProjectPaths) -> None:
             migrate_project(paths, lock_timeout=0.1)
     finally:
         lock.release()
+
+
+@pytest.mark.parametrize("run", [migrate_project, recover_migration])
+def test_a_link_to_the_labels_is_refused(
+    paths: ProjectPaths, tmp_path: Path, run: Callable[[ProjectPaths], object]
+) -> None:
+    """The archive would get the link and not the labels, which someone else may use too."""
+    if run is recover_migration:
+        _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    elsewhere = tmp_path / "shared"
+    paths.annotations_dir.rename(elsewhere)
+    try:
+        paths.annotations_dir.symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not make links")
+    before = _tree(elsewhere)
+
+    with pytest.raises(MigrationError, match="is a symbolic link"):
+        run(paths)
+
+    assert paths.annotations_dir.is_symlink()
+    assert _tree(elsewhere) == before
+    assert LABEL_FORMAT_KEY not in _project_json(paths)
+
+
+def test_a_damaged_record_is_named_and_can_be_deleted(paths: ProjectPaths) -> None:
+    """Nothing is guessed: the labels already moved in stay as they are either way."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    labels = _tree(paths.labels_dir)
+    record = paths.jabs_dir / migration.HASH_RECORD
+    for damaged in ("{", "[]", ""):
+        record.write_text(damaged)
+        with pytest.raises(MigrationError, match=r"migration-v1\.json is damaged"):
+            recover_migration(paths)
+    record.unlink()
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.not_converted == ["a.json", "b.json"]
+    assert _tree(paths.labels_dir) == labels
+    assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+
+
+@pytest.mark.parametrize("own", [None, "*.jsonl text\n"], ids=["missing", "their-own"])
+def test_recover_writes_git_attributes_only_if_there_are_none(
+    paths: ProjectPaths, own: str | None
+) -> None:
+    """Without them git merges the files line by line; a team's own are theirs."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    attributes = paths.labels_dir / ".gitattributes"
+    attributes.unlink()
+    if own is not None:
+        attributes.write_text(own)
+    recover_migration(paths)
+    assert attributes.read_text() == (own or GITATTRIBUTES)
+
+
+def test_what_converting_a_file_again_changed_is_reported(paths: ProjectPaths) -> None:
+    """The first report was about the file as it was before."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    _write_v1(paths, _v1("a.avi", blocks=[(10, 20, True), (15, 25, False)]))
+    result = recover_migration(paths)
+    assert result is not None
+    assert any("overlaps an earlier block" in line for line in result.messages())
