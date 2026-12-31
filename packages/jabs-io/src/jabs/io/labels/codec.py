@@ -25,14 +25,12 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
-import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
-from jabs.io._atomic import replace_file
+from jabs.io._atomic import discard, replace_file, temporary_path
 
 from .document import LabelDocument
 from .errors import LabelFormatError
@@ -647,13 +645,12 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
         OSError: If the file cannot be written.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = temporary_path(path.parent)
     try:
         tmp.write_bytes(data)
         replace_file(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    finally:
+        discard(tmp)
 
 
 def _is_int(value: object) -> bool:

@@ -1,13 +1,13 @@
 """A lock file that makes a label save's check-and-replace atomic across processes and hosts.
 
-The lock holds a random token, the host and the pid. It is created from a finished
-temporary file with ``os.link``, which fails if the lock exists, so it never exists without
-its contents. Where hard links are not supported it is created with ``O_CREAT | O_EXCL``
-and then written; a lock that is still empty counts as held. Both are atomic on local
-filesystems and on NFSv3 and later.
+The lock holds a random token, the host and the pid, and an id of the machine or container the
+pid belongs to. It is created from a finished temporary file with ``os.link``, which fails if
+the lock exists, so it never exists without its contents. Where hard links are not supported
+it is created with ``O_CREAT | O_EXCL`` and then written; a lock that is still empty counts as
+held. Both are atomic on local filesystems and on NFSv3 and later.
 
 A save holds the lock for well under a second. A lock is stale if its process is gone (on
-the same host), or if a waiting writer has seen the same token in it, or the same empty
+the same machine), or if a waiting writer has seen the same token in it, or the same empty
 file, for :data:`STALE_AFTER` seconds by its own monotonic clock. Clocks on different hosts
 are never compared. That time is counted across attempts within a process, so a GUI that
 retries on a timer notices a stale lock as surely as a CLI command that waits.
@@ -20,7 +20,10 @@ deciding. A reclaim file left by a crash is never broken automatically.
 
 from __future__ import annotations
 
+import contextlib
 import errno
+import functools
+import hashlib
 import json
 import logging
 import os
@@ -33,7 +36,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final
 
-from jabs.io._atomic import delete_file
+from jabs.io._atomic import delete_file, discard, read_file, replace_file, temporary_path
 
 from .errors import LabelStoreBusy
 
@@ -58,6 +61,7 @@ _NO_HARD_LINKS: Final = frozenset(
     }
 )
 _IS_WINDOWS: Final = sys.platform == "win32"
+_UNREADABLE: Final = "unreadable"
 
 # lock path -> (what the lock held, monotonic time it was first seen holding it)
 _observations: dict[str, tuple[str, float]] = {}
@@ -77,40 +81,52 @@ def create_exclusive(path: Path, content: bytes) -> bool:
     Raises:
         OSError: If the file cannot be created for another reason.
     """
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = temporary_path(path.parent)
     try:
         tmp.write_bytes(content)
         try:
             os.link(tmp, path)
             return True
         except FileExistsError:
-            return False
+            # NFS can say so when the link was made and only its answer was lost
+            return tmp.stat().st_nlink > 1
         except OSError as e:
-            if _being_deleted(e):
-                return False
-            if e.errno not in _NO_HARD_LINKS:
+            if e.errno not in _NO_HARD_LINKS and not _is_windows_refusal(e):
                 raise
     finally:
-        delete_file(tmp)
-    # no hard links here: create empty and exclusive, then write; empty counts as held
+        discard(tmp)
+    return _create_empty_then_write(path, content)
+
+
+def _create_empty_then_write(path: Path, content: bytes) -> bool:
+    """Do what :func:`create_exclusive` does where there are no hard links.
+
+    The file is empty for a moment, which counts as held.
+    """
     try:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
     except FileExistsError:
         return False
-    except PermissionError as e:
-        if _being_deleted(e):
+    except OSError as e:
+        if _is_windows_refusal(e):
+            # the folder can be written, so the name is taken: by a file being deleted
             return False
         raise
-    with os.fdopen(fd, "wb") as f:
-        f.write(content)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+    except BaseException:
+        # an empty lock would keep everyone out, and an empty reclaim file forever
+        discard(path)
+        raise
     return True
 
 
-def _being_deleted(error: OSError) -> bool:
-    """Return whether an error means that a lock file still exists, but is being deleted.
+def _is_windows_refusal(error: OSError) -> bool:
+    """Return whether Windows refused to use a file that someone has open.
 
-    Windows keeps a deleted file until every program that has it open closes it, and refuses
-    any use of its name until then. The folder is known to be writable at this point.
+    It also keeps a deleted file until every program that has it open closes it, and refuses
+    any use of its name until then.
     """
     return _IS_WINDOWS and isinstance(error, PermissionError)
 
@@ -120,16 +136,20 @@ def _signature(path: Path) -> tuple[str, dict[str, object] | None] | None:
 
     Returns:
         A signature string and the parsed content (None for an empty or unreadable lock),
-        or None if there is no lock.
+        or None if there is no lock. The signature is ``_UNREADABLE`` if Windows does not let
+        anyone read it, which says nothing about whose lock it is.
     """
     try:
-        data = path.read_bytes()
+        data = read_file(path)
         stat = path.stat()
     except FileNotFoundError:
         return None
-    except PermissionError as e:
-        if _being_deleted(e):
-            return "being deleted", None
+    except OSError as e:
+        if e.errno == errno.ESTALE:
+            # on NFS: another host deleted it since we opened it
+            return None
+        if _is_windows_refusal(e):
+            return _UNREADABLE, None
         raise
     if not data:
         return f"empty:{stat.st_mtime_ns}:{stat.st_ino}", None
@@ -142,12 +162,28 @@ def _signature(path: Path) -> tuple[str, dict[str, object] | None] | None:
     return f"token:{content['token']}", content
 
 
+@functools.cache
+def _machine() -> str:
+    """Return what tells apart the machines and containers whose process ids can't be compared.
+
+    Two containers on one host share its name but may not see each other's processes, and two
+    machines on a shared drive can have one name. Where nothing better is known this differs
+    from one program to the next, so a lock is then only broken after :data:`STALE_AFTER`.
+    """
+    parts = [socket.gethostname(), f"{uuid.getnode():x}"]
+    with contextlib.suppress(OSError):
+        parts.append(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    with contextlib.suppress(OSError):
+        parts.append(os.readlink("/proc/self/ns/pid"))
+    return hashlib.sha256(" ".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
 def _process_gone(content: dict[str, object] | None) -> bool:
-    """Return whether a lock was made on this host by a process that no longer runs."""
+    """Return whether a lock was made on this machine by a process that no longer runs."""
     if content is None or _IS_WINDOWS:
         # on Windows, os.kill(pid, 0) would terminate the process
         return False
-    if content.get("host") != socket.gethostname():
+    if content.get("machine") != _machine():
         return False
     pid = content.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
@@ -202,7 +238,12 @@ class LabelFileLock:
     def _content(self) -> bytes:
         """Return what this writer's lock holds."""
         return json.dumps(
-            {"token": self.token, "host": socket.gethostname(), "pid": os.getpid()}
+            {
+                "token": self.token,
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "machine": _machine(),
+            }
         ).encode("utf-8")
 
     def acquire(self) -> None:
@@ -214,12 +255,16 @@ class LabelFileLock:
         """
         deadline = time.monotonic() + self.timeout
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        gone_before = False
         while True:
             if create_exclusive(self.path, self._content()):
                 self._held = True
                 _forget(self.path)
                 return
-            if self._reclaim_if_stale():
+            if self._reclaim_if_stale() and not gone_before:
+                # compete for it at once, even without time to wait; but only once, since a
+                # lock can look gone and still not be there to take
+                gone_before = True
                 continue
             if time.monotonic() >= deadline:
                 reclaim = self.reclaim_path if self.reclaim_path.exists() else None
@@ -237,6 +282,10 @@ class LabelFileLock:
         if seen is None:
             return True
         signature, content = seen
+        if signature == _UNREADABLE:
+            # two sightings of it can be of two locks
+            _forget(self.path)
+            return False
         if not (_process_gone(content) or _seen_long_enough(self.path, signature)):
             return False
         if not create_exclusive(self.reclaim_path, self._content()):
@@ -283,16 +332,16 @@ class LabelFileLock:
                 return False
             previous = self.token
             self.token = uuid.uuid4().hex
-            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+            tmp = temporary_path(self.path.parent)
             try:
                 tmp.write_bytes(self._content())
-                os.replace(tmp, self.path)
+                replace_file(tmp, self.path)
             except BaseException:
                 # the lock still holds the previous token
                 self.token = previous
                 raise
             finally:
-                delete_file(tmp)
+                discard(tmp)
             return True
         finally:
             delete_file(self.reclaim_path)

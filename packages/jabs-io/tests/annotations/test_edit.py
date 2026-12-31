@@ -24,6 +24,7 @@ from jabs.io.annotations import (
     edit_labels,
     locking,
 )
+from jabs.io.annotations.locking import _machine
 from jabs.io.labels import Editor, EditResult, LabelDocument, LabelValue
 
 VIDEO = "video1.mp4"
@@ -258,7 +259,14 @@ def test_several_processes_writing_at_once_lose_no_edit(
     directory.mkdir()
     if left_behind == "dead-process":
         lock.write_text(
-            json.dumps({"token": "gone", "host": socket.gethostname(), "pid": _dead_pid()})
+            json.dumps(
+                {
+                    "token": "gone",
+                    "host": socket.gethostname(),
+                    "pid": _dead_pid(),
+                    "machine": _machine(),
+                }
+            )
         )
     elif left_behind == "empty":
         lock.write_bytes(b"")
@@ -305,3 +313,16 @@ def test_an_edit_that_leaves_nothing_makes_no_label_file(tmp_path: Path) -> None
 
     assert result.frames_changed == 0
     assert not store.has_document("v.mp4")
+
+
+def test_the_first_labels_of_a_multi_class_video_follow_its_rules(tmp_path: Path) -> None:
+    """Whoever makes the new document need not know which kind of project it is for."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, exclusive=True)
+
+    def label_twice(document: LabelDocument) -> None:
+        for behavior in ("groom", "rear"):
+            document.set_label(behavior, 0, 0, 9, LabelValue.BEHAVIOR, Editor("ann"))
+
+    edit_labels(store, "v.mp4", label_twice, new_document=lambda: LabelDocument("v.mp4", 100))
+
+    assert store.load_labels("v.mp4").behaviors() == ["rear"]

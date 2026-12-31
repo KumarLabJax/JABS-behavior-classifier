@@ -27,6 +27,7 @@ from jabs.io.annotations import (
     locking,
 )
 from jabs.io.annotations import local as local_module
+from jabs.io.annotations.locking import _machine
 from jabs.io.labels import (
     ABSENT,
     AgentEditError,
@@ -73,7 +74,12 @@ def _dead_pid() -> int:
 def _write_lock(path: Path, *, pid: int, host: str | None = None, token: str = "foreign") -> None:
     """Write a lock file as another writer would have left it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = {"token": token, "host": host or socket.gethostname(), "pid": pid}
+    content = {
+        "token": token,
+        "host": host or socket.gethostname(),
+        "pid": pid,
+        "machine": "elsewhere" if host else _machine(),
+    }
     path.write_text(json.dumps(content))
 
 
@@ -327,8 +333,8 @@ def test_unchanged_save_writes_nothing(
     before = path.stat()
     document = store.load_labels(VIDEO)
     assert document is not None
-    spy = mock.Mock(wraps=local_module.write_bytes_atomic)
-    monkeypatch.setattr(local_module, "write_bytes_atomic", spy)
+    spy = mock.Mock(wraps=local_module.replace_file)
+    monkeypatch.setattr(local_module, "replace_file", spy)
 
     token = store.save_labels(document)
 
@@ -349,8 +355,8 @@ def test_same_content_saved_by_someone_else_is_not_a_conflict(
     first.set_label("grooming", 0, 50, 60, B, BOB)
     second.set_label("grooming", 0, 50, 60, B, BOB)
     token = store.save_labels(first)
-    spy = mock.Mock(wraps=local_module.write_bytes_atomic)
-    monkeypatch.setattr(local_module, "write_bytes_atomic", spy)
+    spy = mock.Mock(wraps=local_module.replace_file)
+    monkeypatch.setattr(local_module, "replace_file", spy)
 
     assert store.save_labels(second) == token
     spy.assert_not_called()
@@ -529,8 +535,8 @@ def test_writer_that_lost_its_lock_before_writing_starts_again(
         return real_version(video)
 
     monkeypatch.setattr(store, "label_version", version_then_lose_the_lock)
-    spy = mock.Mock(wraps=local_module.write_bytes_atomic)
-    monkeypatch.setattr(local_module, "write_bytes_atomic", spy)
+    spy = mock.Mock(wraps=local_module.replace_file)
+    monkeypatch.setattr(local_module, "replace_file", spy)
     document = _document()
 
     token = store.save_labels(document)
@@ -546,15 +552,15 @@ def test_writer_that_lost_its_lock_after_writing_checks_again(
 ) -> None:
     """If the lock was lost during the replace, the save starts again to see who won."""
     lock = store.lock_path(VIDEO)
-    real_write = local_module.write_bytes_atomic
+    real_write = local_module.replace_file
     writes: list[Path] = []
 
-    def write_then_lose_the_lock(path: Path, data: bytes) -> None:
+    def write_then_lose_the_lock(source: Path, path: Path) -> None:
         writes.append(path)
-        real_write(path, data)
+        real_write(source, path)
         lock.unlink()
 
-    monkeypatch.setattr(local_module, "write_bytes_atomic", write_then_lose_the_lock)
+    monkeypatch.setattr(local_module, "replace_file", write_then_lose_the_lock)
     document = _document()
 
     token = store.save_labels(document)
@@ -674,3 +680,97 @@ def test_loading_by_document_filename_keeps_the_video_name(store: LocalAnnotatio
 
     assert document is not None
     assert document.video == VIDEO
+
+
+def test_a_lock_lost_while_the_data_is_written_stops_the_replace(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a slow drive, someone else can break the lock and save before the data is written."""
+    store.save_labels(_document())
+    mine, others = store.load_labels(VIDEO), store.load_labels(VIDEO)
+    mine.set_label("grooming", 0, 50, 60, B, BOB)
+    others.set_label("grooming", 0, 70, 80, B, BOB)
+    lock, write_bytes = store.lock_path(VIDEO), Path.write_bytes
+    slow: list[Path] = []
+
+    def write_slowly(path: Path, data: bytes) -> int:
+        written = write_bytes(path, data)
+        if data == encode_jsonl(mine).encode("utf-8") and not slow:
+            slow.append(path)
+            lock.unlink()
+            store.save_labels(others)
+        return written
+
+    monkeypatch.setattr(Path, "write_bytes", write_slowly)
+
+    with pytest.raises(AnnotationConflict) as conflict:
+        store.save_labels(mine)
+
+    assert store.label_version(VIDEO) == others.version == conflict.value.version
+    assert conflict.value.current.content_equals(others)
+
+
+def test_a_conflicts_version_is_that_of_its_labels(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whoever merges with those labels saves against that version.
+
+    Here the save gave up because it kept losing its lock, so nothing stops others from saving.
+    """
+    store.save_labels(_document())
+    stale, load = store.load_labels(VIDEO), store.load_labels
+    stale.set_label("grooming", 0, 50, 60, B, BOB)
+    newer = load(VIDEO)
+    newer.set_label("grooming", 0, 70, 80, B, BOB)
+    store.save_labels(newer)
+
+    def load_then_someone_saves(video: str) -> LabelDocument:
+        loaded = load(video)
+        store.document_path(VIDEO).write_text(encode_jsonl(_document()))
+        return loaded
+
+    monkeypatch.setattr(store, "load_labels", load_then_someone_saves)
+    monkeypatch.setattr(local_module, "_LOST_LOCK_ATTEMPTS", 0)
+    with pytest.raises(AnnotationConflict) as conflict:
+        store.save_labels(stale)
+
+    assert conflict.value.version == conflict.value.current.version == newer.version
+
+
+def test_a_damaged_stored_file_is_reported_and_left_alone(store: LocalAnnotationStore) -> None:
+    """A git merge can leave conflict markers in a file whose labels are open."""
+    document = _document()
+    store.save_labels(document)
+    path = store.document_path(VIDEO)
+    damaged = b"<<<<<<< ours\n" + path.read_bytes()
+    path.write_bytes(damaged)
+    document.set_label("grooming", 0, 50, 60, B, BOB)
+
+    with pytest.raises(LabelFormatError, match="jsonl"):
+        store.save_labels(document)
+
+    assert path.read_bytes() == damaged
+
+
+@pytest.mark.parametrize("name", ["/", ".", "v\ud800.mp4", ""])
+def test_a_format_1_file_that_names_no_video_is_an_invalid_label_file(
+    tmp_path: Path, name: str
+) -> None:
+    """Code that skips invalid files has to recognize it."""
+    (tmp_path / "v.json").write_text(json.dumps({"file": name, "num_frames": 5, "labels": {}}))
+    store = LocalAnnotationStore(tmp_path)
+
+    with pytest.raises(LabelFormatError, match=r"v\.json"):
+        store.load_labels("v.json")
+
+
+def test_a_video_with_a_name_as_long_as_format_1_allows(tmp_path: Path) -> None:
+    """Nothing longer than the lock's own name is added to it."""
+    video = "v" * 235 + ".mp4"
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2)
+    document = LabelDocument(video, 100)
+    document.set_label("grooming", 0, 0, 9, B, BOB)
+
+    store.save_labels(document)
+
+    assert store.load_labels(video).behaviors() == ["grooming"]

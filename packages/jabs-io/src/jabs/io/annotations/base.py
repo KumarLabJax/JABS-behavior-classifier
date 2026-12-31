@@ -154,6 +154,7 @@ class AnnotationStore(ABC):
         Raises:
             AnnotationConflict: If the stored version is no longer ``document.version``.
             LabelStoreBusy: If another writer holds the video's lock for too long.
+            LabelFormatError: If someone else changed the stored document and it is damaged now.
             WrongLabelFormatError: If the store does not keep format 2 documents.
             OSError: If the document cannot be written.
         """

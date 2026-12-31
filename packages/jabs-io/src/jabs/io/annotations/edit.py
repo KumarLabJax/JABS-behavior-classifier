@@ -50,7 +50,8 @@ def edit_labels(
             ``EditResult``. It may be called more than once, each time on a fresh copy of
             the stored labels.
         new_document: Makes the document for a video that has none, since its frame count
-            and pose hash come from the pose file. Without it, a video with no labels
+            and pose hash come from the pose file. Whether it is a multi-class project's
+            comes from the store. Without it, a video with no labels
             raises ``FileNotFoundError``.
         attempts: How many conflicts to absorb before giving up.
         busy_timeout: Seconds to keep retrying while another writer holds the lock.
@@ -72,6 +73,7 @@ def edit_labels(
             if new_document is None:
                 raise FileNotFoundError(f"{video} has no labels")
             document = new_document()
+            document.exclusive = store.exclusive
         result = edit(document)
         if document.version == ABSENT and document.is_empty():
             # nothing to save: an empty file would make the video look labeled

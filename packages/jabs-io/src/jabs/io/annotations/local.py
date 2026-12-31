@@ -7,7 +7,13 @@ import logging
 from pathlib import Path
 from typing import Final
 
-from jabs.io._atomic import write_json
+from jabs.io._atomic import (
+    delete_file,
+    discard,
+    replace_file,
+    temporary_path,
+    write_json,
+)
 from jabs.io.labels import (
     ABSENT,
     LabelDocument,
@@ -17,7 +23,6 @@ from jabs.io.labels import (
     encode_jsonl,
     from_v1,
 )
-from jabs.io.labels.codec import write_bytes_atomic
 
 from .base import (
     UNVERSIONED,
@@ -198,12 +203,11 @@ class LocalAnnotationStore(AnnotationStore):
     @staticmethod
     def _unlink(path: Path) -> bool:
         """Delete a file, returning whether it existed."""
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return False
-        logger.debug("Deleted annotation document %s", path)
-        return True
+        existed = path.exists()
+        delete_file(path)
+        if existed:
+            logger.debug("Deleted annotation document %s", path)
+        return existed
 
     def has_document(self, video_name: str) -> bool:
         """Return whether a label file exists for a video.
@@ -317,7 +321,13 @@ class LocalAnnotationStore(AnnotationStore):
         video = Path(video_name).name
         if video == path.name:
             video = document.video
-            if self.document_path(video) != path:
+            try:
+                in_place = self.document_path(video) == path
+            except ValueError:
+                raise LabelFormatError(
+                    f"the file names no video: {video!r}", source=str(path)
+                ) from None
+            if not in_place:
                 video = path.stem + Path(video).suffix
         if video != document.video:
             document.rename_video(video)
@@ -337,7 +347,10 @@ class LocalAnnotationStore(AnnotationStore):
             content = json.loads(text)
         except ValueError as e:
             raise LabelFormatError(f"not valid JSON: {e}", source=str(path)) from None
-        document, _report = from_v1(content, exclusive=self._exclusive)
+        try:
+            document, _report = from_v1(content, exclusive=self._exclusive)
+        except (KeyError, TypeError, ValueError) as e:
+            raise LabelFormatError(f"invalid label file: {e}", source=str(path)) from e
         return document
 
     def save_labels(
@@ -365,6 +378,8 @@ class LocalAnnotationStore(AnnotationStore):
         Raises:
             AnnotationConflict: If the stored version is no longer ``document.version``.
             LabelStoreBusy: If another writer holds the lock for longer than the timeout.
+            LabelFormatError: If someone else changed the file and it is damaged now, by a git
+                merge that left conflict markers in it, for example. It is left as it is.
             WrongLabelFormatError: In a format 1 project.
             OSError: If the file cannot be written.
         """
@@ -379,12 +394,9 @@ class LocalAnnotationStore(AnnotationStore):
             with lock:
                 current = self.label_version(document.video)
                 if current != token and not unconditional and current != document.version:
-                    stored = self.load_labels(document.video)
-                    raise AnnotationConflict(document.video, stored, current)
-                if current != token:
-                    if not lock.owned():
-                        continue
-                    write_bytes_atomic(path, data)
+                    raise self._conflict(document.video)
+                if current != token and not _replace_while_owned(path, data, lock):
+                    continue
                 if not lock.owned():
                     # another writer broke the lock: start again, to find out who won
                     continue
@@ -392,5 +404,34 @@ class LocalAnnotationStore(AnnotationStore):
             document.base = document.snapshot()
             logger.debug("Saved labels %s at %s", path, token[:12])
             return token
-        stored = self.load_labels(document.video)
-        raise AnnotationConflict(document.video, stored, self.label_version(document.video))
+        raise self._conflict(document.video)
+
+    def _conflict(self, video: str) -> AnnotationConflict:
+        """Return the error for a save that someone else's came before.
+
+        The version is the one of the labels it holds. Read apart, the two could be of
+        different saves, and whoever merges with these labels and saves against that version
+        would erase the later one.
+        """
+        stored = self.load_labels(video)
+        return AnnotationConflict(video, stored, ABSENT if stored is None else stored.version)
+
+
+def _replace_while_owned(path: Path, data: bytes, lock: LabelFileLock) -> bool:
+    """Replace a file, unless another writer took the lock meanwhile.
+
+    Writing the data can take long on a network drive, so whether the lock is still held is
+    checked after that, right before the rename.
+
+    Returns:
+        Whether the file was replaced.
+    """
+    tmp = temporary_path(path.parent)
+    try:
+        tmp.write_bytes(data)
+        if not lock.owned():
+            return False
+        replace_file(tmp, path)
+        return True
+    finally:
+        discard(tmp)

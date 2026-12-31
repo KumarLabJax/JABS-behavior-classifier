@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from jabs.io.annotations import LabelFileLock, LabelStoreBusy, locking
-from jabs.io.annotations.locking import create_exclusive
+from jabs.io.annotations.locking import _machine, create_exclusive
 
 
 @pytest.fixture
@@ -35,7 +35,12 @@ def _dead_pid() -> int:
 def _write_lock(path: Path, *, pid: int, host: str | None = None, token: str | None = None) -> str:
     """Write a lock file as another writer would, and return its token."""
     token = token or uuid.uuid4().hex
-    content = {"token": token, "host": host or socket.gethostname(), "pid": pid}
+    content = {
+        "token": token,
+        "host": host or socket.gethostname(),
+        "pid": pid,
+        "machine": "elsewhere" if host else _machine(),
+    }
     path.write_text(json.dumps(content))
     return token
 
@@ -95,7 +100,12 @@ def test_lock_holds_token_host_and_pid(lock_path: Path) -> None:
 
     with lock:
         content = json.loads(lock_path.read_text())
-        assert content == {"token": lock.token, "host": socket.gethostname(), "pid": os.getpid()}
+        assert content == {
+            "token": lock.token,
+            "host": socket.gethostname(),
+            "pid": os.getpid(),
+            "machine": _machine(),
+        }
         assert lock.owned()
 
     assert not lock_path.exists()
@@ -486,3 +496,80 @@ def test_renew_with_a_reclaim_file_left_by_a_crash_keeps_the_lock(
     assert lock.token == token
     assert json.loads(lock_path.read_text())["token"] == token
     assert lock.reclaim_path.read_bytes() == b"left by a crash"
+
+
+def test_a_link_whose_answer_was_lost_was_still_made(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NFS sends the request again, and the second one finds the lock that the first made."""
+    link = os.link
+
+    def link_twice(source: Path, destination: Path) -> None:
+        link(source, destination)
+        link(source, destination)
+
+    monkeypatch.setattr(os, "link", link_twice)
+
+    with LabelFileLock(lock_path) as lock:
+        assert lock.owned()
+    assert not lock_path.exists()
+
+
+def test_a_lock_that_cannot_be_written_is_not_left_empty(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a full drive without hard links, an empty lock would keep everyone out."""
+
+    def no_links(*_args: object) -> None:
+        raise OSError(errno.ENOTSUP, "no links")
+
+    def full(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "fdopen", full)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with pytest.raises(OSError, match="No space"):
+        create_exclusive(lock_path, b"mine")
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("machine", ["another container", None])
+def test_a_process_of_another_container_is_not_called_dead(
+    lock_path: Path, machine: str | None
+) -> None:
+    """It can share this host's name, and its process id means nothing here."""
+    content = {"token": "theirs", "host": socket.gethostname(), "pid": _dead_pid()}
+    if machine is not None:
+        content["machine"] = machine
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(json.dumps(content))
+
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock_path, timeout=0.05).acquire()
+
+    assert json.loads(lock_path.read_text()) == content
+
+
+def test_a_lock_another_host_deleted_while_it_was_read_is_gone(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NFS reports a stale file handle, which is not a disk failure."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text("{}")
+    read_bytes, stale = Path.read_bytes, []
+
+    def deleted_meanwhile(path: Path) -> bytes:
+        if path == lock_path and not stale:
+            stale.append(path)
+            path.unlink()
+            raise OSError(errno.ESTALE, "Stale NFS file handle")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", deleted_meanwhile)
+
+    with LabelFileLock(lock_path, timeout=0) as lock:
+        assert lock.owned()
+    assert stale
