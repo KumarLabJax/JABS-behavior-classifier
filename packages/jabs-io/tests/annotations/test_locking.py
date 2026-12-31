@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -573,3 +574,95 @@ def test_a_lock_another_host_deleted_while_it_was_read_is_gone(
     with LabelFileLock(lock_path, timeout=0) as lock:
         assert lock.owned()
     assert stale
+
+
+# ---- whose lock it is ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+def test_a_lock_of_another_users_program_is_not_called_dead(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    """On a shared server its process can't be signaled, which means that it is running."""
+    token = _write_lock(lock_path, pid=os.getpid())
+    monkeypatch.setattr(locking.os, "kill", mock.Mock(side_effect=error))
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock_path, timeout=0).acquire()
+    assert json.loads(lock_path.read_text())["token"] == token
+
+
+@pytest.mark.parametrize("pid", [None, "12", 1.5, True, 0, -1])
+def test_a_lock_without_a_process_id_waits_like_any_other(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, pid: object
+) -> None:
+    """Zero and negative numbers name groups of processes, and must not be signaled."""
+    kill = mock.Mock(side_effect=ProcessLookupError)
+    monkeypatch.setattr(locking.os, "kill", kill)
+    _write_lock(lock_path, pid=pid)  # type: ignore[arg-type]
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock_path, timeout=0).acquire()
+    kill.assert_not_called()
+    assert lock_path.exists()
+
+
+def test_a_dead_processes_lock_is_taken_without_time_to_wait(lock_path: Path) -> None:
+    """The main window saves with no time to wait, and must not say that the file is in use."""
+    _write_lock(lock_path, pid=_dead_pid())
+    lock = LabelFileLock(lock_path, timeout=0)
+    lock.acquire()
+    assert lock.owned()
+
+
+@pytest.mark.parametrize("known", ["boot_id", "pid"])
+def test_containers_on_one_host_are_told_apart(
+    monkeypatch: pytest.MonkeyPatch, known: str
+) -> None:
+    """They have one host name, but not each other's processes. Only Linux can say so."""
+    seen = {"boot_id": "one", "pid": "one"}
+    monkeypatch.setattr(Path, "read_text", lambda self: seen[self.name])
+    monkeypatch.setattr(locking.os, "readlink", lambda path: seen[Path(path).name])
+    first = _machine.__wrapped__()
+    assert _machine.__wrapped__() == first
+    seen[known] = "two"
+    assert _machine.__wrapped__() != first
+
+
+# ---- errors that are not about someone else's lock ----------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows says this of a file in use")
+def test_a_lock_that_may_not_be_read_is_an_error_and_stays(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Calling it busy, or gone, would hide the real problem or break the lock."""
+    _write_lock(lock_path, pid=os.getpid())
+    monkeypatch.setattr(locking, "read_file", mock.Mock(side_effect=PermissionError))
+    with pytest.raises(PermissionError):
+        LabelFileLock(lock_path, timeout=0).acquire()
+    assert lock_path.exists()
+
+
+def test_a_full_disk_is_not_called_busy(lock_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Also where there are no hard links."""
+    monkeypatch.setattr(locking.os, "link", mock.Mock(side_effect=OSError(errno.EPERM, "links")))
+    monkeypatch.setattr(locking.os, "open", mock.Mock(side_effect=OSError(errno.ENOSPC, "full")))
+    with pytest.raises(OSError, match="full"):
+        create_exclusive(lock_path, b"content")
+
+
+def test_a_renewal_that_fails_keeps_the_lock(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Otherwise its owner could not release it, and everyone would wait until it is stale."""
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            locking, "replace_file", mock.Mock(side_effect=OSError(errno.ENOSPC, "full"))
+        )
+        with pytest.raises(OSError, match="full"):
+            lock.renew()
+    assert lock.owned()
+    assert [p.name for p in lock_path.parent.iterdir()] == [lock_path.name]
+    lock.release()
+    assert not lock_path.exists()

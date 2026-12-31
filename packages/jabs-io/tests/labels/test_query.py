@@ -241,3 +241,17 @@ def test_attribution_summary_selection(store: LocalAnnotationStore) -> None:
     assert CLAUDE not in people["agent"].tolist()
     assert not people["mixed"].any()
     assert set(rearing["behavior"].tolist()) == {"rearing"}
+
+
+def test_attribution_summary_order(store: LocalAnnotationStore) -> None:
+    """By behavior, with the mixed bouts last, and then by who set the labels."""
+    table = attribution_summary(store)
+    keys = ("behavior", "editor", "agent", "proposed_by")
+    assert list(zip(*(table[key].tolist() for key in keys), strict=True)) == [
+        ("grooming", "alice", None, None),
+        ("grooming", "alice", CLAUDE, None),
+        ("grooming", "bob", None, None),
+        ("grooming", None, None, None),
+        ("rearing", "alice", None, None),
+        ("rearing", "alice", None, CLAUDE),
+    ]

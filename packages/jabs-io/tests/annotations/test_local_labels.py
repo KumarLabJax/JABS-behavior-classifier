@@ -708,6 +708,7 @@ def test_a_lock_lost_while_the_data_is_written_stops_the_replace(
 
     assert store.label_version(VIDEO) == others.version == conflict.value.version
     assert conflict.value.current.content_equals(others)
+    assert [p.name for p in lock.parent.iterdir()] == ["video1.jsonl"]
 
 
 def test_a_conflicts_version_is_that_of_its_labels(
@@ -774,3 +775,46 @@ def test_a_video_with_a_name_as_long_as_format_1_allows(tmp_path: Path) -> None:
     store.save_labels(document)
 
     assert store.load_labels(video).behaviors() == ["grooming"]
+
+
+def test_a_save_that_someone_wrote_over_is_a_conflict(
+    store: LocalAnnotationStore, labels_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They broke the lock during the replace, so this save's labels are not in the file."""
+    theirs = _document((50, 60), BOB)
+    real_replace = local_module.replace_file
+
+    def replace_and_be_overwritten(source: Path, path: Path) -> None:
+        real_replace(source, path)
+        store.lock_path(VIDEO).unlink()
+        path.write_text(encode_jsonl(theirs), encoding="utf-8")
+
+    monkeypatch.setattr(local_module, "replace_file", replace_and_be_overwritten)
+    document = _document()
+
+    with pytest.raises(AnnotationConflict) as excinfo:
+        store.save_labels(document)
+
+    assert document.version == ABSENT
+    assert excinfo.value.current is not None
+    assert excinfo.value.current.content_equals(theirs)
+    assert [p.name for p in labels_dir.iterdir()] == ["video1.jsonl"]
+
+
+def test_a_store_waits_for_a_lock_as_long_as_it_was_told_to(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time given to a save counts over the store's, and both over the default."""
+    waited: list[float | None] = []
+
+    class Lock(LabelFileLock):
+        def __init__(self, path: Path, *, timeout: float | None = None) -> None:
+            waited.append(timeout)
+            super().__init__(path, timeout=timeout)
+
+    monkeypatch.setattr(local_module, "LabelFileLock", Lock)
+    document = _document()
+    store.save_labels(document)
+    store.save_labels(document, lock_timeout=0)
+    store.delete_document(VIDEO)
+    assert waited == [0.2, 0, 0.2]
