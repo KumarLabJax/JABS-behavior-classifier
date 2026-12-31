@@ -473,6 +473,44 @@ def test_one_side_unchanged_wins_whatever_the_poses() -> None:
     assert result.document.content_equals(remapped)
 
 
+@pytest.mark.parametrize("assume_same_pose", [False, True])
+def test_a_base_made_with_another_pose_is_not_compared_with(assume_same_pose: bool) -> None:
+    """Both sides moved to a new pose, where identity 0 can be another animal than in the base."""
+    base = _doc(pose=POSE_A)
+    base.set_label("g", 0, 10, 20, B, ALICE)
+    ours, theirs = _doc(pose=POSE_B), _doc(pose=POSE_B)
+    for side in (ours, theirs):
+        side.set_label("g", 1, 10, 20, B, ALICE)
+    # equal to the base by chance, so the other side seems to have deleted it
+    ours.set_label("g", 0, 10, 20, B, ALICE)
+    theirs.set_label("g", 2, 50, 60, B, BOB)
+
+    for result in (
+        merge3(base, ours, theirs, assume_same_pose=assume_same_pose),
+        merge3(base, theirs, ours, assume_same_pose=assume_same_pose),
+    ):
+        assert result.conflicts == []
+        assert _runs(result.document, identity=0) == [(10, 20, B, ALICE)]
+        assert _runs(result.document, identity=1) == [(10, 20, B, ALICE)]
+        assert _runs(result.document, identity=2) == [(50, 60, B, BOB)]
+
+
+@pytest.mark.parametrize("poses", [(None, POSE_A, POSE_A), (POSE_A, POSE_A, POSE_B)])
+def test_a_base_with_no_pose_or_one_sides_pose_is_compared_with(
+    poses: tuple[str | None, str, str],
+) -> None:
+    """Such as labels just migrated, or a pose the user confirmed is the same: deletions count."""
+    base, ours, theirs = (_doc(pose=pose) for pose in poses)
+    for document in (base, theirs):
+        document.set_label("g", 0, 10, 20, B, ALICE)
+    ours.set_label("g", 1, 0, 5, B, BOB)
+    theirs.set_label("g", 2, 0, 5, B, BOB)
+
+    result = merge3(base, ours, theirs, assume_same_pose=True)
+
+    assert _runs(result.document, identity=0) == []
+
+
 def test_merged_document_keeps_a_pose_from_either_side() -> None:
     """When only one side has a hash and the user assumes the pose, it is kept."""
     base, ours, theirs = _diverged(None, POSE_B)
@@ -518,6 +556,24 @@ def test_exclusive_clash_between_behaviors(
     assert conflict.ours is not None and conflict.ours.behavior == kept
     assert conflict.theirs is not None and conflict.theirs.behavior == removed
     assert "kept" in conflict.describe()
+
+
+def test_exclusive_clash_names_everyone_whose_label_was_kept_or_removed() -> None:
+    """The removed label leaves no marker, so only the conflict says whose it was."""
+    base = _doc(exclusive=True)
+    ours, theirs = base.copy(), base.copy()
+    ours.set_label("grooming", 0, 0, 14, B, ALICE)
+    ours.set_label("grooming", 0, 15, 29, B, BOB)
+    theirs.set_label("rearing", 0, 0, 9, B, BOB)
+    theirs.set_label("rearing", 0, 10, 29, B, CAROL)
+
+    conflicts = merge3(base, ours, theirs).conflicts
+
+    assert [(c.start, c.end, c.ours.editor, c.theirs.editor) for c in conflicts] == [
+        (0, 9, ALICE, BOB),
+        (10, 14, ALICE, CAROL),
+        (15, 29, BOB, CAROL),
+    ]
 
 
 def test_exclusive_clash_already_on_one_side_keeps_the_first_behavior() -> None:

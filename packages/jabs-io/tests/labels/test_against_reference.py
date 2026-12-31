@@ -17,12 +17,15 @@ from jabs.io.labels import (
     Editor,
     LabelDocument,
     LabelFilter,
+    LabelRun,
+    MergeConflict,
+    MergeResult,
     decode_jsonl,
     encode_jsonl,
     merge3,
 )
 
-from .reference_model import NOT, YES, Model, merge3_model, state
+from .reference_model import NOT, YES, Cell, Model, merge3_model, state
 
 FRAMES = 8
 BEHAVIORS = ("a", "b", "c")
@@ -37,6 +40,8 @@ FILTERS = (
     LabelFilter(only_agents=frozenset({"bot/1"})),
     LabelFilter(exclude_agents=frozenset({"bot/2"})),
 )
+
+POSES = ("points-blake2b:" + "a" * 64, "points-blake2b:" + "b" * 64)
 
 Pair = tuple[LabelDocument, Model]
 
@@ -117,6 +122,28 @@ def _edited(rng: random.Random, pair: Pair, edits: int, log: list[str]) -> Pair:
     return pair
 
 
+def _cell(run: LabelRun | None) -> Cell | None:
+    """Return what a run says about each of its frames."""
+    return None if run is None else (run.value, run.editor)
+
+
+def _check_conflicts(result: MergeResult, ours: Model, theirs: Model) -> None:
+    """Check that each conflict says, for all of its frames, what was there and who set it."""
+    merged = state(result.document)
+    for conflict in result.conflicts:
+        assert isinstance(conflict, MergeConflict)
+        track, other = conflict.track, conflict.other_track
+        for frame in range(conflict.start, conflict.end + 1):
+            sides = [m.get(track.behavior, track.identity, frame) for m in (ours, theirs)]
+            if other is None:
+                assert [_cell(conflict.ours), _cell(conflict.theirs)] == sides, conflict
+                continue
+            removed = [m.get(other.behavior, other.identity, frame) for m in (ours, theirs)]
+            assert _cell(conflict.ours) in sides, conflict
+            assert _cell(conflict.ours) == merged[track.behavior, track.identity][frame], conflict
+            assert _cell(conflict.theirs) in removed, conflict
+
+
 @pytest.mark.parametrize("seed", range(8))
 def test_random_edits_and_merges_follow_the_adr(seed: int) -> None:
     """Edits, undo, filters, saving and both kinds of merge give what the ADR says."""
@@ -148,10 +175,20 @@ def test_random_edits_and_merges_follow_the_adr(seed: int) -> None:
             assert state(tidied) == tidied_model.cells, "\n".join([*log, "drop markers"])
 
         for base, base_model in ((document, model), (None, None)):
-            merged = merge3(base, ours, theirs).document
+            result = merge3(base, ours, theirs)
+            merged = result.document
             expected = merge3_model(base_model, our_model, their_model)
             assert state(merged) == expected.cells, "\n".join([*log, f"merge3, {base=}"])
             assert not merged.exclusive or merged.validate() == []
+            _check_conflicts(result, our_model, their_model)
+
+        # both moved to another pose since, whose identities are not the ones of the version
+        # they started from
+        document.pose, ours.pose, theirs.pose = POSES[0], POSES[1], POSES[1]
+        moved = merge3(document, ours, theirs).document
+        expected = merge3_model(None, our_model, their_model)
+        assert state(moved) == expected.cells, "\n".join([*log, "merge3, another pose"])
+
         for strategy in MergeStrategy:
             destination, destination_model = ours.copy(), our_model.copy()
             destination.merge_from(theirs, strategy)
