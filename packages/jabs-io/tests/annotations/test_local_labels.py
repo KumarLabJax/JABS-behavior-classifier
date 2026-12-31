@@ -627,6 +627,45 @@ def test_labels_of_a_renamed_video_are_saved_to_the_file_they_were_read_from(
     assert [(run.start, run.end) for run in saved.runs()] == [(10, 20), (40, 50)]
 
 
+def test_loading_by_document_filename_names_the_video_of_that_file(
+    store: LocalAnnotationStore, labels_dir: Path
+) -> None:
+    """With a header that names another video, that video's labels would be reported twice."""
+    store.save_labels(_document())
+    (labels_dir / "video1.jsonl").rename(labels_dir / "take.2.jsonl")
+
+    document = store.load_labels("take.2.jsonl")
+
+    assert document is not None
+    assert document.video == "take.2.mp4"
+    assert store.document_path(document.video) == labels_dir / "take.2.jsonl"
+
+
+@pytest.mark.parametrize("label_format", [1, 2])
+def test_hidden_files_are_not_label_files(tmp_path: Path, label_format: int) -> None:
+    """macOS leaves them beside every file it copies to an exFAT drive."""
+    suffix = ".json" if label_format == 1 else ".jsonl"
+    for name in (f"a{suffix}", f"._a{suffix}"):
+        (tmp_path / name).write_bytes(b"\x00\x05\x16\x07")
+
+    store = LocalAnnotationStore(tmp_path, label_format=label_format)
+
+    assert store.document_filenames() == [f"a{suffix}"]
+
+
+def test_save_can_try_a_busy_lock_once(store: LocalAnnotationStore) -> None:
+    """A timer in the GUI's thread must not wait for another writer."""
+    document = _document()
+    _write_lock(store.lock_path(VIDEO), pid=1, host="elsewhere")
+    store._lock_timeout = 30.0
+    started = time.monotonic()
+
+    with pytest.raises(LabelStoreBusy):
+        store.save_labels(document, lock_timeout=0)
+
+    assert time.monotonic() - started < 5
+
+
 def test_loading_by_document_filename_keeps_the_video_name(store: LocalAnnotationStore) -> None:
     """A document filename does not say what the video is called, so the header's name stays."""
     store.save_labels(_document())

@@ -2180,3 +2180,133 @@ def test_writing_commands_refuse_a_format_1_project(
     assert "label format 1" in result.output
     assert "labels migrate" in result.output
     assert _snapshot(v1_project) == before
+
+
+# ---- commands go on after a problem in one video --------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["remove", "reassign"])
+def test_project_wide_changes_need_no_pose_file(project: Path, command: str) -> None:
+    """Which frames a person or agent labeled doesn't depend on the pose."""
+    _seed(project, "a.avi", _alice_grooming, pose=OTHER_POSE)
+    _seed(project, "b.avi", _alice_grooming)
+    for pose in project.glob("b_pose*"):
+        pose.write_bytes(b"damaged")
+    options = {
+        "remove": ("--by-editor", "alice"),
+        "reassign": ("--from", "alice", "--to", "bob"),
+    }
+
+    data = _json(_invoke(command, project, *options[command], "--editor", "alice", "--json"))
+
+    assert set(data["videos"]) == {"a.avi", "b.avi"}
+    assert all(video["frames_changed"] for video in data["videos"].values())
+    assert data["failed"] == {}
+
+
+def test_reassign_reports_a_video_it_cannot_change_and_goes_on(project: Path) -> None:
+    """The output says what was changed and what was not, and the command exits 1."""
+    _seed(project, "a.avi", _alice_grooming)
+    _label_file(project, "a.avi").write_text("damaged\n", encoding="utf-8")
+    _seed(project, "b.avi", _alice_grooming)
+
+    result = _invoke("reassign", project, "--from", "alice", "--to", "bob", "--as-human")
+
+    assert result.exit_code == 1
+    assert "a.avi: not changed: " in result.output
+    assert {run.editor for run in _runs(project, "b.avi")} == {BOB}
+
+
+def test_remove_finds_a_video_with_a_dot_in_its_name(project: Path) -> None:
+    """mouse.1.avi has mouse.1.jsonl, and the part after the dot is not a suffix."""
+    for path in project.glob("a[._]*"):
+        path.rename(path.with_name(f"mouse.1{path.name[1:]}"))
+    _seed(project, "mouse.1.avi", _person_and_agent)
+    _seed(project, "gone.avi", _person_and_agent)
+
+    result = _invoke("remove", project, "--ai-only", "--editor", "alice")
+
+    assert result.exit_code == 0, result.output
+    assert "mouse.1.avi: " in result.output
+    assert "gone.jsonl is for no video in the project" in result.output
+    assert not any(run.editor.is_agent for run in _runs(project, "mouse.1.avi"))
+
+
+@pytest.mark.parametrize("command", ["set", "apply"])
+def test_a_behavior_the_project_lacks_cannot_be_labeled(
+    project: Path, tmp_path: Path, command: str
+) -> None:
+    """JABS would neither show the labels of a misspelled behavior nor train on them."""
+    if command == "set":
+        options = ("--video", "a.avi", "--behavior", "groming", "--identity", 0)
+        result = _invoke("set", project, *options, "--start", 1, "--end", 5, "--editor", "alice")
+    else:
+        edits = tmp_path / "edits.json"
+        edit = {**_edit("a.avi", "set", 1, 5, value="behavior"), "behavior": "groming"}
+        edits.write_text(json.dumps([edit]))
+        result = _invoke("apply", project, "--edits", edits, "--editor", "alice")
+
+    assert result.exit_code == 1
+    assert "'groming'" in result.output
+    assert "grooming, rearing" in result.output
+    assert not _label_file(project, "a.avi").exists()
+
+
+def test_export_names_files_after_the_videos_as_they_are_now(
+    project: Path, tmp_path: Path
+) -> None:
+    """a.jsonl can still name another video that also has labels, after files were renamed."""
+    _seed(project, "b.avi", _alice_grooming)
+    shutil.copyfile(_label_file(project, "b.avi"), _label_file(project, "a.avi"))
+
+    data = _json(
+        _invoke("export", project, "--format", "jsonl", "--out", tmp_path / "out", "--json")
+    )
+    listed = _json(_invoke("list", project, "--json"))
+
+    assert data["videos"] == 2
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["a.jsonl", "b.jsonl"]
+    assert "a.avi" in json.dumps(listed)
+
+
+@pytest.mark.parametrize("problem", ["another pose", "another length"])
+def test_v1_export_leaves_out_labels_of_another_pose(
+    project: Path, tmp_path: Path, problem: str
+) -> None:
+    """A v1 file can't say its labels belong to other animals than the pose file's."""
+    _seed(project, "a.avi", _alice_grooming)
+    if problem == "another pose":
+        _seed(project, "b.avi", _alice_grooming, pose=OTHER_POSE)
+    else:
+        document = LabelDocument.new("b.avi", FRAMES + 10)
+        _alice_grooming(document)
+        _store(project).save_labels(document)
+    out = tmp_path / "out"
+
+    result = _invoke("export", project, "--format", "v1", "--out", out, "--json")
+
+    assert result.exit_code == 1
+    data = json.loads(result.stdout)
+    assert data["videos"] == 1
+    assert list(data["left_out"]) == ["b.avi"]
+    assert [p.name for p in out.iterdir()] == ["a.json"]
+
+
+@pytest.mark.parametrize("export_format", ["v1", "jsonl", "csv"])
+def test_export_goes_on_after_a_damaged_label_file(
+    project: Path, tmp_path: Path, export_format: str
+) -> None:
+    """The other videos are exported, and the output names the damaged file."""
+    _seed(project, "a.avi", _alice_grooming)
+    _label_file(project, "a.avi").write_text("<<<<<<< ours\n", encoding="utf-8")
+    _seed(project, "b.avi", _alice_grooming)
+    out = tmp_path / ("out.csv" if export_format == "csv" else "out")
+
+    result = _invoke("export", project, "--format", export_format, "--out", out, "--json")
+
+    assert result.exit_code == 1
+    assert list(json.loads(result.stdout)["left_out"]) == ["a.jsonl"]
+    if export_format == "csv":
+        assert "b.avi" in out.read_text(encoding="utf-8")
+    else:
+        assert [path.stem for path in out.iterdir()] == ["b"]

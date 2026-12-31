@@ -10468,6 +10468,46 @@ class BaleDialog(QtWidgets.QDialog):
         self._populate_table(redraw_scatter_on_change=False)
         self._draw_scatter()
 
+    def _on_undo_failed(
+        self, ui_snap: dict[str, Any], saved_videos: set[str], error: Exception
+    ) -> None:
+        """Show what an undo that stopped part way did, and keep the rest to undo later.
+
+        Args:
+            ui_snap: The table's record of the edit.
+            saved_videos: The videos whose labels were undone.
+            error: What stopped it, which can be someone else's change to a later video.
+        """
+        logger.error("BALE undo failed", exc_info=error)
+        if ui_snap.get("is_batch") and saved_videos:
+            all_items: list[dict[str, Any]] = list(ui_snap.get("items", []))
+            done_items = [it for it in all_items if it["rec_before"].video in saved_videos]
+            pending_items = [it for it in all_items if it["rec_before"].video not in saved_videos]
+            if pending_items:
+                updated_snap = dict(ui_snap)
+                updated_snap["items"] = pending_items
+                updated_snap["touched_videos"] = sorted(
+                    {it["rec_before"].video for it in pending_items}
+                )
+                self._ui_undo_history[-1] = updated_snap
+            else:
+                self._ui_undo_history.pop()
+            if done_items:
+                self._video_report_key = None
+                self._video_labels_dirty = True
+                self._apply_batch_ui_undo_items(
+                    done_items,
+                    disk_mutated=True,
+                    touched_videos=sorted(saved_videos),
+                )
+        self._update_undo_button()
+        undone = f" Undone in {', '.join(sorted(saved_videos))} only." if saved_videos else ""
+        MessageDialog.error(
+            self,
+            title="Undo Failed",
+            message=f"Could not undo edit on disk: {error}{undone}",
+        )
+
     def _on_undo_clicked(self) -> None:
         self._cancel_pending_auto_advance()
         if not self._ui_undo_history:
@@ -10487,7 +10527,10 @@ class BaleDialog(QtWidgets.QDialog):
                 snap = self._undo_stack.undo(
                     self._project, on_video_labels_saved=_track_saved_undo
                 )
-            except UndoConflictError as exc:
+            except Exception as exc:
+                if not isinstance(exc, UndoConflictError) or saved_videos:
+                    self._on_undo_failed(ui_snap, saved_videos, exc)
+                    return
                 logger.warning("BALE undo blocked by external label edit: %s", exc)
                 self._ui_undo_history.clear()
                 self._undo_stack = BaleUndoStack(
@@ -10501,38 +10544,6 @@ class BaleDialog(QtWidgets.QDialog):
                         f"{exc} BALE's undo history was cleared so newer edits are not "
                         "overwritten. Click ↻ (R) to reload labels."
                     ),
-                )
-                return
-            except Exception as exc:
-                logger.exception("BALE undo failed")
-                if ui_snap.get("is_batch") and saved_videos:
-                    all_items: list[dict[str, Any]] = list(ui_snap.get("items", []))
-                    done_items = [it for it in all_items if it["rec_before"].video in saved_videos]
-                    pending_items = [
-                        it for it in all_items if it["rec_before"].video not in saved_videos
-                    ]
-                    if pending_items:
-                        updated_snap = dict(ui_snap)
-                        updated_snap["items"] = pending_items
-                        updated_snap["touched_videos"] = sorted(
-                            {it["rec_before"].video for it in pending_items}
-                        )
-                        self._ui_undo_history[-1] = updated_snap
-                    else:
-                        self._ui_undo_history.pop()
-                    if done_items:
-                        self._video_report_key = None
-                        self._video_labels_dirty = True
-                        self._apply_batch_ui_undo_items(
-                            done_items,
-                            disk_mutated=True,
-                            touched_videos=sorted(saved_videos),
-                        )
-                self._update_undo_button()
-                MessageDialog.error(
-                    self,
-                    title="Undo Failed",
-                    message=f"Could not undo edit on disk: {exc}",
                 )
                 return
             finally:

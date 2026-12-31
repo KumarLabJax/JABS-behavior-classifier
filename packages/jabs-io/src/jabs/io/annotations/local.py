@@ -35,6 +35,19 @@ _LOST_LOCK_ATTEMPTS: Final = 5
 """How many times a save starts again after finding that another writer took its lock."""
 
 
+def visible_files(directory: Path, suffix: str) -> list[Path]:
+    """Return the files in a directory with a suffix, sorted, without hidden ones.
+
+    macOS leaves a hidden ``._<name>`` file beside each file it copies to a drive that can't
+    hold its extra attributes. They end like label files but are not text.
+
+    Args:
+        directory: The directory; an empty list if it does not exist.
+        suffix: The suffix, with its dot.
+    """
+    return sorted(p for p in directory.glob(f"*{suffix}") if not p.name.startswith("."))
+
+
 def read_document(path: Path) -> AnnotationDocumentContent | None:
     """Read a serialized annotation document from a JSON file.
 
@@ -151,7 +164,7 @@ class LocalAnnotationStore(AnnotationStore):
             The document filenames; empty when the directory does not exist.
         """
         suffix = ".json" if self._label_format == 1 else ".jsonl"
-        return sorted(path.name for path in self._annotations_dir.glob(f"*{suffix}"))
+        return sorted(path.name for path in visible_files(self._annotations_dir, suffix))
 
     def ensure_local(self, video_name: str) -> Path:
         """Return the document path; a local store has nothing to fetch.
@@ -283,8 +296,9 @@ class LocalAnnotationStore(AnnotationStore):
         read from.
 
         Args:
-            video_name: Video filename, or a document filename, with which the document keeps
-                the video name in the file.
+            video_name: Video filename, or a document filename. A document filename does not
+                say what the video's extension is, so the document keeps the name in the
+                file, or only its extension if it is for another document.
 
         Returns:
             The document, with ``version`` and ``base`` set, or None if the video has no
@@ -301,7 +315,11 @@ class LocalAnnotationStore(AnnotationStore):
             return None
         document = self._decode(data, path)
         video = Path(video_name).name
-        if video not in (path.name, document.video):
+        if video == path.name:
+            video = document.video
+            if self.document_path(video) != path:
+                video = path.stem + Path(video).suffix
+        if video != document.video:
             document.rename_video(video)
         document.version = content_hash(data)
         document.base = document.snapshot()
@@ -322,7 +340,13 @@ class LocalAnnotationStore(AnnotationStore):
         document, _report = from_v1(content, exclusive=self._exclusive)
         return document
 
-    def save_labels(self, document: LabelDocument, *, unconditional: bool = False) -> str:
+    def save_labels(
+        self,
+        document: LabelDocument,
+        *,
+        unconditional: bool = False,
+        lock_timeout: float | None = None,
+    ) -> str:
         """Save a video's labels with a locked compare-and-swap.
 
         Reading the stored version, comparing it with ``document.version`` and replacing
@@ -331,7 +355,9 @@ class LocalAnnotationStore(AnnotationStore):
 
         Args:
             document: The labels. Its ``video`` names the video.
-            unconditional: Skip the version check (migration and ``labels check --fix``).
+            unconditional: Skip the version check (migration).
+            lock_timeout: Seconds to wait for the video's lock, or None for the store's own
+                timeout. 0 tries once.
 
         Returns:
             The new version token.
@@ -347,8 +373,9 @@ class LocalAnnotationStore(AnnotationStore):
         data = encode_jsonl(document).encode("utf-8")
         token = content_hash(data)
         path.parent.mkdir(parents=True, exist_ok=True)
+        timeout = self._lock_timeout if lock_timeout is None else lock_timeout
         for _attempt in range(_LOST_LOCK_ATTEMPTS):
-            lock = LabelFileLock(self.lock_path(document.video), timeout=self._lock_timeout)
+            lock = LabelFileLock(self.lock_path(document.video), timeout=timeout)
             with lock:
                 current = self.label_version(document.video)
                 if current != token and not unconditional and current != document.version:

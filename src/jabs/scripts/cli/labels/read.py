@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import sys
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -14,10 +15,12 @@ import click
 import numpy as np
 import numpy.typing as npt
 
+from jabs.io.annotations import PoseConflictError
 from jabs.io.labels import (
     AgentPolicy,
     LabelDocument,
     LabelFilter,
+    LabelFormatError,
     LabelRun,
     LabelValue,
     annotations_table,
@@ -29,6 +32,7 @@ from jabs.io.labels import (
 )
 from jabs.io.pose_estimation import PoseOpenError, open_pose_file
 from jabs.io.project import ProjectReader
+from jabs.project.parallel_workers import pose_mismatch
 
 from .common import emit, json_option, label_store, project_paths
 
@@ -286,51 +290,74 @@ def export_command(
 
     A v1 export fragments each identity's blocks by its pose file's identity mask, as
     JABS-postprocess expects; a video whose pose file cannot be opened is exported with
-    unmasked blocks, with a warning.
+    unmasked blocks, with a warning. A video whose labels were made against another pose file
+    is left out, since a v1 file could not say so. The command goes on after a video it leaves
+    out, such as one whose label file is damaged, names it, and exits 1.
     """
     paths = project_paths(directory)
     store = label_store(paths)
     export_format = export_format.lower()
+    left_out: dict[str, str] = {}
+    names: list[str] = []
+    for name in list(videos) or store.document_filenames():
+        try:
+            if store.load_labels(name) is not None:
+                names.append(name)
+        except (LabelFormatError, OSError) as e:
+            left_out[name] = str(e)
     if export_format == "csv":
-        table = runs_table(store, videos=list(videos) or None, include_cleared=True)
+        table = runs_table(store, videos=names, include_cleared=True)
         out.parent.mkdir(parents=True, exist_ok=True)
         with out.open("w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(list(table))
             for i in range(len(table["video"])):
                 writer.writerow([_plain(table[c][i]) for c in table])
-        emit(
-            as_json,
-            {"format": "csv", "out": str(out), "runs": len(table["video"])},
-            [f"Wrote {len(table['video'])} runs to {out}"],
-        )
+        data = {"format": "csv", "out": str(out), "runs": len(table["video"])}
+        _report_export(as_json, data, f"Wrote {len(table['video'])} runs to {out}", left_out)
         return
     out.mkdir(parents=True, exist_ok=True)
     pose_files = ProjectReader(paths.project_dir).pose_files() if export_format == "v1" else {}
     count = 0
-    for document in iter_documents(store, videos=list(videos) or None):
+    for document in iter_documents(store, videos=names):
         stem = Path(document.video).stem
         if export_format == "jsonl":
             (out / f"{stem}.jsonl").write_text(
                 encode_jsonl(document), encoding="utf-8", newline="\n"
             )
         else:
-            masks = _identity_masks(pose_files.get(document.video), paths.cache_dir, document)
+            try:
+                masks = _identity_masks(pose_files.get(document.video), paths.cache_dir, document)
+            except PoseConflictError as e:
+                left_out[document.video] = str(e)
+                continue
             (out / f"{stem}.json").write_text(
                 json.dumps(to_v1(document, identity_masks=masks), indent=2), encoding="utf-8"
             )
         count += 1
-    emit(
-        as_json,
-        {"format": export_format, "out": str(out), "videos": count},
-        [f"Exported {count} video(s) to {out}"],
-    )
+    data = {"format": export_format, "out": str(out), "videos": count}
+    _report_export(as_json, data, f"Exported {count} video(s) to {out}", left_out)
+
+
+def _report_export(
+    as_json: bool, data: dict[str, object], summary: str, left_out: dict[str, str]
+) -> None:
+    """Print what was exported, and exit 1 if any video's labels were left out."""
+    lines = [summary, *(f"{name}: not exported: {reason}" for name, reason in left_out.items())]
+    emit(as_json, {**data, "left_out": left_out}, lines)
+    if left_out:
+        sys.exit(1)
 
 
 def _identity_masks(
     pose_path: Path | None, cache_dir: Path | None, document: LabelDocument
 ) -> dict[int, npt.NDArray[np.bool_]] | None:
-    """Open a video's pose file for its identity masks, or warn and return None."""
+    """Open a video's pose file for its identity masks, or warn and return None.
+
+    Raises:
+        PoseConflictError: If the labels were not made against that pose, whose masks are
+            then other animals'.
+    """
     if pose_path is None:
         click.echo(
             f"Warning: {document.video} has no pose file; its blocks are not masked", err=True
@@ -338,6 +365,9 @@ def _identity_masks(
         return None
     try:
         with open_pose_file(pose_path, cache_dir, read_only_cache=True) as pose:
+            pose_hash = None if document.pose is None else pose.data_hash
+            if reason := pose_mismatch(document, pose_hash, pose.num_frames):
+                raise PoseConflictError(document.video, document.pose, pose_hash, message=reason)
             return {
                 identity: pose.identity_mask(identity).astype(bool)
                 for identity in document.identities()

@@ -52,6 +52,9 @@ class BoutRecord:
     is_label_halo: bool = False
     halo_side: Literal["before", "after", "between", ""] = ""
     halo_distance_frames: int | None = None
+    # False for a labeled bout most of whose labels training leaves out, such as an agent's
+    # proposal no person has confirmed: it is shown and scored, but no model learns from it
+    trains_models: bool = True
 
     def __post_init__(self) -> None:
         if self.origin_source is None:
@@ -62,6 +65,11 @@ class BoutRecord:
             self.origin_class_name = self.class_name
         if self.origin_is_positive is None:
             self.origin_is_positive = self.is_positive
+
+    @property
+    def is_reference(self) -> bool:
+        """Whether BALE's models, clusters and scales are fitted on the bout."""
+        return self.source == "labeled" and self.trains_models
 
     @property
     def track_key(self) -> tuple[str, int]:

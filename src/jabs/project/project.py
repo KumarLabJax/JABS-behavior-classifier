@@ -1,5 +1,6 @@
 import copy
 import errno
+import glob
 import gzip
 import json
 import logging
@@ -47,7 +48,9 @@ from jabs.io.annotations import (
     ProjectMigratedError,
     ReadOnlyAnnotationStore,
     edit_labels,
+    visible_files,
 )
+from jabs.io.annotations.edit import BUSY_TIMEOUT
 from jabs.io.labels import (
     ABSENT,
     TRAINING_FILTER,
@@ -131,11 +134,13 @@ class SavedLabels:
         document: The labels as saved, in label format 2; None in format 1.
         merged: Whether they were merged with labels someone else saved meanwhile.
         conflicts: The conflicts that merge resolved.
+        merged_with: The labels someone else saved, that they were merged with, or None.
     """
 
     document: LabelDocument | None
     merged: bool
     conflicts: list[MergeConflict | AnnotationMergeConflict | EditorMergeConflict]
+    merged_with: LabelDocument | None = None
 
 
 def _run_state(run: LabelRun | None) -> tuple[LabelValue, Editor] | None:
@@ -463,7 +468,7 @@ class Project:
             is_new_project
             and not read_only
             and new_label_format == 2
-            and not any(self._paths.annotations_dir.glob("*.json"))
+            and not visible_files(self._paths.annotations_dir, ".json")
         ):
             self._paths.create_directories(validate=False, label_format=2)
             self._settings_manager.save_project_file({LABEL_FORMAT_KEY: 2})
@@ -1353,7 +1358,9 @@ class Project:
             read_only_cache=self._read_only,
         )
 
-    def save_annotations(self, annotations: VideoLabels, pose: PoseLike | None) -> SavedLabels:
+    def save_annotations(
+        self, annotations: VideoLabels, pose: PoseLike | None, *, lock_timeout: float | None = None
+    ) -> SavedLabels:
         """Save a video's labels.
 
         In label format 1 the format 1 document is written as it always has been, with the
@@ -1372,6 +1379,8 @@ class Project:
                 blocks; in format 2 the labels record its pose hash. None only when the pose
                 cannot be opened, as for a rename in a video whose pose is unusable; a pose
                 whose ``data_hash`` is None keeps the hash the labels have.
+            lock_timeout: Seconds to wait for a program that is saving the video, or None
+                for the usual time. 0 tries once. Not used in format 1, which has no locks.
 
         Returns:
             What was saved, and whether it was merged with someone else's labels.
@@ -1392,7 +1401,7 @@ class Project:
             annotations.version = self._annotation_store.label_version(annotations.filename)
             self._settings_manager.keep_labeled_behaviors(annotations.labeled_behaviors())
             return SavedLabels(None, merged=False, conflicts=[])
-        saved = self._save_label_document(annotations.document, pose)
+        saved = self._save_label_document(annotations.document, pose, lock_timeout)
         if saved.document is not annotations.document:
             annotations.replace_document(
                 saved.document, pose.identity_index_to_display if pose is not None else None
@@ -1436,18 +1445,20 @@ class Project:
                 errno.ENOENT, "The project was moved or deleted", str(self._paths.jabs_dir)
             )
 
-    def _save_label_document(self, document: LabelDocument, pose: PoseLike | None) -> SavedLabels:
+    def _save_label_document(
+        self, document: LabelDocument, pose: PoseLike | None, lock_timeout: float | None = None
+    ) -> SavedLabels:
         """Save a format 2 document, merging with labels someone else saved meanwhile."""
         self._sync_label_mode()
         document.exclusive = self._annotation_store.exclusive
         pose_hash = None if pose is None else pose.data_hash
         if pose_hash is not None:
             self._stamp_pose(document, pose_hash)
-        merged = False
+        merged_with: LabelDocument | None = None
         conflicts: list[MergeConflict | AnnotationMergeConflict | EditorMergeConflict] = []
         for _attempt in range(_SAVE_ATTEMPTS):
             try:
-                self._annotation_store.save_labels(document)
+                self._annotation_store.save_labels(document, lock_timeout=lock_timeout)
             except AnnotationConflict as conflict:
                 if conflict.current is None:
                     # there is nothing to merge with, so all of these labels are saved again
@@ -1461,11 +1472,16 @@ class Project:
                     continue
                 document, found = self._merge_after_conflict(document, conflict.current, pose)
                 document.version = conflict.version
-                merged = True
+                merged_with = conflict.current
                 conflicts.extend(found)
                 continue
             self._settings_manager.update_version()
-            return SavedLabels(document, merged=merged, conflicts=conflicts)
+            return SavedLabels(
+                document,
+                merged=merged_with is not None,
+                conflicts=conflicts,
+                merged_with=merged_with,
+            )
         raise AnnotationConflict(
             document.video, None, self._annotation_store.label_version(document.video)
         )
@@ -1573,15 +1589,26 @@ class Project:
     def _write_label_conflict(self, document: LabelDocument, side: str = "this-session") -> Path:
         """Write a version of a video's labels to ``jabs/label-conflicts/`` for review.
 
+        A save that is tried again can end here with the same labels each time, which are
+        then written once.
+
         Args:
             document: The version to keep for review.
             side: Which version it is, for the file name.
+
+        Returns:
+            The file, which can be one written before.
         """
         directory = self._paths.label_conflicts_dir
         directory.mkdir(parents=True, exist_ok=True)
+        stem = Path(document.video).stem
+        text = encode_jsonl(document)
+        for written in directory.glob(f"{glob.escape(stem)}-*-{side}.jsonl"):
+            if written.read_text(encoding="utf-8") == text:
+                return written
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-        path = directory / f"{Path(document.video).stem}-{stamp}-{side}.jsonl"
-        path.write_text(encode_jsonl(document), encoding="utf-8")
+        path = directory / f"{stem}-{stamp}-{side}.jsonl"
+        path.write_text(text, encoding="utf-8")
         return path
 
     def _annotation_document(self, annotations: VideoLabels, pose: PoseLike | None) -> dict:
@@ -2200,7 +2227,7 @@ class Project:
             document.rename_behavior(old_name, new_name)  # raises before anything is saved
             to_rename.append(video)
         for video in to_rename:
-            self._edit_label_document(video, lambda d: d.rename_behavior(old_name, new_name))
+            self.edit_label_document(video, lambda d: d.rename_behavior(old_name, new_name))
         if to_rename:
             self._settings_manager.update_version()
 
@@ -2262,7 +2289,7 @@ class Project:
         _write_label_archive(archive_path, archived)
         removed: dict[str, dict] = {}
         for video in archived:
-            taken = self._edit_label_document(video, lambda d: d.delete_behavior(behavior))
+            taken = self.edit_label_document(video, lambda d: d.delete_behavior(behavior))
             if not taken.is_empty():
                 removed[video] = taken.to_dict()
         if removed != archived:
@@ -2270,16 +2297,53 @@ class Project:
         if archived:
             self._settings_manager.update_version()
 
-    def _edit_label_document(self, video: str, edit: Callable[[LabelDocument], _T]) -> _T:
+    def edit_label_document(
+        self,
+        video: str,
+        edit: Callable[[LabelDocument], _T],
+        *,
+        num_frames: int | None = None,
+        busy_timeout: float = BUSY_TIMEOUT,
+    ) -> _T:
         """Change a format 2 video's labels, applying the change again after a conflict.
 
-        For mechanical transforms such as a rename, which keep every frame's editor.
+        Unlike :meth:`save_annotations` this never merges. It is for a change that has to see
+        what someone else saved meanwhile: an undo, which must not replace later work, or a
+        mechanical transform such as a rename.
+
+        Args:
+            video: The video.
+            edit: Changes the document it is given, and can refuse by raising. Called again
+                on the stored labels if someone saved them meanwhile.
+            num_frames: The number of frames, to start with no labels for a video that has
+                none. Without it such a video raises ``FileNotFoundError``.
+            busy_timeout: Seconds to keep trying while another program holds the video's
+                lock. 0 for a change made in the GUI's thread.
 
         Returns:
             What ``edit`` returned on the attempt that was saved.
+
+        Raises:
+            AnnotationConflict: If the labels keep changing.
+            LabelStoreBusy: If another program holds the video's lock for too long.
+            ProjectReadOnlyError: If the project was opened read-only.
         """
+        self._check_writable("save labels")
+        self._check_project_folder()
         self._sync_label_mode()
-        return edit_labels(self._annotation_store, video, edit)
+        exclusive = self._annotation_store.exclusive
+        new_document = (
+            None
+            if num_frames is None
+            else lambda: LabelDocument.new(video, num_frames, exclusive=exclusive)
+        )
+        return edit_labels(
+            self._annotation_store,
+            video,
+            edit,
+            new_document=new_document,
+            busy_timeout=busy_timeout,
+        )
 
     def _open_pose_for_annotations(self, video: str) -> PoseLike | None:
         """Open a video's pose to edit its annotations, or return None when it cannot be opened.

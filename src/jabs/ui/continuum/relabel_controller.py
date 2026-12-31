@@ -943,22 +943,21 @@ class RelabelController:
                 self._undo_stack.redo(self._project, on_video_labels_saved=_on_saved)
             else:
                 self._undo_stack.undo(self._project, on_video_labels_saved=_on_saved)
-        except UndoConflictError as exc:
-            action = "redo" if forward else "undo"
-            logger.warning("Bout Continuum %s blocked by external label edit: %s", action, exc)
-            self.clear_history()
-            MessageDialog.warning(
-                parent,
-                title=f"{action.title()} Blocked",
-                message=(
-                    f"{exc} BV's undo/redo history was cleared so newer edits are not "
-                    "overwritten. Click Refresh to reload labels."
-                ),
-            )
-            return []
         except Exception as exc:
-            first_vid = entries[0].record.video if entries else ""
             action = "redo" if forward else "undo"
+            if isinstance(exc, UndoConflictError) and not saved_videos:
+                logger.warning("Bout Continuum %s blocked by external label edit: %s", action, exc)
+                self.clear_history()
+                MessageDialog.warning(
+                    parent,
+                    title=f"{action.title()} Blocked",
+                    message=(
+                        f"{exc} BV's undo/redo history was cleared so newer edits are not "
+                        "overwritten. Click Refresh to reload labels."
+                    ),
+                )
+                return []
+            first_vid = entries[0].record.video if entries else ""
             logger.exception("Bout Continuum %s failed for %s", action, first_vid)
             updated_entries: list[ContinuumUndoEntry] = []
             if saved_videos:

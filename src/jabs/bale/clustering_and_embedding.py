@@ -253,7 +253,7 @@ def _resolve_fit_indices(
         pos_idx = [
             i
             for i, r in enumerate(records)
-            if r.source == "labeled"
+            if r.is_reference
             and r.is_positive
             and (
                 target_behavior is None
@@ -263,13 +263,13 @@ def _resolve_fit_indices(
         ]
         if len(pos_idx) >= 4:
             return np.asarray(pos_idx, dtype=np.int64)
-        all_pos_idx = [i for i, r in enumerate(records) if r.source == "labeled" and r.is_positive]
+        all_pos_idx = [i for i, r in enumerate(records) if r.is_reference and r.is_positive]
         if len(all_pos_idx) >= 4:
             return np.asarray(all_pos_idx, dtype=np.int64)
         labeled_idx = [
             i
             for i, r in enumerate(records)
-            if r.source == "labeled"
+            if r.is_reference
             and (
                 target_behavior is None
                 or r.class_name in (target_behavior, "None")
@@ -278,14 +278,14 @@ def _resolve_fit_indices(
         ]
         if len(labeled_idx) >= 4:
             return np.asarray(labeled_idx, dtype=np.int64)
-        all_labeled_idx = [i for i, r in enumerate(records) if r.source == "labeled"]
+        all_labeled_idx = [i for i, r in enumerate(records) if r.is_reference]
         if len(all_labeled_idx) >= 4:
             return np.asarray(all_labeled_idx, dtype=np.int64)
     elif target_behavior is not None:
         scoped_idx = [
             i
             for i, r in enumerate(records)
-            if r.source == "labeled"
+            if r.is_reference
             and (r.class_name in (target_behavior, "None") or r.behavior == target_behavior)
         ]
         if len(scoped_idx) >= 4:
@@ -962,7 +962,7 @@ def compute_clustering_and_embedding(
     class_medians: dict[str, np.ndarray] = {}
     for cls_name in sorted({r.class_name for r in records}):
         cls_rows = [
-            i for i, r in enumerate(records) if r.class_name == cls_name and r.source == "labeled"
+            i for i, r in enumerate(records) if r.class_name == cls_name and r.is_reference
         ]
         if not cls_rows:
             cls_rows = [i for i, r in enumerate(records) if r.class_name == cls_name]

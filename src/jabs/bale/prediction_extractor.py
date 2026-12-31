@@ -505,6 +505,7 @@ def _synthesize_unlabeled_predictions_from_tracks(
         include_positive=True,
         include_negative=True,
         include_all_multiclass=is_multiclass,
+        label_filter=project.training_label_filter,
     )
     if len(labeled_bouts) < 4:
         return [], {}, {}

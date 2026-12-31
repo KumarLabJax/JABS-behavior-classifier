@@ -915,3 +915,26 @@ def test_hub_form_refuses_a_lone_surrogate() -> None:
 
     with pytest.raises(LabelFormatError, match="surrogate"):
         LabelDocument.from_dict(data)
+
+
+def test_read_labels_accepts_nan_in_a_format_1_file(tmp_path: Path) -> None:
+    """Python's json writes it, and earlier versions of JABS trained on such files."""
+    block = {"start": 1, "end": 4, "present": True}
+    annotation = {"start": 1, "end": 2, "tag": "t", "color": "#FF0000", "score": float("nan")}
+    path = tmp_path / "a.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "file": "a.avi",
+                "num_frames": 10,
+                "unfragmented_labels": {"0": {"groom": [block]}},
+                "annotations": [annotation],
+            }
+        )
+    )
+
+    document = read_labels(path)
+
+    assert [(run.start, run.end) for run in document.runs()] == [(1, 4)]
+    assert document.annotations()[0].extras is None

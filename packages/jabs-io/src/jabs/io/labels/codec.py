@@ -595,7 +595,9 @@ def read_labels(path: Path, *, exclusive: bool = False) -> LabelDocument:
     if is_format_2(text):
         return decode_jsonl(text, source=str(path), exclusive=exclusive)
     try:
-        data = _loads(text)
+        # not _loads, whose rules are format 2's: JABS always wrote format 1 with Python's
+        # json, which accepts NaN, and from_v1 leaves out a field that holds it
+        data = json.loads(text)
     except ValueError:
         data = None
     if isinstance(data, dict) and _looks_like_v1(data):

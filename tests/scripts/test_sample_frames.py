@@ -11,6 +11,8 @@ from click.testing import CliRunner, Result
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.io.annotations import PoseConflictError
+from jabs.io.labels import Editor, LabelDocument, LabelValue
 from jabs.scripts.cli.cli import cli
 from jabs.scripts.cli.sample_frames import (
     collect_behavior_bouts,
@@ -25,16 +27,9 @@ from jabs.scripts.cli.sample_frames import (
 # ---------------------------------------------------------------------------
 
 
-def _make_track_labels(blocks: list[dict]) -> MagicMock:
-    """Return a mock TrackLabels whose get_blocks() returns *blocks*."""
-    tl = MagicMock()
-    tl.get_blocks.return_value = blocks
-    return tl
-
-
 def _make_project(
     videos: list[str],
-    video_labels_map: dict[str, MagicMock | None],
+    video_labels_map: dict[str, LabelDocument | None],
     behaviors: list[str],
     classifier_mode: ClassifierMode = ClassifierMode.BINARY,
 ) -> MagicMock:
@@ -42,33 +37,36 @@ def _make_project(
 
     Args:
         videos: List of video filenames the project contains.
-        video_labels_map: Mapping from video filename to the VideoLabels mock
+        video_labels_map: Mapping from video filename to its labels
             (or ``None`` if no annotations exist for that video).
         behaviors: List of behavior names present in project.settings["behavior"].
         classifier_mode: Classifier mode reported by the project's settings manager.
     """
     project = MagicMock()
     project.video_manager.videos = videos
-    project.video_manager.load_video_labels.side_effect = lambda v: video_labels_map.get(v)
+    project.load_label_document.side_effect = video_labels_map.get
     project.settings = {"behavior": {b: {} for b in behaviors}}
     project.settings_manager.classifier_mode = classifier_mode
     return project
 
 
-def _make_video_labels(identity_behavior_blocks: list[tuple[str, str, list[dict]]]) -> MagicMock:
-    """Build a VideoLabels mock that yields the given (identity, behavior, blocks) triples.
+def _make_video_labels(
+    identity_behavior_blocks: list[tuple[str, str, list[dict]]],
+) -> LabelDocument:
+    """Build the labels of a video from (identity, behavior, blocks) triples.
 
     Args:
         identity_behavior_blocks: Each entry is ``(identity, behavior, blocks)`` where
             *blocks* is a list of dicts with keys ``"start"``, ``"end"``, ``"present"``.
     """
-    vl = MagicMock()
-    entries = [
-        (identity, behavior, _make_track_labels(blocks))
-        for identity, behavior, blocks in identity_behavior_blocks
-    ]
-    vl.iter_identity_behavior_labels.return_value = iter(entries)
-    return vl
+    document = LabelDocument.new("vid.mp4", 1000)
+    for identity, behavior, blocks in identity_behavior_blocks:
+        for block in blocks:
+            value = LabelValue.BEHAVIOR if block["present"] else LabelValue.NOT_BEHAVIOR
+            document.set_label(
+                behavior, int(identity), block["start"], block["end"], value, Editor("alice")
+            )
+    return document
 
 
 # ---------------------------------------------------------------------------
@@ -925,3 +923,12 @@ def test_collect_bouts_with_a_pose_refused_at_conversion(tmp_path: Path) -> None
         ("a.avi", 5, 9),
         ("b.avi", 50, 54),
     ]
+
+
+def test_collect_bouts_needs_no_pose() -> None:
+    """Which frames are labeled is the same whatever pose file the project has now."""
+    labels = _make_video_labels([("0", "walking", [{"start": 1, "end": 5, "present": True}])])
+    project = _make_project(["vid.mp4"], {"vid.mp4": labels}, ["walking"])
+    project.video_manager.load_video_labels.side_effect = PoseConflictError("vid.mp4", "a", "b")
+
+    assert collect_behavior_bouts(project, "walking") == [("vid.mp4", 1, 5)]

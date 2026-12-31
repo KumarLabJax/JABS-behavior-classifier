@@ -35,7 +35,12 @@ from jabs.core.enums import (
     PredictionType,
 )
 from jabs.core.pose_protocol import PoseLike
-from jabs.io.annotations import AnnotationStoreError, PoseConflictError
+from jabs.io.annotations import (
+    AnnotationStoreError,
+    LabelStoreBusy,
+    PoseConflictError,
+    ProjectMigratedError,
+)
 from jabs.io.labels import EditResult, LabelDocument, LabelFormatError
 from jabs.io.pose_estimation import PoseOpenError
 from jabs.project import Project, TimelineAnnotations, TrackLabels, VideoLabels
@@ -246,6 +251,7 @@ class CentralWidget(QtWidgets.QWidget):
         self._classifier = Classifier(n_jobs=-1)
         # whether the open video's labels have changes that could not be saved
         self._labels_unsaved = False
+        self._can_retry_save = False
         self._loading_video = False
         self._training_thread: TrainingThread | None = None
         self._classify_thread: ClassifyThread | None = None
@@ -1226,7 +1232,13 @@ class CentralWidget(QtWidgets.QWidget):
             OSError: If they can't be written.
         """
         self._labels_unsaved = True
-        saved = self._project.save_annotations(self._labels, self._pose_est)
+        self._can_retry_save = True
+        try:
+            saved = self._project.save_annotations(self._labels, self._pose_est)
+        except (PoseConflictError, ProjectMigratedError, LabelFormatError):
+            # trying again later would fail in the same way
+            self._can_retry_save = False
+            raise
         self._labels_unsaved = False
         if saved.merged:
             self._show_merged_labels(len(saved.conflicts))
@@ -1263,7 +1275,8 @@ class CentralWidget(QtWidgets.QWidget):
         if not self._labels_unsaved or self._labels is None or self._project is None:
             return
         name = self._labels.filename
-        while True:
+        # the timer can save them while a question below is open
+        while self._labels_unsaved:
             reason = ""
             try:
                 self._project.check_not_migrated()
@@ -1284,6 +1297,8 @@ class CentralWidget(QtWidgets.QWidget):
                     reject_text="Try Again",
                 ):
                     continue
+                if not self._labels_unsaved:
+                    return
             try:
                 path = self._project.set_aside_labels(self._labels)
             except OSError as e:
@@ -1453,6 +1468,9 @@ class CentralWidget(QtWidgets.QWidget):
         # make sure video playback is stopped
         self._player_widget.stop()
 
+        # training reads the label files, so they must have the last changes
+        if not save_or_report(self, self.save_unsaved_labels):
+            return
         self._ensure_classifier_for_mode()
 
         window_size = self._feature_window_size()
@@ -3591,6 +3609,11 @@ class CentralWidget(QtWidgets.QWidget):
         multiclass = self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
 
         if self._loaded_video is not None and self._loaded_video.name == target_name:
+            if self._labels_unsaved:
+                # these labels were saved without this window's changes: save or set aside
+                # those, and read what is stored then
+                self.keep_unsaved_labels()
+                updated_labels = None
             if updated_labels is not None:
                 self._labels = updated_labels
             elif self._pose_est is not None:
@@ -3684,8 +3707,34 @@ class CentralWidget(QtWidgets.QWidget):
         self.set_train_button_enabled_state()
         self._player_widget.update()
 
+    def _retry_unsaved_labels(self) -> None:
+        """Try again to save labels another program's lock kept from being saved.
+
+        Runs on a timer in the GUI's thread, so it doesn't wait for the lock, and says nothing
+        if it is still held: the user was told when the save first failed. A save that failed
+        for good, such as of labels made against another pose file, is not tried again.
+        """
+        if not self._can_retry_save:
+            return
+        try:
+            self._project.save_annotations(self._labels, self._pose_est, lock_timeout=0)
+        except (LabelStoreBusy, OSError) as e:
+            logger.debug("Labels of %s still not saved: %s", self._labels.filename, e)
+            return
+        except (AnnotationStoreError, LabelFormatError) as e:
+            logger.warning("Labels of %s can't be saved: %s", self._labels.filename, e)
+            self._can_retry_save = False
+            return
+        self._labels_unsaved = False
+        self._show_changed_labels()
+        self.labels_modified.emit()
+        self.status_message.emit(f"Saved your labels of {self._labels.filename}", 5000)
+
     def _poll_label_file(self) -> None:
-        """Load the open video's labels again if another program saved them."""
+        """Load the open video's labels again if another program saved them.
+
+        Saves them instead if the last attempt to save this window's changes failed.
+        """
         project, labels, video = self._project, self._labels, self._loaded_video
         if (
             project is None
@@ -3693,10 +3742,12 @@ class CentralWidget(QtWidgets.QWidget):
             or video is None
             or self._pose_est is None
             or self._loading_video
-            or self._labels_unsaved
             or project.label_format != 2
             or video.name in self._poll_refused_videos
         ):
+            return
+        if self._labels_unsaved:
+            self._retry_unsaved_labels()
             return
         try:
             if project.annotation_store.label_version(video.name) == labels.version:

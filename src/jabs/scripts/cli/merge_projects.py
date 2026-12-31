@@ -74,4 +74,15 @@ def merge_projects_command(
     destination = Project(destination_project)
     source = Project(source_project)
 
-    merge_projects(destination, source, MERGE_STRATEGY_MAP[merge_strategy.lower()])
+    try:
+        not_merged = merge_projects(
+            destination, source, MERGE_STRATEGY_MAP[merge_strategy.lower()]
+        )
+    except ValueError as e:
+        raise click.ClickException(str(e)) from e
+    if not_merged:
+        details = "\n".join(f"  {video}: {reason}" for video, reason in not_merged.items())
+        raise click.ClickException(
+            f"The annotations of {len(not_merged)} video(s) were not merged:\n{details}\n"
+            "Everything else was. Run the same command again to merge the rest."
+        )

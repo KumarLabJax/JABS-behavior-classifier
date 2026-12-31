@@ -47,6 +47,7 @@ try:
     from jabs.ui.main_control_widget.main_control_widget import MainControlWidget
     from jabs.ui.main_window import central_widget as central_widget_module
     from jabs.ui.main_window import main_window as main_window_module
+    from jabs.ui.main_window import menu_handlers as menu_handlers_module
     from jabs.ui.main_window.main_window import MainWindow
 
     SKIP_UI_TESTS = False
@@ -1338,3 +1339,188 @@ def test_an_annotation_change_that_cannot_be_saved_is_taken_back(
     saved = read_labels(project_dir / "jabs/labels/a.jsonl").annotations()
     assert saved == before
     assert [a.editor for a in saved] == [agent]
+
+
+@pytest.mark.parametrize("action", ["train", "export", "prune"])
+def test_unsaved_labels_are_saved_before_the_label_files_are_read(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    """Training, exporting and pruning would not see a change that is only in the window."""
+    window = open_window()
+    central = window._central_widget
+    _label_without_saving(window, monkeypatch)()
+    seen: list[dict[str, list[tuple[int, int]]]] = []
+
+    def read(*_args: object, **_kwargs: object) -> MagicMock:
+        """Stand in for whatever reads the label files next."""
+        seen.append(_saved_bouts(project_dir))
+        return MagicMock(exec=lambda: 0)
+
+    monkeypatch.setattr(menu_handlers_module, "ExportTrainingDataThread", read)
+    monkeypatch.setattr(menu_handlers_module, "ProjectPruningDialog", read)
+    monkeypatch.setattr(
+        central, "_confirm_training_features", lambda _size: bool(read()) and False
+    )
+    monkeypatch.setattr(type(central), "classify_button_enabled", property(lambda _self: True))
+
+    if action == "train":
+        central._train_button_clicked()
+    elif action == "export":
+        window.menu_handlers.export_training_data()
+    else:
+        window.menu_handlers.show_project_pruning_dialog()
+
+    assert seen == [{"Walk": [(40, 50)]}]
+
+
+def test_a_timer_saves_labels_once_the_lock_is_free(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It doesn't wait for the lock, and doesn't tell the user again that it is held."""
+    window = open_window()
+    central = window._central_widget
+    save_works = _label_without_saving(window, monkeypatch)
+    failed = window._project.annotation_store.save_labels
+    told = MessageDialog.error.call_count
+    modified = MagicMock()
+    central.labels_modified.connect(modified)
+
+    central._poll_label_file()
+    assert failed.call_args.kwargs["lock_timeout"] == 0
+    assert central.video_with_unsaved_labels == "a.avi"
+    modified.assert_not_called()
+
+    save_works()
+    central._poll_label_file()
+    assert central.video_with_unsaved_labels is None
+    assert _saved_bouts(project_dir) == {"Walk": [(40, 50)]}
+    modified.assert_called_once()
+    assert MessageDialog.error.call_count == told
+
+
+def test_an_edit_in_bale_keeps_labels_the_window_could_not_save(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BALE saves the open video without them, and then tells the window."""
+    window = open_window()
+    central = window._central_widget
+    _label_without_saving(window, monkeypatch)()
+    project = window._project
+    pose = project.load_pose_est(project_dir / "a.avi")
+    from_bale = VideoLabels("a.avi", _FRAMES, editor=project.editor)
+    from_bale.get_track_labels("0", "Walk").label_behavior(10, 20)
+    project.save_annotations(from_bale, pose)
+
+    central.sync_external_video_labels("a.avi", from_bale)
+
+    both = {"Walk": [(10, 20), (40, 50)]}
+    assert _saved_bouts(project_dir) == both
+    blocks = central._labels.get_track_labels("0", "Walk").get_blocks()
+    assert [(block["start"], block["end"]) for block in blocks] == both["Walk"]
+
+
+@pytest.mark.parametrize("action", ["train", "export", "prune"])
+def test_nothing_reads_the_label_files_while_labels_cannot_be_saved(
+    open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Pruning would list a video as unlabeled whose labels are on the screen."""
+    window = open_window()
+    central = window._central_widget
+    _label_without_saving(window, monkeypatch)
+    told = MessageDialog.error.call_count
+    read = MagicMock()
+    monkeypatch.setattr(menu_handlers_module, "ExportTrainingDataThread", read)
+    monkeypatch.setattr(menu_handlers_module, "ProjectPruningDialog", read)
+    monkeypatch.setattr(central, "_confirm_training_features", read)
+    monkeypatch.setattr(type(central), "classify_button_enabled", property(lambda _self: True))
+
+    {
+        "train": central._train_button_clicked,
+        "export": window.menu_handlers.export_training_data,
+        "prune": window.menu_handlers.show_project_pruning_dialog,
+    }[action]()
+
+    read.assert_not_called()
+    assert MessageDialog.error.call_count == told + 1
+    assert central.video_with_unsaved_labels == "a.avi"
+    monkeypatch.setattr(MessageDialog, "confirm", MagicMock(return_value=True))
+
+
+def test_the_timer_does_not_retry_a_save_that_cannot_work(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each try would write the labels to jabs/label-conflicts again."""
+    window = open_window()
+    central = window._central_widget
+    central.controls.set_identity_index(0)
+    moved = LabelDocument("a.avi", _FRAMES, pose="points-blake2b:" + "0" * 64)
+    moved.set_label("Walk", 0, 1, 5, LabelValue.BEHAVIOR, Editor("bob"))
+    LocalAnnotationStore(project_dir / "jabs/labels", label_format=2).save_labels(moved)
+    central.controls.toggle_select_button()
+    central._start_selection(True)
+    central._selection_start, central._selection_end = 40, 50
+    central._label_behavior()
+    conflicts = project_dir / "jabs/label-conflicts"
+    [kept] = conflicts.iterdir()
+    save = MagicMock(side_effect=window._project.save_annotations)
+    monkeypatch.setattr(window._project, "save_annotations", save)
+
+    central._poll_label_file()
+
+    save.assert_not_called()
+    central._label_button_common()
+    assert list(conflicts.iterdir()) == [kept], "the same labels are written once"
+    monkeypatch.setattr(MessageDialog, "confirm", MagicMock(return_value=True))
+
+
+def test_labels_the_timer_saves_during_the_question_are_not_set_aside(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The timer goes on while the dialog is open, and the user must not be told otherwise."""
+    window = open_window()
+    central = window._central_widget
+    save_works = _label_without_saving(window, monkeypatch)
+
+    def answer(*_args: object, **_kwargs: object) -> bool:
+        save_works()
+        central._poll_label_file()
+        return True
+
+    monkeypatch.setattr(MessageDialog, "confirm", answer)
+
+    central.load_video(project_dir / "b.avi")
+
+    assert _saved_bouts(project_dir) == {"Walk": [(40, 50)]}
+    assert not (project_dir / "jabs/label-conflicts").exists()
+    MessageDialog.information.assert_not_called()
+
+
+def test_the_timer_shows_what_it_saved(
+    open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accepting or removing AI proposals isn't shown when its first save fails."""
+    window = open_window()
+    central = window._central_widget
+    _label_without_saving(window, monkeypatch)()
+    shown = MagicMock(side_effect=central._show_changed_labels)
+    monkeypatch.setattr(central, "_show_changed_labels", shown)
+
+    central._poll_label_file()
+
+    shown.assert_called_once_with()
+
+
+def test_including_ai_labels_marks_open_reports_as_out_of_date(
+    open_window: Callable[[], MainWindow],
+) -> None:
+    """BALE's and the Bout Visualizer's scores come from models that use the filter."""
+    window = open_window()
+    modified = MagicMock()
+    window._central_widget.labels_modified.connect(modified)
+
+    window._labels_menu._toggle_ai_labels(True)
+
+    modified.assert_called_once()

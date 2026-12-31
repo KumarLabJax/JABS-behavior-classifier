@@ -3427,6 +3427,7 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
                 add_annotation=MagicMock(),
             )
         ),
+        _labels_unsaved=False,
         _counts=None,
         _none_counts=None,
         _controls=SimpleNamespace(select_button_set_checked=MagicMock()),

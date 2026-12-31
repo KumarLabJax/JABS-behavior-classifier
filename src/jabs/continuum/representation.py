@@ -213,9 +213,7 @@ def build_bale_scaled_matrix(
     Returns:
         Tuple ``(X_repr, kept_feature_names)`` with shape ``(n_bouts, n_active_dims)``.
     """
-    labeled_indices = [
-        i for i, rec in enumerate(feature_matrix.records) if rec.source == "labeled"
-    ]
+    labeled_indices = [i for i, rec in enumerate(feature_matrix.records) if rec.is_reference]
     scaled = scale_bale_feature_matrix(
         feature_matrix,
         stat_feature_weights=diagnostics.stat_feature_weights,

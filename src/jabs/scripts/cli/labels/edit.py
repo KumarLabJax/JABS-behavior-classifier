@@ -11,13 +11,16 @@ refused.
 from __future__ import annotations
 
 import json
+import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, TypeVar
 
 import click
 
+from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import ClassifierMode
 from jabs.io.annotations import (
     AnnotationConflict,
     AnnotationStore,
@@ -36,7 +39,7 @@ from jabs.io.labels import (
     LabelValue,
 )
 from jabs.io.pose_estimation import PoseOpenError, open_pose_file
-from jabs.io.project import ProjectPaths, ProjectReader
+from jabs.io.project import ProjectPaths, ProjectReader, load_project_settings
 
 from .common import editor_options, emit, json_option, label_store, project_paths, resolve_editor
 
@@ -121,6 +124,71 @@ def _edit_video(
         raise click.ClickException(str(e)) from e
 
 
+def _check_behaviors(paths: ProjectPaths, behaviors: Iterable[str]) -> None:
+    """Refuse to label a behavior the project does not have, such as a misspelled one.
+
+    JABS neither shows such labels nor trains on them.
+
+    Raises:
+        click.ClickException: Naming the project's behaviors.
+    """
+    settings = load_project_settings(paths.project_file)
+    known = list(settings.behavior_names)
+    if settings.classifier_mode == ClassifierMode.MULTICLASS:
+        known.append(MULTICLASS_NONE_BEHAVIOR)
+    unknown = sorted(set(behaviors) - set(known))
+    if unknown:
+        raise click.ClickException(
+            f"the project has no behavior {', '.join(map(repr, unknown))}. Its behaviors are: "
+            f"{', '.join(known) or 'none'}. Add a new one in JABS first."
+        )
+
+
+def _labeled_videos(
+    paths: ProjectPaths, store: AnnotationStore, videos: tuple[str, ...]
+) -> list[str]:
+    """Return the videos a project-wide change applies to.
+
+    Args:
+        paths: The project's paths.
+        store: Its label store.
+        videos: The videos named on the command line, or none for every video with labels.
+
+    Raises:
+        click.ClickException: If a named video is not in the project.
+    """
+    known = ProjectReader(paths.project_dir).videos()
+    for video in videos:
+        if video not in known:
+            raise click.ClickException(f"{video} is not a video in the project")
+    if not videos:
+        files = {store.document_path(video).name for video in known}
+        for name in store.document_filenames():
+            if name not in files:
+                click.echo(f"Warning: {name} is for no video in the project; skipped", err=True)
+    return [video for video in videos or known if store.has_document(video)]
+
+
+def _change_each(
+    store: AnnotationStore,
+    videos: Iterable[str],
+    change: Callable[[LabelDocument], EditResult],
+) -> tuple[dict[str, EditResult], dict[str, str]]:
+    """Apply a change that needs no pose file to each video, going on after a failure.
+
+    Returns:
+        What changed in each video that was saved, and why each other one was not.
+    """
+    results: dict[str, EditResult] = {}
+    failed: dict[str, str] = {}
+    for video in videos:
+        try:
+            results[video] = edit_labels(store, video, change)
+        except (AnnotationStoreError, ValueError, OSError) as e:
+            failed[video] = str(e)
+    return results, failed
+
+
 def _format_2_store(directory: Path) -> tuple[ProjectPaths, AnnotationStore]:
     """Open a project's label store, refusing a format 1 project, which records no editors."""
     paths = project_paths(directory)
@@ -133,8 +201,13 @@ def _format_2_store(directory: Path) -> tuple[ProjectPaths, AnnotationStore]:
     return paths, store
 
 
-def _report(as_json: bool, editor: Editor, results: dict[str, EditResult]) -> None:
-    """Print what a change did, per video."""
+def _report(
+    as_json: bool,
+    editor: Editor,
+    results: dict[str, EditResult],
+    failed: dict[str, str] | None = None,
+) -> None:
+    """Print what a change did, per video, and exit 1 if any video was not changed."""
     lines = [
         f"{video}: {r.frames_changed} frame(s) changed"
         + (
@@ -145,15 +218,17 @@ def _report(as_json: bool, editor: Editor, results: dict[str, EditResult]) -> No
         + (f", {r.annotations_deleted} annotation(s) deleted" if r.annotations_deleted else "")
         for video, r in results.items()
     ]
-    emit(
-        as_json,
-        {
-            "editor": editor.user,
-            "agent": editor.agent,
-            "videos": {video: r.to_dict() for video, r in results.items()},
-        },
-        lines,
-    )
+    data = {
+        "editor": editor.user,
+        "agent": editor.agent,
+        "videos": {video: r.to_dict() for video, r in results.items()},
+    }
+    if failed is not None:
+        data["failed"] = failed
+        lines.extend(f"{video}: not changed: {reason}" for video, reason in failed.items())
+    emit(as_json, data, lines)
+    if failed:
+        sys.exit(1)
 
 
 def _span_options(func: F) -> F:
@@ -202,6 +277,7 @@ def set_command(
     """
     editor = resolve_editor(editor_name, agent_name, as_human)
     paths, store = _format_2_store(directory)
+    _check_behaviors(paths, [behavior])
     pose = _VideoPose(paths, video)
     pose.check(identity, start, end)
     label = LabelValue.BEHAVIOR if value.lower() == "behavior" else LabelValue.NOT_BEHAVIOR
@@ -303,6 +379,10 @@ def apply_command(
             by_video[record["video"]].append(LabelEdit.from_dict(record))
         except ValueError as e:
             raise click.ClickException(f"edit {i}: {e}") from e
+    _check_behaviors(
+        paths,
+        (e.behavior for edits in by_video.values() for e in edits if e.op is EditOp.SET),
+    )
     poses: dict[str, _VideoPose] = {}
     for video, edits in by_video.items():
         pose = _VideoPose(paths, video)
@@ -367,29 +447,19 @@ def remove_command(
         only_agents=frozenset(by_agents) if by_agents else None,
         agents=AgentPolicy.ONLY if ai_only else AgentPolicy.INCLUDE,
     )
-    names = list(videos) or [Path(n).stem for n in store.document_filenames()]
-    reader = ProjectReader(paths.project_dir)
-    project_videos = {Path(v).stem: v for v in reader.videos()}
-    results: dict[str, EditResult] = {}
-    for name in names:
-        video = project_videos.get(Path(name).stem)
-        if video is None:
-            continue
-        pose = _VideoPose(paths, video)
 
-        def change(document: LabelDocument) -> EditResult:
-            if not behaviors:
-                return document.remove_where(label_filter, editor, overwrite_human=overwrite_human)
-            total = EditResult()
-            for behavior in behaviors:
-                total += document.remove_where(
-                    label_filter, editor, behavior=behavior, overwrite_human=overwrite_human
-                )
-            return total
+    def change(document: LabelDocument) -> EditResult:
+        if not behaviors:
+            return document.remove_where(label_filter, editor, overwrite_human=overwrite_human)
+        total = EditResult()
+        for behavior in behaviors:
+            total += document.remove_where(
+                label_filter, editor, behavior=behavior, overwrite_human=overwrite_human
+            )
+        return total
 
-        if store.has_document(video):
-            results[video] = _edit_video(store, pose, change)
-    _report(as_json, editor, results)
+    # which frames an editor labeled doesn't depend on the pose, so its file isn't needed
+    _report(as_json, editor, *_change_each(store, _labeled_videos(paths, store, videos), change))
 
 
 @click.command(name="confirm")
@@ -489,12 +559,9 @@ def reassign_command(
     except ValueError as e:
         raise click.BadParameter(str(e), param_hint="--to") from e
     paths, store = _format_2_store(directory)
-    reader = ProjectReader(paths.project_dir)
-    targets = list(videos) or [v for v in reader.videos() if store.has_document(v)]
-    results: dict[str, EditResult] = {}
-    for video in targets:
-        pose = _VideoPose(paths, video)
-        results[video] = _edit_video(
-            store, pose, lambda d: EditResult(frames_changed=d.reassign(old, new))
-        )
-    _report(as_json, editor, results)
+    results, failed = _change_each(
+        store,
+        _labeled_videos(paths, store, videos),
+        lambda d: EditResult(frames_changed=d.reassign(old, new)),
+    )
+    _report(as_json, editor, results, failed)

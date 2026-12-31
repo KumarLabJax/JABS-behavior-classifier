@@ -40,6 +40,7 @@ from typing import Any, Final
 from jabs.core.constants import LABEL_FORMAT_KEY
 from jabs.core.enums import ClassifierMode
 from jabs.io._atomic import write_json
+from jabs.io.annotations.local import visible_files
 from jabs.io.annotations.locking import STALE_AFTER, LabelFileLock, create_exclusive
 from jabs.io.labels import (
     Editor,
@@ -383,7 +384,7 @@ def _stage(
     """Step 1: convert every format 1 file into the staging directory, and validate it."""
     staging = paths.labels_staging_dir
     sources = (
-        sorted(paths.annotations_dir.glob("*.json")) if paths.annotations_dir.is_dir() else []
+        visible_files(paths.annotations_dir, ".json") if paths.annotations_dir.is_dir() else []
     )
     record: dict[str, Any] = {"files": {}, "archives": []}
     staging.mkdir(parents=True)
@@ -444,7 +445,7 @@ def _finish(
     for name in record["archives"]:
         archive = paths.archive_dir / name
         if archive.is_dir():
-            for source in sorted(archive.glob("*.json")):
+            for source in visible_files(archive, ".json"):
                 newest[source.name] = source
     for name, source in sorted(newest.items()):
         session.check()

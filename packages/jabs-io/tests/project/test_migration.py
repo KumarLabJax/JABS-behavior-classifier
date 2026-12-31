@@ -172,6 +172,15 @@ def paths(tmp_path: Path) -> ProjectPaths:
 # ---- a migration that runs to the end -------------------------------------------------
 
 
+def test_migrate_skips_hidden_files(paths: ProjectPaths) -> None:
+    """macOS leaves a ._a.json beside a.json on a drive that can't hold its attributes."""
+    (paths.annotations_dir / "._a.json").write_bytes(b"\x00\x05\x16\x07\xff")
+
+    migrate_project(paths)
+
+    assert sorted(p.name for p in paths.labels_dir.glob("*.jsonl")) == ["a.jsonl", "b.jsonl"]
+
+
 def test_migrate_converts_every_file_and_marks_it_legacy(paths: ProjectPaths) -> None:
     """Every format 1 file becomes a canonical jabs/labels/<stem>.jsonl with legacy runs."""
     result = migrate_project(paths)

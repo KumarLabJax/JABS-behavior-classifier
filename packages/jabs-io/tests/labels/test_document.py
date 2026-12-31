@@ -1024,6 +1024,42 @@ def test_restore_expected_must_cover_the_same_frames() -> None:
         document.restore(before, expected=document.capture(1, [(0, 25), (26, 50)]))  # type: ignore[arg-type]
 
 
+def test_a_patch_of_some_behaviors_leaves_the_others_alone() -> None:
+    """Labels made on another behavior since neither block the restore nor change."""
+    document = _doc()
+    document.set_label("g", 0, 10, 20, B, ALICE)
+    before = document.capture(0, [(10, 20)], behaviors=["g"])
+    document.set_label("g", 0, 10, 20, NB, BOB)
+    after = document.capture(0, [(10, 20)], behaviors=["g"])
+    document.set_label("rear", 0, 12, 18, B, CLAUDE_FOR_BOB)
+
+    assert document.restore(before, expected=after)
+
+    assert _runs(document) == [(10, 20, B, ALICE)]
+    assert _runs(document, "rear") == [(12, 18, B, CLAUDE_FOR_BOB)]
+    with pytest.raises(ValueError, match="behaviors"):
+        document.restore(before, expected=document.capture(0, [(10, 20)]))
+
+
+@pytest.mark.parametrize("generated", ["neither", "source", "destination"])
+def test_merge_from_matches_annotations_that_had_no_id(generated: str) -> None:
+    """An id made for one changes with its description, so its frames and tag decide."""
+    made, own = str(uuid.uuid5(uuid.NAMESPACE_URL, "x")), str(uuid.uuid4())
+    destination, source = _doc(), _doc()
+    destination.upsert_annotation(
+        _annotation(made if generated == "destination" else own, tag="Shake"), ALICE
+    )
+    source_id = made if generated == "source" else str(uuid.uuid4())
+    source.upsert_annotation(_annotation(source_id, tag="shake"), BOB)
+
+    destination.merge_from(source, MergeStrategy.DESTINATION_WINS)
+
+    editors = [a.editor for a in destination.annotations()]
+    assert sorted(e.user for e in editors) == (
+        ["alice", "bob"] if generated == "neither" else ["alice"]
+    )
+
+
 def test_capture_rejects_bad_spans() -> None:
     """Spans must lie inside the video."""
     with pytest.raises(ValueError):

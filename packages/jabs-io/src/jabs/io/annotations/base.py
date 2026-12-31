@@ -131,15 +131,22 @@ class AnnotationStore(ABC):
         """
 
     @abstractmethod
-    def save_labels(self, document: LabelDocument, *, unconditional: bool = False) -> str:
+    def save_labels(
+        self,
+        document: LabelDocument,
+        *,
+        unconditional: bool = False,
+        lock_timeout: float | None = None,
+    ) -> str:
         """Save a video's labels, if no one else saved them since ``document.version``.
 
         On success the document's ``version`` and ``base`` are updated to what was saved.
 
         Args:
             document: The labels. Its ``video`` names the video.
-            unconditional: Skip the version check. Only migration and ``labels check
-                --fix`` use it.
+            unconditional: Skip the version check. Only migration uses it.
+            lock_timeout: Seconds to wait for the video's lock, or None for the store's own
+                timeout. 0 tries once, as a timer in the GUI's thread must.
 
         Returns:
             The new version token.

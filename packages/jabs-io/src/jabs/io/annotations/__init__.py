@@ -25,7 +25,7 @@ from .errors import (
     ProjectMigratedError,
     WrongLabelFormatError,
 )
-from .local import LocalAnnotationStore, read_document, write_document
+from .local import LocalAnnotationStore, read_document, visible_files, write_document
 from .locking import LOCK_TIMEOUT, STALE_AFTER, LabelFileLock
 from .read_only import ReadOnlyAnnotationStore
 
@@ -51,5 +51,6 @@ __all__ = [
     "annotation_filename",
     "edit_labels",
     "read_document",
+    "visible_files",
     "write_document",
 ]

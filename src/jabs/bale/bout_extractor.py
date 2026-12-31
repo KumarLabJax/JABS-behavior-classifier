@@ -48,7 +48,7 @@ from jabs.feature_extraction.per_frame_cache import (
 from jabs.io.internal.pose_file import ComponentReader, PoseFileError
 from jabs.io.internal.pose_file import convert as _pose_convert
 from jabs.io.internal.pose_file.convert.provenance import legacy_scale
-from jabs.io.labels import LabelDocument, LabelValue
+from jabs.io.labels import Bout, LabelDocument, LabelFilter, LabelValue
 from jabs.project.project import (
     LEGACY_CLASSIFIER_SUFFIX,
     MULTICLASS_CLASSIFIER_FILENAME,
@@ -887,6 +887,22 @@ def compute_fast_bout_quantiles(
     return np.concatenate([stats_7.astype(np.float32, copy=False), meta]), valid_fraction
 
 
+def _mostly_accepted(document: LabelDocument, bout: Bout, label_filter: LabelFilter) -> bool:
+    """Return whether a filter accepts at least half of a bout's frames.
+
+    A bout joins neighboring frames with one label, whoever set them, so a few frames an
+    agent added to a person's bout must not keep the models from learning from it.
+    """
+    if all(map(label_filter.accepts, bout.editors)):
+        return True
+    accepted = sum(
+        min(run.end, bout.end) - max(run.start, bout.start) + 1
+        for run in document.runs(bout.behavior, bout.identity, label_filter=label_filter)
+        if run.value is bout.value and run.start <= bout.end and run.end >= bout.start
+    )
+    return 2 * accepted >= bout.end - bout.start + 1
+
+
 def collect_labeled_bout_records(
     project: Project,
     behavior: str | None = None,
@@ -895,13 +911,17 @@ def collect_labeled_bout_records(
     include_negative: bool = True,
     include_all_multiclass: bool = False,
     min_bout_frames: int = 2,
+    label_filter: LabelFilter | None = None,
 ) -> list[BoutRecord]:
     """Return a `BoutRecord` for every labeled bout in the project's label documents.
 
     Every label document the project's label store holds is read, in either label
     format, except those of excluded videos. A bout is a span of frames with one label
-    value, whoever labeled them.
+    value, whoever labeled them. With a ``label_filter``, only labels whose editor it
+    accepts are read. Without one, a bout most of whose frames training leaves out is marked
+    as not to be learned from.
     """
+    training_filter = project.training_label_filter
     store = project.annotation_store
     is_multiclass = project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
     behavior_names = list(project.settings_manager.behavior_names)
@@ -928,7 +948,7 @@ def collect_labeled_bout_records(
                     else [behavior, MULTICLASS_NONE_BEHAVIOR]
                 )
                 for beh_key in target_behaviors:
-                    for bout in document.bouts(beh_key, identity):
+                    for bout in document.bouts(beh_key, identity, label_filter=label_filter):
                         if bout.value is not LabelValue.BEHAVIOR:
                             continue
                         s, e = bout.start, bout.end
@@ -954,13 +974,14 @@ def collect_labeled_bout_records(
                                 start_frame=s,
                                 end_frame=e,
                                 duration_frames=dur,
+                                trains_models=_mostly_accepted(document, bout, training_filter),
                             )
                         )
                         bout_id += 1
             else:
                 if not behavior:
                     continue
-                for bout in document.bouts(behavior, identity):
+                for bout in document.bouts(behavior, identity, label_filter=label_filter):
                     is_pos = bout.value is LabelValue.BEHAVIOR
                     if is_pos and not include_positive:
                         continue
@@ -982,6 +1003,7 @@ def collect_labeled_bout_records(
                             start_frame=s,
                             end_frame=e,
                             duration_frames=dur,
+                            trains_models=_mostly_accepted(document, bout, training_filter),
                         )
                     )
                     bout_id += 1

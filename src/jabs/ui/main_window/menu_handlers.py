@@ -390,6 +390,10 @@ class MenuHandlers:
             )
             return
 
+        # the export reads the label files, so they must have the last changes
+        central_widget = self.window._central_widget
+        if not save_or_report(self.window, central_widget.save_unsaved_labels):
+            return
         classifier_mode = self.window._project.settings_manager.classifier_mode
         self._export_thread = ExportTrainingDataThread(
             project=self.window._project,
@@ -549,6 +553,10 @@ class MenuHandlers:
 
     def show_project_pruning_dialog(self) -> None:
         """Open dialog to prune videos without labels from the project."""
+        # a video whose only labels are not saved yet would look unlabeled
+        central_widget = self.window._central_widget
+        if not save_or_report(self.window, central_widget.save_unsaved_labels):
+            return
         prune_dialog = ProjectPruningDialog(self.window._project, parent=self.window)
         if prune_dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
             # Get the videos to delete from the dialog

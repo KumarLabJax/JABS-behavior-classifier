@@ -1,13 +1,15 @@
 import logging
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from jabs.core.enums import MergeStrategy
 from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
-from jabs.io.annotations import PoseConflictError
+from jabs.io.annotations import AnnotationStoreError, LabelStoreBusy, PoseConflictError
+from jabs.io.annotations.edit import BUSY_TIMEOUT
 from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.labels import (
     ABSENT,
@@ -124,6 +126,9 @@ def _merge_annotations_with_pose(
     Raises:
         PoseOpenError: If either project's pose file cannot be opened. Nothing has
             been saved for the video when this is raised.
+        AnnotationStoreError: If another program is saving the labels.
+        OSError: If the labels cannot be written.
+        ValueError: If the labels cannot be merged.
 
     Note:
         Failures are reported through the module logger, the same way
@@ -219,15 +224,8 @@ def _merge_annotations_with_pose(
         _report_progress(
             f"Merging annotations for video {video} from source project into destination project..."
         )
-        try:
-            destination_labels.merge(source_labels, strategy)
-            destination.save_annotations(destination_labels, destination_pose)
-        except ValueError as e:
-            logger.error("Error merging annotations for video %s: %s", video, e, exc_info=True)
-            return
-        except OSError as e:
-            logger.error("Error saving annotations for video %s: %s", video, e, exc_info=True)
-            return
+        destination_labels.merge(source_labels, strategy)
+        destination.save_annotations(destination_labels, destination_pose)
 
 
 def _make_new(document: LabelDocument) -> None:
@@ -364,7 +362,9 @@ def _merge_annotations_without_pose(
     destination.settings_manager.update_version()
 
 
-def merge_projects(destination: "Project", source: "Project", strategy: MergeStrategy) -> None:
+def merge_projects(
+    destination: "Project", source: "Project", strategy: MergeStrategy
+) -> dict[str, str]:
     """Merges the source project into the destination project using the specified strategy.
 
     This function copies unique videos and pose files from the source to the destination,
@@ -381,7 +381,9 @@ def merge_projects(destination: "Project", source: "Project", strategy: MergeStr
         strategy (MergeStrategy): The strategy to use when merging annotations.
 
     Returns:
-        None
+        Why each video whose annotations could not be merged was not, by video. The others
+        are merged. A video skipped with a warning, such as one whose pose files differ, is
+        not in it.
 
     Raises:
         ValueError: If the source keeps its labels in format 2 and the destination in
@@ -433,28 +435,61 @@ def merge_projects(destination: "Project", source: "Project", strategy: MergeStr
         destination.settings_manager.save_behavior(behavior, settings)
 
     # for each video in source, load the annotations and merge them into the destination project
+    not_merged: dict[str, str] = {}
     for video in source.video_manager.videos:
-        reason = _unusable_reason(video, source, destination)
-        if reason is not None:
-            logger.warning(
-                "Merging annotations for %s without its pose file, which is unusable: %s",
-                video,
-                reason,
-            )
-            _merge_annotations_without_pose(
-                destination, source, video, strategy, copied=video in videos_unique_to_source
-            )
-            continue
-
         copied = video in videos_unique_to_source
         try:
-            _merge_annotations_with_pose(destination, source, video, strategy, copied)
-        except PoseOpenError as e:
-            # the scan accepted the pose, but it cannot be opened (e.g. the converter
-            # refuses it): merge the annotations without it, as for an unusable video
-            logger.warning(
-                "Merging annotations for %s without its pose file, which cannot be opened: %s",
-                video,
-                e,
-            )
-            _merge_annotations_without_pose(destination, source, video, strategy, copied)
+            _merge_video(destination, source, video, strategy, copied)
+        except (AnnotationStoreError, OSError, ValueError) as e:
+            logger.error("Unable to merge annotations for video %s: %s", video, e, exc_info=True)
+            not_merged[video] = str(e)
+    return not_merged
+
+
+def _merge_video(
+    destination: "Project", source: "Project", video: str, strategy: MergeStrategy, copied: bool
+) -> None:
+    """Merge one video's annotations, waiting while another program saves them.
+
+    Raises:
+        AnnotationStoreError: If another program holds the video's lock for longer than other
+            commands wait, or its labels were moved to another pose meanwhile.
+        OSError: If the labels cannot be written.
+        ValueError: If the labels cannot be merged.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT
+    while True:
+        try:
+            _merge_annotations(destination, source, video, strategy, copied)
+            return
+        except LabelStoreBusy as e:
+            if time.monotonic() >= deadline:
+                raise
+            logger.info("Waiting to merge annotations for video %s: %s", video, e)
+            time.sleep(0.25)
+
+
+def _merge_annotations(
+    destination: "Project", source: "Project", video: str, strategy: MergeStrategy, copied: bool
+) -> None:
+    """Merge one video's annotations, without its pose file if that cannot be used."""
+    reason = _unusable_reason(video, source, destination)
+    if reason is not None:
+        logger.warning(
+            "Merging annotations for %s without its pose file, which is unusable: %s",
+            video,
+            reason,
+        )
+        _merge_annotations_without_pose(destination, source, video, strategy, copied)
+        return
+    try:
+        _merge_annotations_with_pose(destination, source, video, strategy, copied)
+    except PoseOpenError as e:
+        # the scan accepted the pose, but it cannot be opened (e.g. the converter
+        # refuses it): merge the annotations without it, as for an unusable video
+        logger.warning(
+            "Merging annotations for %s without its pose file, which cannot be opened: %s",
+            video,
+            e,
+        )
+        _merge_annotations_without_pose(destination, source, video, strategy, copied)

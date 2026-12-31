@@ -36,6 +36,7 @@ from jabs.io.annotations import (
 from jabs.io.labels import (
     AGENT_ENV_VAR,
     EDITOR_ENV_VAR,
+    TRAINING_FILTER,
     Editor,
     EditorMergeConflict,
     LabelDocument,
@@ -55,7 +56,7 @@ from jabs.io.project import (
     UnsupportedLabelFormatError,
     migrate_project,
 )
-from jabs.project import Project, TimelineAnnotations
+from jabs.project import Project, TimelineAnnotations, get_videos_to_prune
 from jabs.project.project_merge import merge_projects
 from jabs.project.video_labels import VideoLabels
 
@@ -1424,3 +1425,57 @@ def test_migration_clips_annotations_to_the_last_frame(project_dir: Path) -> Non
     messages = "\n".join(result.messages())
     assert "across" in messages
     assert "after" in messages
+
+
+# ---- pruning, and one filter for everything training reads ----------------------------------
+
+
+@pytest.mark.parametrize("problem", ["unusable pose", "another pose", "another length"])
+def test_pruning_keeps_labeled_videos_whose_pose_does_not_fit(
+    project: Project, project_dir: Path, problem: str
+) -> None:
+    """Their training counts are zero, but their labels are still someone's work."""
+    frames = FRAMES + 10 if problem == "another length" else FRAMES
+    pose_hash = OTHER_POSE if problem == "another pose" else None
+    document = LabelDocument("a.avi", frames, pose=pose_hash)
+    document.set_label(BEHAVIOR, 0, 10, 19, LabelValue.BEHAVIOR, ALICE_VIA_AGENT)
+    _store(project_dir).save_labels(document)
+    if problem == "unusable pose":
+        project._mark_unusable("a.avi", "damaged")
+    counts = project.load_counts("a.avi", BEHAVIOR, project.training_label_filter)
+    assert not any(any(c["fragmented_frame_counts"]) for c in counts.values())
+
+    for behavior in (None, BEHAVIOR):
+        pruned = get_videos_to_prune(project, behavior)
+        assert [video.video_path.name for video in pruned] == ["b.avi"]
+
+
+@pytest.mark.parametrize(
+    "label_filter",
+    [TRAINING_FILTER, LabelFilter(), LabelFilter(users=frozenset({"bob"}))],
+    ids=["default", "everything", "one-person"],
+)
+def test_everything_training_reads_uses_the_same_filter(
+    project: Project, label_filter: LabelFilter
+) -> None:
+    """The features, their counts, and the identities whose features are extracted agree."""
+    labels, pose = _labels(project)
+    for identity, editor in ((0, ALICE), (1, BOB), (2, ALICE_VIA_AGENT)):
+        labels.document.set_label(BEHAVIOR, identity, 10, 29, LabelValue.BEHAVIOR, editor)
+    project.save_annotations(labels, pose)
+    project.training_label_filter = label_filter
+    editors = {0: ALICE, 1: BOB, 2: ALICE_VIA_AGENT}
+    expected = {i for i, editor in editors.items() if label_filter.accepts(editor)}
+
+    binary, binary_groups = project.get_labeled_features(BEHAVIOR)
+    multiclass, multiclass_groups = project.get_multiclass_labeled_features()
+
+    assert project.labeled_identities([BEHAVIOR]) == {"a.avi": expected}
+    counts = project.counts(BEHAVIOR, project.training_label_filter)["a.avi"]
+    assert set(counts) == expected
+    frames = sum(c["fragmented_frame_counts"][0] for c in counts.values())
+    assert len(binary["labels"]) == len(multiclass["labels_by_behavior"][BEHAVIOR]) == frames
+    for groups in (binary_groups, multiclass_groups):
+        assert {group["identity"] for group in groups.values()} == expected
+    provenance = LabelProvenance.from_dict(json.loads(binary["label_provenance"]))
+    assert provenance.label_filter == label_filter

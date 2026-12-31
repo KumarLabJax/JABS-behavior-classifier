@@ -19,6 +19,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, T
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode
+from jabs.io.labels import LabelValue
 from jabs.project import Project
 from jabs.video_reader import VideoReader
 
@@ -58,25 +59,23 @@ def collect_behavior_bouts(project: Project, behavior: str) -> list[tuple[str, i
     """
     bouts: list[tuple[str, int, int]] = []
     for video_name in project.video_manager.videos:
-        video_labels = project.video_manager.load_video_labels(video_name)
-        if video_labels is None:
+        # not load_video_labels, which refuses labels made against another pose: which frames
+        # are labeled doesn't depend on it
+        document = project.load_label_document(video_name)
+        if document is None:
             logger.debug("No annotations for %s, skipping", video_name)
             continue
 
-        for identity, label_name, track_labels in video_labels.iter_identity_behavior_labels():
-            if label_name != behavior:
-                continue
-
-            for block in track_labels.get_blocks():
-                if block["present"]:
-                    bouts.append((video_name, int(block["start"]), int(block["end"])))
-                    logger.debug(
-                        "Found bout in %s identity=%s frames %d-%d",
-                        video_name,
-                        identity,
-                        block["start"],
-                        block["end"],
-                    )
+        for bout in document.bouts(behavior):
+            if bout.value is LabelValue.BEHAVIOR:
+                bouts.append((video_name, bout.start, bout.end))
+                logger.debug(
+                    "Found bout in %s identity=%s frames %d-%d",
+                    video_name,
+                    bout.identity,
+                    bout.start,
+                    bout.end,
+                )
     return bouts
 
 

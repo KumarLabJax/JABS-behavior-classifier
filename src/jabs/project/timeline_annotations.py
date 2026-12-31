@@ -14,7 +14,7 @@ from typing import Any
 
 from intervaltree import Interval, IntervalTree
 
-from jabs.io.labels import TimelineAnnotation
+from jabs.io.labels import TimelineAnnotation, is_generated_annotation_id
 
 logger = logging.getLogger(__name__)
 
@@ -770,13 +770,15 @@ class TimelineAnnotations:
         Entries carrying an ``id`` are deduplicated by ``id`` (and against legacy
         no-ID entries with the same ``(start, end, tag, identity_index)`` key so
         legacy-vs-ID merges are symmetric), while allowing distinct identified
-        annotations on the same span to coexist.
+        annotations on the same span to coexist. An id that reading format 1 made for an
+        entry without one counts as no id, since it changes with every field.
 
         Args:
             other (TimelineAnnotations): Source timeline annotations to merge from.
         """
         if other is self:
             return
+        mine = self.copy()
         ordered = sorted(
             other.iter_annotations(),
             key=lambda ann: (ann.id is None, ann.start, ann.end, ann.tag.lower(), ann.id or ""),
@@ -789,6 +791,12 @@ class TimelineAnnotations:
                 identity_index=ann.identity_index,
                 annotation_id=ann.id,
             ):
+                continue
+            same_key = mine.find_matching_intervals(
+                start=ann.start, end=ann.end, tag=ann.tag, identity_index=ann.identity_index
+            )
+            ids = [ann.id, *((iv.data or {}).get("id") for iv in same_key)]
+            if same_key and any(i is not None and is_generated_annotation_id(i) for i in ids):
                 continue
             self.add_annotation(ann)
 

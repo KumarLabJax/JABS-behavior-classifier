@@ -436,6 +436,7 @@ def _gating_stub(confirmed: bool, missing=("a.avi",), cm_units=False) -> SimpleN
         _training_behaviors=MagicMock(return_value=["Walking"]),
         _confirm_on_demand_features=MagicMock(return_value=confirmed),
         _confirm_training_features=MagicMock(return_value=confirmed),
+        save_unsaved_labels=MagicMock(),
         _project=project,
         _classify_thread=None,
         _training_report_markdown="stale report",

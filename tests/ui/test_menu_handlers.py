@@ -641,6 +641,7 @@ def _prune_setup(monkeypatch, videos_to_prune, project_videos):
     window = SimpleNamespace(
         _project=project,
         video_list=SimpleNamespace(set_project=MagicMock()),
+        _central_widget=SimpleNamespace(save_unsaved_labels=MagicMock()),
         update_feature_availability_menus=recorder.update_feature_availability_menus,
         display_status_message=MagicMock(),
     )

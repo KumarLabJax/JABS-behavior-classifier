@@ -35,6 +35,7 @@ from jabs.io.project import MigrationError, migrate_project
 
 from ..dialogs import MessageDialog
 from ..dialogs.progress_dialog import create_progress_dialog
+from ..save_or_report import save_or_report
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
@@ -123,7 +124,10 @@ class LabelsMenu:
         if project is None:
             return
         project.training_label_filter = LabelFilter() if checked else TRAINING_FILTER
-        self._window._central_widget.refresh_label_counts()
+        central = self._window._central_widget
+        central.refresh_label_counts()
+        # BALE's scores and the Bout Visualizer's come from models that use the filter
+        central.labels_modified.emit()
 
     def _change_open_video(
         self, change: Callable[[LabelDocument], EditResult], description: str
@@ -191,7 +195,9 @@ class LabelsMenu:
         if project is None:
             return
         # the migration converts the label files, so they must have the last changes
-        self._window._central_widget.keep_unsaved_labels()
+        central = self._window._central_widget
+        if not save_or_report(self._window, central.save_unsaved_labels):
+            return
         # a progress dialog, as JABS shows for other long steps; an override cursor
         # crashed in Qt's cocoa plugin when set from this slot
         progress = create_progress_dialog(self._window, "Migrating labels\u2026", 0)

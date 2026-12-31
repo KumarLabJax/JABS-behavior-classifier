@@ -66,7 +66,9 @@ from .model import (
     LabelValue,
     TimelineAnnotation,
     TrackKey,
+    is_generated_annotation_id,
     resolve_editor_name,
+    same_annotation,
 )
 from .names import (
     MAX_EDITOR_LENGTH,
@@ -139,6 +141,7 @@ __all__ = [
     "from_v1",
     "invalid_v1_identities",
     "is_format_2",
+    "is_generated_annotation_id",
     "is_valid_agent_name",
     "is_valid_behavior_name",
     "is_valid_editor_name",
@@ -154,6 +157,7 @@ __all__ = [
     "rename_behavior_v1",
     "resolve_editor_name",
     "runs_table",
+    "same_annotation",
     "summarize_document",
     "to_v1",
     "v1_external_identities",

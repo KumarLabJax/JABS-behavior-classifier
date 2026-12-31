@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -44,6 +44,7 @@ from .model import (
     LabelValue,
     TimelineAnnotation,
     TrackKey,
+    same_annotation,
 )
 from .names import is_valid_behavior_name, is_valid_editor_name, is_valid_user_id
 from .track import NEVER_LABELED, AttributedTrack, EditorTable
@@ -610,12 +611,22 @@ class LabelDocument:
             track._touch()
         return changed
 
-    def capture(self, identity: int, spans: Sequence[tuple[int, int]]) -> LabelPatch:
-        """Copy every behavior's values and editors for one identity over some spans, for undo.
+    def capture(
+        self,
+        identity: int,
+        spans: Sequence[tuple[int, int]],
+        *,
+        behaviors: Collection[str] | None = None,
+    ) -> LabelPatch:
+        """Copy the values and editors of one identity's labels over some spans, for undo.
 
         Args:
             identity: The identity.
             spans: Inclusive ``(start, end)`` frame spans.
+            behaviors: Only these behaviors, as an edit of one behavior in a binary project
+                needs: restoring the patch then neither changes the others nor is refused
+                because someone labeled them since. None for every behavior, as an edit in
+                an exclusive document needs, since it can remove any other label.
 
         Raises:
             ValueError: If a span is invalid.
@@ -625,8 +636,9 @@ class LabelDocument:
             self._check_range(identity, start, end)
         editors = EditorTable()
         tracks: dict[str, tuple[tuple[npt.NDArray[np.int8], npt.NDArray[np.int16]], ...]] = {}
+        scope = None if behaviors is None else frozenset(behaviors)
         for key, track in self._tracks.items():
-            if key.identity != identity:
+            if key.identity != identity or (scope is not None and key.behavior not in scope):
                 continue
             values, index = track._arrays()
             if not any(np.any(index[s : e + 1] != NEVER_LABELED) for s, e in spans):
@@ -639,10 +651,12 @@ class LabelDocument:
                     local[codes == code] = editors.index(self._editors[int(code)])
                 per_span.append((values[start : end + 1].copy(), local))
             tracks[key.behavior] = tuple(per_span)
-        return LabelPatch(identity, spans, tuple(editors), tracks)
+        return LabelPatch(identity, spans, tuple(editors), tracks, scope)
 
     def restore(self, patch: LabelPatch, *, expected: LabelPatch | None = None) -> bool:
         """Put a captured patch back exactly, with its original editors and cleared runs.
+
+        A patch captured for some behaviors leaves the others alone.
 
         Args:
             patch: What to put back.
@@ -654,15 +668,23 @@ class LabelDocument:
             True if the patch was restored, False if the frames no longer held ``expected``.
 
         Raises:
-            ValueError: If ``expected`` covers another identity or other spans.
+            ValueError: If ``expected`` covers another identity, or other spans or behaviors.
         """
         if expected is not None:
-            if expected.identity != patch.identity or expected.spans != patch.spans:
-                raise ValueError("expected must cover the same identity and spans as the patch")
+            if (expected.identity, expected.spans, expected.scope) != (
+                patch.identity,
+                patch.spans,
+                patch.scope,
+            ):
+                raise ValueError(
+                    "expected must cover the same identity, spans and behaviors as the patch"
+                )
             if not self._holds(expected):
                 return False
         behaviors = set(patch.behaviors) | {
-            key.behavior for key in self._tracks if key.identity == patch.identity
+            key.behavior
+            for key in self._tracks
+            if key.identity == patch.identity and patch.covers(key.behavior)
         }
         for behavior in sorted(behaviors):
             track = self._tracks.get(TrackKey(behavior, patch.identity))
@@ -1107,8 +1129,8 @@ class LabelDocument:
         to a strategy they are unlabeled frames. In an exclusive document, a BEHAVIOR label
         from ``other`` is not copied where another behavior of the identity is BEHAVIOR,
         since no strategy prefers one behavior over another. NOT_BEHAVIOR labels, left from
-        before the project was multi-class, clash with no other behavior. Annotations are
-        merged by id; this document's wins. Hub user IDs are merged by editor name; this
+        before the project was multi-class, clash with no other behavior. An annotation
+        both hold, by :func:`~jabs.io.labels.model.same_annotation`, stays as it is here. Hub user IDs are merged by editor name; this
         document's wins.
 
         Args:
@@ -1165,8 +1187,10 @@ class LabelDocument:
                         if markers.any():
                             rival_index[markers] = NEVER_LABELED
                             rival._touch()
-        for annotation_id, annotation in other._annotations.items():
-            self._annotations.setdefault(annotation_id, annotation)
+        mine = list(self._annotations.values())
+        for annotation in other._annotations.values():
+            if not any(same_annotation(annotation, own) for own in mine):
+                self._annotations.setdefault(annotation.id, annotation)
         for name, user_id in other._editor_ids.items():
             self._editor_ids.setdefault(name, user_id)
 
@@ -1516,6 +1540,7 @@ class LabelDocument:
             key.behavior
             for key, track in self._tracks.items()
             if key.identity == patch.identity
+            and patch.covers(key.behavior)
             and any(np.any(track._arrays()[1][s : e + 1] != NEVER_LABELED) for s, e in patch.spans)
         }
         for behavior in behaviors:

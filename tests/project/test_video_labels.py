@@ -360,6 +360,29 @@ def test_video_labels_merge_merges_timeline_annotations_and_keeps_extras() -> No
     assert by_id["id-2"]["author"] == "src"
 
 
+def test_merging_a_copy_of_a_project_does_not_repeat_its_annotations() -> None:
+    """Format 1 files hold annotations without an id, and one copy's was edited since."""
+
+    def labels(description: str) -> VideoLabels:
+        entry = {"start": 5, "end": 8, "tag": "note", "color": "#FF0000", "identity": 0}
+        block = {"start": 1, "end": 4, "present": True}
+        return VideoLabels.load(
+            {
+                "file": "v.avi",
+                "num_frames": 100,
+                "unfragmented_labels": {"0": {"walk": [block]}},
+                "annotations": [{**entry, "description": description}],
+            }
+        )
+
+    destination = labels("mine")
+
+    destination.merge(labels("theirs"), MergeStrategy.DESTINATION_WINS)
+
+    assert [a.description for a in destination.document.annotations()] == ["mine"]
+    assert len(destination.timeline_annotations) == 1
+
+
 def test_video_labels_merge_failure_leaves_timeline_annotations_unchanged() -> None:
     """A track-merge ValueError aborts before mutating destination timeline annotations."""
     dest = VideoLabels("v.avi", 100)

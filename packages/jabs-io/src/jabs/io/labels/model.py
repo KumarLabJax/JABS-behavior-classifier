@@ -10,6 +10,7 @@ import enum
 import getpass
 import logging
 import os
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final
@@ -467,6 +468,37 @@ class TimelineAnnotation:
         )
 
 
+def is_generated_annotation_id(annotation_id: str) -> bool:
+    """Return whether an id was made for a format 1 annotation that had none.
+
+    Reading format 1 gives such an annotation a version 5 UUID, made from its fields. The ids
+    JABS gives new annotations are random, version 4.
+    """
+    try:
+        return uuid.UUID(annotation_id).version == 5
+    except ValueError:
+        return False
+
+
+def same_annotation(a: TimelineAnnotation, b: TimelineAnnotation) -> bool:
+    """Return whether two projects' annotations are the same one, for a project merge.
+
+    They are if they have the same id. An id made for an annotation that had none changes
+    with every field, so one with such an id is also the same as another on the same frames
+    with the same tag and identity.
+    """
+    if a.id == b.id:
+        return True
+    if not (is_generated_annotation_id(a.id) or is_generated_annotation_id(b.id)):
+        return False
+    return (a.start, a.end, a.tag.casefold(), a.identity) == (
+        b.start,
+        b.end,
+        b.tag.casefold(),
+        b.identity,
+    )
+
+
 class LabelPatch:
     """An opaque copy of one identity's labels over some spans, from ``LabelDocument.capture``.
 
@@ -475,7 +507,7 @@ class LabelPatch:
     same video loaded again.
     """
 
-    __slots__ = ("_editors", "_identity", "_spans", "_tracks")
+    __slots__ = ("_editors", "_identity", "_scope", "_spans", "_tracks")
 
     def __init__(
         self,
@@ -483,11 +515,22 @@ class LabelPatch:
         spans: tuple[tuple[int, int], ...],
         editors: tuple[Editor, ...],
         tracks: Mapping[str, tuple[tuple[npt.NDArray[np.int8], npt.NDArray[np.int16]], ...]],
+        scope: frozenset[str] | None = None,
     ) -> None:
         self._identity = identity
         self._spans = spans
         self._editors = editors
         self._tracks = dict(tracks)
+        self._scope = scope
+
+    @property
+    def scope(self) -> frozenset[str] | None:
+        """The behaviors the patch was captured for, or None for every behavior."""
+        return self._scope
+
+    def covers(self, behavior: str) -> bool:
+        """Return whether restoring the patch puts a behavior's labels back."""
+        return self._scope is None or behavior in self._scope
 
     @property
     def identity(self) -> int:

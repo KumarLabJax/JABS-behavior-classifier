@@ -44,7 +44,13 @@ class ReadOnlyAnnotationStore(AnnotationStore):
         """Load a video's labels from the wrapped store."""
         return self._store.load_labels(video_name)
 
-    def save_labels(self, document: LabelDocument, *, unconditional: bool = False) -> str:
+    def save_labels(
+        self,
+        document: LabelDocument,
+        *,
+        unconditional: bool = False,
+        lock_timeout: float | None = None,
+    ) -> str:
         """Refuse to save.
 
         Raises:
