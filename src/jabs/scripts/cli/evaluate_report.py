@@ -10,7 +10,7 @@ from __future__ import annotations
 import csv
 import json
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, fields
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +28,54 @@ from .evaluate_results import (
     aggregate_frame_metrics,
     format_rate,
 )
+
+# Columns of the two metrics tables, in the order ``_frame_row`` and ``_bout_row``
+# emit their cells. Declared once because each table is rendered twice - as a Rich
+# table on the console and as a markdown table in the report - and a heading added
+# to one rendering but not the other silently mislabels every column after it.
+_FRAME_COLUMNS: tuple[str, ...] = (
+    "",
+    "Frames",
+    "Accuracy",
+    "Precision",
+    "Recall",
+    "F1",
+    "TP",
+    "FP",
+    "FN",
+)
+
+_BOUT_COLUMNS: tuple[str, ...] = (
+    "",
+    "GT bouts",
+    "Detected",
+    "Detection rate",
+    "Pred bouts",
+    "Precision",
+    "F1",
+    "Fragmented",
+    "Merged",
+)
+
+# Console headings that breaking at a space cannot produce. A Rich column is at least
+# as wide as its heading, so the single word "Fragmented" would widen the bout table on
+# its own; it is hyphenated by hand instead.
+_CONSOLE_HEADINGS: dict[str, str] = {"Fragmented": "Frag-\nmented"}
+
+
+def _console_heading(heading: str) -> str:
+    """Return the console form of a column heading.
+
+    The console tables are narrower than the markdown ones, so a heading of several
+    words is broken onto one line per word rather than widening its column.
+
+    Args:
+        heading: Heading as the markdown report writes it.
+
+    Returns:
+        The heading as the Rich table declares it.
+    """
+    return _CONSOLE_HEADINGS.get(heading, heading.replace(" ", "\n"))
 
 
 def _frame_row(label: str, metrics: FrameMetrics) -> list[str]:
@@ -76,6 +124,23 @@ def _bout_row(label: str, metrics: BoutMetrics) -> list[str]:
     ]
 
 
+def _metrics_table(title: str, columns: Sequence[str]) -> Table:
+    """Create an empty metrics table with its columns declared.
+
+    Args:
+        title: Table title.
+        columns: Column headings, the row-label column first.
+
+    Returns:
+        A Rich table whose label column is left-justified and whose metric
+        columns are right-justified.
+    """
+    table = Table(title=title, title_justify="left")
+    for index, heading in enumerate(columns):
+        table.add_column(_console_heading(heading), justify="left" if index == 0 else "right")
+    return table
+
+
 def _frame_table(title: str) -> Table:
     """Create an empty frame-metrics table with its columns declared.
 
@@ -85,17 +150,7 @@ def _frame_table(title: str) -> Table:
     Returns:
         A Rich table ready for ``_frame_row`` values.
     """
-    table = Table(title=title, title_justify="left")
-    table.add_column("", justify="left")
-    table.add_column("Frames", justify="right")
-    table.add_column("Accuracy", justify="right")
-    table.add_column("Precision", justify="right")
-    table.add_column("Recall", justify="right")
-    table.add_column("F1", justify="right")
-    table.add_column("TP", justify="right")
-    table.add_column("FP", justify="right")
-    table.add_column("FN", justify="right")
-    return table
+    return _metrics_table(title, _FRAME_COLUMNS)
 
 
 def _bout_table(title: str) -> Table:
@@ -107,17 +162,7 @@ def _bout_table(title: str) -> Table:
     Returns:
         A Rich table ready for ``_bout_row`` values.
     """
-    table = Table(title=title, title_justify="left")
-    table.add_column("", justify="left")
-    table.add_column("GT\nbouts", justify="right")
-    table.add_column("Detected", justify="right")
-    table.add_column("Detection\nrate", justify="right")
-    table.add_column("Pred\nbouts", justify="right")
-    table.add_column("Precision", justify="right")
-    table.add_column("F1", justify="right")
-    table.add_column("Frag-\nmented", justify="right")
-    table.add_column("Merged", justify="right")
-    return table
+    return _metrics_table(title, _BOUT_COLUMNS)
 
 
 def _sweep_rows(result: EvaluationResult, criterion: str) -> list[list[str]]:
@@ -462,7 +507,7 @@ def write_csv(records: list[BoutRecord], path: Path) -> None:
             writer.writerow(asdict(record))
 
 
-def _markdown_table(headers: list[str], rows: list[list[str]]) -> list[str]:
+def _markdown_table(headers: Sequence[str], rows: list[list[str]]) -> list[str]:
     """Render a markdown table.
 
     Args:
@@ -491,29 +536,6 @@ def render_markdown(result: EvaluationResult, timestamp: datetime) -> str:
     Returns:
         The report as a single string.
     """
-    frame_headers = [
-        "",
-        "Frames",
-        "Accuracy",
-        "Precision",
-        "Recall",
-        "F1",
-        "TP",
-        "FP",
-        "FN",
-    ]
-    bout_headers = [
-        "",
-        "GT bouts",
-        "Detected",
-        "Detection rate",
-        "Pred bouts",
-        "Precision",
-        "F1",
-        "Fragmented",
-        "Merged",
-    ]
-
     lines = [
         f"# Classifier Evaluation: {result.behavior}",
         "",
@@ -548,7 +570,7 @@ def render_markdown(result: EvaluationResult, timestamp: datetime) -> str:
     lines.append("")
     lines.extend(
         _markdown_table(
-            frame_headers,
+            _FRAME_COLUMNS,
             [
                 _frame_row(result.label_for(s), aggregate_frame_metrics(result.for_stage(s)))
                 for s in result.detail_stages
@@ -578,7 +600,7 @@ def render_markdown(result: EvaluationResult, timestamp: datetime) -> str:
         lines.append("")
         lines.extend(
             _markdown_table(
-                bout_headers,
+                _BOUT_COLUMNS,
                 [
                     _bout_row(
                         result.label_for(s), aggregate_bout_metrics(result.for_stage(s), criterion)
@@ -595,7 +617,7 @@ def render_markdown(result: EvaluationResult, timestamp: datetime) -> str:
         lines.append("")
         lines.extend(
             _markdown_table(
-                frame_headers,
+                _FRAME_COLUMNS,
                 [
                     _frame_row(v, aggregate_frame_metrics(result.for_video(stage, v)))
                     for v in result.videos
@@ -607,7 +629,7 @@ def render_markdown(result: EvaluationResult, timestamp: datetime) -> str:
             lines.append("")
             lines.extend(
                 _markdown_table(
-                    bout_headers,
+                    _BOUT_COLUMNS,
                     [
                         _bout_row(v, aggregate_bout_metrics(result.for_video(stage, v), criterion))
                         for v in result.videos
