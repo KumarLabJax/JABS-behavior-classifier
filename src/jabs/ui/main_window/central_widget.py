@@ -882,8 +882,26 @@ class CentralWidget(QtWidgets.QWidget):
             self._refresh_segmentation_predictions()
 
     def remove_behavior(self, behavior: str) -> None:
-        """remove a behavior from the list of behaviors"""
+        """remove an archived behavior from the list of behaviors and the open video's labels"""
+        if self._loaded_video is not None:
+            # archiving changed the label file, and saving the labels in memory would undo that
+            self.sync_external_video_labels(self._loaded_video.name)
         self._controls.remove_behavior(behavior)
+        if self._timeline_behaviors_changed():
+            self.update_classifier_mode_display()
+        # a multi-class classifier needs enough labels for each behavior that is left
+        self.set_train_button_enabled_state()
+
+    def _timeline_behaviors_changed(self) -> bool:
+        """Return whether a behavior was added or archived since the timeline was laid out.
+
+        Only a multi-class timeline has rows for each behavior.
+        """
+        return (
+            self._loaded_video is not None
+            and self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+            and self._jabs_timeline.behavior_names != self._controls.behaviors
+        )
 
     @property
     def controls(self) -> MainControlWidget:
@@ -980,6 +998,9 @@ class CentralWidget(QtWidgets.QWidget):
                 self._loaded_video.name,
                 self.behavior,
             )
+
+        if self._timeline_behaviors_changed():
+            self._rebuild_timeline()
 
         # display labels and predictions for new behavior
         self._set_label_track()
@@ -1218,6 +1239,17 @@ class CentralWidget(QtWidgets.QWidget):
         if conflicts:
             message += f" ({conflicts} conflict(s); see jabs/label-conflicts)"
         self.status_message.emit(message, 5000)
+
+    def save_unsaved_labels(self) -> None:
+        """Save the open video's labels if the last attempt to save them failed.
+
+        Raises:
+            OSError: If they still can't be saved.
+            AnnotationStoreError: If another program is saving them, or they were made
+                against another pose file.
+        """
+        if self._labels_unsaved:
+            self._save_labels()
 
     @property
     def video_with_unsaved_labels(self) -> str | None:
@@ -2308,15 +2340,32 @@ class CentralWidget(QtWidgets.QWidget):
         """
         if self._project is None or self._loaded_video is None:
             return
-        mode = self._project.settings_manager.classifier_mode
         if self._labels is not None:
             # the open labels were loaded in the old mode, which decides what they accept
-            self._labels.document.exclusive = mode == ClassifierMode.MULTICLASS
-        self._jabs_timeline.set_classifier_mode(mode, self._controls.behaviors)
+            self._labels.document.exclusive = (
+                self._project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+            )
+        self._rebuild_timeline()
         self._set_label_track()
         self._update_label_button_color()
-        # the rebuilt rows start without search highlights
+
+    def _rebuild_timeline(self) -> None:
+        """Lay out the timeline for the current mode and behaviors.
+
+        That replaces its rows, so set again what they show about the open video apart from
+        its labels and predictions, which the caller sets.
+        """
+        self._jabs_timeline.set_classifier_mode(
+            self._project.settings_manager.classifier_mode,
+            self._controls.behaviors,
+        )
+        if self._controls.current_identity_index != -1:
+            # it is -1 when the video has no animals
+            self._jabs_timeline.active_identity_index = self._controls.current_identity_index
+        self._jabs_timeline.set_current_frame(self._player_widget.current_frame)
         self._update_timeline_search_results()
+        if self._controls.select_button_is_checked:
+            self._jabs_timeline.start_selection(self._selection_start, self._selection_end)
 
     def refresh_search_after_mode_change(self) -> None:
         """Run the current search again if the classifier mode changed what it matches."""

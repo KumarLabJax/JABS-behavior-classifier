@@ -6,6 +6,7 @@ MainWindow to improve code organization and maintainability.
 """
 
 import contextlib
+import logging
 import traceback
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,6 +21,7 @@ from jabs.classifier import MultiClassClassifier
 from jabs.core.constants import FINAL_TRAIN_SEED
 from jabs.core.enums import ClassifierMode, PredictionType
 from jabs.core.utils import to_safe_name
+from jabs.io.annotations import AnnotationStoreError
 from jabs.overlay_drawing import pose_has_landmarks
 from jabs.utils import check_for_update
 
@@ -38,7 +40,7 @@ from ..dialogs import (
 from ..dialogs.progress_dialog import create_progress_dialog
 from ..export_training_thread import ExportTrainingDataThread
 from ..player_widget import PlayerWidget
-from ..save_or_report import save_or_report
+from ..save_or_report import report_label_store_error, save_or_report
 from ..settings_dialog import (
     JabsSettingsDialog,
     PostprocessingSettingsDialog,
@@ -50,6 +52,8 @@ from .constants import USE_NATIVE_FILE_DIALOG
 
 if TYPE_CHECKING:
     from .main_window import MainWindow
+
+logger = logging.getLogger(__name__)
 
 # Keep the existing key so users retain the last-used directory across the rename.
 _SETTINGS_EXPORT_FRAME_DIR = "ui/save_frame_last_dir"
@@ -500,9 +504,37 @@ class MenuHandlers:
 
     def open_archive_behavior_dialog(self) -> None:
         """Open dialog to archive a behavior and its labels."""
-        archive_dialog = ArchiveBehaviorDialog(self.window._central_widget.behaviors, self.window)
+        archive_dialog = ArchiveBehaviorDialog(
+            self.window._central_widget.behaviors, self._save_labels_to_archive, self.window
+        )
         archive_dialog.behavior_archived.connect(self.archive_behavior_callback)
         archive_dialog.exec()
+
+    def _save_labels_to_archive(self) -> bool:
+        """Save label changes that could not be saved earlier, before archiving a behavior.
+
+        The archive is made from the label files, so it would not have them.
+
+        Returns:
+            False if they still can't be saved, which the user is told.
+        """
+        try:
+            self.window._central_widget.save_unsaved_labels()
+        except OSError as e:
+            logger.error("Unable to save labels before archiving a behavior", exc_info=e)
+            MessageDialog.error(
+                self.window,
+                title="Unable to Archive",
+                message="The behavior was not archived, because the open video has label changes "
+                "that could not be saved. Check that the project folder is still where it was "
+                "opened, and try again.",
+                details=str(e),
+            )
+            return False
+        except AnnotationStoreError as e:
+            report_label_store_error(self.window, e)
+            return False
+        return True
 
     def archive_behavior_callback(self, behavior: str) -> None:
         """Handle behavior archive completion.

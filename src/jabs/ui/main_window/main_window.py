@@ -208,6 +208,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # Handle event where user selects a different video in the playlist
         self.video_list.selectionChanged.connect(self._video_list_selection)
 
+        # Only the labels of videos used for training count toward having enough to train
+        self.video_list.exclusion_changed.connect(
+            self._central_widget.set_train_button_enabled_state
+        )
+
         # Classify a single video from the video list context menu, and keep the
         # menu action's availability in sync with the classifier's readiness
         self.video_list.classify_video_requested.connect(
@@ -856,15 +861,17 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         # changing the settings can affect training thresholds, so the train button state needs to be updated
         self._central_widget.set_train_button_enabled_state()
-        # Rebuild the timeline layout before updating the controls mode.
-        # controls.set_classifier_mode emits behavior_changed → _on_behavior_changed →
-        # _set_prediction_vis, which validates against the stacked timeline layout.
-        # The layout must match the new mode before that signal fires.
-        self._central_widget.update_classifier_mode_display()
-        # classifier mode change is reflected immediately on the labeling buttons
-        self._central_widget.controls.set_classifier_mode(
-            self._project.settings_manager.classifier_mode
-        )
+        mode = self._project.settings_manager.classifier_mode
+        # without a new mode, that would only load the saved classifier again, and select its
+        # type over one the user chose to train next
+        if self._central_widget.controls.classifier_mode != mode:
+            # Rebuild the timeline layout before updating the controls mode.
+            # controls.set_classifier_mode emits behavior_changed → _on_behavior_changed →
+            # _set_prediction_vis, which validates against the stacked timeline layout.
+            # The layout must match the new mode before that signal fires.
+            self._central_widget.update_classifier_mode_display()
+            # classifier mode change is reflected immediately on the labeling buttons
+            self._central_widget.controls.set_classifier_mode(mode)
         self.menu_handlers.update_mc_layout_actions_enabled_state()
         # last, because reading the project's files can fail, and the rest of the window has
         # to show the new mode even then
