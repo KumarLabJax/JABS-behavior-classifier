@@ -159,6 +159,34 @@ class Model:
                     renamed = Editor(new, editor.agent, editor.proposed_by, editor.legacy)
                     track[frame] = (value, renamed)
 
+    def drop_unshared_clears(self, reference: Model | None) -> None:
+        """Drop markers from frames the last shared version holds nothing for.
+
+        In a multi-class project a marker speaks for the animal and not for one behavior:
+        labeling another behavior removes the first without a marker, so clearing that one
+        leaves the only record of who removed the shared label.
+        """
+        for behavior, identity in list(self.cells):
+            for frame, cell in list(self.cells[behavior, identity].items()):
+                behaviors = {behavior}
+                if self.exclusive and reference is not None:
+                    behaviors.update(reference.behaviors())
+                shared = reference is not None and any(
+                    reference.get(b, identity, frame) is not None for b in behaviors
+                )
+                if not is_label(cell) and not shared:
+                    self.put(behavior, identity, frame, None)
+
+    def rename(self, old: str, new: str) -> None:
+        """Give a behavior's tracks another name."""
+        for behavior, identity in list(self.cells):
+            if behavior == old:
+                self.cells[new, identity] = self.cells.pop((behavior, identity))
+
+    def delete(self, behavior: str) -> dict[Track, dict[int, Cell]]:
+        """Remove a behavior's tracks and return them."""
+        return {key: self.cells.pop(key) for key in list(self.cells) if key[0] == behavior}
+
     # ---- merges -------------------------------------------------------------------------
 
     def merge_from(self, other: Model, strategy: MergeStrategy) -> None:

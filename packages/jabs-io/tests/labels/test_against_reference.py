@@ -46,6 +46,19 @@ def _editor(rng: random.Random, *, person: bool = False) -> Editor:
     return Editor(rng.choice(USERS), agent=None if person else rng.choice(AGENTS))
 
 
+def _transform(rng: random.Random, pair: Pair, log: list[str]) -> None:
+    """Rename or delete a behavior."""
+    document, model = pair
+    behavior = rng.choice(BEHAVIORS)
+    if rng.random() < 0.5:
+        log.append(f"delete {behavior}")
+        assert state(document.delete_behavior(behavior)) == model.delete(behavior), "\n".join(log)
+    elif new := next((b for b in BEHAVIORS if b not in model.behaviors()), None):
+        log.append(f"rename {behavior} to {new}")
+        document.rename_behavior(behavior, new)
+        model.rename(behavior, new)
+
+
 def _edit(rng: random.Random, pair: Pair, log: list[str]) -> Pair:
     """Make one random change to a document and to the model of it."""
     document, model = pair
@@ -93,7 +106,10 @@ def _edit(rng: random.Random, pair: Pair, log: list[str]) -> Pair:
 def _edited(rng: random.Random, pair: Pair, edits: int, log: list[str]) -> Pair:
     """Make random changes, comparing the two after each."""
     for _ in range(edits):
-        pair = _edit(rng, pair, log)
+        if rng.random() < 0.1:
+            _transform(rng, pair, log)
+        else:
+            pair = _edit(rng, pair, log)
         document, model = pair
         assert state(document) == model.cells, "\n".join(log)
         if document.exclusive:
@@ -123,6 +139,13 @@ def test_random_edits_and_merges_follow_the_adr(seed: int) -> None:
         ours, our_model = _edited(rng, (document.copy(), model.copy()), rng.randrange(4), log)
         log.append("--- theirs")
         theirs, their_model = _edited(rng, (document.copy(), model.copy()), rng.randrange(4), log)
+
+        # markers that say nothing about the version both have
+        for shared, shared_model in ((document, model), (None, None)):
+            tidied, tidied_model = ours.copy(), our_model.copy()
+            tidied.drop_unshared_clears(shared)
+            tidied_model.drop_unshared_clears(shared_model)
+            assert state(tidied) == tidied_model.cells, "\n".join([*log, "drop markers"])
 
         for base, base_model in ((document, model), (None, None)):
             merged = merge3(base, ours, theirs).document

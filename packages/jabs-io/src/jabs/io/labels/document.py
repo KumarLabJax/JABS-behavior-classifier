@@ -590,6 +590,10 @@ class LabelDocument:
 
         Painting a label by mistake and erasing it then leaves nothing behind.
 
+        In an exclusive document, a label or marker of any behavior counts, for the same
+        identity. Labeling B removes A without a marker, so if B is then cleared, B's marker
+        is the only record of who removed the reference's label of A.
+
         Args:
             reference: The last committed or synced version of this video's labels, or None
                 if the video is not in it, which drops every marker.
@@ -598,19 +602,17 @@ class LabelDocument:
             The number of markers dropped.
         """
         dropped = 0
+        reference_tracks = {} if reference is None else reference._tracks
         for key, track in self._tracks.items():
             values, index = track._arrays()
             markers = (values == _NONE) & (index != NEVER_LABELED)
             if not markers.any():
                 continue
-            if reference is not None:
-                ref_track = reference._tracks.get(key)
-                if ref_track is not None:
+            for ref_key, ref_track in reference_tracks.items():
+                if ref_key == key or (self.exclusive and ref_key.identity == key.identity):
                     _, ref_index = ref_track._arrays()
-                    shared = np.zeros(self._num_frames, dtype=bool)
                     n = min(self._num_frames, len(ref_index))
-                    shared[:n] = ref_index[:n] != NEVER_LABELED
-                    markers &= ~shared
+                    markers[:n] &= ref_index[:n] == NEVER_LABELED
             count = int(np.count_nonzero(markers))
             if count:
                 index[markers] = NEVER_LABELED
