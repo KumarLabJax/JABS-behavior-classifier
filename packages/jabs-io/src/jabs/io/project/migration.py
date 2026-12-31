@@ -40,11 +40,11 @@ from typing import Any, Final
 from jabs.core.constants import LABEL_FORMAT_KEY
 from jabs.core.enums import ClassifierMode
 from jabs.io._atomic import write_json
+from jabs.io.annotations.errors import LabelStoreBusy
 from jabs.io.annotations.local import visible_files
 from jabs.io.annotations.locking import STALE_AFTER, LabelFileLock, create_exclusive
 from jabs.io.labels import (
     Editor,
-    LabelFormatError,
     MigrationReport,
     content_hash,
     decode_jsonl,
@@ -156,10 +156,16 @@ class _MigrationSession:
     def __enter__(self) -> _MigrationSession:
         try:
             self._lock.acquire()
-        except RuntimeError as e:
-            raise ProjectBeingMigratedError(
+        except LabelStoreBusy as e:
+            message = (
                 "Another session is migrating this project's labels. Try again when it is done."
-            ) from e
+            )
+            if e.reclaim_path is not None:
+                message += (
+                    f" If no other program is using the project, delete {e.reclaim_path}, which "
+                    "a program left behind when it stopped."
+                )
+            raise ProjectBeingMigratedError(message) from e
         self._renewed = time.monotonic()
         return self
 
@@ -368,9 +374,10 @@ def _convert(
         encoded = encode_jsonl(document)
         if encode_jsonl(decode_jsonl(encoded, source=str(source))) != encoded:
             raise MigrationError(f"{source} does not convert to a stable format 2 file")
-    except LabelFormatError as e:
+        return encoded.encode("utf-8"), report
+    except ValueError as e:
+        # LabelFormatError, or a value JSON or UTF-8 cannot hold, such as a lone surrogate
         raise MigrationError(f"{source} cannot be converted: {e}") from e
-    return encoded.encode("utf-8"), report
 
 
 def _stage(

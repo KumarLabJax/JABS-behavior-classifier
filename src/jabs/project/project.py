@@ -51,6 +51,7 @@ from jabs.io.annotations import (
     visible_files,
 )
 from jabs.io.annotations.edit import BUSY_TIMEOUT
+from jabs.io.internal.pose_file import convert as pose_convert
 from jabs.io.labels import (
     ABSENT,
     TRAINING_FILTER,
@@ -67,6 +68,7 @@ from jabs.io.labels import (
     count_document,
     count_v1_document,
     encode_jsonl,
+    is_valid_behavior_name,
     merge3,
     pop_behavior_v1,
     rename_behavior_v1,
@@ -116,6 +118,7 @@ from .unusable_report import (
     UnusableNotice,
     mismatched_labels_notice,
     skipped_training_notice,
+    unsupported_behaviors_notice,
     unusable_videos_notice,
 )
 from .video_labels import VideoLabels
@@ -838,9 +841,34 @@ class Project:
         return mismatched_labels_notice(
             {
                 video: reason
-                for video, reason in self._label_mismatches.items()
+                # a copy: BALE's workers count labels too
+                for video, reason in dict(self._label_mismatches).items()
                 if self.is_trainable(video)
             }
+        )
+
+    def label_mismatch(self, video: str) -> str | None:
+        """Return why a video's labels can't be used, or None if they can.
+
+        Labels that name another pose file than the one in the project belong to other
+        animals or frames, so nothing may learn from them. Cheap once the labels are counted.
+
+        Args:
+            video: Video filename.
+        """
+        if self.label_format == 1 or video not in self._video_manager.videos:
+            return None
+        self._label_counts_v2(video, self.training_label_filter)
+        return self._label_mismatches.get(video)
+
+    def unsupported_behaviors_notice(self) -> UnusableNotice | None:
+        """Summarize the behaviors whose names label files can't hold, for the user.
+
+        Returns:
+            The notice, or None when there is none.
+        """
+        return unsupported_behaviors_notice(
+            [b for b in self._settings_manager.behavior_names if not is_valid_behavior_name(b)]
         )
 
     def skipped_training_notice(self, behaviors: Iterable[str]) -> UnusableNotice | None:
@@ -2054,7 +2082,7 @@ class Project:
             or any(same_file(other_name, suffix) for suffix in (".h5", LEGACY_CLASSIFIER_SUFFIX))
         ]
 
-    def archive_behavior(self, behavior: str) -> None:
+    def archive_behavior(self, behavior: str, *, busy_timeout: float = BUSY_TIMEOUT) -> None:
         """Archive a behavior.
 
         Moves every video's labels for this behavior into
@@ -2072,8 +2100,15 @@ class Project:
 
         Args:
             behavior: behavior name
+            busy_timeout: Seconds to keep trying while another program saves a video's labels
+                in a format 2 project. 0 when called in the GUI's thread.
 
         Raises:
+            AnnotationConflict: If a video's labels keep changing.
+            LabelStoreBusy: If another program holds a video's lock for too long. As after a
+                conflict, some videos may have lost the behavior's labels to the archive.
+                Archiving the behavior again finishes it.
+            jabs.io.labels.LabelFormatError: If a label file is damaged; nothing is changed.
             ProjectMigratedError: If another session migrated the project's labels.
             ProjectReadOnlyError: If the project was opened read-only.
         """
@@ -2090,7 +2125,7 @@ class Project:
         if self.label_format == 1:
             self._archive_labels_v1(behavior, archive_path)
         else:
-            self._archive_labels_v2(behavior, archive_path)
+            self._archive_labels_v2(behavior, archive_path, busy_timeout)
 
         # different names can share a classifier file and predictions, which are then kept
         # for the behavior that stays
@@ -2204,7 +2239,12 @@ class Project:
                     edited["labeler"] = self.labeler
                     to_save[video] = edited
                 else:
-                    labels = VideoLabels.load(stored.content, pose)
+                    content = stored.content
+                    if not is_valid_behavior_name(old_name):
+                        # loaded labels can't hold the old name, so it is changed first
+                        content = copy.deepcopy(content)
+                        rename_behavior_v1(content, old_name, new_name)
+                    labels = VideoLabels.load(content, pose)
                     labels.rename_behavior(old_name, new_name)
                     to_save[video] = self._annotation_document(labels, pose)
             finally:
@@ -2270,7 +2310,7 @@ class Project:
             json.dump(archived_labels, f, indent=2)
         self._save_annotation_documents(to_save)
 
-    def _archive_labels_v2(self, behavior: str, archive_path: Path) -> None:
+    def _archive_labels_v2(self, behavior: str, archive_path: Path, busy_timeout: float) -> None:
         """Move a behavior's labels into an archive, in a format 2 project.
 
         The archive holds each video's removed tracks in the Hub document form, so it
@@ -2278,8 +2318,9 @@ class Project:
         Each video is then changed and saved on its own, applying the removal again if
         someone saved the video meanwhile, so an archive that stopped part way can be run
         again: the second archive holds the videos that still had the behavior. If a
-        removal took labels saved meanwhile, the archive is written again with what the
-        saved removals took, so it holds every label that was removed.
+        removal took labels saved meanwhile, the archive is written again at once with what
+        it took, so that the archive holds every label that was removed even if a later
+        video can't be saved.
         """
         archived: dict[str, dict] = {}
         for video in self._video_manager.videos:
@@ -2288,14 +2329,20 @@ class Project:
                 continue
             archived[video] = document.delete_behavior(behavior).to_dict()
         _write_label_archive(archive_path, archived)
-        removed: dict[str, dict] = {}
-        for video in archived:
-            taken = self.edit_label_document(video, lambda d: d.delete_behavior(behavior))
-            if not taken.is_empty():
-                removed[video] = taken.to_dict()
-        if removed != archived:
-            _write_label_archive(archive_path, removed)
-        if archived:
+        videos = list(archived)
+        for video in videos:
+            taken = self.edit_label_document(
+                video, lambda d: d.delete_behavior(behavior), busy_timeout=busy_timeout
+            )
+            removed = None if taken.is_empty() else taken.to_dict()
+            if removed == archived[video]:
+                continue
+            if removed is None:
+                del archived[video]
+            else:
+                archived[video] = removed
+            _write_label_archive(archive_path, archived)
+        if videos:
             self._settings_manager.update_version()
 
     def edit_label_document(
@@ -3088,6 +3135,9 @@ class Project:
                 token = pose_attribute_cache.pose_token(pose_path)
             except OSError:
                 token = None
+        if token is not None and is_legacy_pose_file(pose_path):
+            # its identity mask and pose hash come from the converter
+            token = f"{token}:{pose_convert.CONVERTER_REVISION}"
         if token is not None:
             cached = self._label_counts_cache.get(video, version, token, label_filter)
             if cached is not None:
@@ -3173,7 +3223,8 @@ class Project:
 
         Raises:
             ValueError: If ``new_name`` is already a behavior or a class of the saved
-                multi-class classifier, is reserved or too long, or would use the same
+                multi-class classifier, is reserved or too long, has a character that label
+                files can't hold, or would use the same
                 classifier and prediction names as another behavior or the multi-class
                 predictions. Also if a video's multi-class predictions have a class for each
                 name, or if the classifier the project uses can't be loaded here, unless it
@@ -3187,6 +3238,11 @@ class Project:
         self.check_not_migrated()
         if new_name in self._settings_manager.behavior_names:
             raise ValueError(f"Behavior {new_name} already exists in project")
+        if not is_valid_behavior_name(new_name):
+            raise ValueError(
+                f"Behavior name {new_name!r} is blank or has a character that label files "
+                "can't hold, such as a tab"
+            )
 
         # Classifiers and predictions are stored under safe names, which different names
         # can share, as can names that differ only in case on some file systems. The

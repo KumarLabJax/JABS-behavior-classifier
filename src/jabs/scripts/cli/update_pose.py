@@ -214,12 +214,27 @@ def _load_labels(store: AnnotationStore, video: str, role: str) -> LabelDocument
         The labels, or None if the video has none.
 
     Raises:
-        ValueError: If the stored labels are invalid.
+        ValueError: If the stored labels are invalid, or some of them would be lost because
+            JABS can't use their identity or behavior name.
     """
     try:
-        return store.load_labels(video)
+        document = store.load_labels(video)
     except LabelFormatError as exc:
         raise ValueError(f"{video} {role} labels cannot be read: {exc}") from exc
+    if document is not None and document.unconverted_labels:
+        names = sorted(
+            {
+                f"identity {identity!r} behavior {behavior!r}"
+                for by_identity in document.unconverted_labels.values()
+                for identity, by_behavior in by_identity.items()
+                for behavior in by_behavior
+            }
+        )
+        raise ValueError(
+            f"{video} {role} labels name identities or behaviors that JABS can't use: "
+            f"{', '.join(names)}. Rename the behaviors with jabs-cli rename-behavior."
+        )
+    return document
 
 
 def _record_label_versions(store: AnnotationStore, videos: Iterable[str]) -> dict[str, str]:

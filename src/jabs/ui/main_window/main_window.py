@@ -29,7 +29,7 @@ from ..dialogs.progress_dialog import create_progress_dialog
 from ..feature_cache_scan_thread import FeatureCacheScanThread
 from ..player_widget import PlayerWidget
 from ..project_loader_thread import ProjectLoaderThread
-from ..save_or_report import save_or_report
+from ..save_or_report import report_unusable_labels, save_or_report
 from .central_widget import CentralWidget
 from .constants import DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, RECENT_PROJECTS_MAX
 from .labels_menu import LabelsMenu
@@ -464,15 +464,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 details=e.reason,
             )
         except (PoseConflictError, LabelFormatError) as e:
-            logger.error("Unable to use the labels of %s", filename, exc_info=True)
             self._menu_refs.export_frame.setEnabled(False)
             self._menu_refs.export_overlay_video.setEnabled(False)
-            MessageDialog.error(
-                self,
-                title="Unable to Use Labels",
-                message=f"The labels of {filename} can't be used, so the video was not opened.",
-                details=str(e),
-            )
+            report_unusable_labels(self, filename, e)
         except OSError as e:
             self._menu_refs.export_frame.setEnabled(False)
             self._menu_refs.export_overlay_video.setEnabled(False)
@@ -536,6 +530,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if notice is not None:
             MessageDialog.warning(
                 self, "Labels Not Used", message=notice.message, details=notice.details
+            )
+        notice = self._project.unsupported_behaviors_notice()
+        if notice is not None:
+            MessageDialog.warning(
+                self, "Behavior Names Not Supported", notice.message, details=notice.details
             )
         self._show_labeler()
         self._offer_label_migration()

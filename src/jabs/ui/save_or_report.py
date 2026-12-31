@@ -1,4 +1,4 @@
-"""Tell the user when something in the project can't be saved."""
+"""Tell the user when something in the project can't be saved, or labels can't be used."""
 
 import logging
 from collections.abc import Callable
@@ -74,6 +74,25 @@ def report_damaged_labels(parent: QWidget, error: LabelFormatError) -> None:
         message="Labels not saved: the video's label file was changed and can't be read. Your "
         "change is kept in this window. Repair the file or put back an earlier version, and "
         "your next change saves them all.",
+        details=str(error),
+    )
+
+
+def report_unusable_labels(
+    parent: QWidget, video: str, error: PoseConflictError | LabelFormatError
+) -> None:
+    """Show that a video was not opened because its labels can't be used.
+
+    Args:
+        parent: Widget to show the dialog over.
+        video: The video's filename.
+        error: The error loading the video raised.
+    """
+    logger.error("Unable to use the labels of %s", video, exc_info=error)
+    MessageDialog.error(
+        parent,
+        title="Unable to Use Labels",
+        message=f"The labels of {video} can't be used, so the video was not opened.",
         details=str(error),
     )
 

@@ -344,7 +344,9 @@ class VideoLabels:
     ) -> dict:
         """Return the labels as a format 1 document, ``jabs/annotations/<video>.json``.
 
-        Attribution and cleared markers are not part of format 1 and are left out.
+        Attribution and cleared markers are not part of format 1 and are left out. Labels
+        that were loaded but can't be used, because of their identity or behavior name, are
+        included as they were.
 
         Args:
             pose: The video's pose. Its identity mask fragments the blocks written to
@@ -383,6 +385,9 @@ class VideoLabels:
             blocks = track.get_blocks(mask=mask)
             if blocks:
                 label_dict["labels"][identity][behavior] = blocks
+        for section, by_identity in self._document.unconverted_labels.items():
+            for identity, by_behavior in by_identity.items():
+                label_dict[section].setdefault(identity, {}).update(by_behavior)
 
         if pose is not None and pose.external_identities is not None:
             label_dict["external_identities"] = {

@@ -20,6 +20,7 @@ from jabs.io.labels import (
     annotation_to_v1,
     encode_jsonl,
     from_v1,
+    invalid_v1_behaviors,
     is_valid_v1_tag,
     to_v1,
 )
@@ -633,3 +634,39 @@ def test_a_behavior_name_with_control_characters_is_dropped() -> None:
 
     assert document.behaviors() == ["groom"]
     assert any("invalid behavior" in entry for entry in report.dropped)
+
+
+# ---- labels a document cannot hold --------------------------------------------------------
+
+
+@pytest.mark.parametrize("sections", [("labels",), ("labels", "unfragmented_labels")])
+def test_from_v1_keeps_labels_it_cannot_convert_beside_the_document(
+    sections: tuple[str, ...],
+) -> None:
+    """A format 1 project writes them back, also to a section an old file does not have."""
+    blocks = [{"start": 1, "end": 5, "present": True}]
+    labels = {"0": {"g": blocks, "a\tb": blocks}, "mouse": {"g": blocks}}
+    v1 = _v1(**dict.fromkeys(sections, labels))
+
+    document, report = from_v1(v1)
+
+    assert document.behaviors() == ["g"]
+    assert document.identities() == [0]
+    lost = {"0": {"a\tb": blocks}, "mouse": {"g": blocks}}
+    assert document.unconverted_labels == {"labels": lost, "unfragmented_labels": lost}
+    assert len(report.dropped) == 2
+    assert invalid_v1_behaviors(v1) == ["a\tb"]
+    assert "mouse" not in encode_jsonl(document)
+
+
+@pytest.mark.parametrize("identity", [math.nan, math.inf, [math.nan]])
+def test_from_v1_drops_an_annotation_identity_json_cannot_hold(identity: Any) -> None:
+    """The annotation stays, for the whole video, and the report says what was dropped."""
+    entry = {"start": 1, "end": 2, "tag": "x", "color": "#FF0000", "identity": identity}
+
+    document, report = from_v1(_v1(annotations=[entry]))
+
+    [annotation] = document.annotations()
+    assert annotation.identity is None
+    assert "identity" in report.dropped[0]
+    encode_jsonl(document)

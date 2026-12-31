@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import json
 import shutil
+import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,11 +29,13 @@ from jabs.core.constants import MULTICLASS_CLASSIFIER_FILENAME
 from jabs.core.enums import ClassifierMode, MergeStrategy
 from jabs.core.pose_protocol import PoseLike
 from jabs.io.annotations import (
+    LabelStoreBusy,
     LocalAnnotationStore,
     PoseConflictError,
     ProjectMigratedError,
     edit_labels,
 )
+from jabs.io.internal.pose_file import convert as pose_convert
 from jabs.io.labels import (
     AGENT_ENV_VAR,
     EDITOR_ENV_VAR,
@@ -57,8 +60,10 @@ from jabs.io.project import (
     migrate_project,
 )
 from jabs.project import Project, TimelineAnnotations, get_videos_to_prune
+from jabs.project.label_counts_cache import LabelCountsCache
 from jabs.project.project_merge import merge_projects
 from jabs.project.video_labels import VideoLabels
+from jabs.scripts.cli.update_pose import _load_labels as _load_update_pose_labels
 
 POSE_SOURCE = (
     Path(__file__).parents[2]
@@ -1159,6 +1164,30 @@ def test_archive_behavior_runs_again_after_stopping(
     assert BEHAVIOR not in project.settings_manager.behavior_names
 
 
+def test_an_archive_that_stops_has_labels_saved_while_it_ran(
+    project: Project, project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """They are in the archive as soon as they leave the label file."""
+    _label_two_videos(project)
+
+    def edit(store: Any, video: str, *args: Any, **kwargs: Any) -> Any:
+        assert kwargs["busy_timeout"] == 0
+        if video == "b.avi":
+            raise LabelStoreBusy(Path("b.jsonl.lock"))
+        _other_writer_sets(project_dir, BOB, 2, 70, 80, LabelValue.BEHAVIOR)
+        return edit_labels(store, video, *args, **kwargs)
+
+    monkeypatch.setattr(project_module, "edit_labels", edit)
+
+    with pytest.raises(LabelStoreBusy):
+        project.archive_behavior(BEHAVIOR, busy_timeout=0)
+
+    assert read_labels(_label_file(project_dir)).behaviors() == ["rear"]
+    [archive] = _archives(project_dir)
+    assert (2, 70, 80, "bob", None) in _archived_runs(archive["videos"]["a.avi"])
+    assert set(archive["videos"]) == {"a.avi", "b.avi"}
+
+
 # ---- a format 1 session after migration -----------------------------------------------------
 
 
@@ -1515,3 +1544,161 @@ def test_everything_training_reads_uses_the_same_filter(
         assert {group["identity"] for group in groups.values()} == expected
     provenance = LabelProvenance.from_dict(json.loads(binary["label_provenance"]))
     assert provenance.label_filter == label_filter
+
+
+# ---- counting from several threads, and after an upgrade ------------------------------------
+
+
+def test_the_counts_cache_can_be_used_from_several_threads(tmp_path: Path) -> None:
+    """BALE's workers count labels while the main window counts them after an edit."""
+    cache = LabelCountsCache(tmp_path / "counts.json")
+    errors: list[BaseException] = []
+
+    def store(worker: int) -> None:
+        try:
+            for i in range(150):
+                video = f"{worker}-{i}.avi"
+                cache.put(video, "v", "p", None, {BEHAVIOR: {}})
+                assert cache.get(video, "v", "p", None) == {BEHAVIOR: {}}
+        except BaseException as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=store, args=(n,)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(json.loads((tmp_path / "counts.json").read_text())["videos"]) == 600
+
+
+def test_counts_are_made_again_when_the_pose_converter_changes(
+    project: Project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy pose file's identity mask and hash come from the converter, not the file."""
+    _save_baseline(project)
+    project.load_counts("a.avi", BEHAVIOR)
+    count = MagicMock(side_effect=project_module.count_document)
+    monkeypatch.setattr(project_module, "count_document", count)
+    project.load_counts("a.avi", BEHAVIOR)
+    count.assert_not_called()
+
+    monkeypatch.setattr(pose_convert, "CONVERTER_REVISION", 99)
+    project.load_counts("a.avi", BEHAVIOR)
+
+    count.assert_called()
+
+
+def test_label_mismatch_says_why_labels_cannot_be_used(
+    project: Project, project_dir: Path
+) -> None:
+    """Labels that name another pose file are not to be learned from."""
+    _save_baseline(project)
+    document = LabelDocument("b.avi", FRAMES, pose=OTHER_POSE)
+    document.set_label(BEHAVIOR, 0, 10, 20, LabelValue.BEHAVIOR, BOB)
+    LocalAnnotationStore(project_dir / "jabs/labels", label_format=2).save_labels(document)
+
+    assert project.label_mismatch("a.avi") is None
+    assert "different pose file" in project.label_mismatch("b.avi")
+    assert project.label_mismatch("not-in-the-project.avi") is None
+
+
+# ---- names label files can't hold, in a format 1 project ------------------------------------
+
+
+@pytest.fixture
+def tab_project(project_dir: Path) -> Project:
+    """A format 1 project with a behavior pasted with a tab, and labels for it in a.avi."""
+    project = _open(project_dir, new_label_format=1)
+    for behavior in (BEHAVIOR, "walk", "a\tb"):
+        project.settings_manager.save_behavior(behavior, {})
+    blocks = [{"start": 10, "end": 20, "present": True}]
+    labels = {"0": {BEHAVIOR: blocks, "a\tb": blocks}, "mouse": {BEHAVIOR: blocks}}
+    document = {"version": 1, "file": "a.avi", "num_frames": FRAMES, "labels": labels}
+    document |= {"unfragmented_labels": labels, "metadata": {"project": {}, "video": {}}}
+    project.annotation_store.save_document("a.avi", document)
+    return project
+
+
+def _v1_sections(project: Project) -> list[dict[str, Any]]:
+    """Return both label sections of a.avi's format 1 file."""
+    stored = project.annotation_store.load_document("a.avi").content
+    return [stored["labels"], stored["unfragmented_labels"]]
+
+
+def test_saving_keeps_labels_jabs_cannot_use(tab_project: Project) -> None:
+    """Labeling another behavior must not remove them from the file."""
+    before = _v1_sections(tab_project)[0]
+    labels, pose = _labels(tab_project)
+    labels.get_track_labels("0", "walk").label_behavior(40, 50)
+
+    tab_project.save_annotations(labels, pose)
+
+    for section in _v1_sections(tab_project):
+        assert section["0"]["a\tb"] == before["0"]["a\tb"]
+        assert section["mouse"] == before["mouse"]
+        assert section["0"]["walk"] == [{"start": 40, "end": 50, "present": True}]
+
+
+def test_a_behavior_with_a_tab_can_be_renamed(tab_project: Project) -> None:
+    """The user is told to do this, and gets the labels back."""
+    notice = tab_project.unsupported_behaviors_notice()
+    assert notice is not None and "'a\\tb'" in notice.details
+
+    tab_project.rename_behavior("a\tb", "rear")
+
+    assert tab_project.unsupported_behaviors_notice() is None
+    for section in _v1_sections(tab_project):
+        assert section["0"]["rear"] == [{"start": 10, "end": 20, "present": True}]
+        assert "a\tb" not in section["0"]
+        assert "mouse" in section
+    labels, _pose = _labels(tab_project)
+    assert labels.document.behaviors() == [BEHAVIOR, "rear"]
+
+
+@pytest.mark.parametrize("archived", ["a\tb", BEHAVIOR])
+def test_archiving_keeps_labels_jabs_cannot_use(
+    tab_project: Project, project_dir: Path, archived: str
+) -> None:
+    """They stay in the file, or go to the archive if their behavior does."""
+    tab_project.archive_behavior(archived)
+
+    [path] = (project_dir / "jabs/archive").glob("*.json.gz")
+    with gzip.open(path, "rt") as f:
+        taken = json.load(f)["a.avi"]["unfragmented_labels"][archived]
+    assert "0" in taken
+    [_masked, stored] = _v1_sections(tab_project)
+    assert archived not in stored["0"]
+    assert set(stored["0"]) == {BEHAVIOR, "a\tb"} - {archived}
+
+
+@pytest.mark.parametrize("name", ["", "x\ty"])
+def test_a_behavior_cannot_be_given_a_name_label_files_cannot_hold(
+    tab_project: Project, name: str
+) -> None:
+    """Its labels could not be saved."""
+    with pytest.raises(ValueError, match="can't hold"):
+        tab_project.rename_behavior("walk", name)
+
+
+def test_update_pose_refuses_labels_it_would_lose(tab_project: Project) -> None:
+    """The updated labels are written over the old ones."""
+    with pytest.raises(ValueError, match="rename-behavior"):
+        _load_update_pose_labels(tab_project.annotation_store, "a.avi", "live")
+
+
+def test_merge_skips_labels_of_a_behavior_it_would_lose(
+    tab_project: Project, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The merged labels could not hold them."""
+    other = tmp_path / "other"
+    other.mkdir()
+    for path in tab_project.dir.glob("a*"):
+        shutil.copy2(path, other)
+    destination = _open(other, new_label_format=2)
+
+    merge_projects(destination, tab_project, MergeStrategy.DESTINATION_WINS)
+
+    assert "'a\\tb'" in caplog.text
+    assert destination.load_label_document("a.avi") is None

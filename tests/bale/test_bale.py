@@ -293,6 +293,7 @@ def _build_synthetic_explorer_project(tmp_path: Path) -> tuple[MagicMock, Path]:
 
     # Build a lightweight mock Project wrapping proj_dir
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -749,6 +750,7 @@ def _make_mc_prediction_project(tmp_path: Path):
         )
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.dir = proj_dir
     proj.annotation_dir = proj_dir / "jabs" / "annotations"
     proj.feature_dir = proj_dir / "jabs" / "features"
@@ -1390,6 +1392,7 @@ def test_prediction_synthesis_when_h5_missing_multiclass_exclusivity(tmp_path: P
     pose_mock.identity_mask.return_value = np.ones(n_frames, dtype=bool)
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.dir = proj_dir
     proj.project_paths.project_dir = proj_dir
     proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -1794,6 +1797,7 @@ def test_video_screener_binary_high_frames_bouts_zero_and_50k_buckets(tmp_path: 
     pred_store[v_zero_clean] = ({0: r6}, {0: p6}, {0: r6.copy()})
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -1940,6 +1944,7 @@ def test_video_screener_multiclass_chiral_asymmetry_and_single_class_scope(tmp_p
         return ({0: cls_arr}, {0: pm}, {0: cls_arr.copy()}, class_names)
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2039,6 +2044,7 @@ def test_video_screener_gap_interpolation_and_e3b_shoulder_separation(tmp_path: 
         return ({0: r}, {0: pr}, {0: po})
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2151,6 +2157,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
         return ({0: raw_dis}, {0: prob_dis}, {0: raw_dis.copy()})
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2195,6 +2202,7 @@ def test_video_screener_nan_probs_unlabeled_source_labels_guard_and_edge_cases(
 
     # Multi-class with non-zero "None" class index + NaN rows
     mc_proj = MagicMock()
+    mc_proj.label_mismatch.return_value = None
     mc_proj.dir = proj_dir
     mc_proj.project_paths.project_dir = proj_dir
     mc_proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -2721,6 +2729,7 @@ def test_pr608_review_hdf5_feature_cache_frame_valid_static_objects_and_invalida
     (anno_dir / f"{stem}.json").write_text(json.dumps(anno_doc))
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.dir = proj_dir
     project.project_paths.project_dir = proj_dir
     project.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
@@ -3292,6 +3301,7 @@ def test_pr608_round3_jabs_threshold_cache_validation_store_session_group_and_lo
     assert dom_groups == {"grp_A", "grp_B"}
 
     scr_proj = MagicMock()
+    scr_proj.label_mismatch.return_value = None
     scr_proj.project_paths.project_dir = tmp_path / "scr_grp_proj"
     scr_proj.annotation_store = LocalAnnotationStore(
         Path(tmp_path / "scr_grp_proj") / "jabs" / "annotations"
@@ -3398,7 +3408,7 @@ def test_pr608_round4_stale_and_missing_cache_counts_and_mc_video_refresh(
         },
     }
     mc_proj.counts.side_effect = lambda beh, _label_filter=None: counts_map[beh]
-    mc_proj.load_counts.side_effect = lambda vid, beh: counts_map[beh].get(vid, {})
+    mc_proj.load_counts.side_effect = lambda vid, beh, label_filter: counts_map[beh].get(vid, {})
 
     cached = collect_multiclass_counts_by_behavior(mc_proj)
     mc_proj.counts.reset_mock()
@@ -3408,7 +3418,9 @@ def test_pr608_round4_stale_and_missing_cache_counts_and_mc_video_refresh(
     counts_map["Turn_Left"]["v0.mp4"] = {0: {"fragmented_frame_counts": (0, 0)}}
     assert refresh_multiclass_video_counts(mc_proj, cached, {"v0.mp4"}) is True
     assert mc_proj.counts.call_count == 0
-    assert {call.args[0] for call in mc_proj.load_counts.call_args_list} == {"v0.mp4"}
+    assert {(call.args[0], call.args[2]) for call in mc_proj.load_counts.call_args_list} == {
+        ("v0.mp4", mc_proj.training_label_filter)
+    }
 
     g_cnt, j_met, _adr_met, _ = summarize_multiclass_counts_by_behavior(
         mc_proj, "Turn_Left", cached
@@ -3434,6 +3446,7 @@ def test_video_screener_live_labels_record_video_frame_count(tmp_path: Path) -> 
     track.label_not_behavior(60, 90)
 
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.project_paths.project_dir = tmp_path / "no_annotations_written"
     project.annotation_store = LocalAnnotationStore(
         Path(tmp_path / "no_annotations_written") / "jabs" / "annotations"
@@ -3503,6 +3516,7 @@ def _label_reader_project(tmp_path: Path, label_format: int) -> MagicMock:
         else:
             store.save_labels(from_v1(doc)[0], unconditional=True)
     project = MagicMock()
+    project.label_mismatch.return_value = None
     project.project_paths.project_dir = proj_dir
     project.annotation_store = store
     project.settings_manager.classifier_mode = ClassifierMode.BINARY
@@ -4230,6 +4244,7 @@ def test_video_screener_multiclass_uses_per_class_cv_counts(tmp_path: Path) -> N
         (anno_dir / fname).write_text(json.dumps(doc))
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.project_paths.project_dir = proj_dir
     proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -4292,6 +4307,7 @@ def test_video_screener_multiclass_track_needs_two_classes_above_threshold(
     (anno_dir / "v0.json").write_text(json.dumps(doc))
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.project_paths.project_dir = proj_dir
     proj.annotation_store = LocalAnnotationStore(Path(proj_dir) / "jabs" / "annotations")
     proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -4340,6 +4356,7 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
         (mc_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
 
     mc_proj = MagicMock()
+    mc_proj.label_mismatch.return_value = None
     mc_proj.project_paths.project_dir = mc_dir
     mc_proj.annotation_store = LocalAnnotationStore(mc_anno)
     mc_proj.settings_manager.classifier_mode = ClassifierMode.MULTICLASS
@@ -4419,6 +4436,7 @@ def test_video_screener_cv_counts_use_fragmented_labels_not_unfragmented(tmp_pat
         (bin_anno / f"{Path(v_name).stem}.json").write_text(json.dumps(doc))
 
     bin_proj = MagicMock()
+    bin_proj.label_mismatch.return_value = None
     bin_proj.project_paths.project_dir = bin_dir
     bin_proj.annotation_store = LocalAnnotationStore(bin_anno)
     bin_proj.settings_manager.classifier_mode = ClassifierMode.BINARY

@@ -5104,7 +5104,9 @@ class BaleDialog(QtWidgets.QDialog):
                         updated_from_project = True
                         continue
                     try:
-                        vid_counts = load_counts_fn(vid, self._report.behavior)
+                        vid_counts = load_counts_fn(
+                            vid, self._report.behavior, self._project.training_label_filter
+                        )
                     except Exception:
                         logger.warning(
                             "Failed to reload fragmented label counts for %s",

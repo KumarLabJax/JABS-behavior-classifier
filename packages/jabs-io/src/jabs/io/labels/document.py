@@ -99,6 +99,10 @@ class LabelDocument:
             frame, with their own frames. A format 1 project saves them back as they were;
             the document itself holds them clipped, or not at all if no frame is left. Set by
             ``from_v1``; not part of the document's content.
+        unconverted_labels: Label blocks of a format 1 file whose identity or behavior name
+            the document cannot hold, by section, identity and behavior. A format 1 project
+            saves them back as they were. Set by ``from_v1``; not part of the document's
+            content.
     """
 
     def __init__(
@@ -129,6 +133,7 @@ class LabelDocument:
         self.version: str = ABSENT
         self.base: LabelDocument | None = None
         self.outside_annotations: list[TimelineAnnotation] = []
+        self.unconverted_labels: dict[str, dict[str, dict[str, Any]]] = {}
 
     @classmethod
     def new(cls, video: str, num_frames: int, *, exclusive: bool = False) -> LabelDocument:

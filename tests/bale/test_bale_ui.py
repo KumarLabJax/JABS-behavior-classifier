@@ -21,7 +21,7 @@ import pytest
 from jabs.bale import VideoScreenerReport, VideoSummaryRecord, run_bale
 from jabs.bale.models import BoutRecord
 from jabs.bale.plot_style import BALE_MPL_RC as PLOT_STYLE_MPL_RC
-from jabs.core.enums import ClassifierMode
+from jabs.core.enums import ClassifierMode, CrossValidationGroupingStrategy
 from jabs.io.annotations import LocalAnnotationStore
 from jabs.project import VideoLabels
 from jabs.project.project import SavedLabels
@@ -984,6 +984,7 @@ def _build_mc_ui_test_harness(tmp_path: Path, *, all_multiclass: bool = False):
     )
 
     proj = MagicMock()
+    proj.label_mismatch.return_value = None
     proj.dir = proj_dir
     proj.annotation_dir = proj_dir / "jabs" / "annotations"
     proj.feature_dir = proj_dir / "jabs" / "features"
@@ -3404,7 +3405,9 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
     # on_annotation_edited / on_annotation_deleted / _save_and_refresh_annotations change no
     # labels, so they must not emit labels_modified.
     new_annos = object()
-    new_labels = SimpleNamespace(timeline_annotations=new_annos)
+    new_labels = SimpleNamespace(
+        timeline_annotations=new_annos, document=SimpleNamespace(pose=None)
+    )
     set_annos_calls: list[object] = []
     emitted_count = 0
 
@@ -4482,12 +4485,15 @@ def test_pr608_round4_mc_single_video_edit_undo_stale_notice_and_queued_video_sc
             encoding="utf-8",
         )
 
-    def _counts_for(vid: str, beh: str) -> dict[int, dict[str, tuple[int, int]]]:
+    def _counts_for(
+        vid: str, beh: str, _filter: object = None
+    ) -> dict[int, dict[str, tuple[int, int]]]:
         vl = labels_by_vid[vid]
         pos_c = int(np.sum(vl.get_track_labels("0", beh).get_labels() > 0))
         return {0: {"fragmented_frame_counts": (pos_c, 0)}}
 
     mc_proj = MagicMock()
+    mc_proj.label_mismatch.return_value = None
     mc_proj.dir = mc_dir
     mc_proj.project_paths.project_dir = mc_dir
     mc_proj.annotation_store = LocalAnnotationStore(Path(mc_dir) / "jabs" / "annotations")
@@ -10191,3 +10197,25 @@ def test_clearing_a_map_selection_returns_to_the_bout_from_before_it(
     assert {item.row() for item in dlg.table.selectedItems()} == {0}
     assert _table_bouts(dlg) == [todo_idx]
     assert h.cw.seek_to_bout.call_args.args[:3] == (todo.video, todo.identity, todo.start_frame)
+
+
+def test_readiness_badge_leaves_out_unconfirmed_ai_labels_after_an_edit() -> None:
+    """A video's counts are read again as training reads them, like the first counts."""
+    project = SimpleNamespace(
+        settings_manager=SimpleNamespace(
+            is_video_excluded=lambda _video: False,
+            cv_grouping_strategy=CrossValidationGroupingStrategy.INDIVIDUAL,
+            cv_grouping_regex="",
+        ),
+        load_counts=MagicMock(return_value={0: {"fragmented_frame_counts": (10, 0)}}),
+        training_label_filter=object(),
+    )
+    report = SimpleNamespace(is_multiclass=False, behavior="groom", cv_track_counts={})
+    dialog = SimpleNamespace(
+        _project=project, _report=report, _update_cv_badge_from_counts=MagicMock()
+    )
+
+    BaleDialog._refresh_cv_badge_from_project(dialog, {"a.avi"})
+
+    project.load_counts.assert_called_once_with("a.avi", "groom", project.training_label_filter)
+    assert report.cv_track_counts == {("a.avi", 0): (10, 0)}

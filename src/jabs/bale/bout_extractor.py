@@ -916,7 +916,8 @@ def collect_labeled_bout_records(
     """Return a `BoutRecord` for every labeled bout in the project's label documents.
 
     Every label document the project's label store holds is read, in either label
-    format, except those of excluded videos. A bout is a span of frames with one label
+    format, except those of excluded videos and those made for another pose file than the one
+    in the project, which training leaves out too. A bout is a span of frames with one label
     value, whoever labeled them. With a ``label_filter``, only labels whose editor it
     accepts are read. Without one, a bout most of whose frames training leaves out is marked
     as not to be learned from.
@@ -938,6 +939,9 @@ def collect_labeled_bout_records(
             continue
         video_name = resolve_project_video_name(project, doc_name, document)
         if project.settings_manager.is_video_excluded(video_name):
+            continue
+        if project.label_mismatch(video_name) is not None:
+            # made for another pose file: its features would be those of other animals
             continue
 
         for identity in document.identities():

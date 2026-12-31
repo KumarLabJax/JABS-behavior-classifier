@@ -931,3 +931,25 @@ def test_write_format_2_markers_twice(tmp_path: Path) -> None:
     write_format_2_markers(paths)
 
     assert paths.annotations_dir.read_text(encoding="utf-8") == "edited"
+
+
+def test_a_value_that_cannot_be_stored_names_the_file(paths: ProjectPaths) -> None:
+    """UTF-8 cannot hold a lone surrogate, which JSON escapes can spell."""
+    _write_v1(paths, _v1("bad.mp4", annotations=[{**ANNOTATION, "description": "\ud800"}]))
+
+    with pytest.raises(MigrationError, match=r"bad\.json cannot be converted"):
+        migrate_project(paths)
+
+    assert not paths.labels_dir.exists()
+
+
+def test_a_file_left_by_a_crash_is_named(paths: ProjectPaths) -> None:
+    """Nothing removes it automatically, so waiting for the other session would never end."""
+    lock = LabelFileLock(paths.jabs_dir / migration.MIGRATION_LOCK, timeout=1.0)
+    lock.acquire()
+    lock.reclaim_path.write_text("{}")
+    try:
+        with pytest.raises(ProjectBeingMigratedError, match="delete .*reclaim"):
+            migrate_project(paths, lock_timeout=0.1)
+    finally:
+        lock.release()

@@ -14,6 +14,7 @@ from jabs.io.internal.pose_file import PoseFileError
 from jabs.io.labels import (
     ABSENT,
     LabelDocument,
+    invalid_v1_behaviors,
     invalid_v1_identities,
     v1_external_identities,
 )
@@ -96,15 +97,19 @@ def _identities_not_in_pose(labels: "VideoLabels", pose: "PoseLike") -> set[str]
     }
 
 
-def _invalid_identities(project: "Project", video: str) -> set[str]:
-    """Return a format 1 video's label identities that are not identity indexes.
+def _unusable_names(project: "Project", video: str) -> set[str]:
+    """Return a format 1 video's label identities and behaviors that JABS can't use.
 
-    Reading the labels drops them, so a merge that saved the video would lose them.
+    Labels are read without them, so a merge would lose them.
     """
     if project.label_format != 1:
         return set()
     stored = project.annotation_store.load_document(video)
-    return set() if stored is None else set(invalid_v1_identities(stored.content))
+    if stored is None:
+        return set()
+    # repr, since what is wrong with a behavior name may not be visible
+    behaviors = {repr(b) for b in invalid_v1_behaviors(stored.content)}
+    return behaviors | set(invalid_v1_identities(stored.content))
 
 
 def _merge_annotations_with_pose(
@@ -185,14 +190,14 @@ def _merge_annotations_with_pose(
 
     # labels are saved with each identity's mask, so one the pose lacks would end the merge
     unknown = _identities_not_in_pose(source_labels, destination_pose)
-    unknown |= _invalid_identities(source, video)
+    unknown |= _unusable_names(source, video)
     if destination_labels is not None:
         unknown |= _identities_not_in_pose(destination_labels, destination_pose)
-        unknown |= _invalid_identities(destination, video)
+        unknown |= _unusable_names(destination, video)
     if unknown:
         logger.warning(
-            "The labels of video %s name identities that its pose file does not have (%s). "
-            "Skipping annotation merge.",
+            "The labels of video %s name identities that its pose file does not have, or "
+            "behaviors that JABS can't use (%s). Skipping annotation merge.",
             video,
             ", ".join(sorted(unknown)),
         )
@@ -277,13 +282,13 @@ def _merge_annotations_without_pose(
     source_document = source.load_label_document(video)
     if source_document is None:
         return
-    unknown = _invalid_identities(source, video)
+    unknown = _unusable_names(source, video)
     if not copied:
-        unknown |= _invalid_identities(destination, video)
+        unknown |= _unusable_names(destination, video)
     if unknown:
         logger.warning(
-            "The labels of video %s name identities that are not identity indexes (%s). "
-            "Skipping annotation merge.",
+            "The labels of video %s name identities that are not identity indexes, or "
+            "behaviors that JABS can't use (%s). Skipping annotation merge.",
             video,
             ", ".join(sorted(unknown)),
         )

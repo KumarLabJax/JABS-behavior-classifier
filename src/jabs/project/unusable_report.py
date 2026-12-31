@@ -14,6 +14,7 @@ __all__ = [
     "UnusableNotice",
     "mismatched_labels_notice",
     "skipped_training_notice",
+    "unsupported_behaviors_notice",
     "unusable_videos_notice",
 ]
 
@@ -107,3 +108,23 @@ def skipped_training_notice(
     )
     lines = [f"{video}: {reasons.get(video, 'unusable')}" for video in sorted(skipped)]
     return UnusableNotice(message, "\n".join(lines))
+
+
+def unsupported_behaviors_notice(behaviors: Sequence[str]) -> UnusableNotice | None:
+    """Summarize the behaviors whose names label files can't hold.
+
+    Args:
+        behaviors: The behavior names, such as one pasted with a tab in it.
+
+    Returns:
+        The notice, or None when there is none.
+    """
+    if not behaviors:
+        return None
+    message = (
+        "JABS can't show, change or train on the labels of some behaviors, because their names "
+        "have a character that label files can't hold, such as a tab. Close the project and "
+        "give them other names with jabs-cli rename-behavior."
+    )
+    # repr, since the character may not be visible
+    return UnusableNotice(message, "\n".join(repr(b) for b in behaviors))

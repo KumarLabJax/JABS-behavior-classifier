@@ -730,7 +730,7 @@ def refresh_multiclass_video_counts(
         for b in all_behaviors:
             beh_map = counts_by_behavior.setdefault(b, {})
             try:
-                vid_counts = load_counts_fn(vid, b)
+                vid_counts = load_counts_fn(vid, b, project.training_label_filter)
             except Exception:
                 logger.warning(
                     "Failed to reload multi-class counts for video=%s behavior=%s",
@@ -1812,15 +1812,22 @@ def apply_bout_edit(
             raise ValueError("trim_bounds=(new_start, new_end) is required for action='trim'")
         ns = max(s, int(trim_bounds[0]))
         ne = min(e, int(trim_bounds[1]))
-        _clear_track_span(
-            video_labels,
-            ident_str,
-            is_multiclass=is_multiclass,
-            tracked_behaviors=tracked_behaviors,
-            behavior=behavior,
-            span_s=s,
-            span_e=e,
-        )
+        cleared = [(s, e)]
+        if ns <= ne and (is_multiclass or eff_target_beh == behavior):
+            # the frames that stay are written over, not cleared first, so that an AI
+            # proposal among them is recorded as confirmed
+            cleared = [(s, ns - 1), (ne + 1, e)]
+        for clear_s, clear_e in cleared:
+            if clear_s <= clear_e:
+                _clear_track_span(
+                    video_labels,
+                    ident_str,
+                    is_multiclass=is_multiclass,
+                    tracked_behaviors=tracked_behaviors,
+                    behavior=behavior,
+                    span_s=clear_s,
+                    span_e=clear_e,
+                )
         if ns <= ne:
             _write_track_span(
                 video_labels,

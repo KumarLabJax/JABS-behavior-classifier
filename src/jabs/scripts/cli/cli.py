@@ -18,6 +18,7 @@ from jabs.classifier import Classifier, MlflowLoggingError, mlflow_available, pa
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
 from jabs.core.enums import ClassifierMode, ClassifierType, CrossValidationGroupingStrategy
 from jabs.core.exceptions import MissingOptionalDependencyError
+from jabs.io.annotations import AnnotationStoreError
 from jabs.io.internal.pose.convert_to_nwb import require_nwb_support
 from jabs.io.internal.pose_file.cli import main as pose_file_main
 from jabs.project import (
@@ -301,6 +302,11 @@ def rename_behavior(ctx: click.Context, directory: Path, old_name: str, new_name
             raise click.ClickException(str(e.args[0])) from e
         except (ValueError, OSError) as e:
             raise click.ClickException(str(e)) from e
+        except AnnotationStoreError as e:
+            raise click.ClickException(
+                f"{e}. Some videos may already have the new name. Run the command again to "
+                "finish the rename."
+            ) from e
 
 
 def _delete_pruned_file(path: Path, description: str) -> None:

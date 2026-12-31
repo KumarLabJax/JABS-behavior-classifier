@@ -60,7 +60,7 @@ from ..dialogs.progress_dialog import create_cancelable_progress_dialog
 from ..exceptions import ThreadTerminatedError
 from ..main_control_widget import MainControlWidget
 from ..player_widget import PlayerWidget
-from ..save_or_report import report_save_error, save_or_report
+from ..save_or_report import report_save_error, report_unusable_labels, save_or_report
 from ..search_bar_widget import SearchBarWidget
 from ..training_thread import TrainingThread
 from . import central_widget_mode
@@ -2924,6 +2924,9 @@ class CentralWidget(QtWidgets.QWidget):
                         details=e.reason,
                     )
                     return
+                except (PoseConflictError, LabelFormatError) as e:
+                    report_unusable_labels(self, search_hit.file, e)
+                    return
             # the player ignores seeks while playing, so stop first or the jump to the
             # hit is lost
             if self._player_widget.is_playing_or_pending:
@@ -3467,6 +3470,9 @@ class CentralWidget(QtWidgets.QWidget):
                     details=e.reason,
                 )
                 return False
+            except (PoseConflictError, LabelFormatError) as e:
+                report_unusable_labels(self, video_basename, e)
+                return False
             except OSError as e:
                 logger.error("Unable to load video %s: %s", video_basename, e, exc_info=True)
                 MessageDialog.error(
@@ -3617,21 +3623,28 @@ class CentralWidget(QtWidgets.QWidget):
                 # those, and read what is stored then
                 self.keep_unsaved_labels()
                 updated_labels = None
-            if updated_labels is not None:
-                self._labels = updated_labels
-            elif self._pose_est is not None:
-                reloaded = self._project.video_manager.load_video_labels(
-                    self._loaded_video, self._pose_est
-                )
-                self._labels = (
-                    reloaded
-                    if reloaded is not None
-                    else VideoLabels(
+            if self._pose_est is not None:
+                try:
+                    if updated_labels is None:
+                        updated_labels = self._project.video_manager.load_video_labels(
+                            self._loaded_video, self._pose_est
+                        )
+                    # the manager and BALE open a pose file that was replaced again
+                    pose_hash = None if updated_labels is None else updated_labels.document.pose
+                    fits = pose_hash is None or pose_hash == self._pose_est.data_hash
+                except PoseConflictError:
+                    fits = False
+                if not fits:
+                    self._refuse_labels_of_another_pose(target_name)
+                    return
+                if updated_labels is None:
+                    updated_labels = VideoLabels(
                         self._loaded_video.name,
                         self._pose_est.num_frames,
                         editor=self._project.editor,
                     )
-                )
+            if updated_labels is not None:
+                self._labels = updated_labels
             self._labels_unsaved = False
             self._start_selection(False)
             self._controls.select_button_set_checked(False)
@@ -3764,18 +3777,24 @@ class CentralWidget(QtWidgets.QWidget):
         if document is None:
             return
         if document.pose is not None and document.pose != self._pose_est.data_hash:
-            # update-pose may have remapped the labels: never show them on the old pose
-            self._poll_refused_videos.add(video.name)
-            MessageDialog.warning(
-                self,
-                "Labels Changed",
-                message=f"The labels of {video.name} were saved for a different pose file. "
-                "Open the video again to use them.",
-            )
+            self._refuse_labels_of_another_pose(video.name)
             return
         labels.replace_document(document, self._pose_est.identity_index_to_display)
         self._show_changed_labels()
         self.status_message.emit(f"Loaded labels another program saved for {video.name}", 5000)
+
+    def _refuse_labels_of_another_pose(self, video: str) -> None:
+        """Say that the open video's stored labels are for a pose file that isn't loaded.
+
+        ``update-pose`` may have replaced both. The new labels are never shown on the old pose.
+        """
+        self._poll_refused_videos.add(video)
+        MessageDialog.warning(
+            self,
+            "Labels Changed",
+            message=f"The labels of {video} were saved for a different pose file. "
+            "Open the video again to use them.",
+        )
 
     def load_custom_search_queue(
         self, hits: list[SearchHit], description: str = "BALE Review Queue"

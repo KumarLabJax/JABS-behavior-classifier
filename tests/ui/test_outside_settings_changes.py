@@ -1661,3 +1661,84 @@ def test_a_migration_that_fails_late_is_finished_by_opening_the_project(
     else:
         reopen.assert_not_called()
         assert MessageDialog.error.call_args.kwargs["message"] == "Not migrated."
+
+
+def _save_for_another_pose(project_dir: Path, video: str) -> LabelDocument:
+    """Save labels that name a pose file other than the one in the project."""
+    document = LabelDocument(video, _FRAMES, pose="points-blake2b:" + "0" * 64)
+    document.set_label("Walk", 0, 10, 20, LabelValue.BEHAVIOR, Editor("alice"))
+    store = LocalAnnotationStore(project_dir / "jabs/labels", label_format=2)
+    store.save_labels(document, unconditional=True)
+    return document
+
+
+@pytest.mark.parametrize("through", ["bout", "search"])
+def test_jumping_to_a_video_whose_labels_cannot_be_used_says_why(
+    project_dir: Path,
+    open_window: Callable[[], MainWindow],
+    monkeypatch: pytest.MonkeyPatch,
+    through: str,
+) -> None:
+    """BALE, the Bout Visualizer and a search can all name such a video."""
+    _save_for_another_pose(project_dir, "b.avi")
+    central = open_window()._central_widget
+
+    if through == "bout":
+        assert not central.seek_to_bout("b.avi", 0, 10)
+    else:
+        hit = SearchHit(file="b.avi", identity="0", behavior="Walk", start_frame=10, end_frame=20)
+        bar = type(central._search_bar_widget)
+        monkeypatch.setattr(bar, "current_search_hit", property(lambda _self: hit))
+        central._on_search_hit_changed()
+
+    assert MessageDialog.error.call_args.kwargs["title"] == "Unable to Use Labels"
+    assert "b.avi" in MessageDialog.error.call_args.kwargs["message"]
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_labels_for_a_replaced_pose_are_not_shown_on_the_old_one(
+    project_dir: Path, open_window: Callable[[], MainWindow], given: bool
+) -> None:
+    """BALE can save labels of the open video after update-pose replaced its pose."""
+    _write_labels(project_dir, "Walk", 40, 50)
+    central = open_window()._central_widget
+    document = _save_for_another_pose(project_dir, "a.avi")
+    shown = central._labels
+
+    central.sync_external_video_labels(
+        "a.avi", VideoLabels.from_document(document) if given else None
+    )
+
+    assert central._labels is shown
+    assert "Labels Changed" in MessageDialog.warning.call_args.args
+
+
+def test_archiving_that_another_program_stops_says_how_to_finish(
+    project_dir: Path, open_window: Callable[[], MainWindow], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The behavior stays in the project, since some videos still have its labels."""
+    _write_labels(project_dir, "Walk", 10, 20)
+    window = open_window()
+    busy = MagicMock(side_effect=LabelStoreBusy(Path("a.jsonl.lock")))
+    monkeypatch.setattr(window._project.annotation_store, "save_labels", busy)
+    started = time.monotonic()
+
+    window.menu_handlers.archive_behavior_callback("Walk")
+
+    assert time.monotonic() - started < 10
+    assert "again to finish" in MessageDialog.error.call_args.kwargs["message"]
+    assert "Walk" in window._central_widget.behaviors
+
+
+def test_opening_a_project_names_behaviors_label_files_cannot_hold(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """Their labels are kept, but can't be shown until the behavior is renamed."""
+    Project(project_dir, enable_session_tracker=False).settings_manager.save_behavior("a\tb", {})
+
+    open_window()
+
+    [call] = [
+        c for c in MessageDialog.warning.call_args_list if "Behavior Names Not Supported" in c.args
+    ]
+    assert "'a\\tb'" in call.kwargs["details"]

@@ -200,7 +200,7 @@ class RelabelController:
                     track_counts.pop(key, None)
                 continue
             try:
-                vid_counts = load_counts_fn(vid, beh)
+                vid_counts = load_counts_fn(vid, beh, self._project.training_label_filter)
                 if not isinstance(vid_counts, dict):
                     self._binary_counts_cache.pop(beh, None)
                     continue

@@ -552,7 +552,19 @@ class MenuHandlers:
         Args:
             behavior: Name of the archived behavior
         """
-        self.window._project.archive_behavior(behavior)
+        try:
+            self.window._project.archive_behavior(behavior, busy_timeout=0)
+        except (AnnotationStoreError, LabelFormatError, OSError) as e:
+            logger.error("Unable to archive %s", behavior, exc_info=e)
+            MessageDialog.error(
+                self.window,
+                title="Unable to Archive",
+                message=f"{behavior} was not archived completely, and is still in the project. "
+                "Some of its labels may already have moved to the project's jabs/archive "
+                "folder. Open Archive Behavior again to finish.",
+                details=str(e),
+            )
+            return
         self.window._central_widget.remove_behavior(behavior)
 
     def show_project_pruning_dialog(self) -> None:

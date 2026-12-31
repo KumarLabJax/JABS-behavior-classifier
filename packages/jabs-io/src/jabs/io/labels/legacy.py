@@ -170,7 +170,38 @@ def from_v1(
     key = "unfragmented_labels" if "unfragmented_labels" in document else "labels"
     _convert_labels(converted, document.get(key), editor, report)
     _convert_annotations(converted, document.get("annotations"), editor, report)
+    converted.unconverted_labels = _unconverted_labels(document)
     return converted, report
+
+
+def _unconverted_labels(document: Mapping[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """Return the label blocks whose identity or behavior a label document cannot hold.
+
+    Returns:
+        ``{section: {identity: {behavior: blocks}}}``, as in the format 1 document.
+    """
+    labels = document.get("labels")
+    unconverted: dict[str, dict[str, dict[str, Any]]] = {}
+    for section, by_identity in (
+        ("labels", labels),
+        # a file that predates this section is saved back with it
+        ("unfragmented_labels", document.get("unfragmented_labels", labels)),
+    ):
+        if not isinstance(by_identity, Mapping):
+            continue
+        for raw_identity, by_behavior in by_identity.items():
+            if not isinstance(by_behavior, Mapping):
+                continue
+            identity = _parse_identity(raw_identity)
+            lost = {
+                behavior: blocks
+                for behavior, blocks in by_behavior.items()
+                if identity is None or not is_valid_behavior_name(behavior)
+            }
+            if lost:
+                key = str(raw_identity if identity is None else identity)
+                unconverted.setdefault(section, {}).setdefault(key, {}).update(lost)
+    return unconverted
 
 
 def _convert_labels(
@@ -294,7 +325,11 @@ def _convert_annotations(
         extras = _extras(entry, tag, report)
         identity: int | None = None
         raw_identity = entry.get("identity")
-        if raw_identity is not None:
+        if not _finite(raw_identity):
+            report.dropped.append(
+                f"annotation {tag!r} identity {raw_identity!r} holds NaN or infinity; dropped"
+            )
+        elif raw_identity is not None:
             identity = _parse_identity(raw_identity)
             if identity is None:
                 extras = dict(extras or {})
@@ -562,6 +597,26 @@ def invalid_v1_identities(document: Mapping[str, Any]) -> list[str]:
         for raw in document.get(section) or {}:
             if _parse_identity(raw) is None and str(raw) not in invalid:
                 invalid.append(str(raw))
+    return invalid
+
+
+def invalid_v1_behaviors(document: Mapping[str, Any]) -> list[str]:
+    """Return the behaviors of a format 1 document's labels that a label file cannot name.
+
+    ``from_v1`` drops their labels, as it does those of :func:`invalid_v1_identities`.
+
+    Args:
+        document: The parsed format 1 document.
+
+    Returns:
+        The invalid behavior names in both label sections.
+    """
+    invalid: list[str] = []
+    for section in _V1_LABEL_SECTIONS:
+        for by_behavior in (document.get(section) or {}).values():
+            for behavior in by_behavior or {}:
+                if not is_valid_behavior_name(behavior) and behavior not in invalid:
+                    invalid.append(behavior)
     return invalid
 
 

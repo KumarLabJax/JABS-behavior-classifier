@@ -428,3 +428,41 @@ def _bout(bout_id: int, positive: bool) -> BoutRecord:
         end_frame=30,
         duration_frames=21,
     )
+
+
+@pytest.mark.parametrize("multiclass", [False, True])
+def test_trimming_an_ai_bout_records_who_proposed_it(project: Project, multiclass: bool) -> None:
+    """The frames that stay were an AI's, and trimming the bout confirms them."""
+    if multiclass:
+        settings = {"settings": {"classifier_mode": ClassifierMode.MULTICLASS}}
+        project.settings_manager.save_project_file(settings)
+        assert project.settings_manager.classifier_mode == ClassifierMode.MULTICLASS
+
+    apply_bout_edit(
+        project,
+        "groom",
+        video="a.avi",
+        identity=0,
+        action="trim",
+        start_frame=10,
+        end_frame=20,
+        trim_bounds=(12, 18),
+    )
+
+    runs = [(r.start, r.end, r.value, r.editor) for r in _runs(project) if r.end <= 20]
+    assert runs == [
+        (10, 11, LabelValue.NONE, ALICE),
+        (12, 18, LabelValue.BEHAVIOR, Editor("alice", proposed_by=BOBS_AGENT.agent)),
+        (19, 20, LabelValue.NONE, ALICE),
+    ]
+
+
+def test_bouts_made_for_another_pose_file_are_not_learned_from(project: Project) -> None:
+    """The project's features for them would be those of other animals."""
+    document = LabelDocument("b.avi", 120, pose="points-blake2b:" + "0" * 64)
+    document.set_label("groom", 0, 10, 20, LabelValue.BEHAVIOR, BOB)
+    project.annotation_store.save_labels(document)
+
+    records = collect_labeled_bout_records(project, "groom")
+
+    assert {record.video for record in records} == {"a.avi"}
