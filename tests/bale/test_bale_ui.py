@@ -3417,6 +3417,7 @@ def test_pr608_review_lazy_import_menu_lifecycle_worker_slots_and_timeline_sync(
             emitted_count += 1
 
     cw_stub = SimpleNamespace(
+        _poll_refused_videos=set(),
         _project=SimpleNamespace(
             settings_manager=SimpleNamespace(classifier_mode=ClassifierMode.BINARY),
             save_annotations=MagicMock(return_value=SavedLabels(None, merged=False, conflicts=[])),

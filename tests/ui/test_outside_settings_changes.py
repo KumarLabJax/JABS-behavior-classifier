@@ -1748,3 +1748,23 @@ def test_opening_a_project_names_behaviors_label_files_cannot_hold(
         c for c in MessageDialog.warning.call_args_list if "Behavior Names Not Supported" in c.args
     ]
     assert "'a\\tb'" in call.kwargs["details"]
+
+
+def test_a_second_pose_replacement_is_reported_again(
+    project_dir: Path, open_window: Callable[[], MainWindow]
+) -> None:
+    """Once labels that fit the open pose are shown, the window follows the file again."""
+    _write_labels(project_dir, "Walk", 40, 50)
+    central = open_window()._central_widget
+    label_file = project_dir / "jabs/labels/a.jsonl"
+    fitting = label_file.read_bytes()
+
+    for warnings in (1, 2):
+        _save_for_another_pose(project_dir, "a.avi")
+        central.sync_external_video_labels("a.avi")
+        shown = [c for c in MessageDialog.warning.call_args_list if "Labels Changed" in c.args]
+        assert len(shown) == warnings
+
+        label_file.write_bytes(fitting)
+        central.sync_external_video_labels("a.avi")
+        assert [bout.start for bout in central._labels.document.bouts("Walk", 0)] == [40]

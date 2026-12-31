@@ -3642,6 +3642,7 @@ class CentralWidget(QtWidgets.QWidget):
                     self.set_train_button_enabled_state()
                     self.external_labels_synced.emit(target_name)
                     return
+                self._poll_refused_videos.discard(target_name)
                 if updated_labels is None:
                     updated_labels = VideoLabels(
                         self._loaded_video.name,

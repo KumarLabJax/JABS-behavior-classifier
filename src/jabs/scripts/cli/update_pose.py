@@ -235,8 +235,8 @@ def _load_labels(store: AnnotationStore, video: str, role: str) -> LabelDocument
         raise ValueError(
             f"{video} {role} labels name behaviors with a character JABS can't use: "
             f"{', '.join(map(repr, behaviors))}. Rename them with jabs-cli rename-behavior. If "
-            f"a behavior is not in the project, rename or remove it in "
-            f"jabs/annotations/{Path(video).stem}.json."
+            f"a behavior is not in the project, rename or remove it in {Path(video).stem}.json, "
+            "in the project's annotations folder."
         )
     return document
 

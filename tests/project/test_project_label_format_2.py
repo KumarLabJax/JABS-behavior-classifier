@@ -1686,7 +1686,7 @@ def test_a_behavior_cannot_be_given_a_name_label_files_cannot_hold(
 def test_update_pose_refuses_labels_it_would_lose(tab_project: Project) -> None:
     """The updated labels are written over the old ones."""
     store = tab_project.annotation_store
-    with pytest.raises(ValueError, match=r"'a\\tb'.*rename-behavior.*annotations/a\.json"):
+    with pytest.raises(ValueError, match=r"'a\\tb'.*rename-behavior.*a\.json"):
         _load_update_pose_labels(store, "a.avi", "live")
 
     tab_project.rename_behavior("a\tb", "rear")
