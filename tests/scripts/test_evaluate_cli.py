@@ -412,6 +412,25 @@ def test_write_csv_writes_one_row_per_bout(tmp_path: Path) -> None:
     assert rows[0]["video"] == "v.mp4"
 
 
+def test_metrics_tables_declare_one_column_per_row_cell(
+    sample_result: EvaluationResult,
+) -> None:
+    """Each metrics table's columns match the number of cells its row builder emits."""
+    rows = sample_result.for_stage(RAW_STAGE)
+    frame_row = evaluate_report._frame_row("label", aggregate_frame_metrics(rows))
+    bout_row = evaluate_report._bout_row("label", aggregate_bout_metrics(rows, OVERLAP.label))
+    assert len(frame_row) == len(evaluate_report._FRAME_COLUMNS)
+    assert len(bout_row) == len(evaluate_report._BOUT_COLUMNS)
+
+
+def test_console_headings_break_at_spaces_without_changing_the_markdown_ones() -> None:
+    """The console form of a heading is the markdown one broken onto its own lines."""
+    assert evaluate_report._console_heading("Detection rate") == "Detection\nrate"
+    assert evaluate_report._console_heading("Precision") == "Precision"
+    # the one heading with no space to break at is hyphenated by hand
+    assert evaluate_report._console_heading("Fragmented") == "Frag-\nmented"
+
+
 def test_markdown_report_contains_the_key_sections(sample_result: EvaluationResult) -> None:
     """Markdown report contains the key sections."""
     text = render_markdown(sample_result, datetime(2026, 9, 16, 12, 0, 0))
