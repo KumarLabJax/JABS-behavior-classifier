@@ -201,9 +201,9 @@ def merge3(
     Otherwise, if the sides name different poses, only one names a pose, or their frame
     counts differ, nothing is merged: the result is ours, with one
     :class:`PoseMergeConflict`, and the caller decides which side to keep. Two documents
-    without a pose hash are merged. The result is exclusive if either side is. Its pose hash
-    is ours, or theirs if ours has none, also when assume_same_pose merges two different
-    hashes.
+    without a pose hash are merged. If both sides moved to a pose other than base's, they are
+    merged as if base were None. The result is exclusive if either side is. Its pose hash is
+    ours, or theirs if ours has none, also when assume_same_pose merges two different hashes.
 
     Args:
         base: The common base, or None for an empty document, so two first saves of a
@@ -232,8 +232,7 @@ def merge3(
         conflict = PoseMergeConflict(ours.pose, theirs.pose, ours.num_frames, theirs.num_frames)
         logger.info("Not merging labels for %s: %s", ours.video, conflict.describe())
         return MergeResult(_with_mode(ours, exclusive), [conflict])
-    if base is not None and base.num_frames != ours.num_frames:
-        # both sides moved to another pose, so nothing in them can be compared with it
+    if base is not None and _has_another_pose(base, ours, theirs):
         base = None
 
     result = LabelDocument(
@@ -255,6 +254,18 @@ def merge3(
     result.outside_annotations = list(ours.outside_annotations)
     result.unconverted_labels = copy.deepcopy(ours.unconverted_labels)
     return MergeResult(result, conflicts)
+
+
+def _has_another_pose(base: LabelDocument, ours: LabelDocument, theirs: LabelDocument) -> bool:
+    """Return whether both sides moved to a pose the base was not made with.
+
+    Identity 0 may be a different animal in the base then, so its frames say nothing about
+    what either side changed.
+    """
+    if base.num_frames != ours.num_frames:
+        return True
+    poses = {ours.pose, theirs.pose} - {None}
+    return base.pose is not None and bool(poses) and base.pose not in poses
 
 
 def _merge_editor_ids(
@@ -471,7 +482,11 @@ def _resolve_behavior_clashes(
                 continue
             starts, ends = _true_spans(lost)
             for start, end in zip(starts, ends, strict=True):
-                for lo, hi in _constant_spans(winner[start : end + 1]):
+                span = np.arange(start, end + 1)
+                # one kept track, and one editor on each side
+                for lo, hi in _constant_spans(
+                    winner[span], index[winner[span], span], index[i, span]
+                ):
                     s, e = start + lo, start + hi
                     kept = keys[int(winner[s])]
                     conflicts.append(
@@ -491,13 +506,15 @@ def _resolve_behavior_clashes(
             track._touch()
 
 
-def _constant_spans(array: npt.NDArray[np.integer]) -> list[tuple[int, int]]:
-    """Return inclusive (start, end) offsets of the spans where an array is constant."""
-    if len(array) == 0:
+def _constant_spans(*arrays: npt.NDArray[np.integer]) -> list[tuple[int, int]]:
+    """Return inclusive (start, end) offsets of the spans where every array is constant."""
+    n = len(arrays[0])
+    if n == 0:
         return []
-    change = np.flatnonzero(array[1:] != array[:-1]) + 1
+    changes = [array[1:] != array[:-1] for array in arrays]
+    change = np.flatnonzero(np.logical_or.reduce(changes)) + 1
     starts = np.concatenate(([0], change))
-    ends = np.concatenate((change - 1, [len(array) - 1]))
+    ends = np.concatenate((change - 1, [n - 1]))
     return list(zip(starts.tolist(), ends.tolist(), strict=True))
 
 
