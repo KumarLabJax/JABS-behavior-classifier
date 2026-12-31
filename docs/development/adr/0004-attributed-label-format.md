@@ -2,14 +2,14 @@
 
 ## Status
 
-Proposed
+Adopted
 
 Replaces the on-disk format of `jabs/annotations/<video>.json` (`SERIALIZED_VERSION = 1`,
 `src/jabs/project/video_labels.py:16`). It does not change what a label *is*: for each behavior,
 each frame of each identity is unlabeled, behavior, or not-behavior. It changes how labels are
 stored, records who set each frame, and puts all label access behind a new `jabs.io.labels` API.
 
-ADR 0005 (Label Stores, also Proposed) builds on this one. It covers keeping labels outside the
+ADR 0005 (Label Stores, still Proposed) builds on this one. It covers keeping labels outside the
 project, in a git repository or JABS Hub.
 
 ## Context
