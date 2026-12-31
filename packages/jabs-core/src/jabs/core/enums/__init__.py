@@ -10,6 +10,7 @@ from .cv_grouping import (
     filename_group_key,
 )
 from .inference import ConfidenceMetric, Method, SamplingStrategy
+from .merge_strategy import MergeStrategy
 from .pose_capability import PoseCapability
 from .pose_version import JabsPoseVersion
 from .prediction_type import PredictionType
@@ -25,6 +26,7 @@ __all__ = [
     "ConfidenceMetric",
     "CrossValidationGroupingStrategy",
     "JabsPoseVersion",
+    "MergeStrategy",
     "Method",
     "PoseCapability",
     "PredictionType",
