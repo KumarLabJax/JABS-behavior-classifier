@@ -8,6 +8,7 @@ driver and Hub conflict handling all use it.
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass
 
@@ -220,8 +221,6 @@ def merge3(
     """
     if ours.video != theirs.video:
         raise ValueError(f"cannot merge labels of {theirs.video} into labels of {ours.video}")
-    if base is not None and base.num_frames != ours.num_frames:
-        base = None
     ours_unchanged = ours.is_empty() if base is None else ours.content_equals(base)
     theirs_unchanged = theirs.is_empty() if base is None else theirs.content_equals(base)
     exclusive = ours.exclusive or theirs.exclusive
@@ -233,6 +232,9 @@ def merge3(
         conflict = PoseMergeConflict(ours.pose, theirs.pose, ours.num_frames, theirs.num_frames)
         logger.info("Not merging labels for %s: %s", ours.video, conflict.describe())
         return MergeResult(_with_mode(ours, exclusive), [conflict])
+    if base is not None and base.num_frames != ours.num_frames:
+        # both sides moved to another pose, so nothing in them can be compared with it
+        base = None
 
     result = LabelDocument(
         ours.video,
@@ -250,6 +252,8 @@ def merge3(
         _keep_one_marker(result)
     conflicts.extend(_merge_annotations(base, ours, theirs, result))
     conflicts.extend(_merge_editor_ids(ours, theirs, result))
+    result.outside_annotations = list(ours.outside_annotations)
+    result.unconverted_labels = copy.deepcopy(ours.unconverted_labels)
     return MergeResult(result, conflicts)
 
 
@@ -277,9 +281,9 @@ def _merge_editor_ids(
 
 def _with_mode(document: LabelDocument, exclusive: bool) -> LabelDocument:
     """Return a copy of a document's content with the merged exclusive setting."""
-    copy = document.snapshot()
-    copy.exclusive = exclusive
-    return copy
+    merged = document.snapshot()
+    merged.exclusive = exclusive
+    return merged
 
 
 def _editor_map(source: EditorTable, target: EditorTable) -> npt.NDArray[np.int16]:

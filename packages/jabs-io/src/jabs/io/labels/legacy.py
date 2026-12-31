@@ -24,7 +24,7 @@ import numpy.typing as npt
 from .document import LabelDocument
 from .errors import LabelFormatError
 from .model import UNKNOWN_EDITOR, Editor, LabelValue, TimelineAnnotation
-from .names import is_valid_behavior_name, is_valid_editor_name
+from .names import is_valid_behavior_name, is_valid_editor_name, storable_text
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +165,10 @@ def from_v1(
         video,
         num_frames,
         exclusive=exclusive,
-        migrated_from={"version": 1, "labeler": labeler if isinstance(labeler, str) else None},
+        migrated_from={
+            "version": 1,
+            "labeler": storable_text(labeler) if isinstance(labeler, str) else None,
+        },
     )
     key = "unfragmented_labels" if "unfragmented_labels" in document else "labels"
     _convert_labels(converted, document.get(key), editor, report)
@@ -289,6 +292,10 @@ def _convert_annotations(
         if not isinstance(entry, Mapping):
             report.dropped.append(f"annotation {entry!r} is not an object; dropped")
             continue
+        readable = _storable(entry)
+        if readable != entry:
+            report.dropped.append(f"annotation {entry!r}: text that is not valid Unicode replaced")
+            entry = readable
         canonical = _canonical_v1_fields(entry)
         ordinal = seen_content[canonical]
         seen_content[canonical] += 1
@@ -428,6 +435,17 @@ def _parse_identity(raw: Any) -> int | None:
     else:
         return None
     return value if value >= 0 else None
+
+
+def _storable(value: Any) -> Any:
+    """Return a JSON value with the lone surrogates in its strings replaced."""
+    if isinstance(value, str):
+        return storable_text(value)
+    if isinstance(value, Mapping):
+        return {_storable(key): _storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    return value
 
 
 def _finite(value: Any) -> bool:

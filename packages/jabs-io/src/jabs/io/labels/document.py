@@ -17,6 +17,7 @@ here, once, for the GUI, the CLI, MCP tools and every other client:
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import uuid
@@ -44,9 +45,16 @@ from .model import (
     LabelValue,
     TimelineAnnotation,
     TrackKey,
+    json_value,
     same_annotation,
 )
-from .names import is_valid_behavior_name, is_valid_editor_name, is_valid_user_id
+from .names import (
+    POSE_HASH_RE,
+    is_storable_text,
+    is_valid_behavior_name,
+    is_valid_editor_name,
+    is_valid_user_id,
+)
 from .track import NEVER_LABELED, AttributedTrack, EditorTable
 
 logger = logging.getLogger(__name__)
@@ -58,13 +66,18 @@ _NONE = np.int8(LabelValue.NONE)
 class RemapCollision:
     """Frames where two bouts were remapped onto the same track.
 
+    Also where two behaviors were remapped onto one animal in a multi-class project, which
+    allows only one of them.
+
     Attributes:
-        behavior: The behavior.
+        behavior: The behavior of the incoming piece.
         identity: The identity both landed on.
         start: The first frame of the incoming piece, inclusive.
         end: The last frame of the incoming piece, inclusive.
         identical_frames: Overlapping frames where both had the same value.
         conflicting_frames: Overlapping frames where their values differed.
+        other_behavior: The other behavior, in a multi-class project, if two behaviors landed on
+            the same frames. One of the labels was removed there.
     """
 
     behavior: str
@@ -73,6 +86,7 @@ class RemapCollision:
     end: int
     identical_frames: int
     conflicting_frames: int
+    other_behavior: str | None = None
 
 
 class LabelDocument:
@@ -115,15 +129,16 @@ class LabelDocument:
         migrated_from: Mapping[str, Any] | None = None,
         editor_ids: Mapping[str, str] | None = None,
     ) -> None:
-        if not isinstance(video, str) or not video:
-            raise ValueError(f"video must be a non-empty string, not {video!r}")
+        self._check_video(video)
         if not _is_int(num_frames) or num_frames < 0:
             raise ValueError(f"num_frames must be a non-negative integer, not {num_frames!r}")
         self._video = video
         self._num_frames = int(num_frames)
         self.exclusive = exclusive
         self.pose = pose
-        self._migrated_from = None if migrated_from is None else dict(migrated_from)
+        self._migrated_from: dict[str, Any] | None = (
+            None if migrated_from is None else json_value(migrated_from, "migrated_from")
+        )
         self._editor_ids: dict[str, str] = {}
         for name, user_id in (editor_ids or {}).items():
             self.set_editor_id(name, user_id)
@@ -162,9 +177,30 @@ class LabelDocument:
         Raises:
             ValueError: If the name is empty or not a string.
         """
-        if not isinstance(video, str) or not video:
-            raise ValueError(f"video must be a non-empty string, not {video!r}")
+        self._check_video(video)
         self._video = video
+
+    @staticmethod
+    def _check_video(video: str) -> None:
+        """Check a video filename."""
+        if not isinstance(video, str) or not video or not is_storable_text(video):
+            raise ValueError(f"video must be a non-empty string, not {video!r}")
+
+    @property
+    def pose(self) -> str | None:
+        """The hash of the pose the labels were made against, or None.
+
+        Raises:
+            ValueError: When set to anything else than such a hash, which would make a file
+                that can't be read again.
+        """
+        return self._pose
+
+    @pose.setter
+    def pose(self, pose: str | None) -> None:
+        if pose is not None and not (isinstance(pose, str) and POSE_HASH_RE.fullmatch(pose)):
+            raise ValueError(f"pose must be 'points-blake2b:' and 64 hex digits, not {pose!r}")
+        self._pose = pose
 
     @property
     def num_frames(self) -> int:
@@ -246,6 +282,8 @@ class LabelDocument:
         other._editors = EditorTable(self._editors)
         other._tracks = {key: track._copy(other._editors) for key, track in self._tracks.items()}
         other._annotations = dict(self._annotations)
+        other.outside_annotations = list(self.outside_annotations)
+        other.unconverted_labels = copy.deepcopy(self.unconverted_labels)
         return other
 
     def snapshot(self) -> LabelDocument:
@@ -972,6 +1010,10 @@ class LabelDocument:
         Each annotation becomes zero or more annotations, which keep its editor. When one
         is split into several, each part gets a new, unique id.
 
+        If anything is raised, by a callback too, the document is unchanged. What is kept
+        beside a format 1 file's document (``outside_annotations``, ``unconverted_labels``)
+        is not remapped.
+
         Args:
             remap_bout: Maps a bout to the pieces it becomes.
             remap_annotation: Maps an annotation to the annotations it becomes.
@@ -982,6 +1024,19 @@ class LabelDocument:
         Raises:
             ValueError: If a piece lies outside its bout or the video.
         """
+        tracks, annotations = self._tracks, self._annotations
+        try:
+            return self._remap_identities(remap_bout, remap_annotation)
+        except BaseException:
+            self._tracks, self._annotations = tracks, annotations
+            raise
+
+    def _remap_identities(
+        self,
+        remap_bout: Callable[[Bout], Sequence[tuple[int, int, int]]],
+        remap_annotation: Callable[[TimelineAnnotation], Sequence[TimelineAnnotation]],
+    ) -> list[RemapCollision]:
+        """Carry out :meth:`remap_identities`, replacing the tracks as it goes."""
         source_tracks = sorted(
             self._tracks.values(), key=lambda t: (t.key.behavior, t.key.identity)
         )
@@ -999,7 +1054,7 @@ class LabelDocument:
                         )
                     if not _is_int(identity) or identity < 0:
                         raise ValueError(f"invalid identity for a remapped piece: {identity!r}")
-                    collision = self._place_piece(
+                    collisions += self._place_piece(
                         source.key.behavior,
                         int(identity),
                         start,
@@ -1009,8 +1064,6 @@ class LabelDocument:
                         human_table,
                         written,
                     )
-                    if collision is not None:
-                        collisions.append(collision)
 
         annotations: dict[str, TimelineAnnotation] = {}
         for annotation in sorted(self._annotations.values(), key=_annotation_sort_key):
@@ -1035,7 +1088,7 @@ class LabelDocument:
         index: npt.NDArray[np.int16],
         human_table: npt.NDArray[np.bool_],
         written: dict[TrackKey, npt.NDArray[np.bool_]],
-    ) -> RemapCollision | None:
+    ) -> list[RemapCollision]:
         """Copy one remapped piece onto its new track, resolving overlaps with earlier pieces."""
         key = TrackKey(behavior, identity)
         track = self._tracks.get(key) or self._new_track(behavior, identity)
@@ -1046,7 +1099,7 @@ class LabelDocument:
         old_index = dst_index[sl]
         overlap = was_written[sl]
         take = np.ones(end - start + 1, dtype=bool)
-        collision = None
+        collisions: list[RemapCollision] = []
         if overlap.any():
             incoming_label = values != _NONE
             existing_label = old_values != _NONE
@@ -1061,8 +1114,21 @@ class LabelDocument:
             if both_labels.any():
                 identical = int(np.count_nonzero(both_labels & (old_values == values)))
                 conflicting = int(np.count_nonzero(both_labels & (old_values != values)))
-                collision = RemapCollision(behavior, identity, start, end, identical, conflicting)
+                collisions.append(
+                    RemapCollision(behavior, identity, start, end, identical, conflicting)
+                )
         if self.exclusive:
+            incoming = take & (values == LabelValue.BEHAVIOR)
+            for other_key, other in self._tracks.items():
+                if other_key.identity != identity or other_key == key:
+                    continue
+                clash = incoming & (other._arrays()[0][sl] == LabelValue.BEHAVIOR)
+                if frames := int(np.count_nonzero(clash)):
+                    collisions.append(
+                        RemapCollision(
+                            behavior, identity, start, end, 0, frames, other_key.behavior
+                        )
+                    )
             take &= self._clear_rival_behaviors(
                 key, start, end, values, index, take, human_table, written
             )
@@ -1070,7 +1136,7 @@ class LabelDocument:
         dst_index[sl] = np.where(take, index, old_index)
         was_written[sl] |= take
         track._touch()
-        return collision
+        return collisions
 
     def _clear_rival_behaviors(
         self,
@@ -1151,6 +1217,8 @@ class LabelDocument:
                 f"cannot merge labels for {other._num_frames} frames into {self._num_frames}"
             )
         strategy = MergeStrategy(strategy)
+        # not the ones left from names no longer used, which can be other people's by now
+        editor_ids = self.editor_ids
         for key in sorted(other._tracks, key=lambda k: (k.behavior, k.identity)):
             source = other._tracks[key]
             src_values, src_index = source._arrays()
@@ -1201,8 +1269,7 @@ class LabelDocument:
         for annotation in other._annotations.values():
             if not any(same_annotation(annotation, own) for own in mine):
                 self._annotations.setdefault(annotation.id, annotation)
-        for name, user_id in other._editor_ids.items():
-            self._editor_ids.setdefault(name, user_id)
+        self._editor_ids = {**other.editor_ids, **editor_ids}
 
     # ---- timeline annotations -----------------------------------------------------
 
@@ -1213,14 +1280,15 @@ class LabelDocument:
             label_filter: Only annotations whose editor the filter accepts.
         """
         return [
-            a
+            _own_copy(a)
             for a in sorted(self._annotations.values(), key=_annotation_sort_key)
             if label_filter is None or label_filter.accepts(a.editor)
         ]
 
     def annotation(self, annotation_id: str) -> TimelineAnnotation | None:
         """Return an annotation by id, or None."""
-        return self._annotations.get(annotation_id)
+        found = self._annotations.get(annotation_id)
+        return None if found is None else _own_copy(found)
 
     def upsert_annotation(self, annotation: TimelineAnnotation, editor: Editor) -> None:
         """Add an annotation, or replace the one with its id, attributed to the editor.
@@ -1675,6 +1743,11 @@ class LabelDocument:
                 f"annotation {annotation.id} frames {annotation.start}-{annotation.end} are "
                 f"outside a video of {self._num_frames} frames"
             )
+
+
+def _own_copy(annotation: TimelineAnnotation) -> TimelineAnnotation:
+    """Return an annotation whose ``extras``, the one part that can be changed, are its own."""
+    return annotation if annotation.extras is None else dataclasses.replace(annotation)
 
 
 def _annotation_sort_key(annotation: TimelineAnnotation) -> tuple[int, int, str]:

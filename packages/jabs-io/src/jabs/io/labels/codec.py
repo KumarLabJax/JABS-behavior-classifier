@@ -39,6 +39,7 @@ from .errors import LabelFormatError
 from .legacy import from_v1
 from .model import Editor, LabelRun, LabelValue, TimelineAnnotation
 from .names import (
+    POSE_HASH_RE,
     is_valid_agent_name,
     is_valid_behavior_name,
     is_valid_editor_name,
@@ -56,9 +57,6 @@ SUPPORTED_VERSIONS: Final = frozenset({2})
 
 LABEL_FILE_SUFFIX: Final = ".jsonl"
 """The suffix of a label file in format 2."""
-
-POSE_HASH_RE: Final = re.compile(r"points-blake2b:[0-9a-f]{64}")
-"""The form of the header's ``pose`` value in format 2."""
 
 # a JSON escape that can stand for half of a UTF-16 surrogate pair
 _SURROGATE_ESCAPE_RE: Final = re.compile(r"\\u[dD][89a-fA-F]")
@@ -588,10 +586,13 @@ def read_labels(path: Path, *, exclusive: bool = False) -> LabelDocument:
 
     Raises:
         FileNotFoundError: If there is no file.
-        LabelFormatError: If the file is in neither format.
+        LabelFormatError: If the file is in neither format, or is not UTF-8 text.
         OSError: If the file cannot be read.
     """
-    text = Path(path).read_text(encoding="utf-8")
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise LabelFormatError(f"not UTF-8 text: {e}", source=str(path)) from None
     if is_format_2(text):
         return decode_jsonl(text, source=str(path), exclusive=exclusive)
     try:

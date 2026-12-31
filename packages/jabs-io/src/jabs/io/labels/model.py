@@ -18,7 +18,7 @@ from typing import Any, Final
 import numpy as np
 import numpy.typing as npt
 
-from .names import is_valid_agent_name, is_valid_editor_name
+from .names import is_storable_text, is_valid_agent_name, is_valid_editor_name
 from .preferences import read_labeler_name
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,42 @@ ABSENT: Final = "<absent>"
 It differs from every version token a store gives a document: a local store's tokens are
 SHA-256 hex digests, and a remote store's are its own version numbers.
 """
+
+
+def _plain_int(value: Any) -> Any:
+    """Return a NumPy integer as an int, and anything else as it is, for the caller to check."""
+    return int(value) if isinstance(value, np.integer) else value
+
+
+def json_value(value: Any, where: str) -> Any:
+    """Return a copy of a value as it is after it is written to a label file and read back.
+
+    Args:
+        value: Anything made of the types JSON has. Tuples become lists.
+        where: What the value is, for the error.
+
+    Raises:
+        ValueError: If a label file cannot hold it: another type, a key that is not a string,
+            NaN, an infinity, or a lone surrogate.
+    """
+    value = _plain_int(value)
+    if isinstance(value, str):
+        if not is_storable_text(value):
+            raise ValueError(f"{where} is not valid Unicode: {value!r}")
+        return value
+    if value is None or isinstance(value, bool | int):
+        return value
+    if isinstance(value, float):
+        if not np.isfinite(value):
+            raise ValueError(f"{where} must not hold {value!r}")
+        return float(value)
+    if isinstance(value, list | tuple):
+        return [json_value(item, where) for item in value]
+    if isinstance(value, Mapping):
+        if not all(isinstance(key, str) for key in value):
+            raise ValueError(f"{where} must have strings as keys: {value!r}")
+        return {json_value(k, where): json_value(v, where) for k, v in value.items()}
+    raise ValueError(f"{where} must not hold a {type(value).__name__}: {value!r}")
 
 
 class LabelValue(enum.IntEnum):
@@ -203,6 +239,10 @@ class TrackKey:
     behavior: str
     identity: int
 
+    def __post_init__(self) -> None:
+        """Make the identity a plain int: JSON cannot hold NumPy's."""
+        object.__setattr__(self, "identity", _plain_int(self.identity))
+
 
 @dataclass(frozen=True, slots=True)
 class LabelRun:
@@ -285,7 +325,7 @@ class LabelEdit:
     """One edit, as data. Agents and MCP tools send batches of these.
 
     Attributes:
-        op: What to do.
+        op: What to do: an ``EditOp``, or its value, such as ``"clear"``.
         behavior: The behavior.
         identity: The identity index.
         start: The first frame, inclusive.
@@ -299,6 +339,18 @@ class LabelEdit:
     start: int
     end: int
     value: LabelValue | None = None
+
+    def __post_init__(self) -> None:
+        """Turn plain strings and numbers into the types the document compares with.
+
+        Raises:
+            ValueError: If ``op`` or ``value`` is neither.
+        """
+        object.__setattr__(self, "op", EditOp(self.op))
+        if self.value is not None:
+            object.__setattr__(self, "value", LabelValue(self.value))
+        for name in ("identity", "start", "end"):
+            object.__setattr__(self, name, _plain_int(getattr(self, name)))
 
     def to_dict(self) -> dict[str, Any]:
         """Return the edit as a JSON-ready dict."""
@@ -431,7 +483,16 @@ class TimelineAnnotation:
     editor: Editor = UNKNOWN_EDITOR
 
     def __post_init__(self) -> None:
-        """Check the fields."""
+        """Check the fields, and give them the form they have when read from a label file.
+
+        So an annotation equals itself after a save, and changing the ``extras`` that were
+        passed in does not change it.
+
+        Raises:
+            ValueError: If a field is invalid, or a label file could not hold it.
+        """
+        for name in ("identity", "start", "end"):
+            object.__setattr__(self, name, _plain_int(getattr(self, name)))
         if not isinstance(self.id, str) or not self.id:
             raise ValueError(f"annotation id must be a non-empty string, not {self.id!r}")
         if not (_is_int(self.start) and _is_int(self.end)) or not 0 <= self.start <= self.end:
@@ -444,6 +505,15 @@ class TimelineAnnotation:
             raise ValueError(f"annotation color must be a string, not {self.color!r}")
         if self.description is not None and not isinstance(self.description, str):
             raise ValueError(f"annotation description must be a string: {self.description!r}")
+        for name in ("id", "tag", "color", "description"):
+            text = getattr(self, name)
+            if text is not None and not is_storable_text(text):
+                raise ValueError(f"annotation {name} is not valid Unicode: {text!r}")
+        if self.extras is not None:
+            extras = json_value(self.extras, "annotation extras")
+            if not isinstance(extras, dict):
+                raise ValueError(f"annotation extras must be a mapping: {self.extras!r}")
+            object.__setattr__(self, "extras", extras or None)
 
     def same_content(self, other: TimelineAnnotation) -> bool:
         """Return whether two annotations are equal apart from their editors."""

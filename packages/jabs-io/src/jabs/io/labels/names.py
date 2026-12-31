@@ -15,6 +15,22 @@ _AGENT_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+:/-]{0,127}")
 _FORBIDDEN_CATEGORIES: Final = frozenset({"Cc", "Cs"})
 
 
+_LONE_SURROGATE_RE: Final = re.compile("[\ud800-\udfff]")
+
+POSE_HASH_RE: Final = re.compile(r"points-blake2b:[0-9a-f]{64}")
+"""The form of the header's ``pose`` value in format 2."""
+
+
+def is_storable_text(text: str) -> bool:
+    """Return whether UTF-8 can hold a string, which it can't if there is a lone surrogate."""
+    return _LONE_SURROGATE_RE.search(text) is None
+
+
+def storable_text(text: str) -> str:
+    """Return a string with each lone surrogate replaced by U+FFFD, the replacement character."""
+    return _LONE_SURROGATE_RE.sub("\N{REPLACEMENT CHARACTER}", text)
+
+
 def _has_forbidden_character(name: str) -> bool:
     """Return whether a name holds a control character or a lone surrogate."""
     return any(unicodedata.category(c) in _FORBIDDEN_CATEGORIES for c in name)
