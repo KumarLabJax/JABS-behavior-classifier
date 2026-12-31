@@ -1030,6 +1030,19 @@ def test_two_people_label_one_frame_as_two_behaviors() -> None:
     assert _runs(result.document, "a") == []
 
 
+def test_a_person_is_kept_over_an_agent_that_labeled_several_behaviors() -> None:
+    """Each of them removed part of the label that the person has changed since."""
+    base = _doc(exclusive=True)
+    base.set_label("g", 0, 0, 29, B, ALICE)
+    ours, theirs = base.copy(), base.copy()
+    for behavior, start in (("h", 0), ("k", 10), ("z", 20)):
+        ours.set_label(behavior, 0, start, start + 4, B, AGENT, overwrite_human=True)
+    theirs.set_label("g", 0, 0, 29, B, BOB)
+    result = merge3(base, ours, theirs).document
+    assert _runs(result) == [(0, 29, B, BOB)]
+    assert result.behaviors(include_cleared=True) == ["g"]
+
+
 def test_one_persons_two_markers_leave_the_one_that_sorts_first() -> None:
     """Whoever merges, so that both clones end up with the same file."""
     base = _doc(exclusive=True)
