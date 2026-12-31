@@ -416,6 +416,27 @@ def test_postprocessing_evaluation_skipped_when_group_has_no_members(monkeypatch
     assert results[0].postprocessed is None
 
 
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_multiclass_result_reports_metrics_for_each_class() -> None:
+    """Each class gets its own metrics, without relying on sklearn's default ``average``."""
+    result = cross_validation._build_multiclass_cv_result(
+        iteration=1,
+        test_label="v1.avi [0]",
+        accuracy=0.5,
+        confusion=np.zeros((3, 3), dtype=np.int64),
+        top_features=[],
+        data={"test_labels": np.array([0, 0, 1, 2], dtype=np.int8)},
+        predictions=np.array([0, 1, 1, 1], dtype=np.int8),
+        class_names=["None", "Walk", "Rear"],
+    )
+
+    metrics = {m["class_name"]: m for m in result.per_class_metrics}
+    assert [metrics[c]["precision"] for c in result.class_names] == pytest.approx([1.0, 1 / 3, 0])
+    assert [metrics[c]["recall"] for c in result.class_names] == pytest.approx([0.5, 1.0, 0.0])
+    assert result.class_support == [2, 1, 1]
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
 def test_postprocessed_metrics_use_explicit_binary_labels() -> None:
     """A leftover -1 prediction must not shift which array element is which class.
 

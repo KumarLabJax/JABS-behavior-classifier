@@ -132,3 +132,16 @@ def test_float32_features_train_the_same_model(classifier_type: ClassifierType) 
     )
 
     np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_precision_recall_score_returns_values_for_each_class() -> None:
+    """Binary labels give per-class arrays, without relying on sklearn's default ``average``."""
+    precision, recall, f1, support = classifier_utils.precision_recall_score(
+        np.array([0, 0, 1, 1], dtype=np.int8), np.array([0, 1, 1, 1], dtype=np.int8)
+    )
+
+    np.testing.assert_allclose(precision, [1.0, 2 / 3])
+    np.testing.assert_allclose(recall, [0.5, 1.0])
+    np.testing.assert_allclose(f1, [2 / 3, 0.8])
+    np.testing.assert_array_equal(support, [2, 2])
