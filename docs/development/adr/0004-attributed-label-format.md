@@ -854,11 +854,16 @@ class LabelDocument:
     def confirm(self, behavior: str, identity: int, start: int, end: int, editor: Editor) -> int:
         """Re-stamp existing labels, not cleared runs, as the editor's, and name the agent of a
         confirmed proposal in proposed_by. Raises ValueError for an agent editor."""
-    def capture(self, identity: int, spans: Sequence[tuple[int, int]]) -> LabelPatch:
-        """Copy every behavior's values and editors over the spans, for undo."""
+    def capture(
+        self, identity: int, spans: Sequence[tuple[int, int]], *,
+        behaviors: Collection[str] | None = None,
+    ) -> LabelPatch:
+        """Copy the values and editors over the spans, for undo: of these behaviors, or of every
+        behavior if None."""
     def restore(self, patch: LabelPatch, *, expected: LabelPatch | None = None) -> bool:
         """Put a captured patch back exactly, with its original editors and cleared runs. If the
-        frames no longer hold `expected`, in values and editors, change nothing and return False."""
+        frames no longer hold `expected`, in values and editors, change nothing and return False.
+        Behaviors the patch was not captured for are neither compared nor changed."""
     def apply(
         self, edits: Sequence[LabelEdit], editor: Editor, *, overwrite_human: bool = False
     ) -> EditResult:
@@ -895,8 +900,10 @@ class LabelDocument:
         spans are matched the same way. Each annotation becomes zero or more annotations."""
     def merge_from(self, other: LabelDocument, strategy: MergeStrategy) -> None:
         """Project merge. Cleared runs in `other` are not copied: to a strategy they are unlabeled
-        frames. In an exclusive document, a label from `other` that clashes with another behavior
-        replaces it only if the strategy prefers `other`."""
+        frames. In an exclusive document, a BEHAVIOR label from `other` is not copied where another
+        behavior is BEHAVIOR, since no strategy prefers one behavior over another. An annotation
+        both hold is not copied: one with the same id, or, if either id is a `uuid5` made for an
+        annotation without one, one with the same frames, tag and identity."""
 
     # ---- timeline annotations ----------------------------------------------
     def annotations(
@@ -987,6 +994,17 @@ and that are `legacy`, and say which were used. A v1 label written by an AI unde
 cannot be told apart after migration, so the dialog also offers leaving out `legacy` runs
 (`legacy=False`).
 
+One `LabelFilter`, the project's, is used by everything a training run reads, so that an unconfirmed
+label cannot reach a model by another way:
+
+- both feature collections of cross-validation, for the folds and for the final model;
+- `Project.counts` where it enables training or is reported as what was trained on;
+- `Project.labeled_identities`, which decides whose features are extracted;
+- the ground truth that postprocessed predictions are scored against; and
+- BALE's own models, clusters and feature scales. BALE still lists an agent's proposals, and scores
+  them with models that have not learned from them. A bout that joins a person's frames and an
+  agent's counts as the person's if at least half of its frames are.
+
 ### Project-level queries (`query.py`)
 
 ```python
@@ -1029,14 +1047,23 @@ def attribution_summary(store: AnnotationStore, **selection: Any) -> dict[str, n
 **Label counts.** A v1 file holds the labels twice, so `Project.load_counts` gets both of its counts
 without opening the pose file. A v2 file holds them once:
 
-- **Counts that need no pose** come from the document alone: whether a video is labeled, pruning,
-  and the notices about videos that are skipped. A video whose pose is unusable is still counted, so
-  it never looks unlabeled.
+- **Counts that need no pose** come from the document alone: whether a video is labeled, and the
+  notices about videos that are skipped. A video whose pose is unusable is still counted, so it
+  never looks unlabeled.
 - **Counts that leave out frames where the identity is missing**, such as the ones that enable
   training, need the identity mask. They are cached in `jabs/cache/` by the label file's hash, the
   pose file's own hash and converter revision, and the `LabelFilter`, so that opening a project
   opens pose files only for videos that changed. The pose hash would not do here, because it does
-  not cover the mask. For a video whose pose is unusable the counts are unknown, not zero.
+  not cover the mask. For a video whose pose is unusable, or is not the one the labels were made
+  against, these counts are unknown. `load_counts` reports them as zero, so the video does not help
+  to enable training, which leaves it out, and the user is told which videos these are and why.
+  Nothing else may take that zero to mean that the video has no labels.
+
+**Pruning** deletes a video, its pose file and its labels, so it asks only the document, never a
+count, and no label filter applies. A video stays if it has a label, whoever or whatever made it.
+That includes labels of a video whose pose is unusable or does not match, and labels of a behavior
+the project does not have, such as a misspelled one. A video whose label file cannot be read stays
+too. Only leftover labels of the reserved `"None"` class in a binary project do not keep a video.
 
 These functions back `jabs-cli labels summary`, the training dialog's counts, the classifier's
 recorded training provenance, and MCP's `label_summary` tool. `labels summary` also counts timeline
@@ -1247,10 +1274,11 @@ save therefore re-encodes only the track the user just edited and concatenates t
   attempt saves the labels as they are by then. No second thread reads labels that are still being
   edited. Until a save succeeds, the video is not loaded again from disk, and other windows are not
   told of the change, because they read it from there. Switching video or project, training,
-  exporting, and closing JABS first save the labels. If the lock is still held, the user can wait,
-  or have the labels written to `jabs/label-conflicts/`. An action in BALE or the Bout Visualizer
-  that changes several videos saves each in turn, and lists any it could not save. CLI commands
-  retry for up to a minute and then fail.
+  exporting, pruning, and closing JABS first save the labels. If the lock is still held, training,
+  exporting and pruning do not start, since they read the label files. Switching and closing let the
+  user try again, or have the labels written to `jabs/label-conflicts/`. An action in BALE or the
+  Bout Visualizer that changes several videos saves each in turn, and lists any it could not save.
+  CLI commands retry for up to a minute and then fail.
 - **Stale locks.** A save holds the lock for well under a second. A lock is stale if its process is
   gone (same host), or if a waiting writer has seen the same token in it, or the same empty file,
   for 30 seconds by its own monotonic clock. Clocks on different hosts are never compared. That time
@@ -1282,7 +1310,8 @@ What happens after `AnnotationConflict` depends on what the writer holds:
 - **An undo or redo** in BALE or the Bout Visualizer is applied again, like an edit. `restore` runs
   on the stored document with the same `expected`. If that returns False, someone has changed the
   frames since, and the undo is refused and the user told. It is never merged, because `merge3`
-  resolves a clash between two people to ours, which would overwrite the other person's work.
+  resolves a clash between two people to ours, which would overwrite the other person's work. A busy
+  lock is reported as such, and the undo can be tried again.
 - **A `PoseMergeConflict`** never resolves to the in-memory document. The stored labels may just
   have been remapped by `update-pose`, and saving over them would undo that. JABS writes the
   in-memory document to `jabs/label-conflicts/`, and `save_annotations` raises `PoseConflictError`.
@@ -1329,8 +1358,13 @@ and `QFileSystemWatcher` stops watching a file that is replaced, as every save d
   redo use `capture` and `restore`, and so does the Bout Visualizer, which has its own undo stack of
   the same kind. Today they repaint the old values, which would attribute other people's labels to
   whoever pressed Undo. They pass what the edit left behind as `expected`, so that an undo never
-  removes someone else's later work. An edit whose save was refused is not added to the stack. Their
-  existing promote and relabel actions are human actions and attribute to the user. The training
+  removes someone else's later work. In a binary project they capture only the behaviors the edit
+  names, so an agent's proposal for another behavior on the same frames neither blocks the undo nor
+  is changed by it. In a multi-class project an edit can remove any other class, so they capture
+  every behavior. If the save of an edit was merged with labels someone saved meanwhile, its patches
+  are captured again: `expected` from the merged labels, and what undo puts back from the other
+  person's. An edit whose save was refused is not added to the stack. Their existing promote and
+  relabel actions are human actions and attribute to the user. The training
   dialog shows frame counts per editor and agent. It offers *Include unconfirmed AI labels*, which
   is off by default, and an editor filter, and the trained classifier records the resulting
   `LabelFilter` next to its training metadata, as JSON, because a filter can hold another one. The
