@@ -77,10 +77,7 @@ class ProjectPaths:
 
     @property
     def labels_dir(self) -> Path:
-        """Get the path where a project in label format 2 keeps its labels.
-
-        Label format 2 is proposed by ADR 0004. Nothing creates this directory yet.
-        """
+        """Get the path where a project in label format 2 (ADR 0004) keeps its labels."""
         return self._jabs_dir / "labels"
 
     @property
