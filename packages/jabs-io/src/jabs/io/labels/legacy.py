@@ -196,7 +196,7 @@ def _unconverted_labels(document: Mapping[str, Any]) -> dict[str, dict[str, dict
             lost = {
                 behavior: blocks
                 for behavior, blocks in by_behavior.items()
-                if identity is None or not is_valid_behavior_name(behavior)
+                if blocks and (identity is None or not is_valid_behavior_name(behavior))
             }
             if lost:
                 key = str(raw_identity if identity is None else identity)

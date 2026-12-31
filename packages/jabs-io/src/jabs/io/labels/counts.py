@@ -19,6 +19,7 @@ import numpy.typing as npt
 from .document import LabelDocument
 from .filters import LabelFilter
 from .model import Bout, LabelValue
+from .names import is_valid_behavior_name
 
 FrameBoutCounts = tuple[tuple[int, int], tuple[int, int]]
 """``((behavior frames, not-behavior frames), (behavior bouts, not-behavior bouts))``."""
@@ -132,8 +133,11 @@ def count_v1_document(document: Mapping[str, Any], behavior: str) -> dict[int, T
         behavior: The behavior.
 
     Returns:
-        The counts, keyed by identity.
+        The counts, keyed by identity. Labels that ``from_v1`` drops, because of their
+        identity or behavior name, are not counted: training does not read them either.
     """
+    if not is_valid_behavior_name(behavior):
+        return {}
     unfragmented_labels = document.get("unfragmented_labels") or {}
     labels = document.get("labels") or {}
     counts: dict[int, TrackLabelCounts] = {}
@@ -141,6 +145,8 @@ def count_v1_document(document: Mapping[str, Any], behavior: str) -> dict[int, T
         try:
             index = int(identity)
         except (TypeError, ValueError):
+            continue
+        if index < 0:
             continue
         fragmented = count_v1_blocks(labels.get(identity) or {}, behavior)
         if "unfragmented_labels" in document:

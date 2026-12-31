@@ -279,7 +279,7 @@ def _preflight_label_update_inputs(
             f"Source-labeled videos missing from target project: {', '.join(missing_in_target)}"
         )
 
-    orphan_issues: list[tuple[str, int, list[int]]] = []
+    orphan_issues: list[tuple[str, int, list[int | str]]] = []
 
     for video in labeled_videos:
         source_video_path = source_project_dir / video

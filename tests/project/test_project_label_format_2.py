@@ -64,6 +64,7 @@ from jabs.project.label_counts_cache import LabelCountsCache
 from jabs.project.project_merge import merge_projects
 from jabs.project.video_labels import VideoLabels
 from jabs.scripts.cli.update_pose import _load_labels as _load_update_pose_labels
+from jabs.scripts.cli.update_pose import _orphan_identities
 
 POSE_SOURCE = (
     Path(__file__).parents[2]
@@ -1684,8 +1685,15 @@ def test_a_behavior_cannot_be_given_a_name_label_files_cannot_hold(
 
 def test_update_pose_refuses_labels_it_would_lose(tab_project: Project) -> None:
     """The updated labels are written over the old ones."""
-    with pytest.raises(ValueError, match="rename-behavior"):
-        _load_update_pose_labels(tab_project.annotation_store, "a.avi", "live")
+    store = tab_project.annotation_store
+    with pytest.raises(ValueError, match=r"'a\\tb'.*rename-behavior.*annotations/a\.json"):
+        _load_update_pose_labels(store, "a.avi", "live")
+
+    tab_project.rename_behavior("a\tb", "rear")
+
+    # an identity that is no index is reported as one the pose lacks, which has an option
+    document = _load_update_pose_labels(store, "a.avi", "live")
+    assert _orphan_identities(document, 3) == ["mouse"]
 
 
 def test_merge_skips_labels_of_a_behavior_it_would_lose(
@@ -1702,3 +1710,40 @@ def test_merge_skips_labels_of_a_behavior_it_would_lose(
 
     assert "'a\\tb'" in caplog.text
     assert destination.load_label_document("a.avi") is None
+
+
+def test_labels_jabs_cannot_use_do_not_enable_training(tab_project: Project) -> None:
+    """Training does not read them, so they must not count toward it."""
+    stored = tab_project.annotation_store.load_document("a.avi").content
+    blocks = [{"start": 0, "end": 99, "present": True}]
+    for section in ("labels", "unfragmented_labels"):
+        stored[section]["-1"] = {BEHAVIOR: blocks}
+    tab_project.annotation_store.save_document("a.avi", stored)
+
+    counts = tab_project.load_counts("a.avi", BEHAVIOR)
+
+    assert {i: c["unfragmented_frame_counts"] for i, c in counts.items()} == {0: (11, 0)}
+    assert tab_project.load_counts("a.avi", "a\tb") == {}
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [{"0": {"a\tb": [(10, 20)]}}, {"mouse": {BEHAVIOR: [(10, 20)]}}],
+    ids=["tab", "mouse"],
+)
+def test_pruning_keeps_a_video_with_only_labels_jabs_cannot_use(
+    tab_project: Project, labels: dict[str, dict[str, list[tuple[int, int]]]]
+) -> None:
+    """Pruning deletes the video and its label file."""
+    stored = tab_project.annotation_store.load_document("a.avi").content
+    for section in ("labels", "unfragmented_labels"):
+        stored[section] = {
+            identity: {b: [{"start": s, "end": e, "present": True} for s, e in blocks]}
+            for identity, by_behavior in labels.items()
+            for b, blocks in by_behavior.items()
+        }
+    tab_project.annotation_store.save_document("a.avi", stored)
+
+    pruned = [paths.video_path.name for paths in get_videos_to_prune(tab_project)]
+
+    assert pruned == ["b.avi"]

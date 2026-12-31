@@ -3635,7 +3635,12 @@ class CentralWidget(QtWidgets.QWidget):
                 except PoseConflictError:
                     fits = False
                 if not fits:
-                    self._refuse_labels_of_another_pose(target_name)
+                    # the labels shown stay, but the rest of JABS uses the ones saved now
+                    if target_name not in self._poll_refused_videos:
+                        self._refuse_labels_of_another_pose(target_name)
+                    self._update_label_counts()
+                    self.set_train_button_enabled_state()
+                    self.external_labels_synced.emit(target_name)
                     return
                 if updated_labels is None:
                     updated_labels = VideoLabels(

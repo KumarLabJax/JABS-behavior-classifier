@@ -1704,13 +1704,19 @@ def test_labels_for_a_replaced_pose_are_not_shown_on_the_old_one(
     central = open_window()._central_widget
     document = _save_for_another_pose(project_dir, "a.avi")
     shown = central._labels
+    synced = MagicMock()
+    central.external_labels_synced.connect(synced)
 
-    central.sync_external_video_labels(
-        "a.avi", VideoLabels.from_document(document) if given else None
-    )
+    for _edit in range(2):
+        central.sync_external_video_labels(
+            "a.avi", VideoLabels.from_document(document) if given else None
+        )
 
     assert central._labels is shown
-    assert "Labels Changed" in MessageDialog.warning.call_args.args
+    warnings = [c for c in MessageDialog.warning.call_args_list if "Labels Changed" in c.args]
+    assert len(warnings) == 1
+    # the Bout Visualizer and the label counts still follow what is saved
+    assert synced.call_count == 2
 
 
 def test_archiving_that_another_program_stops_says_how_to_finish(

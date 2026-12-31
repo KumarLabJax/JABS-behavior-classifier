@@ -43,6 +43,9 @@ def _is_labeled(project: Project, video: str, behavior: str | None) -> bool:
     if document is None:
         return False
     behaviors = set(document.behaviors())
+    # format 1 labels JABS can't use, because of their identity or behavior name, are labels too
+    for by_identity in document.unconverted_labels.values():
+        behaviors.update(*by_identity.values())
     if behavior is not None:
         return behavior in behaviors
     if project.settings_manager.classifier_mode != ClassifierMode.MULTICLASS:

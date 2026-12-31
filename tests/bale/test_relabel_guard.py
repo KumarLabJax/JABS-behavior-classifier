@@ -12,6 +12,7 @@ import pytest
 from jabs.bale.bout_extractor import collect_labeled_bout_records
 from jabs.bale.models import BoutFeatureMatrix, BoutRecord
 from jabs.bale.outlier_and_confusion import compute_confusion_and_outliers
+from jabs.bale.prediction_extractor import _load_annotated_frame_masks
 from jabs.bale.relabel_guard import (
     BaleUndoStack,
     BatchBoutEditItem,
@@ -466,3 +467,5 @@ def test_bouts_made_for_another_pose_file_are_not_learned_from(project: Project)
     records = collect_labeled_bout_records(project, "groom")
 
     assert {record.video for record in records} == {"a.avi"}
+    # nor do they hide predictions made for the pose file the project has now
+    assert {video for video, _ in _load_annotated_frame_masks(project, None, "groom")} == {"a.avi"}

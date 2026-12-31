@@ -97,6 +97,9 @@ def _load_annotated_frame_masks(
             continue
         video_name = resolve_project_video_name(project, doc_name, document)
         seen_json_videos.add(video_name)
+        if project.label_mismatch(video_name) is not None:
+            # made for another pose file, so they say nothing about these predictions
+            continue
         _collect_from_document(video_name, document)
 
     try:

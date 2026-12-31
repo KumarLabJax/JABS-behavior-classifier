@@ -92,6 +92,7 @@ from jabs.io.labels import (
     LabelValue,
     RemapCollision,
     TimelineAnnotation,
+    is_valid_behavior_name,
 )
 from jabs.io.pose_estimation import (
     PoseOpenError,
@@ -215,24 +216,27 @@ def _load_labels(store: AnnotationStore, video: str, role: str) -> LabelDocument
 
     Raises:
         ValueError: If the stored labels are invalid, or some of them would be lost because
-            JABS can't use their identity or behavior name.
+            JABS can't use their behavior name.
     """
     try:
         document = store.load_labels(video)
     except LabelFormatError as exc:
         raise ValueError(f"{video} {role} labels cannot be read: {exc}") from exc
-    if document is not None and document.unconverted_labels:
-        names = sorted(
-            {
-                f"identity {identity!r} behavior {behavior!r}"
-                for by_identity in document.unconverted_labels.values()
-                for identity, by_behavior in by_identity.items()
-                for behavior in by_behavior
-            }
-        )
+    behaviors = sorted(
+        {
+            behavior
+            for by_identity in ({} if document is None else document.unconverted_labels).values()
+            for by_behavior in by_identity.values()
+            for behavior in by_behavior
+            if not is_valid_behavior_name(behavior)
+        }
+    )
+    if behaviors:
         raise ValueError(
-            f"{video} {role} labels name identities or behaviors that JABS can't use: "
-            f"{', '.join(names)}. Rename the behaviors with jabs-cli rename-behavior."
+            f"{video} {role} labels name behaviors with a character JABS can't use: "
+            f"{', '.join(map(repr, behaviors))}. Rename them with jabs-cli rename-behavior. If "
+            f"a behavior is not in the project, rename or remove it in "
+            f"jabs/annotations/{Path(video).stem}.json."
         )
     return document
 
@@ -1280,12 +1284,13 @@ def _validate_pose_file(
     return metadata.source_format, int(metadata.num_identities)
 
 
-def _orphan_identities(document: LabelDocument, num_identities: int) -> list[int]:
-    """Return the identity indices a video's labels name that its pose does not have.
+def _orphan_identities(document: LabelDocument, num_identities: int) -> list[int | str]:
+    """Return the identities a video's labels name that its pose does not have.
 
     An identity index is orphaned when it is ``>= num_identities``: the pose file has no
     row of pose data for it. The identities of label tracks that hold labels are checked,
-    and those of identity-scoped timeline annotations. An annotation identity that is not
+    and those of identity-scoped timeline annotations. So is an identity of format 1 labels
+    that is not an index at all, such as ``-1``. An annotation identity that is not
     an index (kept from a format 1 file as ``raw_identity``) is out of scope here.
 
     Args:
@@ -1293,7 +1298,7 @@ def _orphan_identities(document: LabelDocument, num_identities: int) -> list[int
         num_identities: The pose file's ``num_identities``.
 
     Returns:
-        Sorted, deduplicated list of orphan identity indices.
+        Sorted, deduplicated list of orphan identity indices, then the ones that are no index.
     """
     orphans = {identity for identity in document.identities() if identity >= num_identities}
     orphans.update(
@@ -1301,11 +1306,17 @@ def _orphan_identities(document: LabelDocument, num_identities: int) -> list[int
         for annotation in document.annotations()
         if annotation.identity is not None and annotation.identity >= num_identities
     )
-    return sorted(orphans)
+    invalid = {
+        identity
+        for by_identity in document.unconverted_labels.values()
+        for identity in by_identity
+        if not (identity.isdecimal() and int(identity) < num_identities)
+    }
+    return [*sorted(orphans), *sorted(invalid - set(map(str, orphans)))]
 
 
 def _handle_orphan_identities(
-    issues: list[tuple[str, int, list[int]]],
+    issues: list[tuple[str, int, list[int | str]]],
     *,
     source_label: str = "source",
     tolerate: bool = False,
@@ -1535,7 +1546,7 @@ def _preflight_update_inputs(
     replacement_pose_files: dict[str, Path] = {}
     live_annotations: set[str] = set()
     replacement_source_format: str | None = None
-    orphan_issues: list[tuple[str, int, list[int]]] = []
+    orphan_issues: list[tuple[str, int, list[int | str]]] = []
 
     label_store = _open_label_store(project_dir)
     replacement_identity_counts: dict[str, int] = {}
