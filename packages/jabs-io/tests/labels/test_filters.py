@@ -258,3 +258,9 @@ def test_describe() -> None:
     text = LabelFilter(exclude_users=frozenset({"bob"}), agents=AgentPolicy.EXCLUDE).describe()
     assert "bob" in text
     assert "AI" in text
+
+
+def test_from_dict_refuses_an_exclude_that_is_not_a_filter() -> None:
+    """The error is one that callers report, not a crash."""
+    with pytest.raises(ValueError, match="exclude must be an object"):
+        LabelFilter.from_dict({"exclude": ["bob"]})

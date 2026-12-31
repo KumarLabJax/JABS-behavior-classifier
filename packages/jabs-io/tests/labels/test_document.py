@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -24,6 +25,7 @@ from jabs.io.labels import (
     LabelValue,
     RemapCollision,
     TimelineAnnotation,
+    TrackKey,
     decode_jsonl,
     encode_jsonl,
     from_v1,
@@ -2042,3 +2044,186 @@ def test_behavior_names_with_control_characters_are_refused(name: str) -> None:
     with pytest.raises(ValueError, match="invalid behavior name"):
         document.rename_behavior("g", name)
     assert document.behaviors() == ["g"]
+
+
+# ---- what a caller gets wrong ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("editor", [Editor("ann", legacy=True), Editor("ann", proposed_by=CLAUDE)])
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda d, e: d.set_label("g", 0, 0, 1, B, e),
+        lambda d, e: d.clear("missing", 0, 0, 1, e),
+        lambda d, e: d.confirm("missing", 0, 0, 1, e),
+        lambda d, e: d.apply([], e),
+        lambda d, e: d.remove_where(LabelFilter(users=frozenset({"nobody"})), e),
+        lambda d, e: d.upsert_annotation(_annotation(), e),
+        lambda d, e: d.delete_annotation("missing", e),
+        lambda d, e: d.confirm_annotation("missing", e),
+    ],
+    ids=["set", "clear", "confirm", "apply", "remove", "upsert", "delete", "confirm-annotation"],
+)
+def test_nobody_can_write_as_a_legacy_or_confirmed_label(write: Callable, editor: Editor) -> None:
+    """Those say how a label came to be, so only the document sets them."""
+    with pytest.raises(ValueError, match="write as Editor"):
+        write(_doc(), editor)
+
+
+@pytest.mark.parametrize("span", [(-1, 5), (5, 100), (6, 5)])
+def test_frames_are_checked_even_if_there_is_nothing_to_change(span: tuple[int, int]) -> None:
+    """A wrong range is a mistake of the caller's, whatever the track holds."""
+    with pytest.raises(ValueError, match="not a valid range"):
+        _doc().clear("missing", 0, *span, ALICE)
+    with pytest.raises(ValueError, match="not a valid range"):
+        _doc().confirm("missing", 0, *span, ALICE)
+
+
+def test_a_mask_is_checked_even_if_there_are_no_labels() -> None:
+    """A mask made for another video would leave out the wrong frames."""
+    with pytest.raises(ValueError, match="mask has shape"):
+        _doc().labels("missing", 0, mask=np.ones(99, dtype=bool))
+
+
+def test_a_video_can_have_no_frames() -> None:
+    """A video that could not be read has none, and still has a document."""
+    document = LabelDocument("v.mp4", 0)
+    assert decode_jsonl(encode_jsonl(document)).num_frames == 0
+
+
+def test_rename_video() -> None:
+    """The labels go to the new name; a name that is not one is refused."""
+    document = _doc()
+    document.rename_video("other.mp4")
+    assert document.video == "other.mp4"
+    with pytest.raises(ValueError):
+        document.rename_video("")
+    assert document.video == "other.mp4"
+
+
+def test_a_track_without_labels_or_markers_is_not_there() -> None:
+    """Dropping the last marker leaves nothing to show."""
+    document = _doc()
+    document.set_label("g", 0, 1, 2, B, ALICE)
+    document.clear("g", 0, 1, 2, ALICE)
+    assert document.track("g", 0) is not None
+    document.drop_unshared_clears(None)
+    assert document.track("g", 0) is None
+
+
+def test_validate_names_only_the_behaviors_that_clash() -> None:
+    """Others of the animal next to those frames, or on another animal, are fine."""
+    document = _doc()
+    document.set_label("a", 0, 10, 20, B, ALICE)
+    document.set_label("b", 0, 15, 20, B, ALICE)
+    document.set_label("before", 0, 14, 14, B, ALICE)
+    document.set_label("before", 0, 14, 14, NB, ALICE)
+    document.set_label("after", 0, 21, 30, B, ALICE)
+    document.set_label("a", 1, 10, 20, B, ALICE)
+    document.exclusive = True
+
+    [problem] = document.validate()
+
+    assert "identity 0 frames 15-20" in problem
+    assert problem.endswith("behavior: a, b")
+
+
+def test_an_edit_that_only_removes_another_behaviors_label_counts_as_a_change() -> None:
+    """A caller that saves only if something changed must save this."""
+    document = _doc()
+    document.set_label("b", 0, 1, 2, NB, BOB)
+    document.exclusive = True
+    document.set_label("a", 0, 1, 1, B, ALICE)
+    document.exclusive = False
+    document.set_label("b", 0, 1, 1, NB, BOB)
+    document.exclusive = True
+
+    assert document.set_label("a", 0, 1, 1, B, ALICE) == EditResult(frames_changed=1)
+    assert _runs(document, "b") == [(2, 2, NB, BOB)]
+
+
+# ---- renaming a person ---------------------------------------------------------------------
+
+
+def test_reassign_leaves_other_peoples_annotations_alone() -> None:
+    """Only the named person's annotations change hands, agents acting for them included."""
+    document = _doc()
+    for annotation_id, editor in (("a", ALICE), ("b", BOB), ("c", CLAUDE_FOR_BOB)):
+        document.upsert_annotation(_annotation(annotation_id), editor)
+
+    document.reassign("bob", "carol")
+
+    assert {a.id: a.editor for a in document.annotations()} == {
+        "a": ALICE,
+        "b": CAROL,
+        "c": Editor("carol", agent=CLAUDE),
+    }
+
+
+def test_reassign_to_the_same_name_keeps_the_account() -> None:
+    """Moving the Hub user ID to the name it is already under would delete it."""
+    document = _doc()
+    document.set_label("g", 0, 1, 2, B, ALICE)
+    document.set_editor_id("alice", "11111111-1111-4111-8111-111111111111")
+    assert document.reassign("alice", "alice") == 0
+    assert list(document.editor_ids) == ["alice"]
+
+
+def test_reassign_checks_the_name_even_if_nothing_changes() -> None:
+    """A wrong name is refused in every video, not only in those the person labeled."""
+    with pytest.raises(ValueError, match="editor name"):
+        _doc().reassign("nobody", "")
+
+
+# ---- moving labels between documents and identities -------------------------------------------
+
+
+def test_extract_track_keeps_its_own_key_or_takes_the_given_one() -> None:
+    """A copied track holds the same runs under either."""
+    document = _doc()
+    document.set_label("g", 3, 1, 5, B, ALICE)
+    document.set_label("h", 3, 1, 5, B, BOB)
+    same = document.extract_track("g", 3)
+    moved = document.extract_track("g", 3, to=TrackKey("k", 0))
+
+    assert [(t.key, t.has_labels()) for t in same.tracks()] == [(TrackKey("g", 3), True)]
+    assert [t.key for t in moved.tracks()] == [TrackKey("k", 0)]
+    assert _runs(moved, "k", 0) == _runs(document, "g", 3) == [(1, 5, B, ALICE)]
+    assert '"behavior":"k","identity":0' in encode_jsonl(moved)
+    assert document.extract_track("missing", 3).is_empty()
+
+
+def test_remap_refuses_an_annotation_outside_the_video() -> None:
+    """It would make a file that cannot be read again. The document stays as it was."""
+    document = _doc()
+    document.set_label("g", 0, 1, 5, B, ALICE)
+    document.upsert_annotation(_annotation(), ALICE)
+    before = encode_jsonl(document)
+    with pytest.raises(ValueError, match="outside a video"):
+        document.remap_identities(_identity_map({0: 1}), lambda a: [_annotation("x", 0, 100)])
+    assert encode_jsonl(document) == before
+
+
+def test_remap_leaves_one_marker_where_two_animals_become_one() -> None:
+    """A multi-class frame has one marker, and none beside a label, as after a merge."""
+    document = _doc(exclusive=True)
+    for identity, behavior in enumerate(("a", "b", "c")):
+        document.set_label(behavior, identity, 0, 9, B, ALICE)
+    document.clear("b", 1, 5, 9, BOB)
+    document.clear("c", 2, 0, 9, BOB)
+
+    document.remap_identities(_identity_map({1: 0, 2: 0}), _keep_annotations)
+
+    assert _runs(document, "b") == [(0, 4, B, ALICE), (5, 9, NONE, BOB)]
+    assert _runs(document, "c") == []
+
+
+# ---- defaults ------------------------------------------------------------------------------
+
+
+def test_a_document_is_multi_class_only_if_the_caller_says_so() -> None:
+    """The file does not hold it, so a wrong default would remove labels on the next edit."""
+    document = _doc()
+    assert LabelDocument("v.mp4", 1).exclusive is False
+    assert LabelDocument.from_dict(document.to_dict()).exclusive is False
+    assert LabelDocument.from_dict(document.to_dict(), exclusive=True).exclusive is True

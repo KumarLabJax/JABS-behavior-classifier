@@ -14,6 +14,7 @@ from jabs.io.labels import (
     LabelValue,
     TrackKey,
 )
+from jabs.io.labels import track as track_module
 from jabs.io.labels.track import NEVER_LABELED, run_bounds
 
 ALICE = Editor("alice")
@@ -225,3 +226,43 @@ def test_cleared_span_next_to_never_labeled_is_one_bout() -> None:
     bouts = track.bouts(include_cleared=True)
 
     assert [(b.start, b.end) for b in bouts] == [(5, 9)]
+
+
+def test_blame_at_both_ends_of_the_video() -> None:
+    """The first and the last frame can be labeled; the ones past them do not exist."""
+    document = LabelDocument.new("v.mp4", 10)
+    document.set_label("g", 0, 0, 1, LabelValue.BEHAVIOR, ALICE)
+    document.set_label("g", 0, 8, 9, LabelValue.BEHAVIOR, BOB)
+    track = document.track("g", 0)
+    assert track is not None
+    first, last = track.blame(0), track.blame(9)
+    assert first is not None
+    assert last is not None
+    assert (first.start, first.end, first.editor) == (0, 1, ALICE)
+    assert (last.start, last.end, last.editor) == (8, 9, BOB)
+    for frame in (-1, 10):
+        with pytest.raises(IndexError):
+            track.blame(frame)
+    assert [(r.start, r.end) for r in track.blame_range(0, 9)] == [(0, 1), (8, 9)]
+
+
+def test_a_bout_names_everyone_with_a_frame_in_it_and_nobody_else() -> None:
+    """Down to one frame at either end."""
+    document = LabelDocument.new("v.mp4", 10)
+    document.set_label("g", 0, 2, 5, LabelValue.BEHAVIOR, ALICE)
+    document.set_label("g", 0, 5, 5, LabelValue.BEHAVIOR, BOB)
+    document.set_label("g", 0, 6, 6, LabelValue.NOT_BEHAVIOR, AGENT)
+    [bout, other] = document.bouts()
+    assert bout.editors == {ALICE, BOB}
+    assert other.editors == {AGENT}
+
+
+def test_a_document_can_name_as_many_editors_as_the_index_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One more is refused: its index would be another editor's."""
+    monkeypatch.setattr(track_module, "_MAX_EDITORS", 2)
+    table = EditorTable([ALICE, BOB])
+    with pytest.raises(OverflowError):
+        table.index(AGENT)
+    assert list(table) == [ALICE, BOB]

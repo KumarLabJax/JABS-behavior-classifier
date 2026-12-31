@@ -16,13 +16,19 @@ from jabs.io.labels import (
     LabelDocument,
     LabelFormatError,
     LabelValue,
+    MigrationReport,
     TimelineAnnotation,
     annotation_to_v1,
     encode_jsonl,
     from_v1,
     invalid_v1_behaviors,
+    invalid_v1_identities,
     is_valid_v1_tag,
+    pop_behavior_v1,
+    rename_behavior_v1,
     to_v1,
+    v1_external_identities,
+    v1_labeler,
 )
 from jabs.io.labels.legacy import V1_ANNOTATION_ID_NAMESPACE
 
@@ -42,6 +48,11 @@ def _v1(**fields: Any) -> dict[str, Any]:
 def _blocks(document: LabelDocument, behavior: str = "g", identity: int = 0) -> list[tuple]:
     """Return one track's runs as (start, end, value)."""
     return [(r.start, r.end, r.value) for r in document.runs(behavior, identity)]
+
+
+def _entry(start: int, end: int, **fields: Any) -> dict[str, Any]:
+    """Return a format 1 timeline annotation."""
+    return {"start": start, "end": end, "tag": "note", "color": "#fff", **fields}
 
 
 # ---- from_v1: labels ----------------------------------------------------------------------
@@ -670,3 +681,234 @@ def test_from_v1_drops_an_annotation_identity_json_cannot_hold(identity: Any) ->
     assert annotation.identity is None
     assert "identity" in report.dropped[0]
     encode_jsonl(document)
+
+
+# ---- the edges of blocks, videos and annotations ---------------------------------------------
+
+
+def test_blocks_and_annotations_of_one_frame_are_kept() -> None:
+    """Also at both ends of the video, and where clipping leaves one frame."""
+    spans = [(0, 0), (50, 50), (99, 99)]
+    blocks = [{"start": s, "end": e, "present": True} for s, e in spans]
+    clipped = [{"start": -5, "end": 0, "present": False}, {"start": 99, "end": 120, "present": 0}]
+    document, report = from_v1(
+        _v1(
+            unfragmented_labels={"0": {"g": blocks, "clipped": clipped}},
+            annotations=[_entry(*span) for span in [*spans, (-5, 0), (99, 120)]],
+        )
+    )
+    assert _blocks(document) == [(s, e, B) for s, e in spans]
+    assert _blocks(document, "clipped") == [(0, 0, NB), (99, 99, NB)]
+    assert [(a.start, a.end) for a in document.annotations()] == [
+        (0, 0),
+        (0, 0),
+        (50, 50),
+        (99, 99),
+        (99, 99),
+    ]
+    assert report.dropped == []
+    assert len(report.clipped) == 4
+
+
+def test_only_annotations_past_the_last_frame_are_kept_apart() -> None:
+    """The others are saved from the document, and would be saved twice."""
+    entries = [_entry(0, 9), _entry(90, 99), _entry(90, 100), _entry(120, 130), _entry(-9, -1)]
+    document, report = from_v1(_v1(annotations=entries))
+    assert [(a.start, a.end) for a in document.outside_annotations] == [(90, 100), (120, 130)]
+    assert [(a.start, a.end) for a in document.annotations()] == [(0, 9), (90, 99), (90, 99)]
+    assert len(report.dropped) == 2
+
+
+def test_reversed_blocks_and_labels_that_are_not_objects_are_reported() -> None:
+    """Nothing of them can be kept, so the report has to say so."""
+    document, report = from_v1(
+        _v1(
+            unfragmented_labels={"0": {"g": [{"start": 9, "end": 5, "present": True}]}},
+            annotations={"a": 1},
+        )
+    )
+    assert document.is_empty()
+    assert "block 9-5 is reversed" in report.dropped[0]
+    assert "annotations are not a list" in report.dropped[1]
+    _document, report = from_v1(_v1(labels=[1]))
+    assert report.dropped == ["labels are not an object (list); dropped"]
+
+
+def test_blocks_that_only_touch_do_not_overlap() -> None:
+    """Overlaps are reported, down to one frame."""
+    blocks = [{"start": s, "end": e, "present": True} for s, e in ((0, 4), (5, 9), (9, 12))]
+    _document, report = from_v1(_v1(unfragmented_labels={"0": {"g": blocks}}))
+    [overlap] = report.overlaps
+    assert "block 9-12 overlaps" in overlap
+
+
+def test_a_video_without_frames_converts() -> None:
+    """Its labels are all outside the video."""
+    document, _report = from_v1({"file": "v.mp4", "num_frames": 0})
+    assert document.num_frames == 0
+    with pytest.raises(LabelFormatError):
+        from_v1({"file": "v.mp4", "num_frames": -1})
+
+
+def test_labels_a_document_can_hold_are_not_kept_apart() -> None:
+    """They would be saved back over the user's later edits."""
+    blocks = [{"start": 1, "end": 2, "present": True}]
+    document, _report = from_v1(_v1(unfragmented_labels={"0": {"g": blocks}}))
+    assert document.unconverted_labels == {}
+
+
+@pytest.mark.parametrize("raw", ["mouse", True, 2.5, -1])
+def test_an_unknown_identity_is_kept_beside_other_unknown_fields(raw: object) -> None:
+    """Both come back when the annotation is saved in format 1."""
+    entry = _entry(1, 2, id="a", identity=raw, note="x")
+    document, _report = from_v1(_v1(annotations=[entry]))
+    [annotation] = document.annotations()
+    assert annotation.identity is None
+    assert annotation.extras == {"note": "x", "raw_identity": raw}
+    assert annotation_to_v1(annotation) == entry
+
+
+@pytest.mark.parametrize("raw", [3, "3"])
+def test_an_annotations_identity_can_be_a_number_or_text(raw: object) -> None:
+    """JABS has written both."""
+    document, _report = from_v1(_v1(annotations=[_entry(1, 2, identity=raw)]))
+    [annotation] = document.annotations()
+    assert annotation.identity == 3
+
+
+def test_text_in_lists_is_replaced_too() -> None:
+    """A lone surrogate anywhere would make a file that cannot be written."""
+    document, _report = from_v1(_v1(annotations=[_entry(1, 2, notes=["a", ["x\ud800"]])]))
+    [annotation] = document.annotations()
+    assert annotation.extras == {"notes": ["a", ["x\N{REPLACEMENT CHARACTER}"]]}
+
+
+def test_annotations_without_an_id_get_different_ones() -> None:
+    """Also if they are alike in everything, or one's own id is what another would get."""
+    alike = [_entry(1, 2)] * 3
+    ids = [a.id for a in from_v1(_v1(annotations=alike))[0].annotations()]
+    assert len(set(ids)) == 3
+    taken = [_entry(5, 6, id=ids[0]), *alike]
+    again = [a.id for a in from_v1(_v1(annotations=taken))[0].annotations()]
+    assert len(set(again)) == 4
+
+
+def test_a_generated_id_never_changes() -> None:
+    """Two clones convert the same file apart, and their annotations must be the same ones."""
+    entry = _entry(1, 2, description="élan 日本", identity=0)
+    document, _report = from_v1(_v1(annotations=[entry]))
+    fields = (
+        '{"color":"#fff","description":"élan 日本","end":2,"identity":0,"start":1,"tag":"note"}'
+    )
+    [annotation] = document.annotations()
+    assert annotation.id == str(uuid.uuid5(PINNED_NAMESPACE, f"video1.mp4\n{fields}\n0"))
+
+
+# ---- the report -----------------------------------------------------------------------------
+
+
+def test_the_report_lists_every_kind_of_change() -> None:
+    """The migration prints these lines; one left out is a label dropped in silence."""
+    report = MigrationReport(
+        "v.mp4",
+        labeler="  ",
+        invalid_labeler=True,
+        overlaps=["overlap"],
+        clipped=["clip"],
+        dropped=["drop"],
+        renamed_ids=["rename"],
+    )
+    first, *others = report.messages()
+    assert "not a valid editor name" in first
+    assert others == ["v.mp4: overlap", "v.mp4: clip", "v.mp4: drop", "v.mp4: rename"]
+    assert MigrationReport("v.mp4").messages() == []
+
+
+def test_the_report_is_json_whatever_the_file_held() -> None:
+    """A labeler that is not text is left out."""
+    _document, report = from_v1(_v1(labeler={"name": "x"}))
+    assert report.to_dict()["labeler"] is None
+    assert report.to_dict()["invalid_labeler"] is True
+    assert from_v1(_v1(labeler="ann"))[1].to_dict()["labeler"] == "ann"
+
+
+# ---- back to format 1 ------------------------------------------------------------------------
+
+
+def test_annotations_go_back_to_format_1_as_they_were() -> None:
+    """With the description, and without an identity if there was none."""
+    entries = [
+        _entry(1, 2, id="a", description="note to self", identity=1, extra=[1, {"k": None}]),
+        _entry(3, 4, id="b"),
+    ]
+    document, _report = from_v1(_v1(annotations=entries))
+    assert to_v1(document)["annotations"] == entries
+
+
+# ---- format 1 documents as they are ------------------------------------------------------------
+
+
+def _two_sections() -> dict[str, Any]:
+    """Return a format 1 document with different blocks in its two label sections."""
+    return _v1(
+        labels={"0": {"g": ["masked 0"], "h": ["h 0"]}, "1": {"h": ["h 1"]}},
+        unfragmented_labels={"0": {"g": ["all 0"]}, "2": {"g": ["all 2"], "h": ["h 2"]}},
+    )
+
+
+def test_pop_behavior_v1_returns_what_it_removes() -> None:
+    """The archive is the only copy left of the behavior's labels."""
+    document = _two_sections()
+    assert pop_behavior_v1(document, "g") == {
+        "num_frames": 100,
+        "labels": {"g": {"0": ["masked 0"]}},
+        "unfragmented_labels": {"g": {"0": ["all 0"], "2": ["all 2"]}},
+    }
+    assert document["labels"] == {"0": {"h": ["h 0"]}, "1": {"h": ["h 1"]}}
+    assert document["unfragmented_labels"] == {"0": {}, "2": {"h": ["h 2"]}}
+    assert pop_behavior_v1(_v1(), "g")["labels"] == {"g": {}}
+
+
+def test_rename_behavior_v1_renames_both_sections() -> None:
+    """Every identity's blocks are kept, and the other behaviors are left alone."""
+    document = _two_sections()
+    rename_behavior_v1(document, "g", "new")
+    assert document["labels"] == {"0": {"new": ["masked 0"], "h": ["h 0"]}, "1": {"h": ["h 1"]}}
+    assert document["unfragmented_labels"] == {
+        "0": {"new": ["all 0"]},
+        "2": {"new": ["all 2"], "h": ["h 2"]},
+    }
+
+
+def test_rename_behavior_v1_changes_nothing_if_the_new_name_is_taken() -> None:
+    """Renaming over it would lose its labels. Renaming again does nothing."""
+    document = _two_sections()
+    with pytest.raises(KeyError, match="already exists"):
+        rename_behavior_v1(document, "g", "h")
+    assert document == _two_sections()
+    rename_behavior_v1(document, "missing", "h")
+    assert document == _two_sections()
+
+
+def test_v1_labeler() -> None:
+    """The editor that the labels would convert to."""
+    assert v1_labeler(_v1(labeler="ann")) == Editor("ann", legacy=True)
+    assert v1_labeler(_v1(labeler="")) == Editor("unknown", legacy=True)
+    assert v1_labeler(_v1()) == Editor("unknown", legacy=True)
+
+
+def test_invalid_v1_identities_are_listed_once() -> None:
+    """A project merge stops for them, since it would lose their labels."""
+    document = _v1(labels={"mouse": {}, "0": {}, "-1": {}}, unfragmented_labels={"mouse": {}})
+    assert invalid_v1_identities(document) == ["mouse", "-1"]
+    assert invalid_v1_identities(_v1()) == []
+
+
+def test_v1_external_identities() -> None:
+    """A copy of the mapping, or None."""
+    document = _v1(external_identities={"0": "a"})
+    external = v1_external_identities(document)
+    assert external == {"0": "a"}
+    assert external is not document["external_identities"]
+    assert v1_external_identities(_v1()) is None
+    assert v1_external_identities(_v1(external_identities=["a"])) is None

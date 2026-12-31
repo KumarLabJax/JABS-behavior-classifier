@@ -248,7 +248,7 @@ def merge3(
     _merge_tracks(base, ours, theirs, result, conflicts)
     if exclusive:
         _resolve_behavior_clashes(ours, result, conflicts)
-        _keep_one_marker(result)
+        result._keep_one_marker()
     conflicts.extend(_merge_annotations(base, ours, theirs, result))
     conflicts.extend(_merge_editor_ids(ours, theirs, result))
     result.outside_annotations = list(ours.outside_annotations)
@@ -347,7 +347,7 @@ def _merge_tracks(
             person = table.mask(lambda e: not e.is_agent)
             both_cleared = conflict & (ov == _NONE) & (oi >= 0) & (tv == _NONE) & (ti >= 0)
             if both_cleared.any():
-                rank = _editor_rank(table)
+                rank = table.rank()
                 take_theirs |= both_cleared & (rank[ti] < rank[oi])
             genuine = conflict & ~both_cleared
             ours_by_agent = agent[oi]
@@ -375,15 +375,6 @@ def _agent_behavior_frames(document: LabelDocument) -> dict[int, npt.NDArray[np.
             labeled |= frames[key.identity]
         frames[key.identity] = labeled
     return frames
-
-
-def _editor_rank(table: EditorTable) -> npt.NDArray[np.int64]:
-    """Rank a table's editors: people before agents, then by (user, agent)."""
-    order = sorted(range(len(table)), key=lambda i: (table[i].is_agent, table[i].sort_key()))
-    rank = np.full(len(table) + 1, len(table) + 1, dtype=np.int64)
-    for position, i in enumerate(order):
-        rank[i] = position
-    return rank
 
 
 def _conflicts(
@@ -516,34 +507,6 @@ def _constant_spans(*arrays: npt.NDArray[np.integer]) -> list[tuple[int, int]]:
     starts = np.concatenate(([0], change))
     ends = np.concatenate((change - 1, [n - 1]))
     return list(zip(starts.tolist(), ends.tolist(), strict=True))
-
-
-def _keep_one_marker(result: LabelDocument) -> None:
-    """Keep at most one marker per identity and frame, and none where a track is BEHAVIOR."""
-    table = result.editor_table
-    rank = _editor_rank(table)
-    for identity in sorted({key.identity for key in result._tracks}):
-        keys = sorted(
-            (k for k in result._tracks if k.identity == identity), key=lambda k: k.behavior
-        )
-        if len(keys) < 2:
-            continue
-        values = np.stack([result._tracks[k]._arrays()[0] for k in keys])
-        index = np.stack([result._tracks[k]._arrays()[1] for k in keys])
-        markers = (values == _NONE) & (index != NEVER_LABELED)
-        if not markers.any():
-            continue
-        behavior = (values == LabelValue.BEHAVIOR).any(axis=0)
-        count = len(keys)
-        score = rank[index] * count + np.arange(count)[:, None]
-        score = np.where(markers, score, np.iinfo(np.int64).max)
-        winner = np.argmin(score, axis=0)
-        for i, key in enumerate(keys):
-            drop = markers[i] & (behavior | (winner != i))
-            if drop.any():
-                track = result._tracks[key]
-                track._arrays()[1][drop] = NEVER_LABELED
-                track._touch()
 
 
 def _merge_annotations(
