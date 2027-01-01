@@ -337,7 +337,11 @@ def test_migrate_format_2_project_only_writes_its_markers(tmp_path: Path) -> Non
     assert (paths.labels_dir / ".gitattributes").read_text(encoding="utf-8") == GITATTRIBUTES
 
 
-@pytest.mark.parametrize("recorded", [3, "two"], ids=["newer", "not-a-number"])
+@pytest.mark.parametrize(
+    "recorded",
+    [3, "two", True, 1.0, 2.0],
+    ids=["newer", "not-a-number", "true", "one-point-oh", "two-point-oh"],
+)
 def test_migrate_refuses_a_label_format_it_does_not_know(
     paths: ProjectPaths, recorded: object
 ) -> None:

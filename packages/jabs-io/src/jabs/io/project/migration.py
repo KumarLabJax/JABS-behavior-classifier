@@ -250,10 +250,10 @@ def migrate_project(
         status = label_format_status(paths, load_project_settings(paths.project_file))
         if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             return _finish(paths, session, MigrationResult(), assume_editor, exclusive)
-        if status.recorded_format == 2:
+        if _is_format(status.recorded_format, 2):
             write_format_2_markers(paths)
             return MigrationResult(migrated=True)
-        if status.recorded_format != 1:
+        if not _is_format(status.recorded_format, 1):
             raise MigrationError(f"cannot migrate labels in format {status.recorded_format!r}")
         result = MigrationResult()
         if status.interrupted_migration is InterruptedMigration.STAGED:
@@ -304,7 +304,7 @@ def recover_migration(
                 paths.project_dir,
             )
             return MigrationResult(discarded_staging=True)
-        if status.recorded_format == 2:
+        if _is_format(status.recorded_format, 2):
             # every label was converted before format 2 was recorded, and may have been edited
             # since: only the last files are left to write and delete
             write_format_2_markers(paths)
@@ -313,11 +313,16 @@ def recover_migration(
         if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             logger.warning("Finishing an interrupted migration of %s", paths.project_dir)
             return _finish(paths, session, MigrationResult(), None, exclusive)
-        if status.recorded_format == 1:
+        if _is_format(status.recorded_format, 1):
             # nothing is staged or in place, so there is nothing to finish: only the record
             # of a migration that was being discarded is left
             (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
         return None
+
+
+def _is_format(recorded: Any, number: int) -> bool:
+    """Return whether ``project.json`` records this label format: not ``true`` or ``1.0``."""
+    return type(recorded) is int and recorded == number
 
 
 def _refuse_symlink(paths: ProjectPaths) -> None:
