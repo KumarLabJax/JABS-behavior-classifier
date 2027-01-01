@@ -22,7 +22,11 @@ from .errors import AnnotationConflict, LabelStoreBusy
 logger = logging.getLogger(__name__)
 
 EDIT_ATTEMPTS: Final = 5
-"""How many times :func:`edit_labels` applies an edit before giving up on conflicts."""
+"""How many conflicts :func:`edit_labels` takes before giving up.
+
+As many more don't count if they are found after waiting for the lock, so an edit is applied at
+most twice this many times.
+"""
 
 BUSY_TIMEOUT: Final = 60.0
 """Seconds :func:`edit_labels` keeps retrying while another writer holds the lock."""
@@ -54,20 +58,22 @@ def edit_labels(
             and pose hash come from the pose file. Whether it is a multi-class project's
             comes from the store. Without it, a video with no labels
             raises ``FileNotFoundError``.
-        attempts: How many conflicts to absorb before giving up.
-        busy_timeout: Seconds to keep retrying while another writer holds the lock.
+        attempts: How many conflicts to absorb before giving up. One found after waiting for
+            the lock does not count, up to as many again.
+        busy_timeout: Seconds to wait for the lock while another writer holds it, over all
+            attempts. The time the edit takes does not count.
 
     Returns:
         What ``edit`` returned on the attempt that was saved.
 
     Raises:
-        AnnotationConflict: If every attempt conflicts.
-        LabelStoreBusy: If the lock stays busy for ``busy_timeout`` seconds.
+        AnnotationConflict: If ``attempts`` conflicts that count are found.
+        LabelStoreBusy: If the lock is still busy after waiting ``busy_timeout`` seconds.
         FileNotFoundError: If the video has no labels and ``new_document`` is None.
     """
-    deadline = time.monotonic() + busy_timeout
     conflict: AnnotationConflict | None = None
-    attempt = 0
+    attempt = uncounted = 0
+    busy_for = 0.0
     while attempt < attempts:
         document = store.load_labels(video)
         if document is None:
@@ -79,18 +85,29 @@ def edit_labels(
         if document.version == ABSENT and document.is_empty():
             # nothing to save: an empty file would make the video look labeled
             return result
-        try:
-            store.save_labels(document)
-        except AnnotationConflict as e:
-            conflict = e
+        started = time.monotonic()
+        waited = False
+        while True:
+            try:
+                # without time to wait at first, to find out whether the lock is busy
+                store.save_labels(document, lock_timeout=None if waited else 0)
+                return result
+            except LabelStoreBusy:
+                if busy_for + time.monotonic() - started >= busy_timeout:
+                    raise
+                if waited:
+                    time.sleep(0.25)
+                waited = True
+            except AnnotationConflict as e:
+                conflict = e
+                break
+        if waited:
+            busy_for += time.monotonic() - started
+        if waited and uncounted < attempts:
+            # whoever held the lock was saving, so this is no sign of an edit that can't keep up
+            uncounted += 1
+        else:
             attempt += 1
-            logger.info("Labels of %s changed while editing them; applying the edit again", video)
-            continue
-        except LabelStoreBusy:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.25)
-            continue
-        return result
+        logger.info("Labels of %s changed while editing them; applying the edit again", video)
     assert conflict is not None
     raise conflict
