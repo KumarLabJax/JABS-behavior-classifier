@@ -949,10 +949,14 @@ def test_a_session_that_lost_its_lock_after_the_rename_leaves_recovery_to_the_ho
     assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
 
 
+@pytest.mark.parametrize("error", [None, FileNotFoundError], ids=["lock-lost", "another-error"])
 def test_a_session_that_lost_its_lock_leaves_the_new_holders_staging_alone(
-    paths: ProjectPaths,
+    paths: ProjectPaths, error: type[Exception] | None
 ) -> None:
-    """After losing its lock in step 1, a session does not delete what the new holder staged."""
+    """After losing its lock in step 1, a session does not delete what the new holder staged.
+
+    Nor when what stops it is not the lost lock, such as a file the new holder moved away.
+    """
     lock = paths.jabs_dir / migration.MIGRATION_LOCK
     record = paths.jabs_dir / migration.HASH_RECORD
 
@@ -963,12 +967,34 @@ def test_a_session_that_lost_its_lock_leaves_the_new_holders_staging_alone(
             path.unlink()
         (paths.labels_staging_dir / "a.jsonl").write_text("theirs", encoding="utf-8")
         record.write_text(json.dumps({"files": {}, "archives": []}), encoding="utf-8")
+        if error is not None:
+            raise error("moved away")
 
-    with pytest.raises(MigrationLockLost):
+    with pytest.raises(error or MigrationLockLost):
         migrate_project(paths, progress=taken_over)
 
     assert (paths.labels_staging_dir / "a.jsonl").read_text(encoding="utf-8") == "theirs"
     assert record.exists()
+
+
+def test_the_lock_is_renewed_just_before_the_point_of_no_return(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Then no other session can take it, and stage its own labels, before the rename."""
+    lock = paths.jabs_dir / migration.MIGRATION_LOCK
+    seen: dict[str, str] = {}
+    replace = migration.replace_file
+
+    def spy(source: Path, target: Path) -> None:
+        if source == paths.labels_staging_dir:
+            seen["at the rename"] = lock.read_text()
+        replace(source, target)
+
+    monkeypatch.setattr(migration, "replace_file", spy)
+
+    migrate_project(paths, progress=lambda done, total: seen.update(staged=lock.read_text()))
+
+    assert seen["staged"] != seen["at the rename"]
 
 
 def test_a_migration_renews_its_lock(paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch) -> None:

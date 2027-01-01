@@ -201,16 +201,28 @@ class _MigrationSession:
         Raises:
             MigrationLockLost: If another session took the lock.
         """
-        if not self._lock.owned():
+        if not self.owned():
             raise MigrationLockLost(
                 "Another session took over this project's migration; it will finish it."
             )
         if time.monotonic() - self._renewed >= _RENEW_EVERY:
-            if not self._lock.renew():
-                raise MigrationLockLost(
-                    "Another session took over this project's migration; it will finish it."
-                )
-            self._renewed = time.monotonic()
+            self.renew()
+
+    def renew(self) -> None:
+        """Renew the lock now. Nobody can take it for :data:`STALE_AFTER` seconds after that.
+
+        Raises:
+            MigrationLockLost: If another session took the lock.
+        """
+        if not self._lock.renew():
+            raise MigrationLockLost(
+                "Another session took over this project's migration; it will finish it."
+            )
+        self._renewed = time.monotonic()
+
+    def owned(self) -> bool:
+        """Return whether the lock is still this session's."""
+        return self._lock.owned()
 
 
 def migration_in_progress(paths: ProjectPaths) -> bool:
@@ -272,6 +284,8 @@ def migrate_project(
             _discard_staging(paths)
         _stage(paths, session, result, assume_editor, exclusive, progress)
         session.check()
+        # so that no other session can take the lock and stage its own labels before the rename
+        session.renew()
         # step 2: the point of no return
         replace_file(paths.labels_staging_dir, paths.labels_dir)
         logger.info("Migration of %s: format 2 labels moved into place", paths.project_dir)
@@ -449,11 +463,10 @@ def _stage(
                 progress(done + 1, len(sources))
         (staging / ".gitattributes").write_text(GITATTRIBUTES, encoding="utf-8")
         _write_record(paths, record)
-    except MigrationLockLost:
-        # the staging directory may already be the new lock holder's: leave it alone
-        raise
     except BaseException:
-        _discard_staging(paths)
+        # the staging directory may already be a new lock holder's: leave it alone then
+        if session.owned():
+            _discard_staging(paths)
         raise
     logger.info("Migration of %s: %d label files staged", paths.project_dir, len(sources))
 
