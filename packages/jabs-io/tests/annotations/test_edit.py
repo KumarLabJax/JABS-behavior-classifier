@@ -381,3 +381,59 @@ def test_a_slow_edit_still_waits_for_a_busy_lock(store: LocalAnnotationStore) ->
 
     assert len(calls) == 1
     assert _runs(store) == [(0, 9, B, ALICE)]
+
+
+def test_a_conflict_after_waiting_for_the_lock_is_not_an_attempt(
+    store: LocalAnnotationStore, tmp_path: Path
+) -> None:
+    """Whoever holds the lock is usually saving, so waiting for it often ends in a conflict."""
+    store.save_labels(_new_document())
+    other = LocalAnnotationStore(tmp_path / "other", label_format=2)
+    _person_saves(other, 10, 19)
+    holder = LabelFileLock(store.lock_path(VIDEO))
+    timer = threading.Timer(0.1, holder.release)
+    calls = []
+
+    def edit(document: LabelDocument) -> EditResult:
+        calls.append(1)
+        if len(calls) == 1:
+            holder.acquire()
+            store.document_path(VIDEO).write_bytes(other.document_path(VIDEO).read_bytes())
+            timer.start()
+        return _label_span(document, 0, 9, B, BOB)
+
+    try:
+        edit_labels(store, VIDEO, edit, attempts=1)
+    finally:
+        timer.join()
+
+    assert len(calls) == 2
+    assert _runs(store) == [(0, 9, B, BOB), (10, 19, B, ALICE)]
+
+
+def test_waiting_for_the_lock_is_limited_over_all_attempts(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Conflicts that are not counted must not keep an edit going forever."""
+    store.save_labels(_new_document())
+    saves = []
+
+    def busy_then_changed(document: LabelDocument) -> None:
+        saves.append(1)
+        assert len(saves) < 50, "the edit never gives up"
+        if len(saves) % 2:
+            raise LabelStoreBusy(store.lock_path(VIDEO))
+        raise AnnotationConflict(VIDEO, None, "changed")
+
+    monkeypatch.setattr(store, "save_labels", busy_then_changed)
+
+    with pytest.raises(LabelStoreBusy):
+        edit_labels(
+            store,
+            VIDEO,
+            functools.partial(_label_span, start=0, end=9, value=B, editor=ALICE),
+            attempts=1,
+            busy_timeout=0.4,
+        )
+
+    assert len(saves) > 2

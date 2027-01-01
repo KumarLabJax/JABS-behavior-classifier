@@ -21,6 +21,7 @@ reclaim file doesn't count toward :data:`STALE_AFTER`, because the owner can't r
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import errno
 import functools
@@ -63,6 +64,7 @@ _NO_HARD_LINKS: Final = frozenset(
     }
 )
 _IS_WINDOWS: Final = sys.platform == "win32"
+_RECLAIM_SUFFIX: Final = ".reclaim"
 _UNREADABLE: Final = "unreadable"
 
 # lock path -> (what the lock held, monotonic time it was first seen holding it)
@@ -251,7 +253,7 @@ class LabelFileLock:
 
     def __init__(self, path: Path, *, timeout: float | None = None) -> None:
         self.path = Path(path)
-        self.reclaim_path = self.path.with_name(self.path.name + ".reclaim")
+        self.reclaim_path = self.path.with_name(self.path.name + _RECLAIM_SUFFIX)
         self.timeout = LOCK_TIMEOUT if timeout is None else timeout
         self.token = uuid.uuid4().hex
         self._held = False
@@ -301,8 +303,9 @@ class LabelFileLock:
 
         Returns:
             True if the lock is gone (broken here, or released meanwhile), so the caller
-            should compete for it again at once. False if it is not stale, or if Windows does
-            not let anyone delete it now.
+            should compete for it again at once. False if it is not stale, or if it can't be
+            deleted now: Windows doesn't let anyone, or the drive still fails to delete one
+            that this process left behind.
         """
         seen = _signature(self.path)
         if seen is None:
@@ -328,8 +331,8 @@ class LabelFileLock:
                 try:
                     delete_file(self.path)
                 except OSError as e:
-                    if _is_windows_refusal(e):
-                        # someone is reading it: still stale, for the next attempt
+                    if abandoned or _is_windows_refusal(e):
+                        # still stale, for the next attempt
                         return False
                     raise
                 logger.warning("Broke a stale label lock %s (%s)", self.path, signature)
@@ -360,7 +363,11 @@ class LabelFileLock:
         if seen is not None and seen[0] == _UNREADABLE:
             _undeleted[str(self.reclaim_path)] = left
         elif seen is not None and seen[0] == left:
-            self._delete_reclaim(left)
+            try:
+                delete_file(self.reclaim_path)
+            except OSError:
+                # logged the first time; a waiting writer tries many times a second
+                _undeleted[str(self.reclaim_path)] = left
         return True
 
     def _delete_reclaim(self, signature: str) -> None:
@@ -450,7 +457,6 @@ class LabelFileLock:
             logger.warning("Unable to delete the label lock %s", self.path, exc_info=True)
         finally:
             self._held = False
-        # the last chance to, if this program exits now
         self._delete_left_reclaim()
 
     def __enter__(self) -> LabelFileLock:
@@ -466,3 +472,14 @@ class LabelFileLock:
     ) -> None:
         """Release the lock."""
         self.release()
+
+
+@atexit.register
+def _delete_left_reclaims() -> None:
+    """Try once more to delete the reclaim files this process left, when the program exits.
+
+    Nobody else deletes them. A lock left behind needs no such care: other programs break it.
+    """
+    for left in list(_undeleted):
+        if left.endswith(_RECLAIM_SUFFIX):
+            LabelFileLock(Path(left.removesuffix(_RECLAIM_SUFFIX)))._delete_left_reclaim()

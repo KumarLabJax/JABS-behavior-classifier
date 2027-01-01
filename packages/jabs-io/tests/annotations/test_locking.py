@@ -831,3 +831,64 @@ def test_a_busy_lock_is_busy_also_if_its_reclaim_file_cannot_be_examined(
         monkeypatch.undo()
 
     assert busy.value.reclaim_path is None
+
+
+@pytest.mark.parametrize("error", [errno.EBUSY, errno.EIO])
+@pytest.mark.parametrize("suffixes", [(".lock",), (".lock", ".reclaim")])
+def test_a_lock_left_behind_that_still_cannot_be_deleted_is_busy(
+    lock_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    suffixes: tuple[str, ...],
+    error: int,
+) -> None:
+    """Called a drive error, the save would not be tried again, though the fault may pass."""
+    with monkeypatch.context() as patch:
+        for suffix in suffixes:
+            _fail(patch, "unlink", suffix, error)
+        with LabelFileLock(lock_path):
+            pass
+        with pytest.raises(LabelStoreBusy):
+            LabelFileLock(lock_path, timeout=0.2).acquire()
+    assert caplog.text.count("Unable to delete") == len(suffixes)
+
+    with LabelFileLock(lock_path, timeout=0) as lock:
+        assert lock.owned()
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+def test_a_program_deletes_its_reclaim_file_when_it_exits(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nobody else would, and no other program could break the lock it left behind."""
+    program = """
+import errno, sys
+from pathlib import Path
+from jabs.io.annotations import LabelFileLock, LabelStoreBusy
+
+unlink = Path.unlink
+
+def fail(path, missing_ok=False):
+    if path.suffix in (".lock", ".reclaim"):
+        raise OSError(errno.EIO, "drive error", str(path))
+    unlink(path, missing_ok=missing_ok)
+
+lock = Path(sys.argv[1])
+Path.unlink = fail
+with LabelFileLock(lock):
+    pass
+try:
+    LabelFileLock(lock, timeout=0).acquire()
+except LabelStoreBusy as e:
+    assert e.reclaim_path.exists()
+else:
+    sys.exit("took the lock")
+Path.unlink = unlink
+"""
+    subprocess.run([sys.executable, "-c", program, str(lock_path)], check=True, timeout=60)
+
+    assert list(lock_path.parent.iterdir()) == [lock_path]
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.05)
+    with LabelFileLock(lock_path) as lock:
+        assert lock.owned()
