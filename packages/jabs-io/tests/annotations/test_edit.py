@@ -24,14 +24,16 @@ from jabs.io.annotations import (
     edit_labels,
     locking,
 )
+from jabs.io.annotations import local as local_module
 from jabs.io.annotations.locking import _machine
-from jabs.io.labels import Editor, EditResult, LabelDocument, LabelValue
+from jabs.io.labels import Editor, EditResult, LabelDocument, LabelValue, TimelineAnnotation
 
 VIDEO = "video1.mp4"
 NUM_FRAMES = 1000
 B = LabelValue.BEHAVIOR
 NB = LabelValue.NOT_BEHAVIOR
 ALICE = Editor("alice")
+BOB = Editor("bob")
 AGENT = Editor.agent_for(agent="claude-code/claude-opus-5-5", user="alice")
 
 
@@ -326,3 +328,33 @@ def test_the_first_labels_of_a_multi_class_video_follow_its_rules(tmp_path: Path
     edit_labels(store, "v.mp4", label_twice, new_document=lambda: LabelDocument("v.mp4", 100))
 
     assert store.load_labels("v.mp4").behaviors() == ["rear"]
+
+
+def test_an_edit_applied_again_to_its_own_change_adds_nothing(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a lost lock, another program can have saved on top of the change already.
+
+    So a new annotation needs an id made outside the edit, as the docstring says.
+    """
+    store.save_labels(_new_document())
+    annotation = TimelineAnnotation("made-before", 1, 2, "note", "#fff")
+    replace, calls = local_module.replace_file, []
+
+    def lose_the_lock(source: Path, destination: Path) -> None:
+        replace(source, destination)
+        if len(calls) == 1:
+            calls.append("bob")
+            store.lock_path(VIDEO).unlink()
+            _person_saves(store, 50, 60)
+
+    def edit(document: LabelDocument) -> None:
+        calls.append("edit")
+        document.upsert_annotation(annotation, BOB)
+
+    monkeypatch.setattr(local_module, "replace_file", lose_the_lock)
+
+    edit_labels(store, VIDEO, edit)
+
+    assert calls == ["edit", "bob", "edit"]
+    assert [a.id for a in store.load_labels(VIDEO).annotations()] == ["made-before"]

@@ -15,7 +15,8 @@ retries on a timer notices a stale lock as surely as a CLI command that waits.
 To break a stale lock, a writer first creates ``<lock>.reclaim`` the same way, reads the
 lock again, deletes it only if it is still the one judged stale, deletes the reclaim file,
 and competes for the lock like any other writer. Only one writer at a time can be
-deciding. A reclaim file left by a crash is never broken automatically.
+deciding. A reclaim file left by a crash is never broken automatically. Time while there is a
+reclaim file doesn't count toward :data:`STALE_AFTER`, because the owner can't renew its lock then.
 """
 
 from __future__ import annotations
@@ -202,6 +203,17 @@ def _process_gone(content: dict[str, object] | None) -> bool:
     return False
 
 
+def _in_the_way(path: Path) -> bool:
+    """Return whether a file exists, or may, as one that Windows is still deleting."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _now() -> tuple[float, float]:
     """Return the time by the monotonic clock and by the wall clock."""
     return time.monotonic(), time.time()
@@ -298,6 +310,9 @@ class LabelFileLock:
             # two sightings of it can be of two locks
             _forget(self.path)
             return False
+        if self._delete_left_reclaim() or _in_the_way(self.reclaim_path):
+            # the lock's owner could not renew it, so that it has not changed says nothing
+            _forget(self.path)
         if not (_process_gone(content) or _seen_long_enough(self.path, signature)):
             return False
         if not self._create_reclaim():
@@ -320,18 +335,25 @@ class LabelFileLock:
         return True
 
     def _create_reclaim(self) -> bool:
-        """Create the reclaim file, unless someone else has it.
+        """Create the reclaim file, unless someone else has it."""
+        self._delete_left_reclaim()
+        return create_exclusive(self.reclaim_path, self._content())
 
-        One that this process could not delete before is deleted first.
+    def _delete_left_reclaim(self) -> bool:
+        """Delete a reclaim file that this process could not delete before.
+
+        Returns:
+            Whether this process had left one.
         """
         left = _undeleted.pop(str(self.reclaim_path), None)
-        if left is not None:
-            seen = _signature(self.reclaim_path)
-            if seen is not None and seen[0] == _UNREADABLE:
-                _undeleted[str(self.reclaim_path)] = left
-            elif seen is not None and seen[0] == left:
-                self._delete_reclaim(left)
-        return create_exclusive(self.reclaim_path, self._content())
+        if left is None:
+            return False
+        seen = _signature(self.reclaim_path)
+        if seen is not None and seen[0] == _UNREADABLE:
+            _undeleted[str(self.reclaim_path)] = left
+        elif seen is not None and seen[0] == left:
+            self._delete_reclaim(left)
+        return True
 
     def _delete_reclaim(self, signature: str) -> None:
         """Delete this process's reclaim file. If that fails, log it and remember the file.
@@ -370,8 +392,8 @@ class LabelFileLock:
         renewed every few seconds. The renewal holds the reclaim file, which a writer must
         hold to break a stale lock, so a renewal and a break cannot interleave. If a writer
         is deciding, the renewal waits up to :data:`LOCK_TIMEOUT` for it. A reclaim file
-        that stays longer was left by a crash; no writer can break the lock then either, so
-        the lock is left as it is.
+        that stays longer was left by a crash; the lock can't become stale while it is there,
+        so the lock is left as it is.
 
         Returns:
             True if the lock is still this writer's, False if it is not: someone judged it

@@ -40,6 +40,8 @@ from jabs.io.labels import (
     LabelFormatError,
     LabelValue,
     encode_jsonl,
+    merge3,
+    write_labels,
 )
 from jabs.io.labels import AnnotationStoreError as LabelsAnnotationStoreError
 
@@ -927,3 +929,71 @@ def test_a_store_waits_for_a_lock_as_long_as_it_was_told_to(
     store.save_labels(document, lock_timeout=0)
     store.delete_document(VIDEO)
     assert waited == [0.2, 0, 0.2]
+
+
+def test_labels_are_never_loaded_for_another_videos_file(store: LocalAnnotationStore) -> None:
+    """Without an extension, the part after a dot in the file's name would be taken for one."""
+    path = store.document_path("take.2.mp4")
+    path.parent.mkdir(parents=True)
+    document = _document()
+    for video in ("other", "other.avi", "take.2", "take.2.mp4"):
+        document.rename_video(video)
+        write_labels(path, document)
+        if video == "other":
+            with pytest.raises(LabelFormatError, match=r"take\.2\.jsonl.*extension"):
+                store.load_labels(path.name)
+        else:
+            assert store.document_path(store.load_labels(path.name).video) == path
+        assert store.load_labels("take.2.mp4").video == "take.2.mp4"
+
+
+def test_busy_after_the_labels_were_written_lets_nothing_get_lost(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whoever broke the lock can have checked the version before, and still write over them.
+
+    Called a success, these labels would be gone. Busy, they are saved again, and merged.
+    """
+    store.save_labels(_document())
+    alice, bob = store.load_labels(VIDEO), store.load_labels(VIDEO)
+    alice.set_label("grooming", 0, 50, 60, B, ALICE)
+    bob.set_label("grooming", 0, 80, 90, B, BOB)
+    lock, path = store.lock_path(VIDEO), store.document_path(VIDEO)
+    replace = local_module.replace_file
+
+    def lose_the_lock(source: Path, destination: Path) -> None:
+        replace(source, destination)
+        lock.write_text('{"token": "bob"}')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(local_module, "replace_file", lose_the_lock)
+        with pytest.raises(LabelStoreBusy):
+            store.save_labels(alice, lock_timeout=0)
+    path.write_text(encode_jsonl(bob), encoding="utf-8")
+    lock.unlink()
+
+    with pytest.raises(AnnotationConflict) as conflict:
+        store.save_labels(alice)
+    merged = merge3(alice.base, alice, conflict.value.current)
+    assert merged.conflicts == []
+    assert [(r.start, r.end) for r in merged.document.runs()] == [(10, 20), (50, 60), (80, 90)]
+
+
+def test_a_lock_lost_during_the_replace_is_logged(
+    store: LocalAnnotationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Another program's save can be overwritten then, which nothing else would show."""
+    replace = local_module.replace_file
+
+    def lose_the_lock(source: Path, destination: Path) -> None:
+        replace(source, destination)
+        store.lock_path(VIDEO).unlink(missing_ok=True)
+
+    monkeypatch.setattr(local_module, "replace_file", lose_the_lock)
+
+    store.save_labels(_document())
+
+    [record] = caplog.records
+    assert record.levelname == "WARNING" and "may have been overwritten" in record.getMessage()
