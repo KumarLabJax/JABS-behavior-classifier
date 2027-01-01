@@ -1295,9 +1295,11 @@ save therefore re-encodes only the track the user just edited and concatenates t
   the user can delete it.
 - **A writer that lost its lock does not save.** A process can be suspended for longer than 30
   seconds, for example when a laptop sleeps. Just before the replace, and before removing the lock,
-  a writer checks that the lock still holds its own token. If not, it starts the save again. What
-  remains uncovered is a writer that is suspended, or wakes, in the instant between one of these
-  checks and the step right after it.
+  a writer checks that the lock still holds its own token. If not, it starts the save again. If the
+  lock can't be read, because Windows refuses or a network drive fails, it still counts as the
+  writer's own until held for 30 seconds: nobody breaks a running program's lock before seeing it
+  for that long. What remains uncovered is a writer that is suspended, or wakes, in the instant
+  between one of these checks and the step right after it.
 
 What happens after `AnnotationConflict` depends on what the writer holds:
 
