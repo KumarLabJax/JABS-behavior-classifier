@@ -416,14 +416,14 @@ def test_a_conflict_after_waiting_for_the_lock_is_not_an_attempt(
 def test_waiting_for_the_lock_is_limited_over_all_attempts(
     store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Conflicts that are not counted must not keep an edit going forever."""
+    """Each wait is short enough, but not all of them together."""
     store.save_labels(_new_document())
     saves = []
 
     def busy_then_changed(document: LabelDocument, **_kwargs: object) -> None:
         saves.append(1)
-        assert len(saves) < 50, "the edit never gives up"
         if len(saves) % 2:
+            time.sleep(0.15)
             raise LabelStoreBusy(store.lock_path(VIDEO))
         raise AnnotationConflict(VIDEO, None, "changed")
 
@@ -434,8 +434,34 @@ def test_waiting_for_the_lock_is_limited_over_all_attempts(
             store,
             VIDEO,
             functools.partial(_label_span, start=0, end=9, value=B, editor=ALICE),
-            attempts=1,
+            attempts=20,
             busy_timeout=0.4,
         )
 
     assert len(saves) > 2
+
+
+def test_conflicts_after_waiting_are_limited_too(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If others save all the time, a slow edit must not be applied again for an hour."""
+    store.save_labels(_new_document())
+    waited, edits = [], []
+
+    def busy_then_changed(document: LabelDocument, *, lock_timeout: float | None) -> None:
+        if lock_timeout == 0:
+            waited.append(1)
+            raise LabelStoreBusy(store.lock_path(VIDEO))
+        raise AnnotationConflict(VIDEO, None, "changed")
+
+    def edit(document: LabelDocument) -> EditResult:
+        edits.append(1)
+        assert len(edits) < 50, "the edit never gives up"
+        return _label_span(document, 0, 9, B, ALICE)
+
+    monkeypatch.setattr(store, "save_labels", busy_then_changed)
+
+    with pytest.raises(AnnotationConflict):
+        edit_labels(store, VIDEO, edit, attempts=3)
+
+    assert len(edits) == len(waited) == 6

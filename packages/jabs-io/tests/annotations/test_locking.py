@@ -19,7 +19,7 @@ from unittest import mock
 import pytest
 
 from jabs.io._atomic import replace_file
-from jabs.io.annotations import LabelFileLock, LabelStoreBusy, locking
+from jabs.io.annotations import BUSY_TIMEOUT, LabelFileLock, LabelStoreBusy, locking
 from jabs.io.annotations.locking import _machine, create_exclusive
 
 checks_processes = pytest.mark.skipif(
@@ -860,7 +860,7 @@ def test_a_lock_left_behind_that_still_cannot_be_deleted_is_busy(
     error: int,
 ) -> None:
     """Called a drive error, the save would not be tried again, though the fault may pass."""
-    monkeypatch.setattr(locking, "RETRY_AFTER", 0.5)
+    monkeypatch.setattr(locking, "RETRY_DELAYS", (0.5,))
     with monkeypatch.context() as patch:
         for suffix in suffixes:
             _fail(patch, "unlink", suffix, error)
@@ -876,11 +876,18 @@ def test_a_lock_left_behind_that_still_cannot_be_deleted_is_busy(
     assert list(lock_path.parent.iterdir()) == []
 
 
-def test_a_lock_left_behind_is_not_tried_again_all_the_time(
+def test_other_programs_get_time_to_break_a_lock_left_behind() -> None:
+    """They need a gap between two tries that is longer than STALE_AFTER, before they give up."""
+    *first, last = locking.RETRY_DELAYS
+    assert last > locking.STALE_AFTER
+    assert sum(first) + locking.STALE_AFTER < BUSY_TIMEOUT
+
+
+def test_a_lock_left_behind_is_tried_again_soon_and_then_rarely(
     lock_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Each try makes the programs that wait for the lock start counting again."""
-    assert locking.RETRY_AFTER > locking.STALE_AFTER
+    """Most faults pass quickly, but each try makes the programs that wait start counting again."""
+    monkeypatch.setattr(locking, "RETRY_DELAYS", (0.1, 0.3, 60.0))
     # its own count must not make it try again either
     monkeypatch.setattr(locking, "STALE_AFTER", 0.05)
     tries = []
@@ -895,11 +902,12 @@ def test_a_lock_left_behind_is_not_tried_again_all_the_time(
     with LabelFileLock(lock_path):
         pass
 
-    for _save in range(3):
+    for _save in range(4):
         with pytest.raises(LabelStoreBusy):
-            LabelFileLock(lock_path, timeout=0.1).acquire()
+            LabelFileLock(lock_path, timeout=0.3).acquire()
 
-    assert len(tries) == 1
+    # at once, and after each of the two short delays
+    assert len(tries) == 3
 
 
 def test_waiting_does_not_fill_the_folder_when_nothing_can_be_deleted(

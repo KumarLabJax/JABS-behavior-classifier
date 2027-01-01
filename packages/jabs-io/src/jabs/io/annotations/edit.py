@@ -22,12 +22,14 @@ from .errors import AnnotationConflict, LabelStoreBusy
 logger = logging.getLogger(__name__)
 
 EDIT_ATTEMPTS: Final = 5
-"""How many times :func:`edit_labels` applies an edit before giving up on conflicts."""
+"""How many conflicts :func:`edit_labels` takes before giving up.
+
+As many more don't count if they are found after waiting for the lock, so an edit is applied at
+most twice this many times.
+"""
 
 BUSY_TIMEOUT: Final = 60.0
 """Seconds :func:`edit_labels` keeps retrying while another writer holds the lock."""
-
-_BUSY_DELAY: Final = 0.25
 
 T = TypeVar("T")
 
@@ -57,7 +59,7 @@ def edit_labels(
             comes from the store. Without it, a video with no labels
             raises ``FileNotFoundError``.
         attempts: How many conflicts to absorb before giving up. One found after waiting for
-            the lock does not count.
+            the lock does not count, up to as many again.
         busy_timeout: Seconds to wait for the lock while another writer holds it, over all
             attempts. The time the edit takes does not count.
 
@@ -65,12 +67,12 @@ def edit_labels(
         What ``edit`` returned on the attempt that was saved.
 
     Raises:
-        AnnotationConflict: If ``attempts`` attempts conflict.
+        AnnotationConflict: If ``attempts`` conflicts that count are found.
         LabelStoreBusy: If the lock is still busy after waiting ``busy_timeout`` seconds.
         FileNotFoundError: If the video has no labels and ``new_document`` is None.
     """
     conflict: AnnotationConflict | None = None
-    attempt = 0
+    attempt = uncounted = 0
     busy_for = 0.0
     while attempt < attempts:
         document = store.load_labels(video)
@@ -94,15 +96,16 @@ def edit_labels(
                 if busy_for + time.monotonic() - started >= busy_timeout:
                     raise
                 if waited:
-                    time.sleep(_BUSY_DELAY)
+                    time.sleep(0.25)
                 waited = True
             except AnnotationConflict as e:
                 conflict = e
                 break
         if waited:
-            # whoever held the lock was saving, so this is no sign of an edit that can't keep up.
-            # Count a little even for a short wait, or such conflicts could go on forever.
-            busy_for += max(time.monotonic() - started, _BUSY_DELAY)
+            busy_for += time.monotonic() - started
+        if waited and uncounted < attempts:
+            # whoever held the lock was saving, so this is no sign of an edit that can't keep up
+            uncounted += 1
         else:
             attempt += 1
         logger.info("Labels of %s changed while editing them; applying the edit again", video)
