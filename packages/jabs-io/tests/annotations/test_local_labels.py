@@ -552,6 +552,9 @@ def test_labels_another_host_replaced_while_they_were_read_are_read_again(
     assert stale
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="on Windows every lock left behind waits for STALE_AFTER"
+)
 def test_stale_lock_of_a_dead_process_is_broken(
     store: LocalAnnotationStore, caplog: pytest.LogCaptureFixture
 ) -> None:
