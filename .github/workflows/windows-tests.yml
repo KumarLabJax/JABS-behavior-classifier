@@ -1,0 +1,47 @@
+name: Windows Label Tests
+
+# Windows refuses to replace, rename or delete a file that is open, which the code that saves
+# and migrates labels has to allow for. The other checks run only on Linux.
+#
+# No branch filter, so that pull requests stacked on one another are tested too. GitHub takes this
+# file from the pull request merged with its base, so a branch without it has to merge main first.
+on:
+  pull_request:
+    paths:
+      - "packages/jabs-core/**"
+      - "packages/jabs-io/**"
+      - "uv.lock"
+      - ".github/workflows/windows-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  label-tests:
+    name: "Label Tests (Windows)"
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+          enable-cache: true
+
+      # Only jabs-io and what it needs: the whole workspace is large, and these tests use no more
+      - name: Install dependencies with uv
+        run: uv sync --locked --package jabs-io --group test
+
+      - name: Test with pytest
+        run: >-
+          uv run --no-sync pytest
+          packages/jabs-io/tests/labels
+          packages/jabs-io/tests/annotations
+          packages/jabs-io/tests/project
