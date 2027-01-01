@@ -230,12 +230,21 @@ def migration_in_progress(paths: ProjectPaths) -> bool:
 
     A lock that nobody renewed for :data:`STALE_AFTER` seconds does not count; the next
     migration or recovery takes it over, and does so at once if its process is gone.
+
+    This is only a hint, for telling someone why a project is busy. It compares this
+    computer's clock with the lock file's modification time, which another computer or the
+    file server may have set by a clock that is off. A lock whose owner cannot renew it,
+    because a reclaim file was left behind, also looks stale here though it is not. Only
+    :func:`migrate_project` and :func:`recover_migration` decide who holds the lock.
     """
     lock = paths.jabs_dir / MIGRATION_LOCK
     try:
         age = time.time() - lock.stat().st_mtime
     except FileNotFoundError:
         return False
+    except OSError:
+        # Windows refuses while the lock is being renewed
+        return True
     return age < STALE_AFTER
 
 

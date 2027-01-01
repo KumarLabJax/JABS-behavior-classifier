@@ -1037,6 +1037,24 @@ def test_migration_in_progress(paths: ProjectPaths) -> None:
     assert not migration_in_progress(paths)
 
 
+def test_migration_in_progress_while_the_lock_cannot_be_read(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows refuses while the lock is being renewed: it is in use, not an error."""
+    lock = paths.jabs_dir / migration.MIGRATION_LOCK
+    lock.write_bytes(_lock_content("running"))
+    stat = Path.stat
+
+    def refuse(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == lock:
+            raise PermissionError(errno.EACCES, "in use by another process", str(path))
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", refuse)
+
+    assert migration_in_progress(paths)
+
+
 # ---- the files every format 2 project has ---------------------------------------------
 
 
