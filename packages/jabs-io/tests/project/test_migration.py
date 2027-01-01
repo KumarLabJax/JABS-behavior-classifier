@@ -20,7 +20,7 @@ import pytest
 
 from jabs.core.constants import LABEL_FORMAT_KEY
 from jabs.io import _atomic
-from jabs.io.annotations import LabelFileLock, LocalAnnotationStore
+from jabs.io.annotations import LabelFileLock, LocalAnnotationStore, locking
 from jabs.io.annotations.locking import _machine
 from jabs.io.labels import Editor, LabelValue, encode_jsonl, read_labels
 from jabs.io.project import (
@@ -768,8 +768,12 @@ def test_recover_attributes_labels_as_the_migration_was_told_to(paths: ProjectPa
     assert run[-1] == Editor("carol", legacy=True)
 
 
-def test_recover_breaks_the_lock_of_a_session_that_died(paths: ProjectPaths) -> None:
+def test_recover_breaks_the_lock_of_a_session_that_died(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A migration lock whose process is gone does not keep the project from being recovered."""
+    # Windows can't tell that the process is gone, and waits for this long
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.2)
     _migrate_until(paths, _stopped_after_staging(paths))
     lock = paths.jabs_dir / migration.MIGRATION_LOCK
     lock.write_bytes(_lock_content("dead", dead=True))
@@ -858,7 +862,7 @@ def test_a_session_whose_lock_was_taken_stops_without_touching_it(paths: Project
 
 
 def test_a_session_that_lost_its_lock_after_the_rename_leaves_recovery_to_the_holder(
-    paths: ProjectPaths,
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A session that loses the lock past the point of no return stops; the holder finishes."""
     lock = paths.jabs_dir / migration.MIGRATION_LOCK
@@ -879,7 +883,9 @@ def test_a_session_that_lost_its_lock_after_the_rename_leaves_recovery_to_the_ho
     assert paths.annotations_dir.is_dir()
     assert LABEL_FORMAT_KEY not in _project_json(paths)
 
-    # the other session's process is gone, so the next session to open the project recovers it
+    # the other session's process is gone, so the next session to open the project recovers it,
+    # on Windows after this long
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.2)
     result = recover_migration(paths, lock_timeout=5.0)
 
     assert result is not None
