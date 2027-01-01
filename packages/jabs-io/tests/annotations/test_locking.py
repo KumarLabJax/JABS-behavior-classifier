@@ -677,3 +677,51 @@ def test_a_renewal_that_fails_keeps_the_lock(
     assert [p.name for p in lock_path.parent.iterdir()] == [lock_path.name]
     lock.release()
     assert not lock_path.exists()
+
+
+@pytest.mark.parametrize("deleted_by", ["the user", "the program that left it"])
+def test_a_lock_that_could_not_be_renewed_is_not_stale_yet(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, deleted_by: str
+) -> None:
+    """A reclaim file left behind keeps the owner, such as a migration, from renewing its lock.
+
+    Once the file is gone, the owner needs the time to do that before anyone breaks the lock.
+    """
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.5)
+    monkeypatch.setattr(locking, "LOCK_TIMEOUT", 0.06)
+    owner, waiting = LabelFileLock(lock_path), LabelFileLock(lock_path, timeout=0)
+    # what each of the two programs remembers
+    owners: dict[str, str] = {}
+    waitings: dict[str, str] = {}
+
+    def waits() -> None:
+        with monkeypatch.context() as patch, pytest.raises(LabelStoreBusy):
+            patch.setattr(locking, "_undeleted", waitings)
+            waiting.acquire()
+
+    monkeypatch.setattr(locking, "_undeleted", owners)
+    owner.acquire()
+    owner.reclaim_path.write_text('{"token": "left"}')
+    for _ in range(10):
+        assert owner.renew()
+        waits()
+
+    if deleted_by == "the user":
+        owner.reclaim_path.unlink()
+    else:
+        waitings[str(owner.reclaim_path)] = "token:left"
+    waits()
+    assert not owner.reclaim_path.exists()
+    token = owner.token
+    assert owner.renew() and owner.token != token
+    waits()
+
+    # a lock that nobody renews is still broken in the end
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            waiting.acquire()
+            break
+        except LabelStoreBusy:
+            time.sleep(0.02)
+    assert waiting.owned() and not owner.owned()

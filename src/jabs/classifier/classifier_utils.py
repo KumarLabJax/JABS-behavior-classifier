@@ -352,7 +352,7 @@ def precision_recall_score(
         Tuple of (precision, recall, f-score, support) arrays as returned
         by sklearn's precision_recall_fscore_support.
     """
-    return precision_recall_fscore_support(truth, predictions)
+    return precision_recall_fscore_support(truth, predictions, average=None)
 
 
 def confusion_matrix(truth: npt.NDArray, predictions: npt.NDArray) -> npt.NDArray:

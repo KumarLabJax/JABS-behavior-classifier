@@ -330,6 +330,11 @@ class LocalAnnotationStore(AnnotationStore):
                 ) from None
             if not in_place:
                 video = path.stem + Path(video).suffix
+                if self.document_path(video) != path:
+                    raise LabelFormatError(
+                        f"the video the file names has no extension: {document.video!r}",
+                        source=str(path),
+                    )
         if video != document.video:
             document.rename_video(video)
         document.version = content_hash(data)
@@ -399,7 +404,14 @@ class LocalAnnotationStore(AnnotationStore):
                 if current != token and not _replace_while_owned(path, data, lock):
                     continue
                 if not lock.owned():
-                    # another writer broke the lock: start again, to find out who won
+                    # Another writer broke the lock: start again, to find out who won. If it still
+                    # holds the lock, it can be about to write over these labels, so that is
+                    # LabelStoreBusy and not a success: the caller then saves again and merges.
+                    logger.warning(
+                        "Lost the lock of %s while saving it. Labels that another program saved "
+                        "at that moment may have been overwritten",
+                        path,
+                    )
                     continue
             document.version = token
             document.base = document.snapshot()

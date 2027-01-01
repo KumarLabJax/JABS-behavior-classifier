@@ -1944,6 +1944,7 @@ def test_several_names_may_share_a_user_id() -> None:
 def test_a_name_has_only_one_user_id() -> None:
     """Setting the same ID again is allowed, another one is refused."""
     document = _doc()
+    document.set_label("g", 0, 10, 20, B, ALICE)
     document.set_editor_id("alice", ALICE_ID)
     document.set_editor_id("alice", ALICE_ID)
 
@@ -2017,6 +2018,48 @@ def test_reassign_refuses_two_people_and_changes_nothing() -> None:
         document.reassign("alice", "bob")
 
     assert encode_jsonl(document) == before
+
+
+def test_the_user_id_of_a_name_no_longer_used_blocks_nothing() -> None:
+    """It is not saved, so the same edits have to work before and after opening the file again."""
+    document = _doc()
+    document.set_label("g", 0, 10, 20, B, BOB)
+    document.set_editor_id("bob", BOB_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+    document.set_editor_id("alice", ALICE_ID)
+    assert document.editor_ids == {"alice": ALICE_ID}
+
+    renamed = document.copy()
+    assert renamed.reassign("alice", "bob") == 11
+    assert renamed.editor_ids == {"bob": ALICE_ID}
+
+    document.set_editor_id("bob", ALICE_ID)
+    document.set_label("g", 0, 30, 40, B, BOB)
+    assert document.editor_ids == {"alice": ALICE_ID, "bob": ALICE_ID}
+
+
+def test_a_renamed_person_does_not_get_the_user_id_of_someone_gone() -> None:
+    """The labels of a person without an ID go to a name that someone else had before."""
+    document = _doc()
+    document.set_label("g", 0, 10, 20, B, BOB)
+    document.set_editor_id("bob", BOB_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+
+    document.reassign("alice", "bob")
+
+    assert document.editor_ids == {}
+
+
+def test_a_name_no_longer_used_gives_no_one_its_user_id() -> None:
+    """There is nothing of theirs to rename."""
+    document = _doc()
+    document.set_label("g", 0, 10, 20, B, BOB)
+    document.set_editor_id("bob", BOB_ID)
+    document.set_label("g", 0, 10, 20, B, ALICE)
+
+    assert document.reassign("bob", "alice") == 0
+
+    assert document.editor_ids == {}
 
 
 def test_merge_from_adds_the_other_documents_user_ids() -> None:
@@ -2245,3 +2288,65 @@ def test_a_document_is_multi_class_only_if_the_caller_says_so() -> None:
     assert LabelDocument("v.mp4", 1).exclusive is False
     assert LabelDocument.from_dict(document.to_dict()).exclusive is False
     assert LabelDocument.from_dict(document.to_dict(), exclusive=True).exclusive is True
+
+
+@pytest.mark.parametrize(
+    ("integer", "start", "end"),
+    [(np.int8, 100, 127), (np.uint8, 200, 255), (np.int16, 32700, 32767)],
+)
+def test_frames_can_be_the_largest_number_of_their_type(
+    integer: type[np.integer], start: int, end: int
+) -> None:
+    """One more than it, as the end of a slice, is not a number of that type."""
+    agent = CLAUDE_FOR_ALICE
+
+    def edited(start: int, end: int, identity: int) -> list[object]:
+        document = _doc(num_frames=40_000)
+        results: list[object] = [
+            document.set_label("g", identity, start, end, B, agent),
+            document.confirm("g", identity, start, end, ALICE),
+            document.clear("g", identity, start, end, BOB),
+            document.blame("g", identity, end),
+        ]
+        document.set_label("g", identity, 0, 39_999, B, ALICE)
+        document.remap_identities(
+            lambda bout: [(start, end, identity)], lambda annotation: [annotation]
+        )
+        return [*results, *document.runs(), encode_jsonl(document)]
+
+    assert edited(integer(start), integer(end), integer(1)) == edited(start, end, 1)
+
+
+# ---- the record of a migration ---------------------------------------------------------------
+
+
+def test_the_order_of_the_migration_records_keys_says_nothing() -> None:
+    """A store that reorders them would otherwise make every migrated document a changed one."""
+    document, reordered = (
+        LabelDocument("video1.mp4", 100, migrated_from=record)
+        for record in (
+            {"version": 1, "labeler": "carol"},
+            {"labeler": "carol", "version": 1},
+        )
+    )
+
+    assert reordered.content_equals(document)
+    assert encode_jsonl(reordered) == encode_jsonl(document)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {},
+        {"foo": 1},
+        {"version": 1},
+        {"version": 2, "labeler": None},
+        {"version": True, "labeler": None},
+        {"version": 1, "labeler": 5},
+        {"version": 1, "labeler": "carol", "date": "today"},
+    ],
+)
+def test_a_migration_record_no_file_can_hold_is_refused(record: dict[str, object]) -> None:
+    """Saved, it would make a file that can't be read again."""
+    with pytest.raises(ValueError, match="migrated_from"):
+        LabelDocument("video1.mp4", 100, migrated_from=record)

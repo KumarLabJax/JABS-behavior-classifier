@@ -230,7 +230,7 @@ def _build_multiclass_cv_result(
     """Construct a multi-class CV iteration result from prediction outputs."""
     class_idx = np.arange(len(class_names))
     precision, recall, f1, support = precision_recall_fscore_support(
-        data["test_labels"], predictions, labels=class_idx, zero_division=0
+        data["test_labels"], predictions, labels=class_idx, average=None, zero_division=0
     )
     precision_macro, recall_macro, f1_macro, _ = precision_recall_fscore_support(
         data["test_labels"], predictions, average="macro", zero_division=0
@@ -365,6 +365,7 @@ def _build_postprocessed_metrics(
         evaluation.truth,
         evaluation.postprocessed,
         labels=_BINARY_LABELS,
+        average=None,
         zero_division=0,
     )
     no_prediction_count = int(np.count_nonzero(evaluation.postprocessed == TrackLabels.Label.NONE))

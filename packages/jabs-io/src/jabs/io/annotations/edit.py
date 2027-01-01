@@ -48,7 +48,8 @@ def edit_labels(
         video: The video.
         edit: Changes the document it is given and returns a result, such as an
             ``EditResult``. It may be called more than once, each time on a fresh copy of
-            the stored labels.
+            the stored labels. In rare cases those hold its change already, so make the id of
+            a new annotation outside it, or the annotation is added twice.
         new_document: Makes the document for a video that has none, since its frame count
             and pose hash come from the pose file. Whether it is a multi-class project's
             comes from the store. Without it, a video with no labels

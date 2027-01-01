@@ -43,7 +43,8 @@ class AnnotationConflict(AnnotationStoreError):
 class LabelStoreBusy(AnnotationStoreError):
     """Raised when another writer holds a label file's lock for too long.
 
-    Nothing was saved. The caller keeps the edit and tries again later.
+    The caller keeps the edit and tries again later. Nothing was saved, unless the writer lost its
+    lock during the save; trying again is right then too, and finds out what is stored.
 
     Attributes:
         lock_path: The lock file.
