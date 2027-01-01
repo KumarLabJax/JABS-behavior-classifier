@@ -342,6 +342,33 @@ def test_a_stale_lock_that_is_in_use_is_busy_until_it_can_be_deleted(
 
 
 @pytest.mark.usefixtures("windows")
+def test_a_lock_left_behind_is_not_forgotten_if_it_cannot_be_read_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Taken for gone, it would be held against the program that left it for 30 seconds."""
+    path = tmp_path / "v.jsonl.lock"
+    with monkeypatch.context() as patch:
+        _refuse_deletes(patch, ".lock")
+        with LabelFileLock(path):
+            pass
+    read_bytes, reads = Path.read_bytes, []
+
+    def refuse_second_look(file: Path) -> bytes:
+        if file == path:
+            reads.append(file)
+            # the first try and the four after a delay
+            if 2 <= len(reads) <= 6:
+                raise PermissionError(errno.EACCES, "in use", str(file))
+        return read_bytes(file)
+
+    monkeypatch.setattr(Path, "read_bytes", refuse_second_look)
+
+    with LabelFileLock(path, timeout=1.0) as lock:
+        assert lock.owned()
+    assert len(reads) > 6
+
+
+@pytest.mark.usefixtures("windows")
 def test_a_reclaim_file_that_is_in_use_is_deleted_the_next_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

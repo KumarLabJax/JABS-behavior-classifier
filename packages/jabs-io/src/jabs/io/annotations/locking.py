@@ -50,6 +50,13 @@ LOCK_TIMEOUT: Final = 1.0
 STALE_AFTER: Final = 30.0
 """Seconds a waiting writer must see the same lock before it counts as stale."""
 
+RETRY_AFTER: Final = STALE_AFTER + 5.0
+"""Seconds before a process tries again to delete a lock that it left behind.
+
+Each try makes the other waiting writers start their :data:`STALE_AFTER` again, so they need
+longer than that between two tries to break the lock themselves.
+"""
+
 _POLL_INTERVAL: Final = 0.02
 _NO_HARD_LINKS: Final = frozenset(
     {
@@ -73,6 +80,9 @@ _observations_lock = threading.Lock()
 
 # lock or reclaim file this process made but could not delete -> its signature
 _undeleted: dict[str, str] = {}
+
+# signature of a lock in _undeleted that could not be deleted again -> monotonic time to retry
+_retry_at: dict[str, float] = {}
 
 
 def create_exclusive(path: Path, content: bytes) -> bool:
@@ -283,7 +293,8 @@ class LabelFileLock:
         gone_before = False
         while True:
             since = _now()
-            if create_exclusive(self.path, self._content()):
+            # looking first saves making a temporary file each time
+            if not os.path.lexists(self.path) and create_exclusive(self.path, self._content()):
                 self._held, self._since = True, since
                 _forget(self.path)
                 return
@@ -320,6 +331,8 @@ class LabelFileLock:
             _forget(self.path)
         # one that this process could not delete when it was done
         abandoned = _undeleted.get(str(self.path)) == signature
+        if abandoned and time.monotonic() < _retry_at.get(signature, 0.0):
+            return False
         if not (abandoned or _process_gone(content) or _seen_long_enough(self.path, signature)):
             return False
         if not self._create_reclaim():
@@ -327,10 +340,14 @@ class LabelFileLock:
             return False
         try:
             again = _signature(self.path)
+            if again is not None and again[0] == _UNREADABLE:
+                return False
             if again is not None and again[0] == signature:
                 try:
                     delete_file(self.path)
                 except OSError as e:
+                    if abandoned:
+                        _retry_at[signature] = time.monotonic() + RETRY_AFTER
                     if abandoned or _is_windows_refusal(e):
                         # still stale, for the next attempt
                         return False
@@ -340,6 +357,7 @@ class LabelFileLock:
             self._delete_reclaim(f"token:{self.token}")
         _forget(self.path)
         _undeleted.pop(str(self.path), None)
+        _retry_at.pop(signature, None)
         return True
 
     def _create_reclaim(self) -> bool:
@@ -457,6 +475,8 @@ class LabelFileLock:
             logger.warning("Unable to delete the label lock %s", self.path, exc_info=True)
         finally:
             self._held = False
+            # if this lock is taken again, it must not look like the one left behind
+            self.token = uuid.uuid4().hex
         self._delete_left_reclaim()
 
     def __enter__(self) -> LabelFileLock:

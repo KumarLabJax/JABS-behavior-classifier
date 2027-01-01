@@ -383,10 +383,12 @@ def test_a_slow_edit_still_waits_for_a_busy_lock(store: LocalAnnotationStore) ->
     assert _runs(store) == [(0, 9, B, ALICE)]
 
 
+@pytest.mark.parametrize("lock_timeout", [0.05, 5.0], ids=["several-saves", "one-save"])
 def test_a_conflict_after_waiting_for_the_lock_is_not_an_attempt(
-    store: LocalAnnotationStore, tmp_path: Path
+    tmp_path: Path, lock_timeout: float
 ) -> None:
     """Whoever holds the lock is usually saving, so waiting for it often ends in a conflict."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, lock_timeout=lock_timeout)
     store.save_labels(_new_document())
     other = LocalAnnotationStore(tmp_path / "other", label_format=2)
     _person_saves(other, 10, 19)
@@ -418,7 +420,7 @@ def test_waiting_for_the_lock_is_limited_over_all_attempts(
     store.save_labels(_new_document())
     saves = []
 
-    def busy_then_changed(document: LabelDocument) -> None:
+    def busy_then_changed(document: LabelDocument, **_kwargs: object) -> None:
         saves.append(1)
         assert len(saves) < 50, "the edit never gives up"
         if len(saves) % 2:

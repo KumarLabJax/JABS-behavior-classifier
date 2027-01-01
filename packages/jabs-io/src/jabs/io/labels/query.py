@@ -41,7 +41,7 @@ def iter_documents(
         videos: Only these videos, in this order, or None for every video the store holds. Of
             several that share a label file, only the first is used.
     """
-    names = store.document_filenames() if videos is None else videos
+    names = store.document_filenames() if videos is None else list(videos)
     read: set[Path] = set()
     for name in names:
         path = store.document_path(name)

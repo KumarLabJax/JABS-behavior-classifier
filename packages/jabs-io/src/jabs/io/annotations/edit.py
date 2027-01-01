@@ -27,6 +27,8 @@ EDIT_ATTEMPTS: Final = 5
 BUSY_TIMEOUT: Final = 60.0
 """Seconds :func:`edit_labels` keeps retrying while another writer holds the lock."""
 
+_BUSY_DELAY: Final = 0.25
+
 T = TypeVar("T")
 
 
@@ -85,19 +87,22 @@ def edit_labels(
         waited = False
         while True:
             try:
-                store.save_labels(document)
+                # without time to wait at first, to find out whether the lock is busy
+                store.save_labels(document, lock_timeout=None if waited else 0)
                 return result
             except LabelStoreBusy:
                 if busy_for + time.monotonic() - started >= busy_timeout:
                     raise
+                if waited:
+                    time.sleep(_BUSY_DELAY)
                 waited = True
-                time.sleep(0.25)
             except AnnotationConflict as e:
                 conflict = e
                 break
         if waited:
-            # whoever held the lock was saving, so this is no sign of an edit that can't keep up
-            busy_for += time.monotonic() - started
+            # whoever held the lock was saving, so this is no sign of an edit that can't keep up.
+            # Count a little even for a short wait, or such conflicts could go on forever.
+            busy_for += max(time.monotonic() - started, _BUSY_DELAY)
         else:
             attempt += 1
         logger.info("Labels of %s changed while editing them; applying the edit again", video)
