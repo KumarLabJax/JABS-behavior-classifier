@@ -20,6 +20,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import operator
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ from .model import (
     LabelValue,
     TimelineAnnotation,
     TrackKey,
+    is_migration_record,
     json_value,
     same_annotation,
 )
@@ -136,9 +138,16 @@ class LabelDocument:
         self._num_frames = int(num_frames)
         self.exclusive = exclusive
         self.pose = pose
-        self._migrated_from: dict[str, Any] | None = (
-            None if migrated_from is None else json_value(migrated_from, "migrated_from")
-        )
+        self._migrated_from: dict[str, Any] | None = None
+        if migrated_from is not None:
+            record = json_value(migrated_from, "migrated_from")
+            if not is_migration_record(record):
+                raise ValueError(
+                    'migrated_from must be {"version": 1, "labeler": <string or None>}, '
+                    f"not {migrated_from!r}"
+                )
+            # always in this order, so that equal documents have equal files
+            self._migrated_from = {"version": 1, "labeler": record["labeler"]}
         self._editor_ids: dict[str, str] = {}
         for name, user_id in (editor_ids or {}).items():
             self.set_editor_id(name, user_id)
@@ -228,22 +237,22 @@ class LabelDocument:
     def set_editor_id(self, name: str, user_id: str) -> None:
         """Record the JABS Hub user ID of an editor name.
 
-        Several names may have one user ID, but a name has only one.
+        Several names may have one user ID, but a name the document uses has only one.
 
         Args:
             name: The editor name.
             user_id: The Hub user ID: a lowercase UUID.
 
         Raises:
-            ValueError: If the name or user ID is invalid, or the name already has another
-                user ID.
+            ValueError: If the name or user ID is invalid, or the document uses the name with
+                another user ID.
         """
         if not is_valid_editor_name(name):
             raise ValueError(f"invalid editor name: {name!r}")
         if not is_valid_user_id(user_id):
             raise ValueError(f"a Hub user ID must be a lowercase UUID, not {user_id!r}")
         current = self._editor_ids.get(name)
-        if current is not None and current != user_id:
+        if current not in (None, user_id) and name in self._editor_names():
             raise ValueError(f"editor {name!r} already has the Hub user ID {current}")
         self._editor_ids[name] = user_id
 
@@ -537,7 +546,7 @@ class LabelDocument:
         """
         value = self._check_set_value(value)
         self._check_writer(editor)
-        self._check_span(behavior, identity, start, end)
+        start, end = self._check_span(behavior, identity, start, end)
         selected = np.ones(end - start + 1, dtype=bool)
         if mask is not None:
             selected = self._check_mask(mask)[start : end + 1].copy()
@@ -569,7 +578,7 @@ class LabelDocument:
             ValueError: For an invalid range or editor.
         """
         self._check_writer(editor)
-        self._check_span(behavior, identity, start, end)
+        start, end = self._check_span(behavior, identity, start, end)
         track = self._tracks.get(TrackKey(behavior, identity))
         if track is None:
             return EditResult()
@@ -642,7 +651,7 @@ class LabelDocument:
         self._check_writer(editor)
         if editor.is_agent:
             raise ValueError("an agent cannot confirm labels")
-        self._check_span(behavior, identity, start, end)
+        start, end = self._check_span(behavior, identity, start, end)
         track = self._tracks.get(TrackKey(behavior, identity))
         if track is None:
             return 0
@@ -869,9 +878,13 @@ class LabelDocument:
         if old_user == new_user:
             return 0
         Editor(new_user)  # validates the name
-        user_id = self._editor_ids.get(old_user)
+        # not the ones left from names no longer used, which can be other people's by now
+        editor_ids = self.editor_ids
+        if new_user not in editor_ids:
+            self._editor_ids.pop(new_user, None)
+        user_id = editor_ids.get(old_user)
         if user_id is not None:
-            if self._editor_ids.get(new_user, user_id) != user_id:
+            if editor_ids.get(new_user, user_id) != user_id:
                 raise ValueError(
                     f"{old_user!r} and {new_user!r} have different Hub user IDs, so they are "
                     "different people"
@@ -1050,7 +1063,9 @@ class LabelDocument:
         for source in source_tracks:
             src_values, src_index = source._arrays()
             for bout in source.bouts(include_cleared=True):
-                for start, end, identity in remap_bout(bout):
+                for first, last, identity in remap_bout(bout):
+                    # NumPy's small integers overflow where one is added to them
+                    start, end = operator.index(first), operator.index(last)
                     if not bout.start <= start <= end <= bout.end:
                         raise ValueError(
                             f"remapped piece {start}-{end} lies outside bout {bout.start}-{bout.end}"
@@ -1710,19 +1725,24 @@ class LabelDocument:
         if not _is_int(identity) or identity < 0:
             raise ValueError(f"invalid identity: {identity!r}")
 
-    def _check_range(self, identity: int, start: int, end: int) -> None:
-        """Check an identity and an inclusive frame range."""
+    def _check_range(self, identity: int, start: int, end: int) -> tuple[int, int]:
+        """Check an identity and an inclusive frame range.
+
+        Returns:
+            The range as plain ints: NumPy's small ones overflow where one is added to them.
+        """
         self._check_identity(identity)
         if not (_is_int(start) and _is_int(end)) or not 0 <= start <= end < self._num_frames:
             raise ValueError(
                 f"frames {start}-{end} are not a valid range in a video of "
                 f"{self._num_frames} frames"
             )
+        return int(start), int(end)
 
-    def _check_span(self, behavior: str, identity: int, start: int, end: int) -> None:
-        """Check a behavior, identity and frame range."""
+    def _check_span(self, behavior: str, identity: int, start: int, end: int) -> tuple[int, int]:
+        """Check a behavior, identity and frame range, and return the range as plain ints."""
         self._check_behavior(behavior)
-        self._check_range(identity, start, end)
+        return self._check_range(identity, start, end)
 
     def _check_set_value(self, value: LabelValue) -> LabelValue:
         """Check a value for a SET."""

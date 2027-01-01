@@ -170,11 +170,16 @@ def from_v1(
             "labeler": storable_text(labeler) if isinstance(labeler, str) else None,
         },
     )
-    key = "unfragmented_labels" if "unfragmented_labels" in document else "labels"
-    _convert_labels(converted, document.get(key), editor, report)
+    _convert_labels(converted, _unfragmented_labels(document), editor, report)
     _convert_annotations(converted, document.get("annotations"), editor, report)
     converted.unconverted_labels = _unconverted_labels(document)
     return converted, report
+
+
+def _unfragmented_labels(document: Mapping[str, Any]) -> Any:
+    """Return a format 1 document's ``unfragmented_labels``, or ``labels`` if it has none."""
+    labels = document.get("unfragmented_labels")
+    return document.get("labels") if labels is None else labels
 
 
 def _unconverted_labels(document: Mapping[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
@@ -183,12 +188,11 @@ def _unconverted_labels(document: Mapping[str, Any]) -> dict[str, dict[str, dict
     Returns:
         ``{section: {identity: {behavior: blocks}}}``, as in the format 1 document.
     """
-    labels = document.get("labels")
     unconverted: dict[str, dict[str, dict[str, Any]]] = {}
     for section, by_identity in (
-        ("labels", labels),
+        ("labels", document.get("labels")),
         # a file that predates this section is saved back with it
-        ("unfragmented_labels", document.get("unfragmented_labels", labels)),
+        ("unfragmented_labels", _unfragmented_labels(document)),
     ):
         if not isinstance(by_identity, Mapping):
             continue
@@ -247,6 +251,13 @@ def _convert_labels(
             labeled = values != LabelValue.NONE
             if labeled.any():
                 track = converted._ensure_track(behavior, identity)
+                # such as "0" and "00"
+                twice = int(np.count_nonzero(track._arrays()[0][labeled] != LabelValue.NONE))
+                if twice:
+                    report.overlaps.append(
+                        f"{where}: {twice} frames are also labeled under another spelling of "
+                        f"the identity; the later, {raw_identity!r}, wins"
+                    )
                 track._write(labeled, values[labeled], converted.editor_table.index(editor))
 
 
