@@ -53,6 +53,7 @@ _POLL_INTERVAL: Final = 0.02
 _NO_HARD_LINKS: Final = frozenset(
     {
         errno.EPERM,
+        errno.EACCES,  # some network shares; the folder can be written, as a file was just made
         errno.ENOTSUP,
         errno.EOPNOTSUPP,
         errno.EMLINK,
@@ -68,7 +69,7 @@ _UNREADABLE: Final = "unreadable"
 _observations: dict[str, tuple[str, float]] = {}
 _observations_lock = threading.Lock()
 
-# reclaim file this process made but could not delete -> its signature
+# lock or reclaim file this process made but could not delete -> its signature
 _undeleted: dict[str, str] = {}
 
 
@@ -290,7 +291,8 @@ class LabelFileLock:
                 gone_before = True
                 continue
             if time.monotonic() >= deadline:
-                reclaim = self.reclaim_path if self.reclaim_path.exists() else None
+                # unlike Path.exists, False if the drive can't tell
+                reclaim = self.reclaim_path if os.path.exists(self.reclaim_path) else None
                 raise LabelStoreBusy(self.path, reclaim)
             time.sleep(_POLL_INTERVAL)
 
@@ -313,7 +315,9 @@ class LabelFileLock:
         if self._delete_left_reclaim() or _in_the_way(self.reclaim_path):
             # the lock's owner could not renew it, so that it has not changed says nothing
             _forget(self.path)
-        if not (_process_gone(content) or _seen_long_enough(self.path, signature)):
+        # one that this process could not delete when it was done
+        abandoned = _undeleted.get(str(self.path)) == signature
+        if not (abandoned or _process_gone(content) or _seen_long_enough(self.path, signature)):
             return False
         if not self._create_reclaim():
             # another writer is deciding, or one stopped while deciding
@@ -332,6 +336,7 @@ class LabelFileLock:
         finally:
             self._delete_reclaim(f"token:{self.token}")
         _forget(self.path)
+        _undeleted.pop(str(self.path), None)
         return True
 
     def _create_reclaim(self) -> bool:
@@ -348,7 +353,10 @@ class LabelFileLock:
         left = _undeleted.pop(str(self.reclaim_path), None)
         if left is None:
             return False
-        seen = _signature(self.reclaim_path)
+        try:
+            seen = _signature(self.reclaim_path)
+        except OSError:
+            seen = _UNREADABLE, None
         if seen is not None and seen[0] == _UNREADABLE:
             _undeleted[str(self.reclaim_path)] = left
         elif seen is not None and seen[0] == left:
@@ -431,15 +439,19 @@ class LabelFileLock:
         """Delete the lock if it is still this writer's.
 
         What the lock protected is done by now, so a lock that can't be deleted is only
-        logged. Another writer breaks it once it is stale.
+        logged. This process breaks it when it needs the lock again, and another writer once it
+        is stale.
         """
         try:
             if self._held and self.owned():
                 delete_file(self.path)
         except OSError:
+            _undeleted[str(self.path)] = f"token:{self.token}"
             logger.warning("Unable to delete the label lock %s", self.path, exc_info=True)
         finally:
             self._held = False
+        # the last chance to, if this program exits now
+        self._delete_left_reclaim()
 
     def __enter__(self) -> LabelFileLock:
         """Take the lock."""

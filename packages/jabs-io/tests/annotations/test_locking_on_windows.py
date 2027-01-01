@@ -123,10 +123,11 @@ def test_a_folder_that_cannot_be_written_is_not_called_busy(
 ) -> None:
     """Elsewhere a permission error means what it says."""
 
-    def refuse(source: Path, destination: Path) -> None:
-        raise PermissionError(errno.EACCES, "Permission denied", str(destination))
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied")
 
     monkeypatch.setattr(os, "link", refuse)
+    monkeypatch.setattr(os, "open", refuse)
     monkeypatch.setattr(locking, "_IS_WINDOWS", False)
 
     with pytest.raises(PermissionError):
@@ -153,11 +154,12 @@ def test_a_drive_that_refuses_links_and_locks_does_not_hang(
     assert time.monotonic() - started < 2
 
 
-@pytest.mark.usefixtures("windows")
+@pytest.mark.parametrize("on_windows", [True, False])
 def test_a_share_that_refuses_only_links_can_hold_labels(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_windows: bool
 ) -> None:
-    """Some network shares answer that access is denied."""
+    """Some network shares answer that access is denied, whatever computer asks."""
+    monkeypatch.setattr(locking, "_IS_WINDOWS", on_windows)
 
     def refuse(source: Path, destination: Path) -> None:
         raise PermissionError(errno.EACCES, "Access is denied", str(destination))

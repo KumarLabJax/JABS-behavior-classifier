@@ -13,6 +13,7 @@ import time
 import uuid
 from io import FileIO
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -725,3 +726,108 @@ def test_a_lock_that_could_not_be_renewed_is_not_stale_yet(
         except LabelStoreBusy:
             time.sleep(0.02)
     assert waiting.owned() and not owner.owned()
+
+
+# ---- files a program could not delete ----------------------------------------------------------
+
+
+def _fail(patch: pytest.MonkeyPatch, operation: str, suffix: str, error: int = errno.EIO) -> None:
+    """Make an operation fail for every file with a suffix."""
+    working = getattr(Path, operation)
+
+    def fail(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path.suffix == suffix:
+            raise OSError(error, "drive error", str(path))
+        return working(path, *args, **kwargs)
+
+    patch.setattr(Path, operation, fail)
+
+
+def _leave_reclaim_file(lock: LabelFileLock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Renew a held lock while its reclaim file can't be deleted."""
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".reclaim")
+        assert lock.renew()
+    assert lock.reclaim_path.exists()
+
+
+def test_a_reclaim_file_left_behind_is_deleted_with_the_lock(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command exits after its save, so there is no later time for it to try again."""
+    with LabelFileLock(lock_path) as lock:
+        _leave_reclaim_file(lock, monkeypatch)
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+def test_a_reclaim_file_left_behind_is_not_forgotten_after_another_error(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forgotten, it would keep every later stale lock of the video from being broken."""
+    monkeypatch.setattr(locking, "LOCK_TIMEOUT", 0.05)
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    _leave_reclaim_file(lock, monkeypatch)
+    with monkeypatch.context() as patch:
+        _fail(patch, "read_bytes", ".reclaim")
+        assert lock.renew()
+    assert lock.reclaim_path.exists()
+
+    assert lock.renew()
+
+    assert not lock.reclaim_path.exists()
+
+
+@pytest.mark.parametrize("timeout", [0, 1.0])
+def test_a_program_does_not_wait_for_a_lock_it_left_behind(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: float
+) -> None:
+    """It names a process that still runs, so it would be held against itself for 30 seconds."""
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".lock")
+        with LabelFileLock(lock_path):
+            pass
+    assert lock_path.exists()
+
+    with LabelFileLock(lock_path, timeout=timeout) as lock:
+        assert lock.owned()
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+def test_a_lock_taken_since_by_someone_else_is_not_the_one_left_behind(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another program broke the one left behind, and holds its own now."""
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".lock")
+        with LabelFileLock(lock_path):
+            pass
+    _write_lock(lock_path, pid=os.getpid(), token="another")
+
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock_path, timeout=0).acquire()
+
+    assert json.loads(lock_path.read_text())["token"] == "another"
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO, errno.ENAMETOOLONG])
+def test_a_busy_lock_is_busy_also_if_its_reclaim_file_cannot_be_examined(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    """Called a drive error, the save would not be tried again."""
+    stat = os.stat
+
+    def fail(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(path).endswith(".reclaim"):
+            raise OSError(error, "can't be examined", str(path))
+        return stat(path, *args, **kwargs)
+
+    with LabelFileLock(lock_path):
+        monkeypatch.setattr(os, "stat", fail)
+        with pytest.raises(LabelStoreBusy) as busy:
+            LabelFileLock(lock_path, timeout=0).acquire()
+        monkeypatch.undo()
+
+    assert busy.value.reclaim_path is None

@@ -11,6 +11,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -37,10 +38,16 @@ def iter_documents(
 
     Args:
         store: The label store.
-        videos: Only these videos, or None for every video the store holds.
+        videos: Only these videos, in this order, or None for every video the store holds. Of
+            several that share a label file, only the first is used.
     """
-    names = store.document_filenames() if videos is None else list(videos)
+    names = store.document_filenames() if videos is None else videos
+    read: set[Path] = set()
     for name in names:
+        path = store.document_path(name)
+        if path in read:
+            continue
+        read.add(path)
         document = store.load_labels(name)
         if document is not None:
             yield document

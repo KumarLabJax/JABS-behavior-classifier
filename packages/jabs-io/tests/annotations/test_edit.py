@@ -358,3 +358,26 @@ def test_an_edit_applied_again_to_its_own_change_adds_nothing(
 
     assert calls == ["edit", "bob", "edit"]
     assert [a.id for a in store.load_labels(VIDEO).annotations()] == ["made-before"]
+
+
+def test_a_slow_edit_still_waits_for_a_busy_lock(store: LocalAnnotationStore) -> None:
+    """Only time spent waiting for the lock counts, and the edit is not made again for it."""
+    store.save_labels(_new_document())
+    holder = LabelFileLock(store.lock_path(VIDEO))
+    timer = threading.Timer(0.1, holder.release)
+    calls = []
+
+    def edit(document: LabelDocument) -> EditResult:
+        calls.append(1)
+        time.sleep(1.0)
+        holder.acquire()
+        timer.start()
+        return _label_span(document, 0, 9, B, ALICE)
+
+    try:
+        edit_labels(store, VIDEO, edit, busy_timeout=0.9)
+    finally:
+        timer.join()
+
+    assert len(calls) == 1
+    assert _runs(store) == [(0, 9, B, ALICE)]

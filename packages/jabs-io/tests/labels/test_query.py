@@ -255,3 +255,15 @@ def test_attribution_summary_order(store: LocalAnnotationStore) -> None:
         ("rearing", "alice", None, None),
         ("rearing", "alice", None, CLAUDE),
     ]
+
+
+def test_labels_of_one_file_are_counted_once(store: LocalAnnotationStore) -> None:
+    """A video listed twice has one label file, and so have two with names that differ at the end."""
+    expected = attribution_summary(store, videos=["v1.mp4"])
+
+    for videos in (["v1.mp4", "v1.mp4"], ["v1.mp4", "v1.avi"], ["v1.mp4", "v1.jsonl"]):
+        assert [document.video for document in iter_documents(store, videos=videos)] == ["v1.mp4"]
+        summary = attribution_summary(store, videos=videos)
+        assert summary.keys() == expected.keys()
+        for column, values in expected.items():
+            np.testing.assert_array_equal(summary[column], values)

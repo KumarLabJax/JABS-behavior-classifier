@@ -55,7 +55,8 @@ def edit_labels(
             comes from the store. Without it, a video with no labels
             raises ``FileNotFoundError``.
         attempts: How many conflicts to absorb before giving up.
-        busy_timeout: Seconds to keep retrying while another writer holds the lock.
+        busy_timeout: Seconds to keep trying to save while another writer holds the lock. The
+            time the edit takes does not count.
 
     Returns:
         What ``edit`` returned on the attempt that was saved.
@@ -65,10 +66,8 @@ def edit_labels(
         LabelStoreBusy: If the lock stays busy for ``busy_timeout`` seconds.
         FileNotFoundError: If the video has no labels and ``new_document`` is None.
     """
-    deadline = time.monotonic() + busy_timeout
     conflict: AnnotationConflict | None = None
-    attempt = 0
-    while attempt < attempts:
+    for _attempt in range(attempts):
         document = store.load_labels(video)
         if document is None:
             if new_document is None:
@@ -80,17 +79,24 @@ def edit_labels(
             # nothing to save: an empty file would make the video look labeled
             return result
         try:
-            store.save_labels(document)
+            _save_when_free(store, document, busy_timeout)
         except AnnotationConflict as e:
             conflict = e
-            attempt += 1
             logger.info("Labels of %s changed while editing them; applying the edit again", video)
-            continue
-        except LabelStoreBusy:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.25)
             continue
         return result
     assert conflict is not None
     raise conflict
+
+
+def _save_when_free(store: AnnotationStore, document: LabelDocument, timeout: float) -> None:
+    """Save a document, trying again for a while if another writer holds the lock."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            store.save_labels(document)
+            return
+        except LabelStoreBusy:
+            if time.monotonic() >= deadline:
+                raise
+        time.sleep(0.25)
