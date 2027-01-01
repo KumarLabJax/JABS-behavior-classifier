@@ -1286,7 +1286,8 @@ save therefore re-encodes only the track the user just edited and concatenates t
   by its own monotonic clock. Whether the process is gone is only looked up on the same machine and
   in the same container, which can share a host name with others. Clocks on different hosts are
   never compared. That time is counted across retries, so both the GUI and the CLI wait long enough
-  to notice.
+  to notice. It starts over while there is a `.reclaim` file (see below), because the lock's owner
+  can't renew the lock then.
 - **Breaking a stale lock.** The writer first creates `<stem>.jsonl.lock.reclaim`, in the same way
   as the lock. It then reads the lock again, deletes it only if it is still the one judged
   stale, deletes the reclaim file, and competes for the lock like any other writer. Only one writer
