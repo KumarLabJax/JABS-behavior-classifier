@@ -19,6 +19,46 @@ _CHEVRON_COLOR = QtGui.QColor("#8D9199")
 _CHEVRON_DISABLED_COLOR = QtGui.QColor("#52565E")
 
 
+def _paint_chevron(widget: QtWidgets.QWidget) -> None:
+    """Paint one 1.35 px hairline chevron against a widget's right edge.
+
+    :class:`FlatComboBox` and :class:`FlatMenuButton` draw the same chevron at the
+    same offset, so they share this one definition instead of each keeping a copy
+    that could drift out of step with the other.
+
+    Call this from a ``paintEvent`` after the base class has painted: it opens its
+    own painter on ``widget`` and closes it again before returning.
+
+    Args:
+        widget: Widget to paint on. The chevron is placed against its right edge,
+            centered vertically, and drawn in the disabled color while the widget
+            is disabled.
+    """
+    painter = QtGui.QPainter(widget)
+    try:
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        cx = float(widget.width()) - 10.5
+        cy = float(widget.height()) * 0.5
+        path = QtGui.QPainterPath()
+        path.moveTo(cx - 3.5, cy - 1.5)
+        path.lineTo(cx, cy + 2.2)
+        path.lineTo(cx + 3.5, cy - 1.5)
+        color = _CHEVRON_COLOR if widget.isEnabled() else _CHEVRON_DISABLED_COLOR
+        painter.setPen(
+            QtGui.QPen(
+                color,
+                1.35,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+    finally:
+        painter.end()
+
+
 class FlatComboBox(QtWidgets.QComboBox):
     """Borderless-at-rest darkroom combo box painting one crisp anti-aliased chevron."""
 
@@ -60,31 +100,9 @@ class FlatComboBox(QtWidgets.QComboBox):
         super().showPopup()
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        """Draw the combo label and one right-aligned 1.3 px hairline chevron."""
+        """Draw the combo label and one right-aligned hairline chevron."""
         super().paintEvent(event)
-        painter = QtGui.QPainter(self)
-        try:
-            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-            cx = float(self.width()) - 10.5
-            cy = float(self.height()) * 0.5
-            path = QtGui.QPainterPath()
-            path.moveTo(cx - 3.5, cy - 1.5)
-            path.lineTo(cx, cy + 2.2)
-            path.lineTo(cx + 3.5, cy - 1.5)
-            color = _CHEVRON_COLOR if self.isEnabled() else _CHEVRON_DISABLED_COLOR
-            painter.setPen(
-                QtGui.QPen(
-                    color,
-                    1.35,
-                    Qt.PenStyle.SolidLine,
-                    Qt.PenCapStyle.RoundCap,
-                    Qt.PenJoinStyle.RoundJoin,
-                )
-            )
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-        finally:
-            painter.end()
+        _paint_chevron(self)
 
 
 class FlatMenuButton(QtWidgets.QPushButton):
@@ -114,31 +132,9 @@ class FlatMenuButton(QtWidgets.QPushButton):
         return self.sizeHint()
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        """Draw the flat label and one right-aligned 1.35 px hairline chevron."""
+        """Draw the flat label and one right-aligned hairline chevron."""
         super().paintEvent(event)
-        painter = QtGui.QPainter(self)
-        try:
-            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-            cx = float(self.width()) - 10.5
-            cy = float(self.height()) * 0.5
-            path = QtGui.QPainterPath()
-            path.moveTo(cx - 3.5, cy - 1.5)
-            path.lineTo(cx, cy + 2.2)
-            path.lineTo(cx + 3.5, cy - 1.5)
-            color = _CHEVRON_COLOR if self.isEnabled() else _CHEVRON_DISABLED_COLOR
-            painter.setPen(
-                QtGui.QPen(
-                    color,
-                    1.35,
-                    Qt.PenStyle.SolidLine,
-                    Qt.PenCapStyle.RoundCap,
-                    Qt.PenJoinStyle.RoundJoin,
-                )
-            )
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
-        finally:
-            painter.end()
+        _paint_chevron(self)
 
 
 def _make_color_dot_icon(color: QtGui.QColor, diameter: int = 6) -> QtGui.QIcon:
