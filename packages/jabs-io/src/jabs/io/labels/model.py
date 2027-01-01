@@ -73,6 +73,17 @@ def json_value(value: Any, where: str) -> Any:
     raise ValueError(f"{where} must not hold a {type(value).__name__}: {value!r}")
 
 
+def is_migration_record(value: object) -> bool:
+    """Return whether a value is a valid ``migrated_from`` header value."""
+    return (
+        isinstance(value, dict)
+        and set(value) == {"version", "labeler"}
+        and _is_int(value["version"])
+        and value["version"] == 1
+        and (value["labeler"] is None or isinstance(value["labeler"], str))
+    )
+
+
 class LabelValue(enum.IntEnum):
     """The label of one frame of one track."""
 

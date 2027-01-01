@@ -149,7 +149,7 @@ def count_v1_document(document: Mapping[str, Any], behavior: str) -> dict[int, T
         if index < 0:
             continue
         fragmented = count_v1_blocks(labels.get(identity) or {}, behavior)
-        if "unfragmented_labels" in document:
+        if document.get("unfragmented_labels") is not None:
             unfragmented = count_v1_blocks(unfragmented_labels.get(identity) or {}, behavior)
         else:
             unfragmented = fragmented
