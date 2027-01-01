@@ -264,8 +264,7 @@ def migrate_project(
         if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             return _finish(paths, session, MigrationResult(), assume_editor, exclusive)
         if _is_format(status.recorded_format, 2):
-            write_format_2_markers(paths)
-            return MigrationResult(migrated=True)
+            return _finish_format_2(paths)
         if not _is_format(status.recorded_format, 1):
             raise MigrationError(f"cannot migrate labels in format {status.recorded_format!r}")
         result = MigrationResult()
@@ -305,7 +304,12 @@ def recover_migration(
         OSError: If a file cannot be read or written.
     """
     status = label_format_status(paths, load_project_settings(paths.project_file))
-    if status.interrupted_migration is None and not (paths.jabs_dir / HASH_RECORD).exists():
+    returned = paths.annotations_dir.is_dir() and not paths.annotations_dir.is_symlink()
+    if (
+        status.interrupted_migration is None
+        and not (paths.jabs_dir / HASH_RECORD).exists()
+        and not (returned and _is_format(status.recorded_format, 2))
+    ):
         return None
     if exclusive is None:
         exclusive = _is_multiclass(paths)
@@ -323,9 +327,9 @@ def recover_migration(
         if _is_format(status.recorded_format, 2):
             # every label was converted before format 2 was recorded, and may have been edited
             # since: only the last files are left to write and delete
-            write_format_2_markers(paths)
+            result = _finish_format_2(paths)
             (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
-            return MigrationResult(migrated=True)
+            return result
         if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             logger.warning("Finishing an interrupted migration of %s", paths.project_dir)
             return _finish(paths, session, MigrationResult(), None, exclusive)
@@ -477,30 +481,8 @@ def _finish(
     if assume_editor is None and record.get("assume_editor") is not None:
         assume_editor = Editor(record["assume_editor"])
     session.check()
-    # step 3: archive jabs/annotations, as often as an older version creates it again
-    while True:
-        _refuse_symlink(paths)
-        target = paths.annotations_dir
-        if target.is_dir():
-            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-            archive = paths.archive_dir / f"annotations-v1-{stamp}-{uuid.uuid4().hex[:8]}"
-            paths.archive_dir.mkdir(parents=True, exist_ok=True)
-            # recorded first: if this stops in between, recovery still looks in the archive for
-            # labels saved during the migration, and skips one that was never made
-            record["archives"].append(archive.name)
-            _write_record(paths, record)
-            replace_file(target, archive)
-            result.archives.append(archive)
-            logger.info(
-                "Migration of %s: format 1 labels archived in %s", paths.project_dir, archive
-            )
-        if target.exists() and not target.is_dir():
-            break
-        if not target.exists():
-            if create_exclusive(target, marker_text().encode("utf-8")):
-                break
-            if not target.exists() and not target.is_symlink():
-                raise MigrationError(f"Unable to create {target}")
+    # step 3
+    _archive_annotations(paths, result, record)
     session.check()
     # step 4: convert again any file saved after it was staged
     archived = [paths.archive_dir / name for name in record["archives"]]
@@ -547,6 +529,65 @@ def _finish(
     (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
     result.migrated = True
     logger.info("Migration of %s to label format 2 is complete", paths.project_dir)
+    return result
+
+
+def _archive_annotations(
+    paths: ProjectPaths, result: MigrationResult, record: dict[str, Any] | None
+) -> None:
+    """Step 3: archive ``jabs/annotations`` and put the marker file in its place.
+
+    It is archived again as often as an older version creates it again.
+
+    Args:
+        paths: The project's paths.
+        result: Gets each archive.
+        record: The hash record, which gets each archive before it is made, or None.
+
+    Raises:
+        MigrationError: If ``jabs/annotations`` becomes a symbolic link, or if the marker
+            file cannot be created.
+    """
+    while True:
+        _refuse_symlink(paths)
+        target = paths.annotations_dir
+        if target.is_dir():
+            stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+            archive = paths.archive_dir / f"annotations-v1-{stamp}-{uuid.uuid4().hex[:8]}"
+            paths.archive_dir.mkdir(parents=True, exist_ok=True)
+            if record is not None:
+                # recorded first: if this stops in between, recovery still looks in the archive
+                # for labels saved during the migration, and skips one that was never made
+                record["archives"].append(archive.name)
+                _write_record(paths, record)
+            replace_file(target, archive)
+            result.archives.append(archive)
+            logger.info(
+                "Migration of %s: format 1 labels archived in %s", paths.project_dir, archive
+            )
+        if target.exists() and not target.is_dir():
+            break
+        if not target.exists():
+            if create_exclusive(target, marker_text().encode("utf-8")):
+                break
+            if not target.exists() and not target.is_symlink():
+                raise MigrationError(f"Unable to create {target}")
+
+
+def _finish_format_2(paths: ProjectPaths) -> MigrationResult:
+    """Write a format 2 project's markers, archiving a ``jabs/annotations`` directory first.
+
+    Its format 1 files are back from a copy of the project that was never migrated. They are
+    reported and not converted, since the format 2 labels may be newer.
+    """
+    result = MigrationResult(migrated=True)
+    _archive_annotations(paths, result, None)
+    result.not_converted = sorted(
+        {source.name for archive in result.archives for source in visible_files(archive, ".json")}
+    )
+    for name in result.not_converted:
+        logger.warning("%s is from before the project was migrated; not converted", name)
+    write_format_2_markers(paths)
     return result
 
 

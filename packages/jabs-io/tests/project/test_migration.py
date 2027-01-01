@@ -771,6 +771,31 @@ def test_format_1_files_that_come_back_never_replace_newer_labels(
     assert not (paths.jabs_dir / migration.HASH_RECORD).exists()
 
 
+@pytest.mark.parametrize("again", [recover_migration, migrate_project])
+def test_format_1_files_back_in_a_format_2_project_are_archived_and_reported(
+    paths: ProjectPaths, again: Callable[[ProjectPaths], MigrationResult]
+) -> None:
+    """A copy that was never migrated, put back without its project.json, as older JABS opens."""
+    old = _tree(paths.annotations_dir)
+    migrate_project(paths)
+    labels = _tree(paths.labels_dir)
+    paths.annotations_dir.unlink()
+    paths.annotations_dir.mkdir()
+    for name, data in old.items():
+        (paths.annotations_dir / name).write_bytes(data)
+
+    result = again(paths)
+
+    assert result is not None
+    assert result.migrated
+    assert result.not_converted == sorted(old)
+    assert len(result.archives) == 1
+    assert _tree(result.archives[0]) == old
+    assert paths.annotations_dir.is_file()
+    assert _tree(paths.labels_dir) == labels
+    assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+
+
 def test_recover_converts_a_file_saved_between_the_stop_and_the_recovery(
     paths: ProjectPaths,
 ) -> None:
