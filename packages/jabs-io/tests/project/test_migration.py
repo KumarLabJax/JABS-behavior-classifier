@@ -1232,6 +1232,33 @@ def test_a_marker_file_that_cannot_be_created_stops_the_migration(
     assert "Unable to create" in str(raised[0])
 
 
+def test_an_archive_on_another_drive_is_refused_before_anything_changes(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The format 1 labels could not be renamed into it after the point of no return."""
+    paths.archive_dir.mkdir()
+    before = _tree(paths.project_dir)
+    stat = Path.stat
+
+    def on_another_drive(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        result = stat(path, *args, **kwargs)
+        if path != paths.archive_dir:
+            return result
+        fields = list(result)
+        fields[2] += 1  # st_dev
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", on_another_drive)
+
+    with pytest.raises(MigrationError, match="on another drive"):
+        migrate_project(paths)
+
+    assert _tree(paths.project_dir) == before
+    assert paths.annotations_dir.is_dir()
+    assert not paths.labels_dir.exists()
+    assert not paths.labels_staging_dir.exists()
+
+
 def test_a_damaged_record_is_named_and_can_be_deleted(paths: ProjectPaths) -> None:
     """Nothing is guessed: the labels already moved in stay as they are either way."""
     _migrate_until(paths, _stopped_with_labels_in_place(paths))

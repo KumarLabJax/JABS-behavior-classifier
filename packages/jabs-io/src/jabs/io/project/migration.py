@@ -291,6 +291,7 @@ def migrate_project(
         result = MigrationResult()
         if status.interrupted_migration is InterruptedMigration.STAGED:
             _discard_staging(paths)
+        _refuse_another_drive(paths)
         _stage(paths, session, result, assume_editor, exclusive, progress)
         session.check()
         # so that no other session can take the lock and stage its own labels before the rename
@@ -381,6 +382,26 @@ def _refuse_symlink(paths: ProjectPaths) -> None:
         raise MigrationError(
             f"{paths.annotations_dir} is a symbolic link. Replace it with a copy of the "
             "directory it points to, then migrate."
+        )
+
+
+def _refuse_another_drive(paths: ProjectPaths) -> None:
+    """Refuse a project whose ``jabs/archive`` is on another drive than ``jabs/annotations``.
+
+    Step 3 renames one into the other, which cannot be done across drives, and by then there
+    is no going back.
+
+    Raises:
+        MigrationError: If they are on different drives.
+    """
+    if not paths.annotations_dir.is_dir():
+        return
+    paths.archive_dir.mkdir(parents=True, exist_ok=True)
+    if paths.archive_dir.stat().st_dev != paths.annotations_dir.stat().st_dev:
+        raise MigrationError(
+            f"{paths.archive_dir} is on another drive than {paths.annotations_dir}, so the "
+            f"format 1 labels cannot be moved into it. Make it a directory in "
+            f"{paths.jabs_dir}, then migrate."
         )
 
 
