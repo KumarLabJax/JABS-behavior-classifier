@@ -479,8 +479,9 @@ def _finish(
     session.check()
     # step 3: archive jabs/annotations, as often as an older version creates it again
     while True:
+        _refuse_symlink(paths)
         target = paths.annotations_dir
-        if target.is_dir() and not target.is_symlink():
+        if target.is_dir():
             stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
             archive = paths.archive_dir / f"annotations-v1-{stamp}-{uuid.uuid4().hex[:8]}"
             paths.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -495,8 +496,11 @@ def _finish(
             )
         if target.exists() and not target.is_dir():
             break
-        if not target.exists() and create_exclusive(target, marker_text().encode("utf-8")):
-            break
+        if not target.exists():
+            if create_exclusive(target, marker_text().encode("utf-8")):
+                break
+            if not target.exists() and not target.is_symlink():
+                raise MigrationError(f"Unable to create {target}")
     session.check()
     # step 4: convert again any file saved after it was staged
     archived = [paths.archive_dir / name for name in record["archives"]]

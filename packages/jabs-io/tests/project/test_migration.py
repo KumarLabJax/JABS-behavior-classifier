@@ -1106,6 +1106,63 @@ def test_a_link_to_the_labels_is_refused(
     assert LABEL_FORMAT_KEY not in _project_json(paths)
 
 
+@pytest.mark.parametrize("dangling", [False, True], ids=["to-a-folder", "dangling"])
+def test_a_link_made_while_the_migration_runs_stops_it(
+    paths: ProjectPaths, tmp_path: Path, dangling: bool
+) -> None:
+    """Step 3 refuses it, as the start of a migration does, and does not wait for it forever."""
+    try:
+        (tmp_path / "link").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not make links")
+    elsewhere = tmp_path / "shared"
+
+    def replaced_by_a_link(done: int, total: int) -> None:
+        if done == total:
+            paths.annotations_dir.rename(elsewhere)
+            target = tmp_path / "gone" if dangling else elsewhere
+            paths.annotations_dir.symlink_to(target, target_is_directory=True)
+
+    raised: list[BaseException] = []
+
+    def migrate() -> None:
+        try:
+            migrate_project(paths, progress=replaced_by_a_link)
+        except BaseException as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=migrate, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert isinstance(raised[0], MigrationError)
+    assert "is a symbolic link" in str(raised[0])
+    assert LABEL_FORMAT_KEY not in _project_json(paths)
+
+
+def test_a_marker_file_that_cannot_be_created_stops_the_migration(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing is in the way, so trying again would never end."""
+    monkeypatch.setattr(migration, "create_exclusive", lambda path, content: False)
+    raised: list[BaseException] = []
+
+    def migrate() -> None:
+        try:
+            migrate_project(paths)
+        except BaseException as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=migrate, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+
+    assert not thread.is_alive()
+    assert isinstance(raised[0], MigrationError)
+    assert "Unable to create" in str(raised[0])
+
+
 def test_a_damaged_record_is_named_and_can_be_deleted(paths: ProjectPaths) -> None:
     """Nothing is guessed: the labels already moved in stay as they are either way."""
     _migrate_until(paths, _stopped_with_labels_in_place(paths))
