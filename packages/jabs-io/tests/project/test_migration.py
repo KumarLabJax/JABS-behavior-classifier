@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from unittest import mock
 import pytest
 
 from jabs.core.constants import LABEL_FORMAT_KEY
+from jabs.io import _atomic
 from jabs.io.annotations import LabelFileLock, LocalAnnotationStore
 from jabs.io.annotations.locking import _machine
 from jabs.io.labels import Editor, LabelValue, encode_jsonl, read_labels
@@ -671,7 +673,7 @@ def test_recover_finds_labels_archived_just_before_a_stop(
             raise _Crash("the process stopped")
 
     with monkeypatch.context() as patch:
-        patch.setattr(migration.os, "replace", stop_after_archiving)
+        patch.setattr(os, "replace", stop_after_archiving)
         with pytest.raises(_Crash):
             recover_migration(paths)
 
@@ -1075,3 +1077,65 @@ def test_what_converting_a_file_again_changed_is_reported(paths: ProjectPaths) -
     result = recover_migration(paths)
     assert result is not None
     assert any("overlaps an earlier block" in line for line in result.messages())
+
+
+# ---- files that other programs have open -----------------------------------------------------
+
+
+@pytest.mark.parametrize("folder", ["labels.staging", "annotations"])
+def test_a_folder_in_use_on_windows_is_moved_a_moment_later(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    """Windows refuses to rename a folder while a file in it is open, as in a virus scan."""
+    monkeypatch.setattr(_atomic, "_IS_WINDOWS", True)
+    monkeypatch.setattr(_atomic, "_REPLACE_RETRY_DELAYS", (0.001,) * 4)
+    replace, refused = os.replace, []
+
+    def refuse_twice(source: Any, target: Any) -> None:
+        if Path(source).name == folder and len(refused) < 2:
+            refused.append(source)
+            raise PermissionError(errno.EACCES, "in use by another process", str(source))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", refuse_twice)
+
+    assert migrate_project(paths).migrated
+
+    assert len(refused) == 2
+    assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+    assert len(_runs(paths.labels_dir / "a.jsonl")) == 1
+
+
+def test_a_label_file_open_for_a_moment_does_not_stop_the_migration(paths: ProjectPaths) -> None:
+    """The same with a file that is really open, which matters only on Windows."""
+    reader = (paths.annotations_dir / "a.json").open("rb")
+    closing = threading.Timer(0.3, reader.close)
+
+    def start_closing(done: int, total: int) -> None:
+        if done == total:
+            closing.start()
+
+    try:
+        assert migrate_project(paths, progress=start_closing).migrated
+    finally:
+        closing.join()
+        reader.close()
+    assert [a.name for a in _archives(paths)[0].iterdir() if a.suffix == ".json"]
+    assert paths.annotations_dir.is_file()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses")
+def test_a_label_file_that_stays_open_stops_the_migration_until_it_is_closed(
+    paths: ProjectPaths,
+) -> None:
+    """The new labels are in place by then, so the next session to open it finishes it."""
+    with (paths.annotations_dir / "a.json").open("rb"), pytest.raises(PermissionError):
+        migrate_project(paths)
+    assert LABEL_FORMAT_KEY not in _project_json(paths)
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.migrated
+    assert result.reconverted == result.not_converted == []
+    assert len(_runs(paths.labels_dir / "a.jsonl")) == 1

@@ -19,15 +19,15 @@ _REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.05, 0.1, 0.2, 0.5)
 
 
 def replace_file(source: Path, destination: Path) -> None:
-    """Rename a file over another one.
+    """Rename a file over another one, or a folder to a name that is not taken.
 
-    Windows refuses while anything has the destination open, such as a background scan or
-    a worker process reading it. Readers read the file whole and close it, so wait briefly
-    and try again.
+    Windows refuses while anything has the destination open, or a file in the folder, such as
+    a background scan or a worker process reading it. Readers read the file whole and close
+    it, so wait briefly and try again.
 
     Args:
-        source: File to rename.
-        destination: File to replace.
+        source: File or folder to rename.
+        destination: File to replace, or the folder's new path.
 
     Raises:
         OSError: If the file cannot be replaced.

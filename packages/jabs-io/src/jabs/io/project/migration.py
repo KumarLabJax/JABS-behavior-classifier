@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import time
 import uuid
@@ -44,7 +43,7 @@ from typing import Any, Final
 
 from jabs.core.constants import LABEL_FORMAT_KEY
 from jabs.core.enums import ClassifierMode
-from jabs.io._atomic import write_json
+from jabs.io._atomic import replace_file, write_json
 from jabs.io.annotations.errors import LabelStoreBusy
 from jabs.io.annotations.local import visible_files
 from jabs.io.annotations.locking import STALE_AFTER, LabelFileLock, create_exclusive
@@ -262,7 +261,7 @@ def migrate_project(
         _stage(paths, session, result, assume_editor, exclusive, progress)
         session.check()
         # step 2: the point of no return
-        os.replace(paths.labels_staging_dir, paths.labels_dir)
+        replace_file(paths.labels_staging_dir, paths.labels_dir)
         logger.info("Migration of %s: format 2 labels moved into place", paths.project_dir)
         return _finish(paths, session, result, assume_editor, exclusive)
 
@@ -457,7 +456,7 @@ def _finish(
             # labels saved during the migration, and skips one that was never made
             record["archives"].append(archive.name)
             _write_record(paths, record)
-            os.replace(target, archive)
+            replace_file(target, archive)
             result.archives.append(archive)
             logger.info(
                 "Migration of %s: format 1 labels archived in %s", paths.project_dir, archive
