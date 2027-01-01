@@ -148,8 +148,10 @@ def test_a_migration_killed_at_any_point_loses_nothing(
             migrate_project(paths, lock_timeout=0)
         where = asked[operation]
         if older_version_saves and not paths.annotations_dir.is_file():
+            # in a jabs/annotations it makes again it sees no labels, so they are kept
+            if paths.annotations_dir.is_dir():
+                labels["b"] = [(70, 75, "ann")]
             _save_v1(paths, "b", 70, 75)
-            labels["b"] = [(70, 75, "ann")]
 
         label_format = _reopen(paths)
         formats.append(label_format)
@@ -175,8 +177,9 @@ def test_a_recovery_killed_at_any_point_can_be_done_again(tmp_path: Path) -> Non
             with _killed_at(operation), pytest.raises(_Killed):
                 migrate_project(paths, lock_timeout=0)
             if not paths.annotations_dir.is_file():
+                if paths.annotations_dir.is_dir():
+                    labels["b"] = [(70, 75, "ann")]
                 _save_v1(paths, "b", 70, 75)
-                labels["b"] = [(70, 75, "ann")]
             status = label_format_status(paths, load_project_settings(paths.project_file))
             seen.add(status.interrupted_migration)
             for name in (migration.MIGRATION_LOCK, f"{migration.MIGRATION_LOCK}.reclaim"):

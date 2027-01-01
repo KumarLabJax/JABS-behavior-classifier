@@ -482,7 +482,8 @@ def test_an_older_version_recreating_jabs_annotations_is_archived_too(
 ) -> None:
     """A directory an older JABS creates between archiving and the marker is archived as well.
 
-    A video in more than one archived directory is converted from the newest one.
+    That older JABS could not see the labels, so its file for a video with labels is reported
+    and not converted, and its file for a new video is converted.
     """
     original = migration.create_exclusive
     recreated: list[Path] = []
@@ -501,9 +502,10 @@ def test_an_older_version_recreating_jabs_annotations_is_archived_too(
     assert len(result.archives) == 2
     assert _archives(paths) == sorted(result.archives)
     assert paths.annotations_dir.is_file()
-    assert result.reconverted == ["a.json", "c.json"]
+    assert result.reconverted == ["c.json"]
+    assert result.not_converted == ["a.json"]
     assert _runs(paths.labels_dir / "a.jsonl") == [
-        ("grooming", 0, 50, 60, LabelValue.BEHAVIOR, Editor("dave", legacy=True))
+        ("grooming", 0, 10, 20, LabelValue.BEHAVIOR, Editor("alice", legacy=True))
     ]
     assert _runs(paths.labels_dir / "c.jsonl") == [
         ("grooming", 0, 1, 2, LabelValue.BEHAVIOR, Editor("erin", legacy=True))

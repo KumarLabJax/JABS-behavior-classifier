@@ -11,7 +11,8 @@ last, so one session at a time can migrate or recover a project:
 3. Move ``jabs/annotations/`` into ``jabs/archive/annotations-v1-<UTC time>-<random>/``
    and write a small text file named ``jabs/annotations`` in its place, so older JABS
    versions fail to open the project instead of showing it as unlabeled. An older version
-   that creates the directory again in between has it archived the same way.
+   that creates the directory again in between has it archived the same way. It could not
+   see the labels then, so its files are converted only for videos that have none.
 4. Compare the archived files with the recorded hashes, and convert again any that differ
    or are not in the record, because another session saved them meanwhile. One that cannot
    be converted is reported, and the labels staged for it are kept.
@@ -104,8 +105,9 @@ class MigrationResult:
             them while the migration ran.
         not_converted: Format 1 files that were archived and not converted, keeping the
             labels in ``jabs/labels/``: files found in a project whose migration was
-            complete, since its labels may be newer, and files saved during the migration
-            that cannot be converted.
+            complete, since its labels may be newer; files an older version saved where it
+            made ``jabs/annotations`` again, without seeing the labels; and files saved
+            during the migration that cannot be converted.
         archives: The directories the format 1 labels were moved into.
         discarded_staging: Whether an interrupted migration's staging directory was
             discarded, leaving the project in format 1.
@@ -497,17 +499,23 @@ def _finish(
             break
     session.check()
     # step 4: convert again any file saved after it was staged
-    newest: dict[str, Path] = {}
-    for name in record["archives"]:
-        archive = paths.archive_dir / name
-        if archive.is_dir():
-            for source in visible_files(archive, ".json"):
-                newest[source.name] = source
+    archived = [paths.archive_dir / name for name in record["archives"]]
+    archived = [archive for archive in archived if archive.is_dir()]
+    # the first is jabs/annotations as the migration found it. An older version made any later
+    # one after that was moved, so it did not see the labels: a file there replaces none
+    original = {s.name: s for a in archived[:1] for s in visible_files(a, ".json")}
+    recreated = {s.name: s for a in archived[1:] for s in visible_files(a, ".json")}
+    labeled = original.keys() | record["files"].keys()
+    newest = original | {name: s for name, s in recreated.items() if name not in labeled}
     if record.get("complete"):
-        result.not_converted.extend(sorted(newest))
+        result.not_converted.extend(sorted(original | recreated))
         for name in result.not_converted:
             logger.warning("%s is from before the project was migrated; not converted", name)
         newest = {}
+    else:
+        for name in sorted(recreated.keys() & labeled):
+            logger.warning("%s was saved where the labels could not be seen; not converted", name)
+            result.not_converted.append(name)
     for name, source in sorted(newest.items()):
         session.check()
         data = source.read_bytes()
