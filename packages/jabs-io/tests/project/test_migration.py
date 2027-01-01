@@ -463,11 +463,13 @@ def test_a_file_saved_during_the_migration_that_cannot_be_converted_is_reported(
             # no num_frames
             (paths.annotations_dir / "a.json").write_text('{"file": "a.avi"}', encoding="utf-8")
             (paths.annotations_dir / "c.json").write_text('{"file": "c.avi"}', encoding="utf-8")
+            # too deep for the JSON parser: RecursionError, not MigrationError
+            (paths.annotations_dir / "d.json").write_text("[" * 100_000, encoding="utf-8")
 
     result = migrate_project(paths, progress=another_session_saves)
 
     assert result.migrated
-    assert result.not_converted == ["a.json", "c.json"]
+    assert result.not_converted == ["a.json", "c.json", "d.json"]
     assert "c.json: archived, not converted; nothing in jabs/labels/ was replaced" in (
         result.messages()
     )
@@ -793,6 +795,37 @@ def test_format_1_files_back_in_a_format_2_project_are_archived_and_reported(
     assert _tree(result.archives[0]) == old
     assert paths.annotations_dir.is_file()
     assert _tree(paths.labels_dir) == labels
+    assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+
+
+def test_a_format_2_project_whose_annotations_is_a_link_still_opens(
+    tmp_path: Path,
+) -> None:
+    """Recovery refuses a link only when it has something to do."""
+    paths = _format_2_project(tmp_path / "project")
+    (tmp_path / "shared").mkdir()
+    try:
+        paths.annotations_dir.symlink_to(tmp_path / "shared", target_is_directory=True)
+    except OSError:
+        pytest.skip("this account may not make links")
+
+    assert recover_migration(paths) is None
+
+
+def test_recover_restores_a_missing_label_format_of_a_project_without_labels(
+    tmp_path: Path,
+) -> None:
+    """With no labels in either format, an empty jabs/labels/ is what a finished migration left."""
+    paths = ProjectPaths(tmp_path / "project")
+    paths.jabs_dir.mkdir(parents=True)
+    paths.project_file.write_text(json.dumps(PROJECT_JSON), encoding="utf-8")
+    migrate_project(paths)
+    paths.project_file.write_text(json.dumps(PROJECT_JSON), encoding="utf-8")
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.migrated
     assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
 
 
@@ -1286,6 +1319,8 @@ def test_only_a_directory_that_cannot_be_flushed_is_ignored(
     monkeypatch.setattr(os, "fsync", flushed.append)
     migration._sync(file)
     assert len(flushed) == 1
+    migration._sync(tmp_path)
+    assert len(flushed) == (1 if sys.platform == "win32" else 2)
 
     monkeypatch.setattr(os, "fsync", mock.Mock(side_effect=OSError(errno.EINVAL, "refused")))
     migration._sync(tmp_path)
