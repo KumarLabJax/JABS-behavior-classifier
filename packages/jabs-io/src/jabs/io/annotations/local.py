@@ -10,6 +10,7 @@ from typing import Final
 from jabs.io._atomic import (
     delete_file,
     discard,
+    read_file,
     replace_file,
     temporary_path,
     write_json,
@@ -288,7 +289,7 @@ class LocalAnnotationStore(AnnotationStore):
             OSError: If the file exists but cannot be read.
         """
         try:
-            return content_hash(self.document_path(video_name).read_bytes())
+            return content_hash(read_file(self.document_path(video_name)))
         except FileNotFoundError:
             return ABSENT
 
@@ -314,7 +315,7 @@ class LocalAnnotationStore(AnnotationStore):
         """
         path = self.document_path(video_name)
         try:
-            data = path.read_bytes()
+            data = read_file(path)
         except FileNotFoundError:
             return None
         document = self._decode(data, path)

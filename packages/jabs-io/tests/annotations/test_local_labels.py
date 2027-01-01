@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
+import pickle
 import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -22,6 +25,7 @@ from jabs.io.annotations import (
     LabelStoreBusy,
     LocalAnnotationStore,
     PoseConflictError,
+    ProjectMigratedError,
     ReadOnlyAnnotationStore,
     WrongLabelFormatError,
     locking,
@@ -446,6 +450,111 @@ def test_store_errors_are_not_os_errors() -> None:
         assert not issubclass(error_type, OSError)
 
 
+def test_store_errors_can_be_sent_from_a_worker_process(store: LocalAnnotationStore) -> None:
+    """One that can't be unpickled breaks the whole process pool."""
+    lock = store.lock_path(VIDEO)
+    errors = [
+        AnnotationConflict(VIDEO, _document(), "abc"),
+        AnnotationConflict(VIDEO, None, ABSENT),
+        LabelStoreBusy(lock),
+        LabelStoreBusy(lock, lock.with_name("left.reclaim")),
+        PoseConflictError(VIDEO, "a", None),
+        PoseConflictError(VIDEO, "a", "b", message="saved meanwhile"),
+        ProjectMigratedError("migrated"),
+        WrongLabelFormatError("format 1"),
+        AgentEditError("a person's"),
+    ]
+    assert {type(e) for e in errors} == set(_subclasses(AnnotationStoreError))
+
+    for error in errors:
+        copy = pickle.loads(pickle.dumps(error))
+        assert type(copy) is type(error) and str(copy) == str(error)
+        assert vars(copy).keys() == vars(error).keys()
+        for name, value in vars(error).items():
+            if isinstance(value, LabelDocument):
+                assert copy.current.content_equals(value)
+            else:
+                assert getattr(copy, name) == value
+
+
+def _subclasses(error: type[Exception]) -> list[type[Exception]]:
+    """Return every error JABS derives from another, at any depth."""
+    direct = [e for e in error.__subclasses__() if e.__module__.startswith("jabs.")]
+    return direct + [e for sub in direct for e in _subclasses(sub)]
+
+
+@pytest.mark.parametrize("operation", ["unlink", "read_bytes"])
+def test_a_save_that_worked_is_not_reported_as_failed(
+    store: LocalAnnotationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    operation: str,
+) -> None:
+    """A network drive fails on the lock when the labels are in place already.
+
+    Called a failure, the next save would conflict with this one.
+    """
+    document = _document()
+    path, lock = store.document_path(VIDEO), store.lock_path(VIDEO)
+    working = getattr(Path, operation)
+
+    def fail(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == lock and path.exists():
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return working(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, operation, fail)
+        version = store.save_labels(document)
+
+    assert version == document.version == store.label_version(VIDEO)
+    lock.unlink(missing_ok=True)
+    document.set_label("grooming", 1, 0, 5, B, BOB)
+    store.save_labels(document)
+    if operation == "unlink":
+        assert "Unable to delete the label lock" in caplog.text
+
+
+def test_a_failed_lock_cleanup_does_not_hide_a_conflict(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller has to learn that someone else saved, and not that a drive failed."""
+    store.save_labels(_document())
+    unlink = Path.unlink
+
+    def fail(self: Path, missing_ok: bool = False) -> None:
+        if self.suffix == ".lock":
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail)
+
+    with pytest.raises(AnnotationConflict):
+        store.save_labels(_document((30, 40)))
+
+
+def test_labels_another_host_replaced_while_they_were_read_are_read_again(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NFS reports a stale file handle, which is not a disk failure."""
+    store.save_labels(_document())
+    read_bytes, stale = Path.read_bytes, []
+
+    def replaced_meanwhile(self: Path) -> bytes:
+        if self.suffix == ".jsonl" and not stale:
+            stale.append(self)
+            raise OSError(errno.ESTALE, "Stale NFS file handle", str(self))
+        return read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", replaced_meanwhile)
+
+    assert store.load_labels(VIDEO).content_equals(_document())
+    assert stale
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="on Windows every lock left behind waits for STALE_AFTER"
+)
 def test_stale_lock_of_a_dead_process_is_broken(
     store: LocalAnnotationStore, caplog: pytest.LogCaptureFixture
 ) -> None:

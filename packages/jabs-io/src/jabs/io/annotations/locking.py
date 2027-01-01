@@ -67,6 +67,9 @@ _UNREADABLE: Final = "unreadable"
 _observations: dict[str, tuple[str, float]] = {}
 _observations_lock = threading.Lock()
 
+# reclaim file this process made but could not delete -> its signature
+_undeleted: dict[str, str] = {}
+
 
 def create_exclusive(path: Path, content: bytes) -> bool:
     """Create a file holding some content, failing if it already exists.
@@ -199,6 +202,11 @@ def _process_gone(content: dict[str, object] | None) -> bool:
     return False
 
 
+def _now() -> tuple[float, float]:
+    """Return the time by the monotonic clock and by the wall clock."""
+    return time.monotonic(), time.time()
+
+
 def _seen_long_enough(path: Path, signature: str) -> bool:
     """Record a sighting of a lock, and return whether it has held the same for long enough."""
     now = time.monotonic()
@@ -234,6 +242,8 @@ class LabelFileLock:
         self.timeout = LOCK_TIMEOUT if timeout is None else timeout
         self.token = uuid.uuid4().hex
         self._held = False
+        # monotonic and wall-clock time just before the current token was put in the lock
+        self._since = (0.0, 0.0)
 
     def _content(self) -> bytes:
         """Return what this writer's lock holds."""
@@ -257,8 +267,9 @@ class LabelFileLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         gone_before = False
         while True:
+            since = _now()
             if create_exclusive(self.path, self._content()):
-                self._held = True
+                self._held, self._since = True, since
                 _forget(self.path)
                 return
             if self._reclaim_if_stale() and not gone_before:
@@ -276,7 +287,8 @@ class LabelFileLock:
 
         Returns:
             True if the lock is gone (broken here, or released meanwhile), so the caller
-            should compete for it again at once.
+            should compete for it again at once. False if it is not stale, or if Windows does
+            not let anyone delete it now.
         """
         seen = _signature(self.path)
         if seen is None:
@@ -288,23 +300,68 @@ class LabelFileLock:
             return False
         if not (_process_gone(content) or _seen_long_enough(self.path, signature)):
             return False
-        if not create_exclusive(self.reclaim_path, self._content()):
+        if not self._create_reclaim():
             # another writer is deciding, or one stopped while deciding
             return False
         try:
             again = _signature(self.path)
             if again is not None and again[0] == signature:
-                delete_file(self.path)
+                try:
+                    delete_file(self.path)
+                except OSError as e:
+                    if _is_windows_refusal(e):
+                        # someone is reading it: still stale, for the next attempt
+                        return False
+                    raise
                 logger.warning("Broke a stale label lock %s (%s)", self.path, signature)
         finally:
-            delete_file(self.reclaim_path)
-            _forget(self.path)
+            self._delete_reclaim(f"token:{self.token}")
+        _forget(self.path)
         return True
 
+    def _create_reclaim(self) -> bool:
+        """Create the reclaim file, unless someone else has it.
+
+        One that this process could not delete before is deleted first.
+        """
+        left = _undeleted.pop(str(self.reclaim_path), None)
+        if left is not None:
+            seen = _signature(self.reclaim_path)
+            if seen is not None and seen[0] == _UNREADABLE:
+                _undeleted[str(self.reclaim_path)] = left
+            elif seen is not None and seen[0] == left:
+                self._delete_reclaim(left)
+        return create_exclusive(self.reclaim_path, self._content())
+
+    def _delete_reclaim(self, signature: str) -> None:
+        """Delete this process's reclaim file. If that fails, log it and remember the file.
+
+        What it was for is done by now, and must not fail over it.
+        """
+        try:
+            delete_file(self.reclaim_path)
+        except OSError:
+            _undeleted[str(self.reclaim_path)] = signature
+            logger.warning("Unable to delete %s; will try again", self.reclaim_path, exc_info=True)
+
     def owned(self) -> bool:
-        """Return whether the lock file still holds this writer's token."""
-        seen = _signature(self.path)
-        return seen is not None and seen[0] == f"token:{self.token}"
+        """Return whether the lock is still this writer's.
+
+        It is if it holds this writer's token. If it can't be read, it is until it was held for
+        :data:`STALE_AFTER`, because nobody breaks a lock before seeing it for that long.
+        """
+        try:
+            seen = _signature(self.path)
+        except OSError:
+            logger.warning("Unable to read the label lock %s", self.path, exc_info=True)
+            seen = _UNREADABLE, None
+        if seen is None:
+            return False
+        if seen[0] == _UNREADABLE:
+            # either clock may have stopped or been changed while the computer slept
+            held_for = max(now - then for now, then in zip(_now(), self._since, strict=True))
+            return self._held and held_for < STALE_AFTER
+        return seen[0] == f"token:{self.token}"
 
     def renew(self) -> bool:
         """Put a new token in the lock, so waiting writers see that it is still in use.
@@ -323,14 +380,15 @@ class LabelFileLock:
         if not self._held:
             return False
         deadline = time.monotonic() + LOCK_TIMEOUT
-        while not create_exclusive(self.reclaim_path, self._content()):
+        while not self._create_reclaim():
             if time.monotonic() >= deadline:
                 return self.owned()
             time.sleep(_POLL_INTERVAL)
+        previous = self.token
         try:
             if not self.owned():
                 return False
-            previous = self.token
+            since = _now()
             self.token = uuid.uuid4().hex
             tmp = temporary_path(self.path.parent)
             try:
@@ -342,9 +400,10 @@ class LabelFileLock:
                 raise
             finally:
                 discard(tmp)
+            self._since = since
             return True
         finally:
-            delete_file(self.reclaim_path)
+            self._delete_reclaim(f"token:{previous}")
 
     def release(self) -> None:
         """Delete the lock if it is still this writer's.
@@ -352,12 +411,13 @@ class LabelFileLock:
         What the lock protected is done by now, so a lock that can't be deleted is only
         logged. Another writer breaks it once it is stale.
         """
-        if self._held and self.owned():
-            try:
+        try:
+            if self._held and self.owned():
                 delete_file(self.path)
-            except PermissionError:
-                logger.warning("Unable to delete the label lock %s", self.path, exc_info=True)
-        self._held = False
+        except OSError:
+            logger.warning("Unable to delete the label lock %s", self.path, exc_info=True)
+        finally:
+            self._held = False
 
     def __enter__(self) -> LabelFileLock:
         """Take the lock."""

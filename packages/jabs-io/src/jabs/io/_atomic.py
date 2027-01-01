@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -88,7 +89,8 @@ def read_file(path: Path) -> bytes:
     """Read a file whole.
 
     Windows can refuse for a moment, while a virus scanner has the file open or while it is
-    being deleted, so wait briefly and try again, as :func:`replace_file` does.
+    being replaced or deleted, so wait briefly and try again, as :func:`replace_file` does.
+    So does NFS, if another host replaced the file after it was opened here.
 
     Args:
         path: File to read.
@@ -96,12 +98,14 @@ def read_file(path: Path) -> bytes:
     Raises:
         OSError: If the file cannot be read.
     """
-    if _IS_WINDOWS:
-        for delay in _REPLACE_RETRY_DELAYS:
-            try:
-                return path.read_bytes()
-            except PermissionError:
-                time.sleep(delay)
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            return path.read_bytes()
+        except OSError as e:
+            in_use = _IS_WINDOWS and isinstance(e, PermissionError)
+            if not in_use and e.errno != errno.ESTALE:
+                raise
+        time.sleep(delay)
     return path.read_bytes()
 
 

@@ -2120,12 +2120,15 @@ def test_validate_names_only_the_behaviors_that_clash() -> None:
     document.set_label("before", 0, 14, 14, NB, ALICE)
     document.set_label("after", 0, 21, 30, B, ALICE)
     document.set_label("a", 1, 10, 20, B, ALICE)
+    document.set_label("after", 1, 20, 20, B, ALICE)
     document.exclusive = True
 
-    [problem] = document.validate()
+    several, one = document.validate()
 
-    assert "identity 0 frames 15-20" in problem
-    assert problem.endswith("behavior: a, b")
+    assert "identity 0 frames 15-20" in several
+    assert several.endswith("behavior: a, b")
+    assert "identity 1 frames 20-20" in one
+    assert one.endswith("behavior: a, after")
 
 
 def test_an_edit_that_only_removes_another_behaviors_label_counts_as_a_change() -> None:
@@ -2140,6 +2143,21 @@ def test_an_edit_that_only_removes_another_behaviors_label_counts_as_a_change() 
 
     assert document.set_label("a", 0, 1, 1, B, ALICE) == EditResult(frames_changed=1)
     assert _runs(document, "b") == [(2, 2, NB, BOB)]
+
+
+@pytest.mark.parametrize("span", [(10, 20), (8, 22), (15, 15)])
+def test_undo_is_refused_if_someone_labeled_another_behavior_since(span: tuple[int, int]) -> None:
+    """Whether they labeled all of the frames or one of them: it would remove their label."""
+    document = _doc(exclusive=True)
+    before = document.capture(0, [(10, 20)])
+    document.set_label("a", 0, 10, 20, B, ALICE)
+    after = document.capture(0, [(10, 20)])
+    document.clear("a", 0, 10, 20, ALICE)
+    document.drop_unshared_clears(None)
+    for expected in (before, after):
+        document.set_label("b", 0, *span, B, BOB)
+        assert document.restore(before, expected=expected) is False
+    assert _runs(document, "b") == [(*span, B, BOB)]
 
 
 # ---- renaming a person ---------------------------------------------------------------------

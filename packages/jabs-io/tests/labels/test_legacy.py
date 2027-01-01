@@ -736,10 +736,12 @@ def test_reversed_blocks_and_labels_that_are_not_objects_are_reported() -> None:
 
 def test_blocks_that_only_touch_do_not_overlap() -> None:
     """Overlaps are reported, down to one frame."""
-    blocks = [{"start": s, "end": e, "present": True} for s, e in ((0, 4), (5, 9), (9, 12))]
+    spans = [(20, 24), (25, 29), (15, 19), (29, 32), (10, 15)]
+    blocks = [{"start": s, "end": e, "present": True} for s, e in spans]
     _document, report = from_v1(_v1(unfragmented_labels={"0": {"g": blocks}}))
-    [overlap] = report.overlaps
-    assert "block 9-12 overlaps" in overlap
+    at_the_start, at_the_end = report.overlaps
+    assert "block 29-32 overlaps" in at_the_start
+    assert "block 10-15 overlaps" in at_the_end
 
 
 def test_a_video_without_frames_converts() -> None:

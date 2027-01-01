@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import uuid
+from io import FileIO
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +19,10 @@ import pytest
 
 from jabs.io.annotations import LabelFileLock, LabelStoreBusy, locking
 from jabs.io.annotations.locking import _machine, create_exclusive
+
+checks_processes = pytest.mark.skipif(
+    sys.platform == "win32", reason="on Windows every lock left behind waits for STALE_AFTER"
+)
 
 
 @pytest.fixture
@@ -83,11 +88,11 @@ def test_create_exclusive_propagates_other_errors(
     """An error that is not about hard links is raised, and the temporary file is removed."""
 
     def denied(source: object, destination: object) -> None:
-        raise OSError(errno.EACCES, "permission denied")
+        raise OSError(errno.EIO, "disk error")
 
     monkeypatch.setattr(locking.os, "link", denied)
 
-    with pytest.raises(PermissionError):
+    with pytest.raises(OSError, match="disk error"):
         create_exclusive(tmp_path / "x.lock", b"content")
     assert list(tmp_path.iterdir()) == []
 
@@ -166,6 +171,7 @@ def test_released_lock_can_be_taken_again(lock_path: Path) -> None:
 # ---- stale locks --------------------------------------------------------------------------
 
 
+@checks_processes
 def test_lock_of_a_dead_process_on_this_host_is_broken(lock_path: Path) -> None:
     """A lock whose process is gone is stale at once, and no reclaim file is left."""
     _write_lock(lock_path, pid=_dead_pid())
@@ -295,7 +301,8 @@ def test_new_lock_taken_while_deciding_is_left_alone(
     lock_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A stale lock is deleted only if it is still the one judged stale."""
-    _write_lock(lock_path, pid=_dead_pid())
+    stale = _write_lock(lock_path, pid=os.getpid())
+    monkeypatch.setattr(locking, "_process_gone", lambda lock: lock["token"] == stale)
     real_create = locking.create_exclusive
     newcomer: list[str] = []
 
@@ -315,6 +322,7 @@ def test_new_lock_taken_while_deciding_is_left_alone(
     assert not lock_path.with_name(lock_path.name + ".reclaim").exists()
 
 
+@checks_processes
 def test_writers_waiting_on_a_stale_lock_take_it_one_at_a_time(lock_path: Path) -> None:
     """Several writers waiting on a stale lock break it once and then hold it in turn."""
     _write_lock(lock_path, pid=_dead_pid())
@@ -524,11 +532,12 @@ def test_a_lock_that_cannot_be_written_is_not_left_empty(
     def no_links(*_args: object) -> None:
         raise OSError(errno.ENOTSUP, "no links")
 
-    def full(*_args: object, **_kwargs: object) -> None:
-        raise OSError(errno.ENOSPC, "No space left on device")
+    class FullDrive(FileIO):
+        def write(self, _data: object) -> int:
+            raise OSError(errno.ENOSPC, "No space left on device")
 
     monkeypatch.setattr(os, "link", no_links)
-    monkeypatch.setattr(os, "fdopen", full)
+    monkeypatch.setattr(os, "fdopen", FullDrive)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
 
     with pytest.raises(OSError, match="No space"):
@@ -605,6 +614,7 @@ def test_a_lock_without_a_process_id_waits_like_any_other(
     assert lock_path.exists()
 
 
+@checks_processes
 def test_a_dead_processes_lock_is_taken_without_time_to_wait(lock_path: Path) -> None:
     """The main window saves with no time to wait, and must not say that the file is in use."""
     _write_lock(lock_path, pid=_dead_pid())

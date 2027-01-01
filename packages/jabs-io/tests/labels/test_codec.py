@@ -1025,6 +1025,19 @@ def test_other_json_files_are_not_label_files(tmp_path: Path, content: object) -
         read_labels(path)
 
 
+def test_a_format_1_file_without_a_version_is_read(tmp_path: Path) -> None:
+    """The oldest ones have none."""
+    path = tmp_path / "v.json"
+    path.write_text(json.dumps({"file": "v.mp4", "num_frames": 5, "labels": {}}))
+    assert read_labels(path).num_frames == 5
+
+
+def test_content_hash_is_the_sha_256_of_the_file() -> None:
+    """Other programs can compute it too, and compare."""
+    expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert content_hash("abc") == content_hash(b"abc") == expected
+
+
 def test_write_labels_makes_the_folders_it_needs(tmp_path: Path) -> None:
     """And writes into one that is there."""
     path = tmp_path / "jabs" / "labels" / "v.jsonl"

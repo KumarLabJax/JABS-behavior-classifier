@@ -30,7 +30,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
-from jabs.io._atomic import discard, replace_file, temporary_path
+from jabs.io._atomic import discard, read_file, replace_file, temporary_path
 
 from .document import LabelDocument
 from .errors import LabelFormatError
@@ -588,7 +588,7 @@ def read_labels(path: Path, *, exclusive: bool = False) -> LabelDocument:
         OSError: If the file cannot be read.
     """
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = read_file(Path(path)).decode("utf-8")
     except UnicodeDecodeError as e:
         raise LabelFormatError(f"not UTF-8 text: {e}", source=str(path)) from None
     if is_format_2(text):
