@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -493,6 +495,9 @@ def _stage(
                 progress(done + 1, len(sources))
         (staging / ".gitattributes").write_text(GITATTRIBUTES, encoding="utf-8")
         _write_record(paths, record)
+        # on the disk before the rename makes them the project's labels, and no later
+        for path in (*staging.iterdir(), staging, paths.jabs_dir / HASH_RECORD, paths.jabs_dir):
+            _sync(path)
     except BaseException:
         # the staging directory may already be a new lock holder's: leave it alone then
         if session.owned():
@@ -560,11 +565,15 @@ def _finish(
             result.not_converted.append(name)
             continue
         write_bytes_atomic(paths.labels_dir / f"{source.stem}.jsonl", encoded)
+        _sync(paths.labels_dir / f"{source.stem}.jsonl")
         result.reports.append(report)
         result.reconverted.append(name)
         logger.warning("%s was saved during the migration; converted it again", name)
     session.check()
-    # step 5
+    # step 5, once the labels, the archive and the marker file are on the disk
+    for directory in (paths.labels_dir, paths.archive_dir, paths.jabs_dir):
+        if directory.is_dir():
+            _sync(directory)
     _record_format_2(paths)
     attributes = paths.labels_dir / ".gitattributes"
     if not attributes.exists():
@@ -632,6 +641,31 @@ def _finish_format_2(paths: ProjectPaths) -> MigrationResult:
         logger.warning("%s is from before the project was migrated; not converted", name)
     write_format_2_markers(paths)
     return result
+
+
+def _sync(path: Path) -> None:
+    """Flush a file, or the names in a directory, to the disk.
+
+    A migration is done once, so it waits for the disk, which saving labels does not. Windows
+    cannot open a directory, and some network file systems refuse to flush one, so a directory
+    is flushed only where that can be done.
+
+    Raises:
+        OSError: If a file cannot be flushed.
+    """
+    is_dir = path.is_dir()
+    if is_dir and sys.platform == "win32":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY if is_dir else os.O_RDWR)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        if not is_dir:
+            raise
+        logger.debug("Unable to flush the directory %s", path, exc_info=True)
 
 
 def _record_format_2(paths: ProjectPaths) -> None:

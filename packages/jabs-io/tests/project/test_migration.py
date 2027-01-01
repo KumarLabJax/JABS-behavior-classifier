@@ -1232,6 +1232,67 @@ def test_a_marker_file_that_cannot_be_created_stops_the_migration(
     assert "Unable to create" in str(raised[0])
 
 
+def test_the_labels_are_on_the_disk_before_each_step_that_cannot_be_undone(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A power loss after the rename, or after format 2 is recorded, must not leave empty files."""
+    events: list[tuple[str, Path | None]] = []
+    sync, replace, record = migration._sync, migration.replace_file, migration._record_format_2
+
+    def flushed(path: Path) -> None:
+        events.append(("sync", path))
+        sync(path)
+
+    def renamed(source: Path, target: Path) -> None:
+        events.append(("rename", source))
+        replace(source, target)
+
+    def recorded(project: ProjectPaths) -> None:
+        events.append(("format 2", None))
+        record(project)
+
+    def another_session_saves(done: int, total: int) -> None:
+        if done == total:
+            _write_v1(paths, _v1("a.avi", "dave", [(50, 60, True)]))
+
+    monkeypatch.setattr(migration, "_sync", flushed)
+    monkeypatch.setattr(migration, "replace_file", renamed)
+    monkeypatch.setattr(migration, "_record_format_2", recorded)
+
+    migrate_project(paths, progress=another_session_saves)
+
+    rename = events.index(("rename", paths.labels_staging_dir))
+    format_2 = events.index(("format 2", None))
+    before_rename = {path for kind, path in events[:rename] if kind == "sync"}
+    before_format_2 = {path for kind, path in events[rename:format_2] if kind == "sync"}
+    staging, labels = paths.labels_staging_dir, paths.labels_dir
+    assert before_rename >= {
+        staging / "a.jsonl",
+        staging / "b.jsonl",
+        staging,
+        paths.jabs_dir / migration.HASH_RECORD,
+        paths.jabs_dir,
+    }
+    assert before_format_2 >= {labels / "a.jsonl", labels, paths.archive_dir, paths.jabs_dir}
+
+
+def test_only_a_directory_that_cannot_be_flushed_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Some network file systems refuse to flush a directory; a file that can't be is an error."""
+    file = tmp_path / "a.jsonl"
+    file.write_text("x")
+    flushed: list[int] = []
+    monkeypatch.setattr(os, "fsync", flushed.append)
+    migration._sync(file)
+    assert len(flushed) == 1
+
+    monkeypatch.setattr(os, "fsync", mock.Mock(side_effect=OSError(errno.EINVAL, "refused")))
+    migration._sync(tmp_path)
+    with pytest.raises(OSError, match="refused"):
+        migration._sync(file)
+
+
 def test_an_archive_on_another_drive_is_refused_before_anything_changes(
     paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:
