@@ -217,6 +217,8 @@ class AttributedTrack:
         n = len(self._values)
         if not 0 <= start <= end < n:
             raise IndexError(f"frames {start}-{end} are outside the video")
+        # NumPy's small integers overflow where one is added to them
+        start, end = int(start), int(end)
         values = self._values
         index = self._editor_index
         # widen the window to the full runs that touch it

@@ -37,7 +37,7 @@ from jabs.io._atomic import replace_file
 from .document import LabelDocument
 from .errors import LabelFormatError
 from .legacy import from_v1
-from .model import Editor, LabelRun, LabelValue, TimelineAnnotation
+from .model import Editor, LabelRun, LabelValue, TimelineAnnotation, is_migration_record
 from .names import (
     POSE_HASH_RE,
     is_valid_agent_name,
@@ -296,7 +296,7 @@ class _Reader:
         if "pose" in record and pose is None:
             raise self.error("pose must be omitted rather than null", line)
         migrated_from = record.get("migrated_from")
-        if "migrated_from" in record and not _is_migration_record(migrated_from):
+        if "migrated_from" in record and not is_migration_record(migrated_from):
             raise self.error(
                 'migrated_from must be {"version":1,"labeler":<string or null>}', line
             )
@@ -679,15 +679,4 @@ def _is_editor_ids(value: object) -> bool:
     """Return whether a value is a valid ``editors`` header value."""
     return isinstance(value, dict) and all(
         is_valid_editor_name(name) and is_valid_user_id(user_id) for name, user_id in value.items()
-    )
-
-
-def _is_migration_record(value: object) -> bool:
-    """Return whether a value is a valid ``migrated_from`` header value."""
-    return (
-        isinstance(value, dict)
-        and set(value) == {"version", "labeler"}
-        and _is_int(value["version"])
-        and value["version"] == 1
-        and (value["labeler"] is None or isinstance(value["labeler"], str))
     )

@@ -19,6 +19,7 @@ from jabs.io.labels import (
     MigrationReport,
     TimelineAnnotation,
     annotation_to_v1,
+    count_v1_document,
     encode_jsonl,
     from_v1,
     invalid_v1_behaviors,
@@ -914,3 +915,46 @@ def test_v1_external_identities() -> None:
     assert external is not document["external_identities"]
     assert v1_external_identities(_v1()) is None
     assert v1_external_identities(_v1(external_identities=["a"])) is None
+
+
+def test_labels_are_read_if_the_unfragmented_ones_are_null() -> None:
+    """As if the file had no such section, and not as if it had no labels."""
+    blocks = [{"start": 0, "end": 3, "present": True}]
+    labels = {"0": {"g": blocks}, "mouse": {"g": blocks}}
+    older = {"file": "v.mp4", "num_frames": 10, "labels": labels}
+
+    expected, _report = from_v1(older)
+    document, _report = from_v1({**older, "unfragmented_labels": None})
+
+    assert [(r.start, r.end) for r in document.runs()] == [(0, 3)]
+    assert document.content_equals(expected)
+    assert document.unconverted_labels == expected.unconverted_labels != {}
+    assert count_v1_document({**older, "unfragmented_labels": None}, "g") == count_v1_document(
+        older, "g"
+    )
+
+
+def test_two_spellings_of_one_identity_are_reported_where_they_overlap() -> None:
+    """One of the two labels is lost there. Elsewhere both are kept."""
+
+    def convert(start: int) -> tuple[list[tuple[int, int, bool]], MigrationReport]:
+        document, report = from_v1(
+            {
+                "file": "v.mp4",
+                "num_frames": 10,
+                "labels": {
+                    "0": {"g": [{"start": 0, "end": 3, "present": True}]},
+                    "00": {"g": [{"start": start, "end": 5, "present": False}]},
+                },
+            }
+        )
+        return [(r.start, r.end, r.value == LabelValue.BEHAVIOR) for r in document.runs()], report
+
+    runs, report = convert(4)
+    assert runs == [(0, 3, True), (4, 5, False)]
+    assert report.is_clean
+
+    runs, report = convert(2)
+    assert runs == [(0, 1, True), (2, 5, False)]
+    [overlap] = report.overlaps
+    assert "identity 0 behavior 'g'" in overlap and "'00'" in overlap and "2 frames" in overlap
