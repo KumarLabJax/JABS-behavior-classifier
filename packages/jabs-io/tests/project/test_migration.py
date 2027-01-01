@@ -963,10 +963,17 @@ def test_migration_in_progress(paths: ProjectPaths) -> None:
 # ---- the files every format 2 project has ---------------------------------------------
 
 
+def _format_2_project(directory: Path) -> ProjectPaths:
+    """Return a new project whose project.json records label format 2."""
+    paths = ProjectPaths(directory)
+    paths.jabs_dir.mkdir(parents=True)
+    paths.project_file.write_text(json.dumps({LABEL_FORMAT_KEY: 2}), encoding="utf-8")
+    return paths
+
+
 def test_write_format_2_markers_on_a_new_project(tmp_path: Path) -> None:
     """A new format 2 project gets jabs/labels/.gitattributes and the jabs/annotations file."""
-    paths = ProjectPaths(tmp_path / "project")
-    paths.jabs_dir.mkdir(parents=True)
+    paths = _format_2_project(tmp_path / "project")
 
     write_format_2_markers(paths)
 
@@ -977,8 +984,8 @@ def test_write_format_2_markers_on_a_new_project(tmp_path: Path) -> None:
 
 def test_write_format_2_markers_keeps_what_is_there(tmp_path: Path) -> None:
     """An existing .gitattributes is kept, and a jabs/annotations directory is not replaced."""
-    paths = ProjectPaths(tmp_path / "project")
-    paths.labels_dir.mkdir(parents=True)
+    paths = _format_2_project(tmp_path / "project")
+    paths.labels_dir.mkdir()
     (paths.labels_dir / ".gitattributes").write_text("custom\n", encoding="utf-8")
     paths.annotations_dir.mkdir()
 
@@ -991,14 +998,40 @@ def test_write_format_2_markers_keeps_what_is_there(tmp_path: Path) -> None:
 
 def test_write_format_2_markers_twice(tmp_path: Path) -> None:
     """Writing the markers again leaves the marker file as it is."""
-    paths = ProjectPaths(tmp_path / "project")
-    paths.jabs_dir.mkdir(parents=True)
+    paths = _format_2_project(tmp_path / "project")
     write_format_2_markers(paths)
     paths.annotations_dir.write_text("edited", encoding="utf-8")
 
     write_format_2_markers(paths)
 
     assert paths.annotations_dir.read_text(encoding="utf-8") == "edited"
+
+
+def test_write_format_2_markers_refuses_a_format_1_project(paths: ProjectPaths) -> None:
+    """Its jabs/labels/ directory would make recovery migrate the project without its labels."""
+    before = _tree(paths.project_dir)
+
+    with pytest.raises(MigrationError, match="does not record label format 2"):
+        write_format_2_markers(paths)
+
+    assert _tree(paths.project_dir) == before
+    assert not paths.labels_dir.exists()
+
+
+def test_an_empty_labels_directory_in_a_format_1_project_is_not_migrated(
+    paths: ProjectPaths,
+) -> None:
+    """Without a hash record it is not taken for a finished migration whose labels moved in."""
+    paths.labels_dir.mkdir()
+    (paths.labels_dir / ".gitattributes").write_text(GITATTRIBUTES, encoding="utf-8")
+    before = _tree(paths.project_dir)
+
+    for run in (recover_migration, migrate_project):
+        with pytest.raises(MigrationError, match="holds no labels"):
+            run(paths)
+
+    assert _tree(paths.project_dir) == before
+    assert paths.annotations_dir.is_dir()
 
 
 def test_text_that_cannot_be_stored_is_replaced_and_reported(paths: ProjectPaths) -> None:

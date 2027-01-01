@@ -148,7 +148,14 @@ def write_format_2_markers(paths: ProjectPaths) -> None:
 
     Args:
         paths: The project's paths.
+
+    Raises:
+        MigrationError: If ``project.json`` does not record label format 2. A format 1
+            project with a ``jabs/labels/`` directory would look like one whose migration
+            was interrupted.
     """
+    if not _is_format(load_project_settings(paths.project_file).extra.get(LABEL_FORMAT_KEY), 2):
+        raise MigrationError(f"{paths.project_file} does not record label format 2")
     paths.labels_dir.mkdir(parents=True, exist_ok=True)
     attributes = paths.labels_dir / ".gitattributes"
     if not attributes.exists():
@@ -286,6 +293,9 @@ def recover_migration(
     Raises:
         ProjectBeingMigratedError: If another session holds the migration lock.
         MigrationLockLost: If another session took the lock while this one ran.
+        MigrationError: If the hash record is damaged, or if ``jabs/labels/`` holds no
+            labels while ``jabs/annotations/`` holds format 1 labels and no migration is
+            recorded.
         OSError: If a file cannot be read or written.
     """
     status = label_format_status(paths, load_project_settings(paths.project_file))
@@ -447,6 +457,17 @@ def _finish(
 ) -> MigrationResult:
     """Steps 3 to 5: archive the format 1 labels, convert again what changed, record format 2."""
     record = _read_record(paths)
+    if (
+        record.get("complete")
+        and not visible_files(paths.labels_dir, ".jsonl")
+        and visible_files(paths.annotations_dir, ".json")
+    ):
+        # a format 1 project with a jabs/labels/ directory it should not have
+        raise MigrationError(
+            f"{paths.labels_dir} holds no labels, but {paths.annotations_dir} holds format 1 "
+            f"labels and no migration is recorded. If the project was never migrated, delete "
+            f"{paths.labels_dir} and open it again."
+        )
     if assume_editor is None and record.get("assume_editor") is not None:
         assume_editor = Editor(record["assume_editor"])
     session.check()
