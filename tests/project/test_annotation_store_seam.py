@@ -20,6 +20,7 @@ from jabs.io.annotations import (
     LocalAnnotationStore,
     annotation_filename,
 )
+from jabs.io.labels import LabelDocument
 from jabs.project import Project
 from jabs.project.project_paths import ProjectPaths
 from jabs.project.settings_manager import SettingsManager
@@ -44,6 +45,29 @@ class RecordingStore(AnnotationStore):
         self.saved: list[str] = []
         self.hydrated: list[str] = []
         self.deleted: list[str] = []
+
+    @property
+    def label_format(self) -> int:
+        """The app reads and writes format 1 documents only."""
+        return 1
+
+    def load_labels(self, video_name: str) -> LabelDocument | None:
+        """Fail: the app does not load labels this way yet."""
+        raise NotImplementedError
+
+    def save_labels(
+        self,
+        document: LabelDocument,
+        *,
+        unconditional: bool = False,
+        lock_timeout: float | None = None,
+    ) -> str:
+        """Fail: the app does not save labels this way yet."""
+        raise NotImplementedError
+
+    def label_version(self, video_name: str) -> str:
+        """Fail: format 1 documents have no version."""
+        raise NotImplementedError
 
     def document_path(self, video_name: str) -> Path:
         """Report where this video's document would be cached."""

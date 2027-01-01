@@ -25,14 +25,12 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
-import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 
-from jabs.io._atomic import replace_file
+from jabs.io._atomic import discard, read_file, replace_file, temporary_path
 
 from .document import LabelDocument
 from .errors import LabelFormatError
@@ -590,7 +588,7 @@ def read_labels(path: Path, *, exclusive: bool = False) -> LabelDocument:
         OSError: If the file cannot be read.
     """
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        text = read_file(Path(path)).decode("utf-8")
     except UnicodeDecodeError as e:
         raise LabelFormatError(f"not UTF-8 text: {e}", source=str(path)) from None
     if is_format_2(text):
@@ -647,13 +645,12 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
         OSError: If the file cannot be written.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = temporary_path(path.parent)
     try:
         tmp.write_bytes(data)
         replace_file(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    finally:
+        discard(tmp)
 
 
 def _is_int(value: object) -> bool:

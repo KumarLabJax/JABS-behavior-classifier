@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _IS_WINDOWS = sys.platform == "win32"
 # seconds to wait before each new attempt to replace a file that Windows says is in use
@@ -37,6 +41,72 @@ def replace_file(source: Path, destination: Path) -> None:
             except PermissionError:
                 time.sleep(delay)
     source.replace(destination)
+
+
+def temporary_path(directory: Path) -> Path:
+    """Return the path of a new temporary file, hidden from code that lists a directory.
+
+    Its name is short and does not repeat another file's: a video's name can be so long that
+    nothing can be added to it.
+
+    Args:
+        directory: The directory of the file it will replace.
+    """
+    return directory / f".{uuid.uuid4().hex[:16]}.tmp"
+
+
+def discard(path: Path) -> None:
+    """Delete a temporary file, if it exists. If it can't be deleted now, that is only logged."""
+    try:
+        delete_file(path)
+    except OSError:
+        logger.warning("Unable to delete the temporary file %s", path, exc_info=True)
+
+
+def delete_file(path: Path) -> None:
+    """Delete a file, if it exists.
+
+    Windows refuses while anything has the file open, so wait briefly and try again, as
+    :func:`replace_file` does.
+
+    Args:
+        path: File to delete.
+
+    Raises:
+        OSError: If the file cannot be deleted.
+    """
+    if _IS_WINDOWS:
+        for delay in _REPLACE_RETRY_DELAYS:
+            try:
+                path.unlink(missing_ok=True)
+                return
+            except PermissionError:
+                time.sleep(delay)
+    path.unlink(missing_ok=True)
+
+
+def read_file(path: Path) -> bytes:
+    """Read a file whole.
+
+    Windows can refuse for a moment, while a virus scanner has the file open or while it is
+    being replaced or deleted, so wait briefly and try again, as :func:`replace_file` does.
+    So does NFS, if another host replaced the file after it was opened here.
+
+    Args:
+        path: File to read.
+
+    Raises:
+        OSError: If the file cannot be read.
+    """
+    for delay in _REPLACE_RETRY_DELAYS:
+        try:
+            return path.read_bytes()
+        except OSError as e:
+            in_use = _IS_WINDOWS and isinstance(e, PermissionError)
+            if not in_use and e.errno != errno.ESTALE:
+                raise
+        time.sleep(delay)
+    return path.read_bytes()
 
 
 def write_json(path: Path, data: Any, *, sort_keys: bool = False) -> None:

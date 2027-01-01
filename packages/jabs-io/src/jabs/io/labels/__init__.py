@@ -80,6 +80,15 @@ from .names import (
 )
 from .preferences import read_labeler_name, write_labeler_name
 from .provenance import LabelProvenance, LabelSource, label_source
+from .query import (
+    Table,
+    annotations_table,
+    attribution_summary,
+    iter_documents,
+    iter_runs,
+    runs_table,
+    summarize_document,
+)
 from .track import AttributedTrack, EditorTable
 
 __all__ = [
@@ -116,10 +125,13 @@ __all__ = [
     "MigrationReport",
     "PoseMergeConflict",
     "RemapCollision",
+    "Table",
     "TimelineAnnotation",
     "TrackKey",
     "TrackLabelCounts",
     "annotation_to_v1",
+    "annotations_table",
+    "attribution_summary",
     "bout_counts",
     "content_hash",
     "count_document",
@@ -137,6 +149,8 @@ __all__ = [
     "is_valid_editor_name",
     "is_valid_user_id",
     "is_valid_v1_tag",
+    "iter_documents",
+    "iter_runs",
     "label_source",
     "merge3",
     "pop_behavior_v1",
@@ -144,7 +158,9 @@ __all__ = [
     "read_labels",
     "rename_behavior_v1",
     "resolve_editor_name",
+    "runs_table",
     "same_annotation",
+    "summarize_document",
     "to_v1",
     "v1_external_identities",
     "v1_labeler",

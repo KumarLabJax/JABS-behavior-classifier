@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from jabs.core.exceptions import ProjectReadOnlyError
 
 from .base import AnnotationDocument, AnnotationDocumentContent, AnnotationStore
+
+if TYPE_CHECKING:
+    from jabs.io.labels import LabelDocument
 
 
 class ReadOnlyAnnotationStore(AnnotationStore):
@@ -21,6 +25,44 @@ class ReadOnlyAnnotationStore(AnnotationStore):
 
     def __init__(self, store: AnnotationStore) -> None:
         self._store = store
+
+    @property
+    def exclusive(self) -> bool:
+        """Whether the project is multi-class, as the wrapped store says."""
+        return self._store.exclusive
+
+    @exclusive.setter
+    def exclusive(self, value: bool) -> None:
+        self._store.exclusive = value
+
+    @property
+    def label_format(self) -> int:
+        """The wrapped store's label format."""
+        return self._store.label_format
+
+    def load_labels(self, video_name: str) -> LabelDocument | None:
+        """Load a video's labels from the wrapped store."""
+        return self._store.load_labels(video_name)
+
+    def save_labels(
+        self,
+        document: LabelDocument,
+        *,
+        unconditional: bool = False,
+        lock_timeout: float | None = None,
+    ) -> str:
+        """Refuse to save.
+
+        Raises:
+            ProjectReadOnlyError: Always.
+        """
+        raise ProjectReadOnlyError(
+            f"Cannot save the labels of {document.video}: the project was opened read-only."
+        )
+
+    def label_version(self, video_name: str) -> str:
+        """Return the version of a video's labels in the wrapped store."""
+        return self._store.label_version(video_name)
 
     def load_document(self, video_name: str) -> AnnotationDocument | None:
         """Load a video's document from the wrapped store."""
