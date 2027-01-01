@@ -453,6 +453,30 @@ def test_a_file_saved_after_it_was_staged_is_converted_again(paths: ProjectPaths
     assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
 
 
+def test_a_file_saved_during_the_migration_that_cannot_be_converted_is_reported(
+    paths: ProjectPaths,
+) -> None:
+    """Past the point of no return it must not stop the migration, or every later recovery."""
+
+    def another_session_saves(done: int, total: int) -> None:
+        if done == total:
+            # no num_frames
+            (paths.annotations_dir / "a.json").write_text('{"file": "a.avi"}', encoding="utf-8")
+            (paths.annotations_dir / "c.json").write_text('{"file": "c.avi"}', encoding="utf-8")
+
+    result = migrate_project(paths, progress=another_session_saves)
+
+    assert result.migrated
+    assert result.not_converted == ["a.json", "c.json"]
+    assert "c.json: archived, not converted; nothing in jabs/labels/ was replaced" in (
+        result.messages()
+    )
+    assert _runs(paths.labels_dir / "a.jsonl")[0][2:4] == (10, 20)
+    assert not (paths.labels_dir / "c.jsonl").exists()
+    assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+    assert recover_migration(paths) is None
+
+
 def test_an_older_version_recreating_jabs_annotations_is_archived_too(
     paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
 ) -> None:

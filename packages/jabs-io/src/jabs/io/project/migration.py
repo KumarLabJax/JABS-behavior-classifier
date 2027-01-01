@@ -13,7 +13,8 @@ last, so one session at a time can migrate or recover a project:
    versions fail to open the project instead of showing it as unlabeled. An older version
    that creates the directory again in between has it archived the same way.
 4. Compare the archived files with the recorded hashes, and convert again any that differ
-   or are not in the record, because another session saved them meanwhile.
+   or are not in the record, because another session saved them meanwhile. One that cannot
+   be converted is reported, and the labels staged for it are kept.
 5. Record ``"label_format": 2`` in ``project.json``, and delete the hash record.
 
 An interrupted migration is recovered when the project is next opened for writing: if
@@ -101,8 +102,10 @@ class MigrationResult:
         reports: Each converted file's report of what conversion changed or dropped.
         reconverted: Files converted again in step 4, because another session saved
             them while the migration ran.
-        not_converted: Format 1 files found in a project whose migration was complete.
-            They were archived and not converted, since its labels may be newer.
+        not_converted: Format 1 files that were archived and not converted, keeping the
+            labels in ``jabs/labels/``: files found in a project whose migration was
+            complete, since its labels may be newer, and files saved during the migration
+            that cannot be converted.
         archives: The directories the format 1 labels were moved into.
         discarded_staging: Whether an interrupted migration's staging directory was
             discarded, leaving the project in format 1.
@@ -122,7 +125,7 @@ class MigrationResult:
             f"{name}: saved during the migration; converted again" for name in self.reconverted
         )
         lines.extend(
-            f"{name}: found in a project that was already migrated; archived, not converted"
+            f"{name}: archived, not converted; nothing in jabs/labels/ was replaced"
             for name in self.not_converted
         )
         return lines
@@ -247,7 +250,8 @@ def migrate_project(
     Raises:
         ProjectBeingMigratedError: If another session holds the migration lock.
         MigrationLockLost: If another session took the lock while this one ran.
-        MigrationError: If a format 1 file cannot be converted; nothing is changed then.
+        MigrationError: If a format 1 file cannot be converted in step 1, which changes
+            nothing, or if the project is in a state the migration cannot finish from.
         OSError: If a file cannot be read or written.
     """
     if exclusive is None:
@@ -509,7 +513,15 @@ def _finish(
         data = source.read_bytes()
         if record["files"].get(name) == content_hash(data):
             continue
-        encoded, report = _convert(data, source, assume_editor, exclusive)
+        try:
+            encoded, report = _convert(data, source, assume_editor, exclusive)
+        except Exception:
+            # past the point of no return, where raising would stop every later recovery too
+            logger.warning(
+                "%s was saved during the migration; cannot convert it", name, exc_info=True
+            )
+            result.not_converted.append(name)
+            continue
         write_bytes_atomic(paths.labels_dir / f"{source.stem}.jsonl", encoded)
         result.reports.append(report)
         result.reconverted.append(name)
