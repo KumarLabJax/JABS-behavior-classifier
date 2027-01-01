@@ -17,6 +17,7 @@ from unittest import mock
 
 import pytest
 
+from jabs.io._atomic import replace_file
 from jabs.io.annotations import LabelFileLock, LabelStoreBusy, locking
 from jabs.io.annotations.locking import _machine, create_exclusive
 
@@ -268,7 +269,7 @@ def test_a_lock_that_keeps_changing_is_never_stale(
         while not stop.is_set():
             tmp = lock_path.with_name(f"busy.{uuid.uuid4().hex}.tmp")
             tmp.write_text(json.dumps({"token": uuid.uuid4().hex, "host": "h", "pid": 1}))
-            os.replace(tmp, lock_path)
+            replace_file(tmp, lock_path)
             time.sleep(0.02)
 
     _write_lock(lock_path, pid=1, host="h")
