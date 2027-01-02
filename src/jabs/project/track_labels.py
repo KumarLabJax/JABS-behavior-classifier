@@ -208,22 +208,6 @@ class TrackLabels:
         """
         return self._array_to_blocks(self._labels[start : end + 1])
 
-    @classmethod
-    def load(cls, num_frames: int, blocks: list[dict]) -> "TrackLabels":
-        """Create a TrackLabels object from a list of labeled blocks.
-
-        Args:
-            num_frames (int): Total number of frames in the video.
-            blocks (list[dict]): List of label blocks, where each block is a dict with
-                'start', 'end', and 'present' fields as produced by get_blocks().
-
-        Returns:
-            TrackLabels: Initialized TrackLabels object with labels set according to the provided blocks.
-        """
-        labels = cls(num_frames)
-        labels._load_blocks(blocks, UNKNOWN_EDITOR)
-        return labels
-
     def _load_blocks(self, blocks: list[dict], editor: Editor) -> None:
         """Set the labels of stored blocks, which were made by someone else before.
 
