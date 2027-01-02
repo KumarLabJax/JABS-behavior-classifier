@@ -137,7 +137,7 @@ def _migrate_until(
 
 def _stopped_after_staging(paths: ProjectPaths) -> Callable[[], bool]:
     """Return a stop condition that holds once every file is staged, before the rename."""
-    return lambda: (paths.labels_staging_dir / ".gitattributes").exists()
+    return lambda: (paths.jabs_dir / migration.HASH_RECORD).exists()
 
 
 def _stopped_with_labels_in_place(paths: ProjectPaths) -> Callable[[], bool]:
@@ -634,8 +634,14 @@ def test_recover_finishes_a_migration_stopped_after_archiving(paths: ProjectPath
     assert _tree(paths.labels_dir) == labels
 
 
-def test_recover_deletes_a_hash_record_left_behind(paths: ProjectPaths) -> None:
-    """A hash record left after label_format was written is deleted, changing no labels."""
+@pytest.mark.parametrize("again", [recover_migration, migrate_project])
+def test_a_hash_record_left_behind_is_deleted(
+    paths: ProjectPaths, again: Callable[[ProjectPaths], MigrationResult]
+) -> None:
+    """A hash record left after label_format was written is deleted, changing no labels.
+
+    Kept, it would have old files converted over newer labels if label_format is ever lost.
+    """
     migrate_project(paths)
     [archive] = _archives(paths)
     record = {
@@ -648,7 +654,7 @@ def test_recover_deletes_a_hash_record_left_behind(paths: ProjectPaths) -> None:
     (paths.jabs_dir / migration.HASH_RECORD).write_text(json.dumps(record), encoding="utf-8")
     labels = _tree(paths.labels_dir)
 
-    result = recover_migration(paths)
+    result = again(paths)
 
     assert result is not None
     assert result.migrated
@@ -796,6 +802,22 @@ def test_format_1_files_back_in_a_format_2_project_are_archived_and_reported(
     assert paths.annotations_dir.is_file()
     assert _tree(paths.labels_dir) == labels
     assert _project_json(paths)[LABEL_FORMAT_KEY] == 2
+
+
+def test_recover_restores_a_missing_marker(paths: ProjectPaths) -> None:
+    """Without it, older JABS makes jabs/annotations again and shows the project as unlabeled."""
+    migrate_project(paths)
+    labels = _tree(paths.labels_dir)
+    paths.annotations_dir.unlink()
+
+    result = recover_migration(paths)
+
+    assert result is not None
+    assert result.migrated
+    assert result.messages() == []
+    assert paths.annotations_dir.is_file()
+    assert _tree(paths.labels_dir) == labels
+    assert recover_migration(paths) is None
 
 
 def test_a_format_2_project_whose_annotations_is_a_link_still_opens(
@@ -1008,6 +1030,62 @@ def test_a_session_that_lost_its_lock_leaves_the_new_holders_staging_alone(
 
     assert (paths.labels_staging_dir / "a.jsonl").read_text(encoding="utf-8") == "theirs"
     assert record.exists()
+
+
+@pytest.mark.parametrize("lost", ["while-converting", "after-the-last-file"])
+def test_a_session_that_loses_its_lock_while_staging_writes_nothing_more(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch, lost: str
+) -> None:
+    """Its file and its record would not match the ones that the new holder staged."""
+    lock = paths.jabs_dir / migration.MIGRATION_LOCK
+    record = paths.jabs_dir / migration.HASH_RECORD
+    convert = migration._convert
+
+    def take_over() -> None:
+        lock.write_bytes(_lock_content("other-session"))
+        for name in ("a.jsonl", "b.jsonl"):
+            (paths.labels_staging_dir / name).write_text("theirs", encoding="utf-8")
+        record.write_text("theirs", encoding="utf-8")
+
+    def convert_slowly(*args: Any) -> Any:
+        converted = convert(*args)
+        take_over()
+        return converted
+
+    def progress(done: int, total: int) -> None:
+        if done == total:
+            take_over()
+
+    if lost == "while-converting":
+        monkeypatch.setattr(migration, "_convert", convert_slowly)
+    with pytest.raises(MigrationLockLost):
+        migrate_project(paths, progress=progress)
+
+    for path in (*paths.labels_staging_dir.glob("*.jsonl"), record):
+        assert path.read_text(encoding="utf-8") == "theirs"
+
+
+def test_a_session_that_loses_its_lock_while_converting_again_replaces_no_newer_labels(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A laptop slept meanwhile. Another session finished the migration, and someone labeled."""
+    _migrate_until(paths, _stopped_with_labels_in_place(paths))
+    _write_v1(paths, _v1("a.avi", blocks=[(50, 55, True)]))
+    lock = paths.jabs_dir / migration.MIGRATION_LOCK
+    convert = migration._convert
+
+    def sleep_after_converting(*args: Any) -> Any:
+        converted = convert(*args)
+        lock.write_bytes(_lock_content("other-session"))
+        (paths.labels_dir / "a.jsonl").write_text("newer", encoding="utf-8")
+        return converted
+
+    monkeypatch.setattr(migration, "_convert", sleep_after_converting)
+    with pytest.raises(MigrationLockLost):
+        recover_migration(paths)
+
+    assert (paths.labels_dir / "a.jsonl").read_text(encoding="utf-8") == "newer"
+    assert not list(paths.labels_dir.glob(".*.tmp"))
 
 
 def test_the_lock_is_renewed_just_before_the_point_of_no_return(
@@ -1278,6 +1356,9 @@ def test_the_labels_are_on_the_disk_before_each_step_that_cannot_be_undone(
 
     def renamed(source: Path, target: Path) -> None:
         events.append(("rename", source))
+        if source.suffix == ".tmp" and ("sync", source) in events:
+            # what it holds was flushed before it got its name
+            events.append(("sync", target))
         replace(source, target)
 
     def recorded(project: ProjectPaths) -> None:
@@ -1307,6 +1388,48 @@ def test_the_labels_are_on_the_disk_before_each_step_that_cannot_be_undone(
         paths.jabs_dir,
     }
     assert before_format_2 >= {labels / "a.jsonl", labels, paths.archive_dir, paths.jabs_dir}
+
+
+def test_what_a_recovery_needs_is_on_the_disk_before_the_next_step(
+    paths: ProjectPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record names an archive before it is made, and outlives the old project.json."""
+    record = paths.jabs_dir / migration.HASH_RECORD
+    events: list[tuple[str, Path]] = []
+    sync, replace, unlink = migration._sync, os.replace, Path.unlink
+
+    def flushed(path: Path) -> None:
+        events.append(("sync", path))
+        sync(path)
+
+    def renamed(source: Any, target: Any) -> None:
+        source, target = Path(source), Path(target)
+        if source == paths.annotations_dir:
+            events.append(("archive", source))
+        elif target in (record, paths.project_file):
+            # flushed before the rename, or by its own name after it
+            events.append(("flushed write" if ("sync", source) in events else "write", target))
+        replace(source, target)
+
+    def deleted(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == record:
+            events.append(("delete", path))
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(migration, "_sync", flushed)
+    monkeypatch.setattr(os, "replace", renamed)
+    monkeypatch.setattr(Path, "unlink", deleted)
+
+    migrate_project(paths)
+
+    def assert_on_the_disk(path: Path, before: int) -> None:
+        written = max(i for i, e in enumerate(events[:before]) if e[1] == path and e[0] != "sync")
+        since = events[written + 1 : before]
+        assert events[written][0] == "flushed write" or ("sync", path) in since
+        assert ("sync", paths.jabs_dir) in since
+
+    assert_on_the_disk(record, events.index(("archive", paths.annotations_dir)))
+    assert_on_the_disk(paths.project_file, events.index(("delete", record)))
 
 
 def test_only_a_directory_that_cannot_be_flushed_is_ignored(
@@ -1360,10 +1483,19 @@ def test_a_damaged_record_is_named_and_can_be_deleted(paths: ProjectPaths) -> No
     _migrate_until(paths, _stopped_with_labels_in_place(paths))
     labels = _tree(paths.labels_dir)
     record = paths.jabs_dir / migration.HASH_RECORD
-    for damaged in ("{", "[]", ""):
+    for damaged in (
+        "{",
+        "[]",
+        "",
+        '{"files": null, "archives": []}',
+        '{"files": {}, "archives": null}',
+        '{"files": {}, "archives": [1]}',
+        '{"files": {}, "archives": [], "assume_editor": 1}',
+    ):
         record.write_text(damaged)
         with pytest.raises(MigrationError, match=r"migration-v1\.json is damaged"):
             recover_migration(paths)
+        assert paths.annotations_dir.is_dir()
     record.unlink()
 
     result = recover_migration(paths)

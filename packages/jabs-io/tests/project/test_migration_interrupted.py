@@ -198,6 +198,29 @@ def test_a_recovery_killed_at_any_point_can_be_done_again(tmp_path: Path) -> Non
     assert seen == {None, *InterruptedMigration}
 
 
+def test_archiving_files_that_came_back_can_stop_at_any_point(tmp_path: Path) -> None:
+    """Format 1 files are back in a migrated project. Older JABS must not open it afterwards."""
+    for operation in range(100):
+        paths, _labels_there = _project(tmp_path / str(operation))
+        migrate_project(paths)
+        labels = _labels(paths, 2)
+        paths.annotations_dir.unlink()
+        _save_v1(paths, "b", 70, 75)
+        try:
+            with _killed_at(operation):
+                recover_migration(paths, lock_timeout=0)
+            finished = True
+        except _Killed:
+            finished = False
+
+        assert _reopen(paths) == 2
+        assert paths.annotations_dir.is_file(), operation
+        assert _labels(paths, 2) == labels
+        if finished:
+            break
+    assert finished and operation > 3
+
+
 def test_the_settings_say_format_2_only_when_the_labels_are_there(tmp_path: Path) -> None:
     """A session that reads project.json at any moment finds the labels where it says."""
     for operation in range(_operations(tmp_path)):

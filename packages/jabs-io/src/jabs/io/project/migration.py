@@ -47,7 +47,7 @@ from typing import Any, Final
 
 from jabs.core.constants import LABEL_FORMAT_KEY
 from jabs.core.enums import ClassifierMode
-from jabs.io._atomic import replace_file, write_json
+from jabs.io._atomic import discard, replace_file, temporary_path
 from jabs.io.annotations.errors import LabelStoreBusy
 from jabs.io.annotations.local import visible_files
 from jabs.io.annotations.locking import STALE_AFTER, LabelFileLock, create_exclusive
@@ -59,7 +59,6 @@ from jabs.io.labels import (
     encode_jsonl,
     from_v1,
 )
-from jabs.io.labels.codec import write_bytes_atomic
 
 from .label_format import InterruptedMigration, label_format_status
 from .paths import ProjectPaths
@@ -287,7 +286,7 @@ def migrate_project(
         if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             return _finish(paths, session, MigrationResult(), assume_editor, exclusive)
         if _is_format(status.recorded_format, 2):
-            return _finish_format_2(paths)
+            return _finish_format_2(paths, session)
         if not _is_format(status.recorded_format, 1):
             raise MigrationError(f"cannot migrate labels in format {status.recorded_format!r}")
         result = MigrationResult()
@@ -330,11 +329,12 @@ def recover_migration(
         OSError: If a file cannot be read or written.
     """
     status = label_format_status(paths, load_project_settings(paths.project_file))
-    returned = paths.annotations_dir.is_dir() and not paths.annotations_dir.is_symlink()
+    # a recovery that stopped after archiving files that were back leaves no marker
+    unmarked = not paths.annotations_dir.is_file() and not paths.annotations_dir.is_symlink()
     if (
         status.interrupted_migration is None
         and not (paths.jabs_dir / HASH_RECORD).exists()
-        and not (returned and _is_format(status.recorded_format, 2))
+        and not (unmarked and _is_format(status.recorded_format, 2))
     ):
         return None
     if exclusive is None:
@@ -353,9 +353,7 @@ def recover_migration(
         if _is_format(status.recorded_format, 2):
             # every label was converted before format 2 was recorded, and may have been edited
             # since: only the last files are left to write and delete
-            result = _finish_format_2(paths)
-            (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
-            return result
+            return _finish_format_2(paths, session)
         if status.interrupted_migration is InterruptedMigration.LABELS_IN_PLACE:
             logger.warning("Finishing an interrupted migration of %s", paths.project_dir)
             return _finish(paths, session, MigrationResult(), None, exclusive)
@@ -432,7 +430,7 @@ def _read_record(paths: ProjectPaths) -> dict[str, Any]:
         return {"files": {}, "archives": [], "complete": True}
     except ValueError:
         record = None
-    if not isinstance(record, dict):
+    if not _is_record(record):
         raise MigrationError(
             f"{path} is damaged. If you delete it, the migration is finished without any labels "
             f"that an older version of JABS saved while it ran; they stay in {paths.archive_dir}."
@@ -442,9 +440,43 @@ def _read_record(paths: ProjectPaths) -> dict[str, Any]:
     return record
 
 
-def _write_record(paths: ProjectPaths, record: dict[str, Any]) -> None:
-    """Write the hash record."""
-    write_json(paths.jabs_dir / HASH_RECORD, record, sort_keys=True)
+def _is_record(record: Any) -> bool:
+    """Return whether the fields of a hash record have the types a migration writes."""
+    if not isinstance(record, dict):
+        return False
+    archives = record.get("archives", [])
+    return (
+        isinstance(record.get("files", {}), dict)
+        and isinstance(archives, list)
+        and all(isinstance(name, str) for name in archives)
+        and isinstance(record.get("assume_editor"), str | None)
+    )
+
+
+def _write_record(paths: ProjectPaths, session: _MigrationSession, record: dict[str, Any]) -> None:
+    """Write the hash record, and wait until it is on the disk."""
+    data = json.dumps(record, indent=2, sort_keys=True).encode("utf-8")
+    _write_while_owned(session, paths.jabs_dir / HASH_RECORD, data)
+    _sync(paths.jabs_dir)
+
+
+def _write_while_owned(session: _MigrationSession, path: Path, data: bytes) -> None:
+    """Replace a file, unless another session took the lock meanwhile.
+
+    Converting and writing can take long, or the computer can sleep, and the new holder's file
+    may be newer. So whether the lock is still held is checked after that, right before the rename.
+
+    Raises:
+        MigrationLockLost: If another session took the lock.
+    """
+    tmp = temporary_path(path.parent)
+    try:
+        tmp.write_bytes(data)
+        _sync(tmp)
+        session.check()
+        replace_file(tmp, path)
+    finally:
+        discard(tmp)
 
 
 def _convert(
@@ -488,13 +520,13 @@ def _stage(
             session.check()
             data = source.read_bytes()
             encoded, report = _convert(data, source, assume_editor, exclusive)
-            write_bytes_atomic(staging / f"{source.stem}.jsonl", encoded)
+            _write_while_owned(session, staging / f"{source.stem}.jsonl", encoded)
             record["files"][source.name] = content_hash(data)
             result.reports.append(report)
             if progress is not None:
                 progress(done + 1, len(sources))
         (staging / ".gitattributes").write_text(GITATTRIBUTES, encoding="utf-8")
-        _write_record(paths, record)
+        _write_record(paths, session, record)
         # on the disk before the rename makes them the project's labels, and no later
         for path in (*staging.iterdir(), staging, paths.jabs_dir / HASH_RECORD, paths.jabs_dir):
             _sync(path)
@@ -530,7 +562,7 @@ def _finish(
         assume_editor = Editor(record["assume_editor"])
     session.check()
     # step 3
-    _archive_annotations(paths, result, record)
+    _archive_annotations(paths, session, result, record)
     session.check()
     # step 4: convert again any file saved after it was staged
     archived = [paths.archive_dir / name for name in record["archives"]]
@@ -564,8 +596,7 @@ def _finish(
             )
             result.not_converted.append(name)
             continue
-        write_bytes_atomic(paths.labels_dir / f"{source.stem}.jsonl", encoded)
-        _sync(paths.labels_dir / f"{source.stem}.jsonl")
+        _write_while_owned(session, paths.labels_dir / f"{source.stem}.jsonl", encoded)
         result.reports.append(report)
         result.reconverted.append(name)
         logger.warning("%s was saved during the migration; converted it again", name)
@@ -578,6 +609,9 @@ def _finish(
     attributes = paths.labels_dir / ".gitattributes"
     if not attributes.exists():
         attributes.write_text(GITATTRIBUTES, encoding="utf-8")
+    # without the record, a damaged or older project.json could not be recovered from
+    _sync(paths.project_file)
+    _sync(paths.jabs_dir)
     (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
     result.migrated = True
     logger.info("Migration of %s to label format 2 is complete", paths.project_dir)
@@ -585,7 +619,10 @@ def _finish(
 
 
 def _archive_annotations(
-    paths: ProjectPaths, result: MigrationResult, record: dict[str, Any] | None
+    paths: ProjectPaths,
+    session: _MigrationSession,
+    result: MigrationResult,
+    record: dict[str, Any] | None,
 ) -> None:
     """Step 3: archive ``jabs/annotations`` and put the marker file in its place.
 
@@ -593,6 +630,7 @@ def _archive_annotations(
 
     Args:
         paths: The project's paths.
+        session: Holds the migration lock.
         result: Gets each archive.
         record: The hash record, which gets each archive before it is made, or None.
 
@@ -611,7 +649,7 @@ def _archive_annotations(
                 # recorded first: if this stops in between, recovery still looks in the archive
                 # for labels saved during the migration, and skips one that was never made
                 record["archives"].append(archive.name)
-                _write_record(paths, record)
+                _write_record(paths, session, record)
             replace_file(target, archive)
             result.archives.append(archive)
             logger.info(
@@ -626,20 +664,22 @@ def _archive_annotations(
                 raise MigrationError(f"Unable to create {target}")
 
 
-def _finish_format_2(paths: ProjectPaths) -> MigrationResult:
+def _finish_format_2(paths: ProjectPaths, session: _MigrationSession) -> MigrationResult:
     """Write a format 2 project's markers, archiving a ``jabs/annotations`` directory first.
 
     Its format 1 files are back from a copy of the project that was never migrated. They are
-    reported and not converted, since the format 2 labels may be newer.
+    reported and not converted, since the format 2 labels may be newer. A hash record left
+    behind is deleted, so that nothing is ever converted from it again.
     """
     result = MigrationResult(migrated=True)
-    _archive_annotations(paths, result, None)
+    _archive_annotations(paths, session, result, None)
     result.not_converted = sorted(
         {source.name for archive in result.archives for source in visible_files(archive, ".json")}
     )
     for name in result.not_converted:
         logger.warning("%s is from before the project was migrated; not converted", name)
     write_format_2_markers(paths)
+    (paths.jabs_dir / HASH_RECORD).unlink(missing_ok=True)
     return result
 
 
