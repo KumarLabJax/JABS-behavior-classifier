@@ -23,7 +23,7 @@ SELECTED_BEHAVIOR_KEY = "selected_behavior"
 VIDEO_FILES_KEY = "video_files"
 PROJECT_METADATA_KEY = "metadata"
 PROJECT_VERSION_KEY = "version"
-# format of the project's label files (ADR 0004, proposed): absent means 1, the
+# format of the project's label files (ADR 0004): absent means 1, the
 # jabs/annotations/<video>.json files; 2 is jabs/labels/<video>.jsonl
 LABEL_FORMAT_KEY = "label_format"
 

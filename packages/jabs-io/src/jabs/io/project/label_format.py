@@ -1,6 +1,6 @@
 """Which label format a project uses, and whether a migration between formats was interrupted.
 
-ADR 0004 (proposed) adds label format 2, ``jabs/labels/<video>.jsonl``, beside format 1,
+ADR 0004 adds label format 2, ``jabs/labels/<video>.jsonl``, beside format 1,
 ``jabs/annotations/<video>.json``. ``project.json``'s ``label_format`` records the format,
 and its absence means 1. Migrating a project stages the new labels in
 ``jabs/labels.staging/``, renames that to ``jabs/labels/``, and only then records format
@@ -11,9 +11,9 @@ and its absence means 1. Migrating a project stages the new labels in
 - ``jabs/labels/`` without ``label_format`` 2: the new labels are in place, and recovery
   finishes the migration.
 
-ADR 0004 recovers an interrupted migration when the project is next opened for writing,
-but this release cannot: it reads only format 1, and does not migrate. This module only
-reports, and reads nothing but directory entries.
+:mod:`jabs.io.project.migration` migrates a project and recovers one whose migration was
+interrupted. The app does neither yet: it reads only format 1. This module only reports, and
+reads nothing but directory entries.
 """
 
 from __future__ import annotations
