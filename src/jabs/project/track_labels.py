@@ -1,33 +1,79 @@
-import enum
+"""The labels of one behavior for one identity, as the app uses them."""
+
+import logging
+import operator
+from collections.abc import Callable
 from itertools import groupby
 
 import numpy as np
 import numpy.typing as npt
 
-from .project_merge import MergeStrategy
+from jabs.core.enums import MergeStrategy
+from jabs.io.labels import (
+    UNKNOWN_EDITOR,
+    Editor,
+    LabelDocument,
+    LabelValue,
+    TrackKey,
+    resolve_editor_name,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def default_editor() -> Editor:
+    """Return who labels made in this process are attributed to: the person using it.
+
+    Label files don't record this yet (ADR 0004), so a ``JABS_EDITOR`` that is not a valid
+    name must not stop anyone from labeling.
+    """
+    try:
+        return Editor(resolve_editor_name())
+    except ValueError as e:
+        logger.warning("Attributing labels to %r: %s", UNKNOWN_EDITOR.user, e)
+        return Editor(UNKNOWN_EDITOR.user)
 
 
 class TrackLabels:
     """
-    Stores and manages frame-level labels for a single identity and behavior.
+    Manages frame-level labels for a single identity and behavior.
 
     Each frame can be labeled as NONE, BEHAVIOR, or NOT_BEHAVIOR. The class provides methods to set, clear,
     and query labels over frame ranges, as well as utilities for counting labeled bouts and exporting label
     blocks.
 
+    The labels are kept in a :class:`~jabs.io.labels.LabelDocument`, which also records who set each one.
+    That is the document of the :class:`VideoLabels` the track belongs to, or one of its own.
+
     Args:
-        num_frames (int): Number of frames to allocate for label storage.
+        num_frames (int): Number of frames in the video.
+        document: The document to keep the labels in, or None for one of its own.
+        key: The track in that document.
+        editor: Returns who edits are attributed to.
     """
 
-    class Label(enum.IntEnum):
-        """label values"""
+    Label = LabelValue
 
-        NONE = -1
-        NOT_BEHAVIOR = 0
-        BEHAVIOR = 1
+    def __init__(
+        self,
+        num_frames: int,
+        *,
+        document: LabelDocument | None = None,
+        key: TrackKey | None = None,
+        editor: Callable[[], Editor] = default_editor,
+    ) -> None:
+        if document is None:
+            document = LabelDocument.new("track", num_frames)
+        if key is None:
+            key = TrackKey("behavior", 0)
+        self._editor = editor
+        self._document = document
+        self._track = document._ensure_track(key.behavior, key.identity)
 
-    def __init__(self, num_frames):
-        self._labels = np.full(num_frames, self.Label.NONE, dtype=np.byte)
+    @property
+    def _labels(self) -> npt.NDArray[np.int8]:
+        """The label of every frame, as a read-only view that follows later edits."""
+        return self._track.values()
 
     def label_behavior(self, start, end, mask=None):
         """label range [start, end] as showing behavior"""
@@ -39,7 +85,14 @@ class TrackLabels:
 
     def clear_labels(self, start, end):
         """clear labels for a range of frames [start, end]"""
-        self._labels[start : end + 1] = self.Label.NONE
+        start, end = self._clip(start, end)
+        if start <= end:
+            key = self._track.key
+            self._document.clear(key.behavior, key.identity, start, end, self._editor())
+
+    def _clip(self, start: int, end: int) -> tuple[int, int]:
+        """Limit a range to the frames of the video. It is empty if the end is before the start."""
+        return max(operator.index(start), 0), min(operator.index(end), len(self._labels) - 1)
 
     def _set_labels(self, start, end, label, mask=None):
         """set label value for a range of frames
@@ -54,13 +107,20 @@ class TrackLabels:
         Returns:
             None
         """
+        start, end = self._clip(start, end)
+        if start > end:
+            return
+        video_mask = None
         if mask is not None:
-            self._labels[start : end + 1][mask != 0] = label
-        else:
-            self._labels[start : end + 1] = label
+            video_mask = np.zeros(len(self._labels), dtype=bool)
+            video_mask[start : end + 1] = np.asarray(mask) != 0
+        key = self._track.key
+        self._document.set_label(
+            key.behavior, key.identity, start, end, label, self._editor(), mask=video_mask
+        )
 
     def get_labels(self):
-        """Return the full label array for all frames.
+        """Return the full label array for all frames, read-only. It follows later edits.
 
         Todo:
          - make this a property
@@ -148,25 +208,17 @@ class TrackLabels:
         """
         return self._array_to_blocks(self._labels[start : end + 1])
 
-    @classmethod
-    def load(cls, num_frames: int, blocks: list[dict]) -> "TrackLabels":
-        """Create a TrackLabels object from a list of labeled blocks.
+    def _load_blocks(self, blocks: list[dict], editor: Editor) -> None:
+        """Set the labels of stored blocks, which were made by someone else before.
 
         Args:
-            num_frames (int): Total number of frames in the video.
-            blocks (list[dict]): List of label blocks, where each block is a dict with
-                'start', 'end', and 'present' fields as produced by get_blocks().
-
-        Returns:
-            TrackLabels: Initialized TrackLabels object with labels set according to the provided blocks.
+            blocks: The blocks, of which a later one wins.
+            editor: Who made them.
         """
-        labels = cls(num_frames)
+        index = self._document.editor_table.index(editor)
         for block in blocks:
-            if block["present"]:
-                labels.label_behavior(block["start"], block["end"])
-            else:
-                labels.label_not_behavior(block["start"], block["end"])
-        return labels
+            label = self.Label.BEHAVIOR if block["present"] else self.Label.NOT_BEHAVIOR
+            self._track._write(slice(block["start"], block["end"] + 1), label, index)
 
     @classmethod
     def _array_to_blocks(cls, array: np.ndarray) -> list[dict]:
@@ -204,14 +256,7 @@ class TrackLabels:
         """Merge another TrackLabels object into this one.
 
         A frame this object leaves unlabeled takes ``other``'s label; a frame both
-        objects label is resolved by ``strategy``.
-
-        The stored array is updated in place so it keeps its ``np.byte`` dtype.
-        Selecting a :class:`Label` member with ``np.where`` instead replaces the
-        array with one of the platform integer type, because the enum member is not
-        a weakly typed Python scalar to numpy. That silently widened a merged
-        project's labels to ``int64`` and broke the ``int8`` return type
-        :meth:`labels_masked_to_identity` documents.
+        objects label is resolved by ``strategy``. Each label keeps who made it.
 
         Args:
             other: Another TrackLabels object to merge.
@@ -223,21 +268,7 @@ class TrackLabels:
         if self._labels.size != other._labels.size:
             raise ValueError("Cannot merge TrackLabels with different sizes")
 
-        # copy labels from other where self is not labeled
-        unlabeled = self._labels == self.Label.NONE
-        self._labels[unlabeled] = other._labels[unlabeled]
-
-        # now deal with locations that have labels in both TrackLabels objects:
-        # combine labels based on the merge strategy. Only ``other`` has to be
-        # tested, since a frame already holding the winning label in ``self``
-        # keeps that label either way.
-        if strategy == MergeStrategy.BEHAVIOR_WINS:
-            # if either label is BEHAVIOR, set label on self to BEHAVIOR
-            self._labels[other._labels == self.Label.BEHAVIOR] = self.Label.BEHAVIOR
-        elif strategy == MergeStrategy.NOT_BEHAVIOR_WINS:
-            # if either label is NOT_BEHAVIOR, set to NOT_BEHAVIOR
-            self._labels[other._labels == self.Label.NOT_BEHAVIOR] = self.Label.NOT_BEHAVIOR
-        elif strategy == MergeStrategy.DESTINATION_WINS:
-            # self's label wins wherever both objects labeled the frame; the frames
-            # only other labeled were already copied in above.
-            pass
+        source = other._document.extract_track(
+            other._track.key.behavior, other._track.key.identity, to=self._track.key
+        )
+        self._document.merge_from(source, strategy)

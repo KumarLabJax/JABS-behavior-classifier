@@ -1,10 +1,10 @@
-import enum
 import logging
 import shutil
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from jabs.core.enums import MergeStrategy
 from jabs.core.types import behavior_settings_problems
 from jabs.core.utils import hash_file
 from jabs.io.internal.pose_file import PoseFileError
@@ -17,14 +17,6 @@ if TYPE_CHECKING:
     from .video_labels import VideoLabels
 
 logger = logging.getLogger(__name__)
-
-
-class MergeStrategy(enum.IntEnum):
-    """Enum for merge strategies when merging projects."""
-
-    BEHAVIOR_WINS = enum.auto()
-    NOT_BEHAVIOR_WINS = enum.auto()
-    DESTINATION_WINS = enum.auto()
 
 
 def _report_progress(message: str) -> None:

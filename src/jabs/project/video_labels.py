@@ -1,18 +1,18 @@
+"""One video's labels and timeline annotations, as the app uses them."""
+
 from collections.abc import Iterator
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 
 from jabs.core.constants import MULTICLASS_NONE_BEHAVIOR
+from jabs.core.enums import MergeStrategy
 from jabs.core.pose_protocol import PoseLike
 from jabs.core.utils import validate_behavior_names
+from jabs.io.labels import Editor, LabelDocument, TrackKey, is_valid_behavior_name, v1_labeler
 
 from .timeline_annotations import TimelineAnnotations
-from .track_labels import TrackLabels
-
-if TYPE_CHECKING:
-    from .project_merge import MergeStrategy
-
+from .track_labels import TrackLabels, default_editor
 
 SERIALIZED_VERSION = 1
 
@@ -25,19 +25,45 @@ class VideoLabels:
     each frame can be marked as NONE, BEHAVIOR, or NOT_BEHAVIOR. The class provides methods for accessing,
     counting, serializing, and loading these labels.
 
+    The labels are kept in one :class:`~jabs.io.labels.LabelDocument`, which also records who set each one
+    (ADR 0004). Label files have no room for that yet. Labels of an identity or behavior that a document
+    can't name, which only a file made by something else can have, are kept in a document of their own, so
+    that they are saved back.
+
     Args:
         filename: Name of the video file this object represents.
         num_frames: Total number of frames in the video.
+        editor: Who edits are attributed to, or None for the person using this process.
 
     Note:
         in several places, identities are currently handled as strings for serialization compatibility.
     """
 
-    def __init__(self, filename: str, num_frames: int):
+    def __init__(self, filename: str, num_frames: int, *, editor: Editor | None = None) -> None:
         self._filename = filename
         self._num_frames = num_frames
-        self._identity_labels = {}
+        self._editor = editor
+        # not exclusive in a multi-class project either: format 1 labels can overlap, and have to
+        # be saved as they are
+        self._document = LabelDocument.new(filename, num_frames)
+        # in the order of the file, for which the document has no place
+        self._identity_labels: dict[str, dict[str, TrackLabels]] = {}
         self._annotations = TimelineAnnotations()
+
+    def _current_editor(self) -> Editor:
+        """Return who edits are attributed to, which is looked up at the first edit."""
+        if self._editor is None:
+            self._editor = default_editor()
+        return self._editor
+
+    def _new_track(self, identity: str, behavior: str) -> TrackLabels:
+        """Return a track without labels, in the document if that can name it."""
+        key = _track_key(identity, behavior)
+        if key is None:
+            return TrackLabels(self._num_frames, editor=self._current_editor)
+        return TrackLabels(
+            self._num_frames, document=self._document, key=key, editor=self._current_editor
+        )
 
     @property
     def filename(self):
@@ -86,7 +112,7 @@ class VideoLabels:
         # identity doesn't have annotations for this behavior, create a new
         # TrackLabels object
         if track_labels is None:
-            self._identity_labels[identity][behavior] = TrackLabels(self._num_frames)
+            self._identity_labels[identity][behavior] = self._new_track(identity, behavior)
 
         # return TrackLabels object for this identity & behavior
         return self._identity_labels[identity][behavior]
@@ -282,16 +308,16 @@ class VideoLabels:
             VideoLabels: Object populated from the dict representation.
         """
         labels = cls(video_label_dict["file"], video_label_dict["num_frames"])
+        labeler = v1_labeler(video_label_dict)
 
         key = "unfragmented_labels" if "unfragmented_labels" in video_label_dict else "labels"
 
         for identity in video_label_dict[key]:
             labels._identity_labels[identity] = {}
             for behavior in video_label_dict[key][identity]:
-                labels._identity_labels[identity][behavior] = TrackLabels.load(
-                    video_label_dict["num_frames"],
-                    video_label_dict[key][identity][behavior],
-                )
+                track = labels._new_track(identity, behavior)
+                track._load_blocks(video_label_dict[key][identity][behavior], labeler)
+                labels._identity_labels[identity][behavior] = track
 
         # load non-behavior annotations if they exist
         if "annotations" in video_label_dict:
@@ -347,8 +373,29 @@ class VideoLabels:
             if new_name in self._identity_labels[identity]:
                 raise KeyError(f"Behavior '{new_name}' already exists for identity '{identity}'")
 
-        for identity in self._identity_labels:
-            if old_name in self._identity_labels[identity]:
-                self._identity_labels[identity][new_name] = self._identity_labels[identity].pop(
-                    old_name
-                )
+        if is_valid_behavior_name(new_name):
+            self._document.rename_behavior(old_name, new_name)
+        for identity, tracks in self._identity_labels.items():
+            if old_name in tracks:
+                old = tracks.pop(old_name)
+                tracks[new_name] = self._new_track(identity, new_name)
+                # already there if the document could rename it
+                tracks[new_name].merge(old, MergeStrategy.DESTINATION_WINS)
+        # still there if the document can't hold the new name
+        self._document.delete_behavior(old_name)
+
+
+def _track_key(identity: str, behavior: str) -> TrackKey | None:
+    """Return the track of an identity and behavior in a label document.
+
+    Returns:
+        The track, or None if the document can't name it, or not apart from another one: ``"00"``
+        is another identity than ``"0"`` in a format 1 file.
+    """
+    try:
+        index = int(identity)
+    except ValueError:
+        return None
+    if index < 0 or str(index) != identity or not is_valid_behavior_name(behavior):
+        return None
+    return TrackKey(behavior, index)
