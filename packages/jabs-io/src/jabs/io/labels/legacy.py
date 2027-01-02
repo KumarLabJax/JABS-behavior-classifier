@@ -7,7 +7,6 @@ JABS-postprocess still read.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import logging
 import math
@@ -366,10 +365,7 @@ def _convert_annotations(
             extras=extras or None,
             editor=editor,
         )
-        if end >= num_frames:
-            converted.outside_annotations.append(annotation)
-        if not outside:
-            converted._load_annotation(dataclasses.replace(annotation, end=int(clipped_end)))
+        converted._load_annotation(annotation, whole=True)
 
 
 def _extras(entry: Mapping[str, Any], tag: str, report: MigrationReport) -> dict[str, Any]:
