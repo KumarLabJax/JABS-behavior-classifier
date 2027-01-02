@@ -7,7 +7,7 @@ JABS-postprocess still read.
 
 from __future__ import annotations
 
-import dataclasses
+import copy
 import json
 import logging
 import math
@@ -366,10 +366,8 @@ def _convert_annotations(
             extras=extras or None,
             editor=editor,
         )
-        if end >= num_frames:
-            converted.outside_annotations.append(annotation)
-        if not outside:
-            converted._load_annotation(dataclasses.replace(annotation, end=int(clipped_end)))
+        # also frames past the last one, so that a format 1 project can save them back
+        converted._annotations[annotation_id] = annotation
 
 
 def _extras(entry: Mapping[str, Any], tag: str, report: MigrationReport) -> dict[str, Any]:
@@ -483,7 +481,8 @@ def to_v1(
     """Export a document as a format 1 document, for tools that still read that format.
 
     Blocks are the document's bouts, so their counts and durations are the same.
-    Attribution and cleared markers are dropped, since format 1 cannot hold them.
+    Attribution and cleared markers are dropped, since format 1 cannot hold them. What only a
+    format 1 file holds, ``unconverted_labels`` and frames past the last one, is written back.
 
     Args:
         document: The document.
@@ -513,6 +512,9 @@ def to_v1(
             )
             if masked_blocks:
                 masked[key][behavior] = masked_blocks
+    for section, blocks_by_identity in (("labels", masked), ("unfragmented_labels", unfragmented)):
+        for key, by_behavior in document.unconverted_labels.get(section, {}).items():
+            blocks_by_identity.setdefault(key, {}).update(copy.deepcopy(by_behavior))
     data: dict[str, Any] = {
         "version": 1,
         "file": document.video,
@@ -521,7 +523,10 @@ def to_v1(
         "unfragmented_labels": unfragmented,
         "metadata": {"project": {}, "video": {}},
     }
-    annotations = [annotation_to_v1(a) for a in document.annotations()]
+    annotations = [
+        annotation_to_v1(a)
+        for a in sorted(document._annotations.values(), key=lambda a: (a.start, a.end, a.id))
+    ]
     if annotations:
         data["annotations"] = annotations
     return data

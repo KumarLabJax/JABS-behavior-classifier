@@ -111,14 +111,10 @@ class LabelDocument:
             that loaded or last saved the document; not part of its content.
         base: An unchanging copy of that stored version, the base for a three-way merge.
             Set by the store; not part of the document's content.
-        outside_annotations: Timeline annotations of a format 1 file that end past the last
-            frame, with their own frames. A format 1 project saves them back as they were;
-            the document itself holds them clipped, or not at all if no frame is left. Set by
-            ``from_v1``; not part of the document's content.
         unconverted_labels: Label blocks of a format 1 file whose identity or behavior name
             the document cannot hold, by section, identity and behavior. A format 1 project
-            saves them back as they were. Set by ``from_v1``; not part of the document's
-            content.
+            saves them back. Renaming or deleting a behavior changes them too. Set by
+            ``from_v1``; not part of the document's content.
     """
 
     def __init__(
@@ -153,10 +149,10 @@ class LabelDocument:
             self.set_editor_id(name, user_id)
         self._editors = EditorTable()
         self._tracks: dict[TrackKey, AttributedTrack] = {}
+        # with all their frames: one from a format 1 file can go on past the last frame
         self._annotations: dict[str, TimelineAnnotation] = {}
         self.version: str = ABSENT
         self.base: LabelDocument | None = None
-        self.outside_annotations: list[TimelineAnnotation] = []
         self.unconverted_labels: dict[str, dict[str, dict[str, Any]]] = {}
 
     @classmethod
@@ -263,7 +259,7 @@ class LabelDocument:
             _, index = track._arrays()
             codes.update(int(code) for code in np.unique(index) if code != NEVER_LABELED)
         names = {self._editors[code].user for code in codes}
-        names.update(annotation.editor.user for annotation in self._annotations.values())
+        names.update(annotation.editor.user for annotation in self.annotations())
         return names
 
     @property
@@ -291,7 +287,6 @@ class LabelDocument:
         other._editors = EditorTable(self._editors)
         other._tracks = {key: track._copy(other._editors) for key, track in self._tracks.items()}
         other._annotations = dict(self._annotations)
-        other.outside_annotations = list(self.outside_annotations)
         other.unconverted_labels = copy.deepcopy(self.unconverted_labels)
         return other
 
@@ -301,7 +296,7 @@ class LabelDocument:
 
     def is_empty(self) -> bool:
         """Return whether the document has no label, marker or annotation."""
-        return not self._annotations and all(t.is_empty() for t in self._tracks.values())
+        return not self.annotations() and all(t.is_empty() for t in self._tracks.values())
 
     def content_equals(self, other: LabelDocument) -> bool:
         """Return whether two documents hold the same content, in the canonical form."""
@@ -936,12 +931,21 @@ class LabelDocument:
             return
         if not is_valid_behavior_name(new):
             raise ValueError(f"invalid behavior name: {new!r}")
-        old_keys = [k for k, t in self._tracks.items() if k.behavior == old and not t.is_empty()]
-        if not old_keys:
+        named = {k.behavior for k, t in self._tracks.items() if not t.is_empty()}
+        unconverted = [
+            by_behavior
+            for by_identity in self.unconverted_labels.values()
+            for by_behavior in by_identity.values()
+        ]
+        named.update(*unconverted)
+        if old not in named:
             self._tracks = {k: t for k, t in self._tracks.items() if k.behavior != old}
             return
-        if any(k.behavior == new and not t.is_empty() for k, t in self._tracks.items()):
+        if new in named:
             raise KeyError(f"{self._video} has labels for both {old!r} and {new!r}")
+        for by_behavior in unconverted:
+            if old in by_behavior:
+                by_behavior[new] = by_behavior.pop(old)
         tracks: dict[TrackKey, AttributedTrack] = {}
         for key, track in self._tracks.items():
             if key.behavior == new:
@@ -954,13 +958,13 @@ class LabelDocument:
         self._tracks = tracks
 
     def delete_behavior(self, behavior: str) -> LabelDocument:
-        """Remove a behavior's tracks.
+        """Remove a behavior's tracks, and its ``unconverted_labels``.
 
         Args:
             behavior: The behavior.
 
         Returns:
-            A document holding only the removed tracks, for archiving with their editors.
+            A document holding only what was removed, for archiving with the editors.
         """
         removed = LabelDocument(
             self._video,
@@ -978,6 +982,11 @@ class LabelDocument:
             else:
                 kept[key] = track
         self._tracks = kept
+        for section, by_identity in self.unconverted_labels.items():
+            for identity, by_behavior in by_identity.items():
+                if behavior in by_behavior:
+                    removed_section = removed.unconverted_labels.setdefault(section, {})
+                    removed_section[identity] = {behavior: by_behavior.pop(behavior)}
         return removed
 
     def extract_track(
@@ -1026,9 +1035,13 @@ class LabelDocument:
         Each annotation becomes zero or more annotations, which keep its editor. When one
         is split into several, each part gets a new, unique id.
 
-        If anything is raised, by a callback too, the document is unchanged. What is kept
-        beside a format 1 file's document (``outside_annotations``, ``unconverted_labels``)
-        is not remapped.
+        An annotation of a format 1 file that ends past the last frame is passed with the
+        frames the video has, and what it becomes keeps its end if it still reaches the last
+        frame. One of which the video has no frame is dropped if it names an identity, since
+        there is nothing to match that with, and kept otherwise. ``unconverted_labels`` are not
+        remapped: their identities are not in the pose.
+
+        If anything is raised, by a callback too, the document is unchanged.
 
         Args:
             remap_bout: Maps a bout to the pieces it becomes.
@@ -1087,7 +1100,22 @@ class LabelDocument:
             self._keep_one_marker()
 
         annotations: dict[str, TimelineAnnotation] = {}
-        for annotation in sorted(self._annotations.values(), key=_annotation_sort_key):
+        for whole in sorted(self._annotations.values(), key=_annotation_sort_key):
+            if whole.start >= self._num_frames:
+                if whole.identity is None:
+                    annotations[whole.id] = whole
+                else:
+                    logger.warning(
+                        "%s: dropped annotation %r of identity %d, frames %d-%d: the video has "
+                        "none of them, so the identity can't be matched",
+                        self._video,
+                        whole.tag,
+                        whole.identity,
+                        whole.start,
+                        whole.end,
+                    )
+                continue
+            annotation = self._clipped(whole)
             parts = list(remap_annotation(annotation))
             for part in parts:
                 part_id = part.id
@@ -1095,6 +1123,8 @@ class LabelDocument:
                     part_id = str(uuid.uuid4())
                 part = dataclasses.replace(part, id=part_id, editor=annotation.editor)
                 self._check_annotation(part)
+                if part.end == annotation.end:
+                    part = dataclasses.replace(part, end=whole.end)
                 annotations[part_id] = part
         self._annotations = annotations
         return collisions
@@ -1308,24 +1338,54 @@ class LabelDocument:
     def annotations(self, *, label_filter: LabelFilter | None = None) -> list[TimelineAnnotation]:
         """Return the timeline annotations in canonical order: by start, end and id.
 
+        One of a format 1 file that goes on past the last frame is returned up to that frame,
+        and one that starts past it is left out. See :attr:`outside_annotations`.
+
         Args:
             label_filter: Only annotations whose editor the filter accepts.
         """
-        return [
-            _own_copy(a)
-            for a in sorted(self._annotations.values(), key=_annotation_sort_key)
-            if label_filter is None or label_filter.accepts(a.editor)
-        ]
+        return sorted(
+            (
+                self._clipped(a)
+                for a in self._annotations.values()
+                if a.start < self._num_frames
+                and (label_filter is None or label_filter.accepts(a.editor))
+            ),
+            key=_annotation_sort_key,
+        )
+
+    @property
+    def outside_annotations(self) -> list[TimelineAnnotation]:
+        """The timeline annotations that end past the last frame, with all their frames.
+
+        Only a format 1 file has such annotations, and a format 1 project saves them back. They
+        are the same ones as in :meth:`annotations`, so an edit, which goes by id, changes both.
+        The frames past the last one are not part of the document's content.
+        """
+        return sorted(
+            (_own_copy(a) for a in self._annotations.values() if a.end >= self._num_frames),
+            key=_annotation_sort_key,
+        )
 
     def annotation(self, annotation_id: str) -> TimelineAnnotation | None:
-        """Return an annotation by id, or None."""
+        """Return an annotation by id, or None.
+
+        It is as in :meth:`annotations`, or with its own frames if it starts past the last one.
+        """
         found = self._annotations.get(annotation_id)
-        return None if found is None else _own_copy(found)
+        return None if found is None else self._clipped(found)
+
+    def _clipped(self, annotation: TimelineAnnotation) -> TimelineAnnotation:
+        """Return a copy of an annotation up to the last frame, or as it is if it starts later."""
+        if annotation.start < self._num_frames <= annotation.end:
+            return dataclasses.replace(annotation, end=self._num_frames - 1)
+        return _own_copy(annotation)
 
     def upsert_annotation(self, annotation: TimelineAnnotation, editor: Editor) -> None:
         """Add an annotation, or replace the one with its id, attributed to the editor.
 
-        A person saving an agent's annotation unchanged confirms it.
+        A person saving an agent's annotation unchanged confirms it. One that goes on past the
+        last frame still does, unless its end is changed.
 
         Args:
             annotation: The annotation. Its own ``editor`` is ignored.
@@ -1341,14 +1401,16 @@ class LabelDocument:
             raise AgentEditError(
                 f"an agent cannot change annotation {annotation.id}, which a person made"
             )
+        if existing is not None and annotation.end in (self._clipped(existing).end, existing.end):
+            annotation = dataclasses.replace(annotation, end=existing.end)
+        else:
+            self._check_annotation(annotation)
         stamp = editor
         if existing is not None and not editor.is_agent and existing.same_content(annotation):
             proposer = existing.editor.agent or existing.editor.proposed_by
             if proposer is not None:
                 stamp = Editor(editor.user, proposed_by=proposer)
-        annotation = dataclasses.replace(annotation, editor=stamp)
-        self._check_annotation(annotation)
-        self._annotations[annotation.id] = annotation
+        self._annotations[annotation.id] = dataclasses.replace(annotation, editor=stamp)
 
     def delete_annotation(self, annotation_id: str, editor: Editor) -> bool:
         """Delete an annotation. Deleting one leaves no marker.
