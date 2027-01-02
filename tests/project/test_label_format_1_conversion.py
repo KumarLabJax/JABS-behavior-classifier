@@ -165,6 +165,10 @@ def test_format_1_files_are_read_as_jabs_reads_them(
         assert _comparable(converted.get("annotations", [])) == _comparable(
             today.timeline_annotations.serialize()
         ), where
+        # saved back in format 1, also with the frames past the last one
+        assert sorted(a["end"] for a in converted.get("annotations", [])) == sorted(
+            a["end"] for a in today.timeline_annotations.serialize() if a["end"] >= 0
+        ), where
 
         user = "ann" if content.get("labeler") == "ann" else UNKNOWN_EDITOR.user
         editors = {entry.editor for entry in [*document.runs(), *document.annotations()]}
@@ -172,4 +176,9 @@ def test_format_1_files_are_read_as_jabs_reads_them(
         # the same file always converts to the same bytes, and they read back unchanged
         text = encode_jsonl(document)
         assert encode_jsonl(from_v1(content)[0]) == text
-        assert to_v1(decode_jsonl(text), identity_masks=pose.masks) == converted, where
+        read_back = to_v1(decode_jsonl(text), identity_masks=pose.masks)
+        # format 2 has no place for frames past the last one
+        assert _comparable(read_back.pop("annotations", [])) == _comparable(
+            converted.pop("annotations", [])
+        ), where
+        assert read_back == converted, where
