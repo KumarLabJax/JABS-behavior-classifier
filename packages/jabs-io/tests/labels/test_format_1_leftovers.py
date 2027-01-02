@@ -26,6 +26,7 @@ from jabs.io.labels import (
     TimelineAnnotation,
     from_v1,
     merge3,
+    to_v1,
 )
 
 FRAMES = 10
@@ -75,8 +76,30 @@ def test_an_edited_annotation_keeps_its_end_past_the_last_frame() -> None:
     assert (outside.start, outside.end, outside.tag, outside.editor) == (6, 15, "other", BOB)
 
 
+def test_an_annotation_can_also_be_edited_with_all_its_frames() -> None:
+    """As ``outside_annotations`` returns it, also if the video has none of them."""
+    document = _document(_entry(5, 15), _entry(12, 15, id="b"))
+
+    for annotation in document.outside_annotations:
+        document.upsert_annotation(dataclasses.replace(annotation, tag="other"), BOB)
+
+    assert _frames(document.outside_annotations) == [(5, 15), (12, 15)]
+    assert {a.tag for a in document.outside_annotations} == {"other"}
+
+
+@pytest.mark.parametrize("end", [10, 14, 16])
+def test_an_annotation_can_not_be_given_another_end_past_the_last_frame(end: int) -> None:
+    """Only the one it has is let through."""
+    document = _document(_entry(5, 15))
+
+    with pytest.raises(ValueError, match="outside a video"):
+        document.upsert_annotation(TimelineAnnotation("a", 5, end, "note", "#fff"), BOB)
+
+    assert _frames(document.outside_annotations) == [(5, 15)]
+
+
 def test_an_annotation_changed_to_end_earlier_is_not_outside() -> None:
-    """Its end is the user's now. Undoing the change brings the old one back."""
+    """Its old end is gone, and does not come back with a later change."""
     document = _document(_entry(5, 15))
     [annotation] = document.annotations()
 
@@ -84,7 +107,38 @@ def test_an_annotation_changed_to_end_earlier_is_not_outside() -> None:
     assert document.outside_annotations == []
 
     document.upsert_annotation(annotation, BOB)
-    assert _frames(document.outside_annotations) == [(5, 15)]
+    assert document.outside_annotations == []
+
+
+@pytest.mark.parametrize("how", ["delete", "remove"])
+def test_an_id_used_again_does_not_bring_the_old_end_back(how: str) -> None:
+    """Nothing of a deleted annotation is left."""
+    document = _document(_entry(5, 15))
+    if how == "delete":
+        document.delete_annotation("a", BOB)
+    else:
+        document.remove_where(LabelFilter(users=frozenset({"ann"})), BOB)
+
+    document.upsert_annotation(TimelineAnnotation("a", 1, FRAMES - 1, "note", "#fff"), BOB)
+
+    assert document.outside_annotations == []
+
+
+@pytest.mark.parametrize(
+    ("frames", "shown"),
+    [((5, 15), (5, 9)), ((9, 10), (9, 9)), ((10, 12), (10, 12)), ((12, 15), (12, 15))],
+)
+def test_an_annotation_past_the_last_frame_is_found_and_confirmed(
+    frames: tuple[int, int], shown: tuple[int, int]
+) -> None:
+    """Like any other, by its id."""
+    document = _document(_entry(*frames))
+
+    document.confirm_annotation("a", BOB)
+
+    found = document.annotation("a")
+    assert ((found.start, found.end), found.editor) == (shown, BOB)
+    assert [a.editor for a in document.outside_annotations] == [BOB]
 
 
 @pytest.mark.parametrize("frames", [(5, 15), (12, 15), (10, 10)])
@@ -265,6 +319,22 @@ def test_a_three_way_merge_keeps_an_end_from_either_side() -> None:
     assert _frames(merged.outside_annotations) == [(5, 15), (7, 20)]
 
 
+@pytest.mark.parametrize("shortened_by", ["ours", "theirs"])
+def test_a_three_way_merge_takes_the_end_with_the_annotation(shortened_by: str) -> None:
+    """An end that one side moved does not come back from the other."""
+    base = _document(_entry(5, 15))
+    ours, theirs = base.copy(), base.copy()
+    changed, other = (ours, theirs) if shortened_by == "ours" else (theirs, ours)
+    changed.upsert_annotation(TimelineAnnotation("a", 5, 8, "note", "#fff"), BOB)
+    other.set_label("groom", 0, 0, 1, LabelValue.BEHAVIOR, ANN)
+
+    merged = merge3(base, ours, theirs)
+
+    assert merged.conflicts == []
+    assert _frames(merged.document.annotations()) == [(5, 8)]
+    assert merged.document.outside_annotations == []
+
+
 def test_a_three_way_merge_keeps_our_annotations_past_the_last_frame() -> None:
     """Ours is the document that is saved back."""
     base = _document(_entry(12, 15))
@@ -342,6 +412,25 @@ def test_deleting_a_behavior_returns_its_labels_that_were_not_converted() -> Non
         assert removed.unconverted_labels[section] == {"mouse": {"groom": BLOCKS}}
         assert "groom" not in document.unconverted_labels[section]["mouse"]
         assert document.unconverted_labels[section]["cage"] == {"rear": BLOCKS}
+
+
+def test_format_1_is_written_back_as_it_was() -> None:
+    """With what a document can't hold, and not once more in the document itself."""
+    labels = {"mouse": {"groom": BLOCKS}, "0": {"groom": BLOCKS, "bad\nname": BLOCKS}}
+    document = _document(
+        _entry(1, 2, id="b"), _entry(5, 15), _entry(12, 15, id="c"), labels=labels
+    )
+
+    written = to_v1(document)
+
+    assert written["labels"] == written["unfragmented_labels"] == labels
+    assert [(a["id"], a["start"], a["end"]) for a in written["annotations"]] == [
+        ("b", 1, 2),
+        ("a", 5, 15),
+        ("c", 12, 15),
+    ]
+    written["labels"]["mouse"]["groom"].clear()
+    assert document.unconverted_labels["labels"]["mouse"]["groom"] == BLOCKS
 
 
 # ---- random edits ----------------------------------------------------------------------------

@@ -251,8 +251,6 @@ def merge3(
         result._keep_one_marker()
     conflicts.extend(_merge_annotations(base, ours, theirs, result))
     conflicts.extend(_merge_editor_ids(ours, theirs, result))
-    result._full_ends = {**theirs._full_ends, **ours._full_ends}
-    result._past_end = dict(ours._past_end)
     result.unconverted_labels = copy.deepcopy(ours.unconverted_labels)
     return MergeResult(result, conflicts)
 
@@ -531,7 +529,8 @@ def _merge_annotations(
             conflicts.append(AnnotationMergeConflict(annotation_id, b, o, t))
             chosen = o if o is not None else t
         if chosen is not None:
-            result._load_annotation(chosen)
+            # not loaded: one from a format 1 file can end past the last frame
+            result._annotations[annotation_id] = chosen
     return conflicts
 
 

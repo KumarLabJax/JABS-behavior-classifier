@@ -149,13 +149,10 @@ class LabelDocument:
             self.set_editor_id(name, user_id)
         self._editors = EditorTable()
         self._tracks: dict[TrackKey, AttributedTrack] = {}
+        # with all their frames: one from a format 1 file can go on past the last frame
         self._annotations: dict[str, TimelineAnnotation] = {}
         self.version: str = ABSENT
         self.base: LabelDocument | None = None
-        # format 1 annotations that end past the last frame: the end of each one that is held
-        # clipped, and whole ones of which no frame is left
-        self._full_ends: dict[str, int] = {}
-        self._past_end: dict[str, TimelineAnnotation] = {}
         self.unconverted_labels: dict[str, dict[str, dict[str, Any]]] = {}
 
     @classmethod
@@ -262,7 +259,7 @@ class LabelDocument:
             _, index = track._arrays()
             codes.update(int(code) for code in np.unique(index) if code != NEVER_LABELED)
         names = {self._editors[code].user for code in codes}
-        names.update(annotation.editor.user for annotation in self._annotations.values())
+        names.update(annotation.editor.user for annotation in self.annotations())
         return names
 
     @property
@@ -290,8 +287,6 @@ class LabelDocument:
         other._editors = EditorTable(self._editors)
         other._tracks = {key: track._copy(other._editors) for key, track in self._tracks.items()}
         other._annotations = dict(self._annotations)
-        other._full_ends = dict(self._full_ends)
-        other._past_end = dict(self._past_end)
         other.unconverted_labels = copy.deepcopy(self.unconverted_labels)
         return other
 
@@ -301,7 +296,7 @@ class LabelDocument:
 
     def is_empty(self) -> bool:
         """Return whether the document has no label, marker or annotation."""
-        return not self._annotations and all(t.is_empty() for t in self._tracks.values())
+        return not self.annotations() and all(t.is_empty() for t in self._tracks.values())
 
     def content_equals(self, other: LabelDocument) -> bool:
         """Return whether two documents hold the same content, in the canonical form."""
@@ -847,14 +842,13 @@ class LabelDocument:
             result += self._clear_frames(track, 0, targets, editor)
         if behavior is None:
             deleted = 0
-            for held in (self._annotations, self._past_end):
-                for annotation_id, annotation in list(held.items()):
-                    if not label_filter.accepts(annotation.editor):
-                        continue
-                    if protect and not annotation.editor.is_agent:
-                        continue
-                    del held[annotation_id]
-                    deleted += 1
+            for annotation_id, annotation in list(self._annotations.items()):
+                if not label_filter.accepts(annotation.editor):
+                    continue
+                if protect and not annotation.editor.is_agent:
+                    continue
+                del self._annotations[annotation_id]
+                deleted += 1
             result += EditResult(annotations_deleted=deleted)
         return result
 
@@ -911,12 +905,11 @@ class LabelDocument:
                     index[:] = new_index
                     track._touch()
                     changed += n
-        for held in (self._annotations, self._past_end):
-            for annotation_id, annotation in list(held.items()):
-                if annotation.editor.user == old_user:
-                    held[annotation_id] = dataclasses.replace(
-                        annotation, editor=dataclasses.replace(annotation.editor, user=new_user)
-                    )
+        for annotation_id, annotation in list(self._annotations.items()):
+            if annotation.editor.user == old_user:
+                self._annotations[annotation_id] = dataclasses.replace(
+                    annotation, editor=dataclasses.replace(annotation.editor, user=new_user)
+                )
         return changed
 
     # ---- mechanical transforms: attribution preserved -----------------------------
@@ -1060,11 +1053,11 @@ class LabelDocument:
         Raises:
             ValueError: If a piece lies outside its bout or the video.
         """
-        before = self._tracks, self._annotations, self._full_ends, self._past_end
+        tracks, annotations = self._tracks, self._annotations
         try:
             return self._remap_identities(remap_bout, remap_annotation)
         except BaseException:
-            self._tracks, self._annotations, self._full_ends, self._past_end = before
+            self._tracks, self._annotations = tracks, annotations
             raise
 
     def _remap_identities(
@@ -1107,8 +1100,22 @@ class LabelDocument:
             self._keep_one_marker()
 
         annotations: dict[str, TimelineAnnotation] = {}
-        full_ends: dict[str, int] = {}
-        for annotation in sorted(self._annotations.values(), key=_annotation_sort_key):
+        for whole in sorted(self._annotations.values(), key=_annotation_sort_key):
+            if whole.start >= self._num_frames:
+                if whole.identity is None:
+                    annotations[whole.id] = whole
+                else:
+                    logger.warning(
+                        "%s: dropped annotation %r of identity %d, frames %d-%d: the video has "
+                        "none of them, so the identity can't be matched",
+                        self._video,
+                        whole.tag,
+                        whole.identity,
+                        whole.start,
+                        whole.end,
+                    )
+                continue
+            annotation = self._clipped(whole)
             parts = list(remap_annotation(annotation))
             for part in parts:
                 part_id = part.id
@@ -1116,26 +1123,10 @@ class LabelDocument:
                     part_id = str(uuid.uuid4())
                 part = dataclasses.replace(part, id=part_id, editor=annotation.editor)
                 self._check_annotation(part)
+                if part.end == annotation.end:
+                    part = dataclasses.replace(part, end=whole.end)
                 annotations[part_id] = part
-                if annotation.id in self._full_ends and part.end == self._num_frames - 1:
-                    full_ends[part_id] = self._full_ends[annotation.id]
         self._annotations = annotations
-        self._full_ends = full_ends
-        past_end: dict[str, TimelineAnnotation] = {}
-        for annotation in self._past_end.values():
-            if annotation.identity is None:
-                past_end[annotation.id] = annotation
-            else:
-                logger.warning(
-                    "%s: dropped annotation %r of identity %d, frames %d-%d: the video has none "
-                    "of them, so the identity can't be matched",
-                    self._video,
-                    annotation.tag,
-                    annotation.identity,
-                    annotation.start,
-                    annotation.end,
-                )
-        self._past_end = past_end
         return collisions
 
     def _place_piece(
@@ -1336,10 +1327,10 @@ class LabelDocument:
                         if markers.any():
                             rival_index[markers] = NEVER_LABELED
                             rival._touch()
-        mine = self._whole_annotations()
-        for annotation in other._whole_annotations():
+        mine = list(self._annotations.values())
+        for annotation in other._annotations.values():
             if not any(same_annotation(annotation, own) for own in mine):
-                self._load_annotation(annotation, whole=True)
+                self._annotations.setdefault(annotation.id, annotation)
         self._editor_ids = {**other.editor_ids, **editor_ids}
 
     # ---- timeline annotations -----------------------------------------------------
@@ -1347,48 +1338,54 @@ class LabelDocument:
     def annotations(self, *, label_filter: LabelFilter | None = None) -> list[TimelineAnnotation]:
         """Return the timeline annotations in canonical order: by start, end and id.
 
+        One of a format 1 file that goes on past the last frame is returned up to that frame,
+        and one that starts past it is left out. See :attr:`outside_annotations`.
+
         Args:
             label_filter: Only annotations whose editor the filter accepts.
         """
-        return [
-            _own_copy(a)
-            for a in sorted(self._annotations.values(), key=_annotation_sort_key)
-            if label_filter is None or label_filter.accepts(a.editor)
-        ]
-
-    def annotation(self, annotation_id: str) -> TimelineAnnotation | None:
-        """Return an annotation by id, or None."""
-        found = self._annotations.get(annotation_id)
-        return None if found is None else _own_copy(found)
+        return sorted(
+            (
+                self._clipped(a)
+                for a in self._annotations.values()
+                if a.start < self._num_frames
+                and (label_filter is None or label_filter.accepts(a.editor))
+            ),
+            key=_annotation_sort_key,
+        )
 
     @property
     def outside_annotations(self) -> list[TimelineAnnotation]:
-        """Timeline annotations of a format 1 file that end past the last frame, in full.
+        """The timeline annotations that end past the last frame, with all their frames.
 
-        A format 1 project saves them back with these frames. :meth:`annotations` has them only
-        up to the last frame, and without those of which no frame is left. Both are one
-        annotation, so an edit of it, by id, changes both. One that is changed to end before
-        the last frame is no longer outside. They are not part of the document's content.
+        Only a format 1 file has such annotations, and a format 1 project saves them back. They
+        are the same ones as in :meth:`annotations`, so an edit, which goes by id, changes both.
+        The frames past the last one are not part of the document's content.
         """
-        last = self._num_frames - 1
-        return [a for a in self._whole_annotations() if a.end > last]
+        return sorted(
+            (_own_copy(a) for a in self._annotations.values() if a.end >= self._num_frames),
+            key=_annotation_sort_key,
+        )
 
-    def _whole_annotations(self) -> list[TimelineAnnotation]:
-        """Return every annotation with all its frames, also those past the last frame."""
-        last = self._num_frames - 1
-        whole = [
-            dataclasses.replace(a, end=self._full_ends[a.id])
-            if a.end == last and a.id in self._full_ends
-            else _own_copy(a)
-            for a in self._annotations.values()
-        ]
-        whole.extend(_own_copy(a) for a in self._past_end.values())
-        return sorted(whole, key=_annotation_sort_key)
+    def annotation(self, annotation_id: str) -> TimelineAnnotation | None:
+        """Return an annotation by id, or None.
+
+        It is as in :meth:`annotations`, or with its own frames if it starts past the last one.
+        """
+        found = self._annotations.get(annotation_id)
+        return None if found is None else self._clipped(found)
+
+    def _clipped(self, annotation: TimelineAnnotation) -> TimelineAnnotation:
+        """Return a copy of an annotation up to the last frame, or as it is if it starts later."""
+        if annotation.start < self._num_frames <= annotation.end:
+            return dataclasses.replace(annotation, end=self._num_frames - 1)
+        return _own_copy(annotation)
 
     def upsert_annotation(self, annotation: TimelineAnnotation, editor: Editor) -> None:
         """Add an annotation, or replace the one with its id, attributed to the editor.
 
-        A person saving an agent's annotation unchanged confirms it.
+        A person saving an agent's annotation unchanged confirms it. One that goes on past the
+        last frame still does, unless its end is changed.
 
         Args:
             annotation: The annotation. Its own ``editor`` is ignored.
@@ -1399,20 +1396,21 @@ class LabelDocument:
             ValueError: If the annotation does not fit the video, or the editor is invalid.
         """
         self._check_writer(editor)
-        existing = self._annotations.get(annotation.id) or self._past_end.get(annotation.id)
+        existing = self._annotations.get(annotation.id)
         if existing is not None and editor.is_agent and not existing.editor.is_agent:
             raise AgentEditError(
                 f"an agent cannot change annotation {annotation.id}, which a person made"
             )
+        if existing is not None and annotation.end in (self._clipped(existing).end, existing.end):
+            annotation = dataclasses.replace(annotation, end=existing.end)
+        else:
+            self._check_annotation(annotation)
         stamp = editor
         if existing is not None and not editor.is_agent and existing.same_content(annotation):
             proposer = existing.editor.agent or existing.editor.proposed_by
             if proposer is not None:
                 stamp = Editor(editor.user, proposed_by=proposer)
-        annotation = dataclasses.replace(annotation, editor=stamp)
-        self._check_annotation(annotation)
-        self._annotations[annotation.id] = annotation
-        self._past_end.pop(annotation.id, None)
+        self._annotations[annotation.id] = dataclasses.replace(annotation, editor=stamp)
 
     def delete_annotation(self, annotation_id: str, editor: Editor) -> bool:
         """Delete an annotation. Deleting one leaves no marker.
@@ -1428,15 +1426,14 @@ class LabelDocument:
             AgentEditError: If an agent deletes an annotation a person made.
         """
         self._check_writer(editor)
-        held = self._annotations if annotation_id in self._annotations else self._past_end
-        existing = held.get(annotation_id)
+        existing = self._annotations.get(annotation_id)
         if existing is None:
             return False
         if editor.is_agent and not existing.editor.is_agent:
             raise AgentEditError(
                 f"an agent cannot delete annotation {annotation_id}, which a person made"
             )
-        del held[annotation_id]
+        del self._annotations[annotation_id]
         return True
 
     def confirm_annotation(self, annotation_id: str, editor: Editor) -> None:
@@ -1494,19 +1491,8 @@ class LabelDocument:
         )
         track._write(slice(start, end + 1), value, self._editors.index(editor))
 
-    def _load_annotation(self, annotation: TimelineAnnotation, *, whole: bool = False) -> None:
-        """Put an annotation in place without any edit rules.
-
-        Args:
-            annotation: The annotation.
-            whole: Accept one of a format 1 file that ends past the last frame.
-        """
-        if whole and annotation.start >= self._num_frames:
-            self._past_end[annotation.id] = annotation
-            return
-        if whole and annotation.end >= self._num_frames:
-            self._full_ends[annotation.id] = annotation.end
-            annotation = dataclasses.replace(annotation, end=self._num_frames - 1)
+    def _load_annotation(self, annotation: TimelineAnnotation) -> None:
+        """Put an annotation in place without any edit rules."""
         self._check_annotation(annotation)
         self._annotations[annotation.id] = annotation
 
