@@ -13,12 +13,13 @@ import time
 import uuid
 from io import FileIO
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
 
 from jabs.io._atomic import replace_file
-from jabs.io.annotations import LabelFileLock, LabelStoreBusy, locking
+from jabs.io.annotations import BUSY_TIMEOUT, LabelFileLock, LabelStoreBusy, locking
 from jabs.io.annotations.locking import _machine, create_exclusive
 
 checks_processes = pytest.mark.skipif(
@@ -725,3 +726,237 @@ def test_a_lock_that_could_not_be_renewed_is_not_stale_yet(
         except LabelStoreBusy:
             time.sleep(0.02)
     assert waiting.owned() and not owner.owned()
+
+
+# ---- files a program could not delete ----------------------------------------------------------
+
+
+def _fail(patch: pytest.MonkeyPatch, operation: str, suffix: str, error: int = errno.EIO) -> None:
+    """Make an operation fail for every file with a suffix."""
+    working = getattr(Path, operation)
+
+    def fail(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path.suffix == suffix:
+            raise OSError(error, "drive error", str(path))
+        return working(path, *args, **kwargs)
+
+    patch.setattr(Path, operation, fail)
+
+
+def _leave_reclaim_file(lock: LabelFileLock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Renew a held lock while its reclaim file can't be deleted."""
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".reclaim")
+        assert lock.renew()
+    assert lock.reclaim_path.exists()
+
+
+def test_a_reclaim_file_left_behind_is_deleted_with_the_lock(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command exits after its save, so there is no later time for it to try again."""
+    with LabelFileLock(lock_path) as lock:
+        _leave_reclaim_file(lock, monkeypatch)
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+def test_a_reclaim_file_left_behind_is_not_forgotten_after_another_error(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forgotten, it would keep every later stale lock of the video from being broken."""
+    monkeypatch.setattr(locking, "LOCK_TIMEOUT", 0.05)
+    lock = LabelFileLock(lock_path)
+    lock.acquire()
+    _leave_reclaim_file(lock, monkeypatch)
+    with monkeypatch.context() as patch:
+        _fail(patch, "read_bytes", ".reclaim")
+        assert lock.renew()
+    assert lock.reclaim_path.exists()
+
+    assert lock.renew()
+
+    assert not lock.reclaim_path.exists()
+
+
+@pytest.mark.parametrize("timeout", [0, 1.0])
+def test_a_program_does_not_wait_for_a_lock_it_left_behind(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, timeout: float
+) -> None:
+    """It names a process that still runs, so it would be held against itself for 30 seconds."""
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".lock")
+        with LabelFileLock(lock_path):
+            pass
+    assert lock_path.exists()
+
+    with LabelFileLock(lock_path, timeout=timeout) as lock:
+        assert lock.owned()
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+def test_a_lock_taken_since_by_someone_else_is_not_the_one_left_behind(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another program broke the one left behind, and holds its own now."""
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".lock")
+        with LabelFileLock(lock_path):
+            pass
+    _write_lock(lock_path, pid=os.getpid(), token="another")
+
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock_path, timeout=0).acquire()
+
+    assert json.loads(lock_path.read_text())["token"] == "another"
+
+
+def test_a_lock_taken_again_is_not_the_one_left_behind(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the same token, another thread would break it while it is in use."""
+    lock = LabelFileLock(lock_path)
+    with monkeypatch.context() as patch:
+        _fail(patch, "unlink", ".lock")
+        with lock:
+            pass
+    lock_path.unlink()  # another program broke it
+
+    with lock:
+        with pytest.raises(LabelStoreBusy):
+            LabelFileLock(lock_path, timeout=0).acquire()
+        assert lock.owned()
+
+
+@pytest.mark.parametrize("error", [errno.EACCES, errno.EIO, errno.ENAMETOOLONG])
+def test_a_busy_lock_is_busy_also_if_its_reclaim_file_cannot_be_examined(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    """Called a drive error, the save would not be tried again."""
+    stat = os.stat
+
+    def fail(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(path).endswith(".reclaim"):
+            raise OSError(error, "can't be examined", str(path))
+        return stat(path, *args, **kwargs)
+
+    with LabelFileLock(lock_path):
+        monkeypatch.setattr(os, "stat", fail)
+        with pytest.raises(LabelStoreBusy) as busy:
+            LabelFileLock(lock_path, timeout=0).acquire()
+        monkeypatch.undo()
+
+    assert busy.value.reclaim_path is None
+
+
+@pytest.mark.parametrize("error", [errno.EBUSY, errno.EIO])
+@pytest.mark.parametrize("suffixes", [(".lock",), (".lock", ".reclaim")])
+def test_a_lock_left_behind_that_still_cannot_be_deleted_is_busy(
+    lock_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    suffixes: tuple[str, ...],
+    error: int,
+) -> None:
+    """Called a drive error, the save would not be tried again, though the fault may pass."""
+    monkeypatch.setattr(locking, "RETRY_DELAYS", (0.5,))
+    with monkeypatch.context() as patch:
+        for suffix in suffixes:
+            _fail(patch, "unlink", suffix, error)
+        with LabelFileLock(lock_path):
+            pass
+        with pytest.raises(LabelStoreBusy):
+            LabelFileLock(lock_path, timeout=0.2).acquire()
+    assert caplog.text.count("Unable to delete") == len(suffixes)
+
+    with LabelFileLock(lock_path, timeout=5.0) as lock:
+        assert lock.owned()
+
+    assert list(lock_path.parent.iterdir()) == []
+
+
+def test_other_programs_get_time_to_break_a_lock_left_behind() -> None:
+    """They need a gap between two tries that is longer than STALE_AFTER, before they give up."""
+    *first, last = locking.RETRY_DELAYS
+    assert last > locking.STALE_AFTER
+    assert sum(first) + locking.STALE_AFTER < BUSY_TIMEOUT
+
+
+def test_a_lock_left_behind_is_tried_again_soon_and_then_rarely(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Most faults pass quickly, but each try makes the programs that wait start counting again."""
+    monkeypatch.setattr(locking, "RETRY_DELAYS", (0.1, 0.3, 60.0))
+    # its own count must not make it try again either
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.05)
+    tries = []
+
+    def count(path: Path, content: bytes) -> bool:
+        if path.suffix == ".reclaim":
+            tries.append(path)
+        return create_exclusive(path, content)
+
+    monkeypatch.setattr(locking, "create_exclusive", count)
+    _fail(monkeypatch, "unlink", ".lock")
+    with LabelFileLock(lock_path):
+        pass
+
+    for _save in range(4):
+        with pytest.raises(LabelStoreBusy):
+            LabelFileLock(lock_path, timeout=0.3).acquire()
+
+    # at once, and after each of the two short delays
+    assert len(tries) == 3
+
+
+def test_waiting_does_not_fill_the_folder_when_nothing_can_be_deleted(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Every temporary file would stay, and be logged, many times a second."""
+    for suffix in (".lock", ".reclaim", ".tmp"):
+        _fail(monkeypatch, "unlink", suffix)
+    with LabelFileLock(lock_path):
+        pass
+    with pytest.raises(LabelStoreBusy):
+        LabelFileLock(lock_path, timeout=0.3).acquire()
+
+    # one for the lock and one for the reclaim file
+    assert len(list(lock_path.parent.glob(".*.tmp"))) == 2
+    assert len(caplog.records) == 4
+
+
+def test_a_program_deletes_its_reclaim_file_when_it_exits(
+    lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nobody else would, and no other program could break the lock it left behind."""
+    program = """
+import errno, sys
+from pathlib import Path
+from jabs.io.annotations import LabelFileLock, LabelStoreBusy
+
+unlink = Path.unlink
+
+def fail(path, missing_ok=False):
+    if path.suffix in (".lock", ".reclaim"):
+        raise OSError(errno.EIO, "drive error", str(path))
+    unlink(path, missing_ok=missing_ok)
+
+lock = Path(sys.argv[1])
+Path.unlink = fail
+with LabelFileLock(lock):
+    pass
+try:
+    LabelFileLock(lock, timeout=0).acquire()
+except LabelStoreBusy as e:
+    assert e.reclaim_path.exists()
+else:
+    sys.exit("took the lock")
+Path.unlink = unlink
+"""
+    subprocess.run([sys.executable, "-c", program, str(lock_path)], check=True, timeout=60)
+
+    assert list(lock_path.parent.iterdir()) == [lock_path]
+    monkeypatch.setattr(locking, "STALE_AFTER", 0.05)
+    with LabelFileLock(lock_path) as lock:
+        assert lock.owned()

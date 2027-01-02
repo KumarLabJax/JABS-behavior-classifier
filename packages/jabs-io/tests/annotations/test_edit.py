@@ -358,3 +358,110 @@ def test_an_edit_applied_again_to_its_own_change_adds_nothing(
 
     assert calls == ["edit", "bob", "edit"]
     assert [a.id for a in store.load_labels(VIDEO).annotations()] == ["made-before"]
+
+
+def test_a_slow_edit_still_waits_for_a_busy_lock(store: LocalAnnotationStore) -> None:
+    """Only time spent waiting for the lock counts, and the edit is not made again for it."""
+    store.save_labels(_new_document())
+    holder = LabelFileLock(store.lock_path(VIDEO))
+    timer = threading.Timer(0.1, holder.release)
+    calls = []
+
+    def edit(document: LabelDocument) -> EditResult:
+        calls.append(1)
+        time.sleep(1.0)
+        holder.acquire()
+        timer.start()
+        return _label_span(document, 0, 9, B, ALICE)
+
+    try:
+        edit_labels(store, VIDEO, edit, busy_timeout=0.9)
+    finally:
+        timer.join()
+
+    assert len(calls) == 1
+    assert _runs(store) == [(0, 9, B, ALICE)]
+
+
+@pytest.mark.parametrize("lock_timeout", [0.05, 5.0], ids=["several-saves", "one-save"])
+def test_a_conflict_after_waiting_for_the_lock_is_not_an_attempt(
+    tmp_path: Path, lock_timeout: float
+) -> None:
+    """Whoever holds the lock is usually saving, so waiting for it often ends in a conflict."""
+    store = LocalAnnotationStore(tmp_path / "labels", label_format=2, lock_timeout=lock_timeout)
+    store.save_labels(_new_document())
+    other = LocalAnnotationStore(tmp_path / "other", label_format=2)
+    _person_saves(other, 10, 19)
+    holder = LabelFileLock(store.lock_path(VIDEO))
+    timer = threading.Timer(0.1, holder.release)
+    calls = []
+
+    def edit(document: LabelDocument) -> EditResult:
+        calls.append(1)
+        if len(calls) == 1:
+            holder.acquire()
+            store.document_path(VIDEO).write_bytes(other.document_path(VIDEO).read_bytes())
+            timer.start()
+        return _label_span(document, 0, 9, B, BOB)
+
+    try:
+        edit_labels(store, VIDEO, edit, attempts=1)
+    finally:
+        timer.join()
+
+    assert len(calls) == 2
+    assert _runs(store) == [(0, 9, B, BOB), (10, 19, B, ALICE)]
+
+
+def test_waiting_for_the_lock_is_limited_over_all_attempts(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each wait is short enough, but not all of them together."""
+    store.save_labels(_new_document())
+    saves = []
+
+    def busy_then_changed(document: LabelDocument, **_kwargs: object) -> None:
+        saves.append(1)
+        if len(saves) % 2:
+            time.sleep(0.15)
+            raise LabelStoreBusy(store.lock_path(VIDEO))
+        raise AnnotationConflict(VIDEO, None, "changed")
+
+    monkeypatch.setattr(store, "save_labels", busy_then_changed)
+
+    with pytest.raises(LabelStoreBusy):
+        edit_labels(
+            store,
+            VIDEO,
+            functools.partial(_label_span, start=0, end=9, value=B, editor=ALICE),
+            attempts=20,
+            busy_timeout=0.4,
+        )
+
+    assert len(saves) > 2
+
+
+def test_conflicts_after_waiting_are_limited_too(
+    store: LocalAnnotationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If others save all the time, a slow edit must not be applied again for an hour."""
+    store.save_labels(_new_document())
+    waited, edits = [], []
+
+    def busy_then_changed(document: LabelDocument, *, lock_timeout: float | None) -> None:
+        if lock_timeout == 0:
+            waited.append(1)
+            raise LabelStoreBusy(store.lock_path(VIDEO))
+        raise AnnotationConflict(VIDEO, None, "changed")
+
+    def edit(document: LabelDocument) -> EditResult:
+        edits.append(1)
+        assert len(edits) < 50, "the edit never gives up"
+        return _label_span(document, 0, 9, B, ALICE)
+
+    monkeypatch.setattr(store, "save_labels", busy_then_changed)
+
+    with pytest.raises(AnnotationConflict):
+        edit_labels(store, VIDEO, edit, attempts=3)
+
+    assert len(edits) == len(waited) == 6
